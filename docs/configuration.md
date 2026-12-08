@@ -54,6 +54,14 @@ shell = false                  # Linux-only (needs bubblewrap): run `shell` tool
 rw_paths = []                  # extra existing absolute paths mounted read-write in the `shell` sandbox (`/` is refused)
 ro_paths = []                  # extra existing absolute paths mounted read-only in the `shell` sandbox
 unshare_net = false            # drop network access inside the `shell` sandbox (network stays on by default)
+
+[browser]
+enabled = false                # set true to expose native CDP browser navigation tools (`browser__*`)
+cdp_url = "http://127.0.0.1:9222"
+auto_launch = false            # set true to start a dedicated isolated Chromium
+attach_existing = false        # set true to attach to an already-running browser Omakai did not launch
+headless = false
+timeout_secs = 20
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.

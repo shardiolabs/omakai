@@ -16,6 +16,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-agent` | The agent loop, prompt building, session store (SQLite), read-ahead. |
 | `crates/omakai-omarchy` | The `omarchy`, `hyprctl` and `shell` tools, the risk policy, desktop context, notifications. |
 | `crates/omakai-skills` | Skill discovery, frontmatter, `load_skill`, scaffolding. |
+| `crates/omakai-browser` | Native CDP browser navigation (`browser__*` deferred tools). |
 | `crates/omakai-mcp` | MCP host: stdio and HTTP servers, OAuth. |
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |

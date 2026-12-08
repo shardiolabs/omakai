@@ -12,6 +12,7 @@ rust-version = "1.90"
 omakai-proto = { path = "crates/omakai-proto" }
 omakai-core = { path = "crates/omakai-core" }
 omakai-model = { path = "crates/omakai-model" }
+omakai-browser = { path = "crates/omakai-browser" }
 omakai-mcp = { path = "crates/omakai-mcp" }
 omakai-skills = { path = "crates/omakai-skills" }
 omakai-omarchy = { path = "crates/omakai-omarchy" }
@@ -29,6 +30,7 @@ tokio-util = { version = "0.7", features = ["rt", "codec"] }
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+getrandom = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rmcp = "3.12"

@@ -12,6 +12,7 @@ async fn main() -> Result<()> {
     built.autostart_model();
     built.daemon.start_channels();
     let result = built.daemon.serve(&paths::socket()).await;
+    built.browser.shutdown().await;
     built.mcp.shutdown().await;
     result
 }

@@ -14,6 +14,7 @@ pub struct Config {
     pub cloud: CloudConfig,
     pub approvals: ApprovalConfig,
     pub mcp: McpConfig,
+    pub browser: BrowserConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
 }
@@ -234,6 +235,48 @@ pub struct McpConfig {
 impl Default for McpConfig {
     fn default() -> Self {
         Self { call_timeout_secs: 60, dpop: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserConfig {
+    /// Expose browser navigation tools (`browser__*`, deferred behind `find_tools`/`call_tool`).
+    /// Off by default; opt in under `[browser]` in config.toml.
+    pub enabled: bool,
+    /// Chrome DevTools Protocol HTTP endpoint of a running browser.
+    pub cdp_url: String,
+    /// Optional browser binary (`chromium`, `google-chrome-stable`, `brave`, ...). Empty: auto-detect on PATH.
+    pub binary: String,
+    /// Launch a local browser with `--remote-debugging-port` in an isolated profile when
+    /// nothing is listening at `cdp_url`. Off by default.
+    pub auto_launch: bool,
+    /// Allow attaching to an already-running browser at `cdp_url` that Omakai did not launch.
+    /// Off by default so Omakai never reads a logged-in profile unasked.
+    pub attach_existing: bool,
+    /// Launch the managed browser headless when `auto_launch` starts it.
+    pub headless: bool,
+    /// Allow a non-loopback `cdp_url`. Off by default so CDP stays local to this machine.
+    pub allow_remote: bool,
+    /// Seconds one browser action may take.
+    pub timeout_secs: u64,
+    /// Largest page snapshot / tool result returned to the model, in bytes.
+    pub output_bytes: usize,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cdp_url: "http://127.0.0.1:9222".into(),
+            binary: String::new(),
+            auto_launch: false,
+            attach_existing: false,
+            headless: false,
+            allow_remote: false,
+            timeout_secs: 20,
+            output_bytes: 16_000,
+        }
     }
 }
 
