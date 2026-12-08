@@ -60,7 +60,7 @@ impl Runner {
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn).await,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
                 Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
             }
         }
@@ -70,13 +70,19 @@ impl Runner {
         }
     }
 
-    async fn say(&self, text: &str) {
+    async fn say(&self, text: &str) -> Result<(), ChannelError> {
         for part in split_message(text, self.channel.max_len()) {
             if let Err(e) = self.channel.send(&part).await {
                 tracing::warn!(channel = %self.name, "could not send a message: {e}");
-                return;
+                if let ChannelError::Unauthorized(ref why) = e {
+                    let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+                    live.state = "key rejected".into();
+                    live.detail = Some(why.clone());
+                }
+                return Err(e);
             }
         }
+        Ok(())
     }
 
     async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
@@ -98,25 +104,30 @@ impl Runner {
                 match decision {
                     Some(decision) => {
                         if !self.host.answer(&approval.id, decision) {
-                            self.say("That question was already answered or timed out.").await;
+                            let _ = self.say("That question was already answered or timed out.").await;
                         }
                         running.asking = None;
                     }
-                    None if matches!(word, "stop" | "cancel") => running.cancel.cancel(),
-                    None => self.say(&format!("Waiting for your answer about `{}`. Reply yes or no.", approval.summary)).await,
+                    None if matches!(word, "stop" | "cancel" | "/stop") => {
+                        running.cancel.cancel();
+                        let _ = self.say("Stopping.").await;
+                    }
+                    None => {
+                        let _ = self.say(&format!("Waiting for your answer about `{}`. Reply yes or no.", approval.summary)).await;
+                    }
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
                 running.cancel.cancel();
-                self.say("Stopping.").await;
+                let _ = self.say("Stopping.").await;
             } else {
-                self.say("Still working on your last message. Send stop to cancel it.").await;
+                let _ = self.say("Still working on your last message. Send stop to cancel it.").await;
             }
             return;
         }
 
         if matches!(word, "/new" | "new") {
             let _ = std::fs::remove_file(&self.session_file);
-            self.say("Started a new conversation.").await;
+            let _ = self.say("Started a new conversation.").await;
             return;
         }
 
@@ -151,18 +162,40 @@ impl Runner {
         *turn = Some(Turn { cancel, asking: None });
     }
 
-    async fn on_note(&self, note: Note, turn: &mut Option<Turn>) {
+    async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::ApprovalRequested { approval }) => {
-                self.say(&format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason)).await;
-                if let Some(turn) = turn {
-                    turn.asking = Some(approval);
+                let prompt = format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason);
+                if self.say(&prompt).await.is_ok() {
+                    // Drain any messages queued before the prompt finished sending (including while
+                    // rate-paced) so an earlier "yes" cannot approve a command the user never saw,
+                    // while still honoring any queued "stop" / "cancel".
+                    let mut cancelled = false;
+                    while let Ok(stale) = inbox.try_recv() {
+                        let w = stale.text.trim().to_ascii_lowercase();
+                        if matches!(w.as_str(), "stop" | "cancel" | "/stop") {
+                            cancelled = true;
+                        }
+                    }
+                    if let Some(turn) = turn {
+                        if cancelled {
+                            turn.cancel.cancel();
+                            let _ = self.say("Stopping.").await;
+                        } else {
+                            turn.asking = Some(approval);
+                        }
+                    }
                 }
+                // If sending the prompt failed, do not set `turn.asking` (so a later chat "yes"
+                // cannot approve an unseen prompt), and do not auto-deny: the user can still
+                // answer the pending approval at the desktop.
             }
-            Note::Event(Event::ApprovalResolved { .. }) => {
-                // Answered here, on the desktop, or timed out: either way it is no longer open.
-                if let Some(turn) = turn {
+            Note::Event(Event::ApprovalResolved { approval_id, .. }) => {
+                // Answered here, on the desktop, or timed out: clear only if it matches.
+                if let Some(turn) = turn
+                    && turn.asking.as_ref().is_some_and(|a| a.id == approval_id)
+                {
                     turn.asking = None;
                 }
             }
@@ -173,10 +206,12 @@ impl Runner {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
                         let text = text.trim();
-                        self.say(if text.is_empty() { "Done." } else { text }).await;
+                        let _ = self.say(if text.is_empty() { "Done." } else { text }).await;
                     }
                     Ok(_) => {}
-                    Err(why) => self.say(&format!("That did not work: {why}")).await,
+                    Err(why) => {
+                        let _ = self.say(&format!("That did not work: {why}")).await;
+                    }
                 }
             }
         }
@@ -242,21 +277,34 @@ async fn read(name: String, channel: Arc<dyn Channel>, live: Arc<Mutex<Live>>, m
     }
 }
 
-/// Cut `text` into pieces of at most `max` characters, at a paragraph or line end where one is near.
+/// Cut `text` into pieces of at most `max` UTF-16 code units (WhatsApp counts UTF-16
+/// units, where emoji count as 2), at a paragraph or line end where one is near.
 pub fn split_message(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(1);
+    let max = max.max(2);
     let mut rest: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    while rest.len() > max {
-        let window = &rest[..max];
-        let half = max / 2;
+    let utf16_len = |slice: &[char]| -> usize { slice.iter().map(|c| c.len_utf16()).sum() };
+    while utf16_len(&rest) > max {
+        let mut units = 0usize;
+        let mut limit = 0usize;
+        for &c in &rest {
+            let u = c.len_utf16();
+            if units + u > max {
+                break;
+            }
+            units += u;
+            limit += 1;
+        }
+        let limit = limit.max(1);
+        let window = &rest[..limit];
+        let half = limit / 2;
         let cut = window
             .windows(2)
             .rposition(|w| w == ['\n', '\n'])
             .filter(|&i| i >= half)
             .or_else(|| window.iter().rposition(|&c| c == '\n').filter(|&i| i >= half))
             .or_else(|| window.iter().rposition(|&c| c == ' ').filter(|&i| i >= half))
-            .unwrap_or(max);
+            .unwrap_or(limit);
         let piece: String = rest[..cut].iter().collect();
         out.push(piece.trim().to_string());
         rest = rest[cut..].iter().skip_while(|c| c.is_whitespace()).copied().collect();

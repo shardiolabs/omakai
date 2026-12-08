@@ -15,6 +15,7 @@ struct Running {
     key: String,
     live: Arc<Mutex<Live>>,
     stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
 pub struct Manager {
@@ -56,13 +57,19 @@ impl Manager {
         }
 
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
-        running.retain(|name, r| {
-            let keep = wanted.get(name).is_some_and(|(file, key)| *file == r.file && *key == r.key);
-            if !keep {
-                r.stop.cancel();
+        let mut stopped: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
+        let names: Vec<String> = running.keys().cloned().collect();
+        for name in names {
+            let keep = running.get(&name).is_some_and(|r| {
+                wanted.get(&name).is_some_and(|(file, key)| *file == r.file && *key == r.key)
+            });
+            if !keep
+                && let Some(old) = running.remove(&name)
+            {
+                old.stop.cancel();
+                stopped.insert(name, old.task);
             }
-            keep
-        });
+        }
         for (name, (file, key)) in wanted {
             if running.contains_key(&name) {
                 continue;
@@ -75,13 +82,24 @@ impl Manager {
                 host: self.host.clone(),
                 yolo: file.yolo(),
                 session_file: self.state_dir.join(format!("{name}.session")),
-                new_session_after: Duration::from_secs(file.new_session_after_hours.max(1) * 3600),
+                new_session_after: Duration::from_secs(file.new_session_after_hours.max(1).saturating_mul(3600)),
                 live: live.clone(),
                 max_backoff: Duration::from_secs(60),
             };
             tracing::info!(channel = %name, kind = %file.kind, "channel started");
-            tokio::spawn(runner.run(stop.clone()));
-            running.insert(name, Running { file, key, live, stop });
+            let prev = stopped.remove(&name);
+            let run_stop = stop.clone();
+            let task = tokio::spawn(async move {
+                // Wait briefly for the previous runner to exit so two WhatsApp pollers do not
+                // collide with HTTP 409 or race on the same cursor/session files.
+                if let Some(prev) = prev {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), prev).await;
+                }
+                if !run_stop.is_cancelled() {
+                    runner.run(run_stop).await;
+                }
+            });
+            running.insert(name, Running { file, key, live, stop, task });
         }
     }
 

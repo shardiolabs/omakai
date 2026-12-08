@@ -25,10 +25,14 @@ const SENDS_PER_MINUTE: usize = 11;
 const MAX_LEN: usize = 3500;
 
 /// What survives a restart: where to continue reading, and whom to answer.
+/// What survives a restart: where to continue reading, whom to answer, and recently seen
+/// message ids so restarts do not replay messages.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Cursor {
     offset: Option<i64>,
     user: Option<String>,
+    #[serde(default)]
+    seen: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -36,8 +40,6 @@ struct State {
     cursor: Cursor,
     /// The newest message, to mark as read when work on it starts.
     last_message: Option<String>,
-    /// Ids already handed on: the service may repeat a message.
-    seen: VecDeque<String>,
     polls: VecDeque<Instant>,
     sends: VecDeque<Instant>,
 }
@@ -48,6 +50,7 @@ pub struct WhatsApp {
     key: String,
     cursor_file: PathBuf,
     state: Mutex<State>,
+    send_lock: Mutex<()>,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -147,6 +150,7 @@ impl WhatsApp {
             key,
             cursor_file,
             state: Mutex::new(State { cursor, ..State::default() }),
+            send_lock: Mutex::new(()),
         }
     }
 
@@ -216,12 +220,12 @@ impl Channel for WhatsApp {
         let cursor = {
             let mut state = self.state.lock().await;
             for message in batch.messages {
-                if state.seen.contains(&message.id) {
+                if state.cursor.seen.contains(&message.id) {
                     continue;
                 }
-                state.seen.push_back(message.id.clone());
-                if state.seen.len() > 200 {
-                    state.seen.pop_front();
+                state.cursor.seen.push_back(message.id.clone());
+                if state.cursor.seen.len() > 200 {
+                    state.cursor.seen.pop_front();
                 }
                 state.cursor.user = Some(message.from);
                 state.last_message = Some(message.id);
@@ -243,10 +247,11 @@ impl Channel for WhatsApp {
     }
 
     async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        // Hold `send_lock` across pace + post so concurrent sends never overlap on the wire.
+        let _sending = self.send_lock.lock().await;
         let Some(user) = self.state.lock().await.cursor.user.clone() else {
             return Err(ChannelError::Temporary("nobody has written to this agent yet, so there is nobody to answer".into()));
         };
-        // One at a time: the service asks for no concurrent sends to one person.
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": to_whatsapp(text) } })).await
     }
