@@ -101,25 +101,70 @@ impl Endpoints {
         self.known().into_iter().find(|k| k.entry.name == name).ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))
     }
 
+    /// Read `endpoints.toml`, failing on syntax errors so `add`/`remove` never wipe a broken file.
+    fn added_strict(&self) -> Result<Vec<EndpointEntry>> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => toml::from_str::<Added>(&text)
+                .map(|a| a.endpoints)
+                .with_context(|| format!("{} is not valid TOML; fix it before modifying endpoints", self.file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", self.file.display())),
+        }
+    }
+
     fn write(&self, endpoints: Vec<EndpointEntry>) -> Result<()> {
+        use std::io::Write;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let body = toml::to_string(&Added { endpoints }).context("cannot write endpoints.toml")?;
         let text = format!("# Written by Omakai: endpoints added with `omakai model endpoint add`. Keys are never stored here.\n{body}");
         let dir = self.file.parent().unwrap_or(std::path::Path::new("."));
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let tmp = self.file.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &self.file)).with_context(|| format!("cannot write {}", self.file.display()))
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.file.with_file_name(format!(".endpoints.toml.{}.{n}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", self.file.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &self.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", self.file.display()));
+        }
+        Ok(())
     }
 
     pub fn add(&self, entry: EndpointEntry) -> Result<()> {
         let name = entry.name.as_str();
-        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only.");
+        if name.is_empty() || name.starts_with(['.', '-']) || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only (no leading `-` or `.`).");
         }
-        if !(entry.base_url.starts_with("http://") || entry.base_url.starts_with("https://")) {
-            bail!(
+        let parsed = reqwest::Url::parse(&entry.base_url).map_err(|_| {
+            anyhow!(
                 "`{}` is not a URL. Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
                 entry.base_url
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            bail!(
+                "`{}` is not a URL (expected http:// or https://). Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
+                entry.base_url
             );
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("Do not put credentials in the endpoint URL; use `--key-env` or `--key-file` instead.");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("The endpoint base URL must not contain a query string or fragment.");
         }
         if entry.model.trim().is_empty() {
             bail!("The endpoint needs a model: pass `--model <id>`, the name the server knows the model by.");
@@ -133,13 +178,13 @@ impl Endpoints {
         if self.known().iter().any(|k| k.entry.name == name) {
             bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
         }
-        let mut added = self.added();
+        let mut added = self.added_strict()?;
         added.push(entry);
         self.write(added)
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        let mut added = self.added();
+        let mut added = self.added_strict()?;
         let before = added.len();
         added.retain(|e| e.name != name);
         if added.len() == before {
@@ -238,5 +283,49 @@ mod tests {
         for url in ["https://api.example.invalid/v1", "http://192.168.1.20:8080/v1", "http://127.example.invalid/v1", "http://localhost@example.invalid/v1", "http://[2001:db8::1]/v1"] {
             assert_eq!(location(url), "cloud", "{url}");
         }
+    }
+
+    #[test]
+    fn atomic_write_uses_private_permissions_and_preserves_corrupted_file() {
+        use super::{EndpointEntry, Endpoints};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("endpoints.toml");
+        let eps = Endpoints { config: super::Config::default(), file: file.clone() };
+
+        // Rejects embedded credentials and leading dash names.
+        let mut bad = EndpointEntry {
+            name: "ok".into(),
+            base_url: "http://user:pass@127.0.0.1:8080/v1".into(),
+            model: "m".into(),
+            api_key_env: String::new(),
+            api_key_file: None,
+            context_tokens: 4096,
+        };
+        assert!(eps.add(bad.clone()).is_err());
+        bad.base_url = "http://127.0.0.1:8080/v1".into();
+        bad.name = "-flag".into();
+        assert!(eps.add(bad.clone()).is_err());
+
+        // Valid add writes atomically with 0600 permissions.
+        bad.name = "local".into();
+        eps.add(bad).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Corrupted file is not silently wiped by add().
+        std::fs::write(&file, "not = [valid toml").unwrap();
+        let second = EndpointEntry {
+            name: "other".into(),
+            base_url: "http://127.0.0.1:9090/v1".into(),
+            model: "m2".into(),
+            api_key_env: String::new(),
+            api_key_file: None,
+            context_tokens: 4096,
+        };
+        assert!(eps.add(second).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not = [valid toml");
     }
 }

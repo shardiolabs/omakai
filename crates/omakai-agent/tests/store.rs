@@ -82,3 +82,15 @@ fn list_is_newest_first_and_limited() {
     assert!(list[0].updated_at > 1_700_000_000);
     assert_eq!(store.list(1).unwrap().len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn database_and_parent_directory_have_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("state");
+    let db = nested.join("omakai.db");
+    let _store = Store::open(&db).unwrap();
+    assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
+}

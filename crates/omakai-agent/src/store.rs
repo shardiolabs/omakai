@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = "
+PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 CREATE TABLE IF NOT EXISTS sessions(
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS sessions(
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
     cut_seq       INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages(
     session TEXT NOT NULL REFERENCES sessions(id),
     seq     INTEGER NOT NULL,
@@ -91,10 +93,25 @@ impl Store {
     /// Open or create the database at `path`, creating its directory when missing.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open the session database {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).with_context(|| {
             format!("cannot set up the session database {} (move it away to start fresh)", path.display())
@@ -173,7 +190,7 @@ impl Store {
     pub fn append(&self, session: &str, message: &Message) -> Result<i64> {
         let json = serde_json::to_string(message).context("cannot encode a message")?;
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let title: Option<String> =
             tx.query_row("SELECT title FROM sessions WHERE id = ?1", params![session], |r| r.get(0)).optional()?;
         let Some(title) = title else { bail!("session {session} does not exist") };
