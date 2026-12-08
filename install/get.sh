@@ -35,14 +35,18 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # releases/latest to releases/tag/v<version>.
 latest_version() {
   local url
-  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null) || return 0
+  url=$(curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null) || return 0
   case "$url" in
   */releases/tag/v*) printf '%s' "${url##*/releases/tag/v}" ;;
   esac
 }
 
 from_release() {
-  local version="$1" work="$2" name base expected actual
+  local version="${1#v}" work="$2" name base expected actual
+  [[ $version =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.]+)?$ ]] ||
+    die "invalid Omakai version '$1'; expected a version like 0.2.0"
+  have sha256sum || die "installing a release needs sha256sum"
+  have tar || die "installing a release needs tar"
   name="omakai-$version-x86_64-linux.tar.gz"
   base="https://github.com/$REPO/releases/download/v$version"
   say "Downloading Omakai $version"

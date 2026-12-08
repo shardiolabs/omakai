@@ -81,7 +81,7 @@ pub fn parse_every(text: &str) -> Result<u64> {
     if amount == 0 {
         return Err(bad());
     }
-    Ok(amount * seconds)
+    amount.checked_mul(seconds).ok_or_else(bad)
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -148,6 +148,9 @@ pub fn log_file(name: &str) -> PathBuf {
 }
 
 pub fn load(name: &str) -> Result<Trigger> {
+    if !valid_name(name) {
+        bail!("`{name}` cannot be a trigger name: use lowercase words joined by hyphens, like clean-downloads.");
+    }
     let path = file(name);
     let text = std::fs::read_to_string(&path).map_err(|_| anyhow!("There is no trigger named `{name}`. See: omakai trigger list"))?;
     let mut trigger: Trigger = toml::from_str(&text).with_context(|| format!("{} is not a valid trigger file", path.display()))?;
@@ -197,12 +200,35 @@ pub fn remove(name: &str) -> Result<()> {
 }
 
 pub fn state(name: &str) -> RunState {
+    if !valid_name(name) {
+        return RunState::default();
+    }
     std::fs::read_to_string(state_dir().join(format!("{name}.json"))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 pub fn set_state(name: &str, state: &RunState) -> Result<()> {
-    std::fs::create_dir_all(state_dir())?;
-    std::fs::write(state_dir().join(format!("{name}.json")), serde_json::to_string(state)?)?;
+    if !valid_name(name) {
+        bail!("`{name}` cannot be a trigger name.");
+    }
+    use std::io::Write;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{name}.json"));
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let json = serde_json::to_string(state)?;
+    if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -270,13 +296,35 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
     std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name))?.write_all(entry.as_bytes())?;
     let title = format!("Omakai: {}{}", trigger.name, if outcome.ok { "" } else { " failed" });
     let _ = tokio::process::Command::new("notify-send")
-        .args(["--app-name=Omakai", if outcome.ok { "--urgency=low" } else { "--urgency=normal" }, &title, &outcome.summary])
+        .args([
+            "--app-name=Omakai",
+            if outcome.ok { "--urgency=low" } else { "--urgency=normal" },
+            "--",
+            &title,
+            &outcome.summary,
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .await;
     Ok(())
+}
+
+fn quote_systemd_arg(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for c in path.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '\n' | '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn unit_dir() -> Option<PathBuf> {
@@ -306,7 +354,8 @@ pub async fn ensure_timer() -> Result<()> {
     }
     let dir = unit_dir().ok_or_else(|| anyhow!("HOME is not set"))?;
     let exe = std::env::current_exe().context("cannot tell where the omakai command is")?;
-    let service = format!("[Unit]\nDescription=Omakai triggers: run what is due\n\n[Service]\nType=oneshot\nExecStart={} trigger tick\n", exe.display());
+    let exe_quoted = quote_systemd_arg(&exe.to_string_lossy());
+    let service = format!("[Unit]\nDescription=Omakai triggers: run what is due\n\n[Service]\nType=oneshot\nExecStart={exe_quoted} trigger tick\n");
     let timer = "[Unit]\nDescription=Omakai triggers: look for due ones every few minutes\n\n[Timer]\nOnCalendar=*:0/10\nPersistent=true\nRandomizedDelaySec=30\n\n[Install]\nWantedBy=timers.target\n";
     std::fs::create_dir_all(&dir)?;
     let mut changed = false;
@@ -367,9 +416,11 @@ mod tests {
         assert_eq!(parse_every(" 12h ").unwrap(), 43_200);
         assert_eq!(parse_every("3d").unwrap(), 259_200);
         assert_eq!(parse_every("1w").unwrap(), 604_800);
-        for bad in ["", "d", "0d", "3", "3 days", "-1d", "1.5h"] {
+        for bad in ["", "d", "0d", "3", "3 days", "-1d", "1.5h", "999999999999999999w"] {
             assert!(parse_every(bad).is_err(), "{bad}");
         }
+        assert!(load("../config").is_err());
+        assert_eq!(quote_systemd_arg(r#"/tmp/my "dir"%1\bin/omakai"#), r#""/tmp/my \"dir\"%%1\\bin/omakai""#);
     }
 
     #[test]

@@ -492,10 +492,16 @@ step_package() {
 
   work_dir
   unit="$WORK_DIR/$SERVICE"
-  awk -v bin="$BIN_DIR/omakaid" -v share="$SHARE_DIR" '
+  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" awk '
+    function sd_escape(s) {
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/%/, "%%", s)
+      return s
+    }
     /^ExecStart=/ {
-      print "ExecStart=" bin
-      print "Environment=OMAKAI_SHARE_DIR=" share
+      print "ExecStart=\"" sd_escape(ENVIRON["OMAKAI_BIN_PATH"]) "\""
+      print "Environment=\"OMAKAI_SHARE_DIR=" sd_escape(ENVIRON["OMAKAI_SHARE_PATH"]) "\""
       next
     }
     { print }
