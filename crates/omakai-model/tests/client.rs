@@ -150,6 +150,33 @@ async fn http_400_returns_status_and_server_message() {
 }
 
 #[tokio::test]
+async fn a_refused_thinking_level_is_replaced_by_the_nearest_supported_one() {
+    let refusal = "data: {\"error\":{\"message\":\"reasoning_effort \\\"minimal\\\" is not supported by the chat template, supported levels: low, high, xhigh\"}}\n\n";
+    let fake = serve(vec![Resp::sse(&[refusal]), Resp::sse(&[&text_chunk("ok"), STOP, DONE]), Resp::sse(&[&text_chunk("again"), STOP, DONE])]).await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model");
+    let ask = || ChatRequest { reasoning_effort: Some("minimal".into()), ..request() };
+    let (tx, _rx) = mpsc::channel(256);
+    let out = client.chat(ask(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert_eq!(out.message.content, "ok", "the call is repeated with a level the model takes");
+    client.chat(ask(), tx, CancellationToken::new()).await.unwrap();
+
+    let sent: Vec<String> = fake.requests.lock().unwrap().iter().map(|b| serde_json::from_str::<serde_json::Value>(b).unwrap()["reasoning_effort"].as_str().unwrap().to_string()).collect();
+    assert_eq!(sent, ["minimal", "low", "low"], "and later calls use it at once, so the prompt the model has read stays the same");
+}
+
+#[test]
+fn the_nearest_thinking_level_is_the_next_one_up() {
+    use omakai_model::nearest_effort;
+    let e = "reasoning_effort \"minimal\" is not supported by the chat template, supported levels: low, high, xhigh";
+    assert_eq!(nearest_effort(e, "minimal").as_deref(), Some("low"));
+    assert_eq!(nearest_effort(e, "medium").as_deref(), Some("high"));
+    assert_eq!(nearest_effort(e, "max").as_deref(), Some("xhigh"), "nothing higher: the highest there is");
+    assert_eq!(nearest_effort(e, "low"), None, "already supported: the error is about something else");
+    assert_eq!(nearest_effort("the model endpoint returned HTTP 500: out of memory", "minimal"), None);
+    assert_eq!(nearest_effort("reasoning_effort is not supported", "minimal"), None, "no levels named: nothing to pick");
+}
+
+#[tokio::test]
 async fn stream_that_ends_early_is_an_error() {
     let fake = serve(vec![Resp::sse(&[&text_chunk("half")])]).await;
     let (out, _) = run(&fake.url, request()).await;

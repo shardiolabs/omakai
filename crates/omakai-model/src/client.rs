@@ -22,6 +22,31 @@ pub struct OpenAiClient {
     api_key: Option<String>,
     model: String,
     http: Result<reqwest::Client, String>,
+    /// The thinking level this model takes in place of the one asked for, once it has
+    /// refused that one: `(asked, used)`.
+    effort: std::sync::Mutex<Option<(String, String)>>,
+}
+
+/// Thinking levels, least first. A model's chat template may accept only some of them.
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// When `error` is a model refusing the thinking level `asked` and naming the ones it
+/// takes, the nearest of those: the next one up, or else the highest below.
+pub fn nearest_effort(error: &str, asked: &str) -> Option<String> {
+    if !error.contains("reasoning_effort") {
+        return None;
+    }
+    let listed = error.split_once("supported levels:")?.1;
+    let rank = |level: &str| EFFORTS.iter().position(|e| *e == level);
+    let mut supported: Vec<(usize, String)> = listed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase())
+        .filter_map(|w| rank(&w).map(|r| (r, w)))
+        .collect();
+    supported.sort();
+    let asked_rank = rank(asked.trim())?;
+    let level = supported.iter().find(|(r, _)| *r >= asked_rank).or(supported.last())?;
+    (level.1 != asked).then(|| level.1.clone())
 }
 
 impl OpenAiClient {
@@ -33,6 +58,7 @@ impl OpenAiClient {
             api_key: api_key.filter(|k| !k.is_empty()),
             model: model.to_string(),
             http,
+            effort: std::sync::Mutex::new(None),
         }
     }
 
@@ -57,14 +83,24 @@ impl OpenAiClient {
         serde_json::to_string(&body).unwrap_or_default()
     }
 
-    async fn run(&self, request: ChatRequest, events: mpsc::Sender<ModelEvent>) -> Result<ChatOutcome> {
+    /// Swap in the level this model was found to take, when the one asked for was refused before.
+    fn adapt(&self, request: &mut ChatRequest) {
+        let known = self.effort.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let (Some((asked, used)), Some(effort)) = (known, request.reasoning_effort.as_mut())
+            && *effort == asked
+        {
+            *effort = used;
+        }
+    }
+
+    async fn run(&self, request: &ChatRequest, events: mpsc::Sender<ModelEvent>) -> Result<ChatOutcome> {
         let http = self.http.as_ref().map_err(|e| anyhow!("cannot set up the HTTP client: {e}"))?;
         let started = Instant::now();
         let mut call = http.post(&self.url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
         if let Some(key) = &self.api_key {
             call = call.bearer_auth(key);
         }
-        let response = call.body(self.request_body(&request)).send().await.map_err(|e| {
+        let response = call.body(self.request_body(request)).send().await.map_err(|e| {
             anyhow!(
                 "cannot reach the model endpoint at {} ({}). Is a model running? Check with `omakai status`, start one with `omakai model use <recipe>`.",
                 self.url,
@@ -113,13 +149,26 @@ impl OpenAiClient {
 
 #[async_trait]
 impl ModelClient for OpenAiClient {
-    async fn chat(&self, request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
+    async fn chat(&self, mut request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
+        self.adapt(&mut request);
+        let attempt = async {
+            let first = self.run(&request, events.clone()).await;
+            // A model whose chat template does not know the thinking level refuses the call
+            // before writing anything, and says which levels it takes: use the nearest one,
+            // for this call and every later one, so the prompt it has read stays the same.
+            let (Err(e), Some(asked)) = (&first, request.reasoning_effort.clone()) else { return first };
+            let Some(level) = nearest_effort(&format!("{e:#}"), &asked) else { return first };
+            tracing::info!(model = %self.model, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
+            *self.effort.lock().unwrap_or_else(|p| p.into_inner()) = Some((asked, level.clone()));
+            request.reasoning_effort = Some(level);
+            self.run(&request, events).await
+        };
         tokio::select! {
             biased;
-            // Dropping `run` drops the response, which closes the connection: the server
+            // Dropping the call drops the response, which closes the connection: the server
             // stops generating.
             _ = cancel.cancelled() => bail!("the model call was cancelled"),
-            out = self.run(request, events) => out,
+            out = attempt => out,
         }
     }
 }

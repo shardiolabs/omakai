@@ -13,6 +13,6 @@ pub mod omarchy;
 pub mod provider;
 pub mod recipe;
 
-pub use client::OpenAiClient;
+pub use client::{OpenAiClient, nearest_effort};
 pub use manager::{add_recipes, manager, manager_with, preferred_recipe};
 pub use recipe::{Dirs, Hardware, Recipe};
