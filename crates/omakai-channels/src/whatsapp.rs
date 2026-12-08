@@ -151,13 +151,11 @@ impl WhatsApp {
     }
 
     fn save(&self, cursor: &Cursor) {
-        if let Some(dir) = self.cursor_file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let dir = self.cursor_file.parent().unwrap_or(std::path::Path::new("."));
         match serde_json::to_string(cursor) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&self.cursor_file, text) {
-                    tracing::warn!("cannot remember where WhatsApp reading stopped: {e}");
+                if let Err(e) = crate::store::write_private_atomic(dir, &self.cursor_file, &text) {
+                    tracing::warn!("cannot remember where WhatsApp reading stopped: {e:#}");
                 }
             }
             Err(e) => tracing::warn!("cannot remember where WhatsApp reading stopped: {e}"),

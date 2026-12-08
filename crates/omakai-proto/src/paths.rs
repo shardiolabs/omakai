@@ -5,7 +5,7 @@ use std::env;
 use std::path::PathBuf;
 
 fn home() -> PathBuf {
-    PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/".into()))
+    PathBuf::from(env::var_os("HOME").filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into()))
 }
 
 fn dir(override_var: &str, xdg_var: &str, home_default: &str) -> PathBuf {
@@ -50,5 +50,8 @@ pub fn socket() -> PathBuf {
 
 /// Read-only files installed by the package: bundled skills and recipes.
 pub fn system_share_dir() -> PathBuf {
-    env::var_os("OMAKAI_SHARE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/omakai"))
+    env::var_os("OMAKAI_SHARE_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/share/omakai"))
 }
