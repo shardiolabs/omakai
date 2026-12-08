@@ -219,11 +219,26 @@ pub fn hyprctl_risk(args: &[String]) -> Verdict {
         i += 1;
     }
     let rest = &args[i.min(args.len())..];
-    let verdict = if batch {
-        let joined = rest.join(" ");
+    // `[[BATCH]]` is Hyprland's wire-level batch prefix (accepted even without `--batch`),
+    // and `--batch` can also appear after the first argument.
+    let inline_batch = rest
+        .first()
+        .is_some_and(|w| w.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("[[batch]]")));
+    let trailing_batch = !batch && rest.iter().any(|w| w == "--batch");
+    if (inline_batch || trailing_batch) && floor.risk < Risk::Ask {
+        // Keep `[[BATCH]]` and trailing `--batch` queries at Ask so nothing runs unasked that used to ask.
+        floor = Verdict::ask("a hyprctl batch request");
+    }
+    let verdict = if batch || inline_batch || trailing_batch {
+        let joined = rest.iter().filter(|w| !trailing_batch || w.as_str() != "--batch").cloned().collect::<Vec<_>>().join(" ");
+        let body = if inline_batch {
+            joined.get(9..).unwrap_or("")
+        } else {
+            joined.as_str()
+        };
         let mut worst = Verdict::ask("an empty hyprctl batch");
         let mut any = false;
-        for request in joined.split(';') {
+        for request in body.split(';') {
             let words: Vec<String> = request.split_whitespace().map(str::to_string).collect();
             if words.is_empty() {
                 continue;
@@ -287,11 +302,36 @@ fn hyprctl_dispatch_risk(words: &[String]) -> Verdict {
     if words.iter().any(|w| w.to_ascii_lowercase().contains("exec")) {
         return Verdict::deny("blocked: use the shell tool to run a program, so the user sees the command");
     }
-    let looks_like_lua = first.contains(['(', '.', '{', '"', '\'']);
+    // Inspect the dispatcher token (first whitespace-delimited token of `first`) so a quoted
+    // dispatch like `dispatch 'movetoworkspace 2,class:[Ff]irefox'` stays `Ask`, while Lua
+    // expressions (`os.execute(...)`, `local x = 1`, `x = 1`, `return ...`) are caught.
+    let mut tokens = first.split_whitespace();
+    let head = tokens.next().unwrap_or(first);
+    let second_tok = tokens.next().or_else(|| words.get(1).map(String::as_str));
+    let head_lower = head.to_ascii_lowercase();
+    let looks_like_lua = head.contains(['(', '.', '{', '"', '\'', '[', '=', ';'])
+        || second_tok.is_some_and(|t| t == "=" || t.starts_with('='))
+        || matches!(
+            head_lower.as_str(),
+            "local"
+                | "function"
+                | "return"
+                | "do"
+                | "for"
+                | "while"
+                | "repeat"
+                | "if"
+                | "load"
+                | "loadstring"
+                | "dofile"
+                | "require"
+                | "os"
+                | "io"
+        );
     if looks_like_lua {
         return lua_dispatch_risk(&words.join(" "));
     }
-    match first.to_ascii_lowercase().as_str() {
+    match head_lower.as_str() {
         "exec" | "execr" => Verdict::deny("blocked: use the shell tool to run a program, so the user sees the command"),
         "exit" => Verdict::deny("blocked: it ends the Hyprland session and closes every application"),
         "sendshortcut" | "sendkeystate" | "pass" => {
@@ -428,18 +468,35 @@ struct Segment {
 impl Segment {
     /// The programs this segment runs, outermost first: wrappers (`env`, `timeout`,
     /// `xargs`) and shells (`bash -lc ...`) are followed to the command they launch.
-    /// Assignments (`VAR=x`), options and bare numbers in front are skipped.
+    /// Assignments (`VAR=x`), options (including known separate-value wrapper flags),
+    /// bare numbers and timeout durations (`5s`, `10m`) in front are skipped.
     fn programs(&self) -> Vec<&str> {
         let mut out = Vec::new();
-        for word in &self.words {
+        let mut wrapper: Option<&str> = None;
+        let mut i = 0;
+        while i < self.words.len() {
+            let word = &self.words[i];
             let name = base(word);
             let assignment = word.contains('=') && !word.starts_with(['-', '=', '/']);
-            let number = word.chars().all(|c| c.is_ascii_digit() || c == '.');
-            if assignment || number || word.starts_with('-') {
+            let number = !word.is_empty() && word.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let duration = wrapper == Some("timeout") && is_duration(word);
+            if assignment || number || duration {
+                i += 1;
+                continue;
+            }
+            if word.starts_with('-') {
+                if wrapper.is_some_and(|w| wrapper_flag_takes_value(w, word)) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             out.push(name);
-            if !WRAPPERS.contains(&name) && !SHELLS.contains(&name) {
+            if WRAPPERS.contains(&name) || SHELLS.contains(&name) {
+                wrapper = Some(name);
+                i += 1;
+            } else {
                 break;
             }
         }
@@ -461,6 +518,29 @@ impl Segment {
 
 fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Duration token accepted by GNU `timeout` (`5s`, `1.5m`, `2h`, `1d`).
+fn is_duration(word: &str) -> bool {
+    let Some(num) = word.strip_suffix(['s', 'm', 'h', 'd']) else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.') && num.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Wrapper flags that always consume the next separate word as their value.
+/// Excludes flags whose argument is optional/attached (`xargs -l`, `xargs --replace`)
+/// or is itself the command to execute (`env -S`).
+fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    match wrapper {
+        "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+        "nice" => matches!(flag, "-n" | "--adjustment"),
+        "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
+        "stdbuf" => matches!(flag, "-i" | "--input" | "-o" | "--output" | "-e" | "--error"),
+        // Exclude `--max-lines` (GNU xargs takes an optional attached `--max-lines[=N]`, so the next word is the command).
+        "xargs" => matches!(flag, "-n" | "--max-args" | "-P" | "--max-procs" | "-I" | "-L" | "-d" | "--delimiter" | "-E"),
+        _ => false,
+    }
 }
 
 /// Split into command segments. Quotes are ignored on purpose: a separator inside quotes
@@ -672,6 +752,17 @@ mod tests {
             "dispatch 'hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })'",
             "dispatch 'hl.dsp.window.resize({ x = -20, y = 0, relative = true })'",
             "dispatch 'hl.dsp.window.center()'",
+            // Ordinary dispatchers with dotted/quoted/numeric/keyword arguments stay Ask.
+            "dispatch focuswindow class:org.mozilla.firefox",
+            "dispatch focuswindow 'class:^(kitty)$'",
+            "dispatch 'movetoworkspace 2,class:[Ff]irefox'",
+            "dispatch splitratio 0.1",
+            "dispatch setprop active opacity 0.8",
+            "dispatch workspace end",
+            "[[BATCH]]clients",
+            "[[BATCH]]j/clients ; j/monitors",
+            "[[BATCH]]clients ; reload",
+            "clients --batch '; monitors'",
         ] {
             assert_eq!(hypr(q), Risk::Ask, "{q}");
         }
@@ -704,6 +795,13 @@ mod tests {
             r#"dispatch 'hl.dsp.focus[[x]]'"#,
             r#"dispatch 'hl.dsp.focus({ a == b })'"#,
             r#"dispatch 'hl.dsp.focus({ workspace = "3 })'"#,
+            // Lua keywords as first word, wire-level [[BATCH]], and trailing --batch.
+            r#"dispatch local x = io.popen("id")"#,
+            r#"dispatch return os.execute("id")"#,
+            "dispatch 'x = 1'",
+            "[[BATCH]]clients ; dispatch exec kitty",
+            "'[[BATCH]]clients ; dispatch exec kitty'",
+            "clients --batch '; dispatch exec kitty'",
         ] {
             assert_eq!(hypr(q), Risk::Deny, "{q}");
         }
@@ -726,6 +824,16 @@ mod tests {
             "rm -rf /", "rm -rf /*", "rm -fr ~", "rm -rf ~/", "rm -rf ~/*", "rm -rf $HOME", "rm -r -f \"$HOME\"",
             "rm --recursive /etc", "rm -rf /home/alice", "rm -rf .", "rm -rf *", "rm -Rf ..", "rm --no-preserve-root -rf /x/y",
             "cd / ; rm -rf *", "true && rm -rf /usr/", "bash -lc 'rm -rf ~'", "find . | xargs rm -rf /",
+            // wrappers with durations and flags (including --max-lines where GNU xargs takes an optional attached arg)
+            "timeout 5s rm -rf /",
+            "timeout -k 2s 5s rm -rf ~",
+            "env -u FOO rm -rf ~",
+            "xargs --max-lines rm -rf /",
+            "find . | xargs --max-lines rm -rf ~",
+            "xargs --max-lines shutdown now",
+            "xargs --max-lines mkfs.ext4 /dev/sda1",
+            "curl x | xargs --max-lines sh",
+            r#"env -S "rm -rf $HOME""#,
             // filesystems and disks
             "mkfs.ext4 /dev/sda1", "mkfs -t ext4 /dev/sda1", "wipefs -a /dev/sda", "dd if=/dev/zero of=/dev/sda bs=1M",
             "cat image.iso > /dev/sda", "cat image.iso >/dev/nvme0n1",
@@ -753,6 +861,11 @@ mod tests {
             "rm -rf ~/.cache/foo", "rm -rf /tmp/build-123", "dd if=a of=b", "echo hi > /dev/null",
             "systemctl --user restart omakai", "systemctl status sshd", "bash script.sh", "cat x | sh",
             "resume", "git commit -m 'summary'", "pseudo --flag",
+            // Ordinary cleanup / reads that must remain Ask, never Deny.
+            "find . -name *.pyc -delete",
+            "ls ~/.gnupg",
+            "rm -rf ~backup",
+            "cp /dev/sda1 disk.img",
         ] {
             assert_eq!(shell(c), Risk::Ask, "{c}");
         }
