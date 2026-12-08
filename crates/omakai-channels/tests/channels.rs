@@ -291,11 +291,12 @@ fn split_message_counts_utf16_units_for_emoji() {
 }
 
 #[test]
-fn channel_base_url_rejects_credentials_and_plaintext_remote() {
+fn channel_base_url_rejects_credentials_and_plaintext_remote_on_save_while_load_keeps_legacy() {
+    let dir = tempfile::tempdir().unwrap();
     let ok_https = store::ChannelFile { kind: "whatsapp".into(), base_url: "https://graph.example.com".into(), ..Default::default() };
-    assert!(store::check(&ok_https).is_ok());
+    assert!(store::save(dir.path(), "ok-https", &ok_https).is_ok());
     let ok_local = store::ChannelFile { kind: "whatsapp".into(), base_url: "http://127.0.0.1:8080".into(), ..Default::default() };
-    assert!(store::check(&ok_local).is_ok());
+    assert!(store::save(dir.path(), "ok-local", &ok_local).is_ok());
 
     for bad in [
         "http://remote.example.com",
@@ -304,8 +305,14 @@ fn channel_base_url_rejects_credentials_and_plaintext_remote() {
         "file:///etc/passwd",
     ] {
         let f = store::ChannelFile { kind: "whatsapp".into(), base_url: bad.into(), ..Default::default() };
-        assert!(store::check(&f).is_err(), "{bad} should be rejected");
+        assert!(store::save(dir.path(), "bad", &f).is_err(), "{bad} should be rejected on save");
     }
+
+    // Existing file with a LAN http:// base_url keeps loading.
+    let legacy_path = dir.path().join("legacy.toml");
+    std::fs::write(&legacy_path, "kind = \"whatsapp\"\nbase_url = \"http://192.168.1.50:8080\"\n").unwrap();
+    let loaded = store::load(&legacy_path).unwrap();
+    assert_eq!(loaded.base_url, "http://192.168.1.50:8080");
 }
 
 #[tokio::test]
@@ -426,17 +433,32 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
 
     // User sends "yes" BEFORE the approval prompt finished sending: must be drained, not accepted!
     write.send(Ok(Inbound { text: "yes".into() })).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     chat.allow_send_finish.notify_one();
 
     let prompt_msg = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert!(prompt_msg.starts_with("Allow this?"));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let notice = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(notice.contains("Ignored"), "expected notice about drained message, got: {notice}");
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale 'yes' sent while prompt was in-flight must not approve");
 
     // A fresh "yes" AFTER the prompt was delivered approves cleanly.
     write.send(Ok(Inbound { text: "yes".into() })).unwrap();
     let done = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(done, "Changed.");
+
+    // Second turn: a queued "stop" sent while the prompt is in-flight MUST cancel the turn!
+    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), chat.send_started.notified()).await.unwrap();
+    write.send(Ok(Inbound { text: "stop".into() })).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    chat.allow_send_finish.notify_one();
+
+    let prompt2 = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt2.starts_with("Allow this?"));
+    let stopping = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(stopping, "Stopping.");
     stop.cancel();
 }

@@ -34,11 +34,6 @@ impl Manager {
         Arc::new(Self { host, dir, state_dir, running: Mutex::new(BTreeMap::new()) })
     }
 
-    fn connect(&self, name: &str, file: &ChannelFile, key: String) -> Arc<dyn Channel> {
-        // `store::check` lets only known kinds through, and WhatsApp is the one there is.
-        Arc::new(WhatsApp::new(key, &file.base_url, self.state_dir.join(format!("{name}.cursor"))))
-    }
-
     /// Bring the running channels in line with the files: start new and changed ones, stop
     /// removed and disabled ones, leave the rest alone.
     pub fn reload(&self) {
@@ -76,28 +71,42 @@ impl Manager {
             }
             let live = Arc::new(Mutex::new(Live::default()));
             let stop = CancellationToken::new();
-            let runner = Runner {
-                name: name.clone(),
-                channel: self.connect(&name, &file, key.clone()),
-                host: self.host.clone(),
-                yolo: file.yolo(),
-                session_file: self.state_dir.join(format!("{name}.session")),
-                new_session_after: Duration::from_secs(file.new_session_after_hours.max(1).saturating_mul(3600)),
-                live: live.clone(),
-                max_backoff: Duration::from_secs(60),
-            };
             tracing::info!(channel = %name, kind = %file.kind, "channel started");
             let prev = stopped.remove(&name);
             let run_stop = stop.clone();
+            let host = self.host.clone();
+            let state_dir = self.state_dir.clone();
+            let run_name = name.clone();
+            let run_file = file.clone();
+            let run_key = key.clone();
+            let run_live = live.clone();
             let task = tokio::spawn(async move {
-                // Wait briefly for the previous runner to exit so two WhatsApp pollers do not
-                // collide with HTTP 409 or race on the same cursor/session files.
+                // Wait for the previous runner to exit completely before constructing the new
+                // channel so two pollers never collide with HTTP 409 and the new channel reads
+                // the cursor after the old runner's final save.
                 if let Some(prev) = prev {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), prev).await;
+                    let _ = prev.await;
                 }
-                if !run_stop.is_cancelled() {
-                    runner.run(run_stop).await;
+                if run_stop.is_cancelled() {
+                    return;
                 }
+                let channel: Arc<dyn Channel> = Arc::new(WhatsApp::new(
+                    run_key,
+                    &run_file.base_url,
+                    state_dir.join(format!("{run_name}.cursor")),
+                ));
+                let session_file = state_dir.join(format!("{run_name}.session"));
+                let runner = Runner {
+                    name: run_name,
+                    channel,
+                    host,
+                    yolo: run_file.yolo(),
+                    session_file,
+                    new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
+                    live: run_live,
+                    max_backoff: Duration::from_secs(60),
+                };
+                runner.run(run_stop).await;
             });
             running.insert(name, Running { file, key, live, stop, task });
         }

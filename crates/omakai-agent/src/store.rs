@@ -95,12 +95,13 @@ impl Store {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(dir)
                     .with_context(|| format!("cannot create {}", dir.display()))?;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
             #[cfg(not(unix))]
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;

@@ -448,8 +448,6 @@ impl Connector {
     ) -> Result<Client, ConnectError> {
         let mut process = tokio::process::Command::new(command);
         process.args(args).envs(env);
-        #[cfg(unix)]
-        process.process_group(0);
         let (transport, stderr) = TokioChildProcess::builder(process).stderr(Stdio::piped()).spawn().map_err(|e| {
             ConnectError::Failed(format!("cannot start `{command}`: {e}. Check that it is installed and on PATH."))
         })?;

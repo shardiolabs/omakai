@@ -106,7 +106,12 @@ impl Endpoints {
         match std::fs::read_to_string(&self.file) {
             Ok(text) => toml::from_str::<Added>(&text)
                 .map(|a| a.endpoints)
-                .with_context(|| format!("{} is not valid TOML; fix it before modifying endpoints", self.file.display())),
+                .with_context(|| {
+                    format!(
+                        "{} could not be parsed; fix or move it before modifying endpoints, then run `omakai model`",
+                        self.file.display()
+                    )
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", self.file.display())),
         }
