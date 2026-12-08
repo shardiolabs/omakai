@@ -54,11 +54,13 @@ struct Inner {
     mode: KeepMode,
     /// The model the keeper put to sleep (or has not loaded yet), loaded again on demand.
     asleep: Option<String>,
+    /// Whether a model load is currently in progress.
+    loading: bool,
     last_use: Instant,
     /// Programs on the GPU when the model was loaded, the model's own server among them.
     gpu_baseline: Option<HashSet<u32>>,
-    /// Whether the running model holds memory here (an endpoint does not). `None`: not looked up yet.
-    holds_memory: Option<bool>,
+    /// Whether the named recipe holds local memory (an endpoint does not).
+    holds_memory: Option<(String, bool)>,
 }
 
 pub struct Keeper {
@@ -92,10 +94,17 @@ impl Keeper {
             config,
             preferred,
             mode_file,
-            inner: Mutex::new(Inner { mode, asleep: None, last_use: Instant::now(), gpu_baseline: None, holds_memory: None }),
+            inner: Mutex::new(Inner {
+                mode,
+                asleep: None,
+                loading: false,
+                last_use: Instant::now(),
+                gpu_baseline: None,
+                holds_memory: None,
+            }),
             waking: tokio::sync::Mutex::new(()),
         });
-        keeper.publish(false);
+        keeper.publish();
         keeper
     }
 
@@ -103,12 +112,17 @@ impl Keeper {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn publish(&self, loading: bool) {
-        let (mode, asleep) = {
+    fn publish(&self) {
+        let (mode, asleep, loading) = {
             let inner = self.inner();
-            (inner.mode, inner.asleep.clone())
+            (inner.mode, inner.asleep.clone(), inner.loading)
         };
         self.hub.set_keep(mode, asleep, loading);
+    }
+
+    fn set_loading(&self, loading: bool) {
+        self.inner().loading = loading;
+        self.publish();
     }
 
     pub fn mode(&self) -> KeepMode {
@@ -122,37 +136,74 @@ impl Keeper {
 
     /// The user chose and started a model themselves.
     pub async fn started(&self) {
-        let baseline = gpu_programs().await;
+        // Update state *before* awaiting `gpu_programs()` so the sleep loop cannot put a
+        // freshly loaded model back to sleep during baseline collection.
         {
             let mut inner = self.inner();
             inner.asleep = None;
+            inner.loading = false;
             inner.last_use = Instant::now();
-            inner.gpu_baseline = baseline;
             inner.holds_memory = None;
         }
-        self.publish(false);
+        self.publish();
+        let baseline = gpu_programs().await;
+        self.inner().gpu_baseline = baseline;
+    }
+
+    /// Switch to `name` serialized against sleep/wake, reporting `loading` state.
+    pub async fn use_recipe(
+        &self,
+        name: &str,
+        progress: mpsc::Sender<SwitchProgress>,
+    ) -> Result<omakai_proto::ActiveModel> {
+        self.touch();
+        let _one_at_a_time = self.waking.lock().await;
+        self.touch();
+        self.set_loading(true);
+        let outcome = self.models.use_recipe(name, progress).await;
+        match &outcome {
+            Ok(_) => self.started().await,
+            Err(_) => self.set_loading(false),
+        }
+        outcome
+    }
+
+    /// Stop the running model serialized against sleep/wake so the user's explicit stop
+    /// cannot be raced into `asleep` by `Keeper::run`.
+    pub async fn stop(&self) -> Result<()> {
+        self.touch();
+        let _one_at_a_time = self.waking.lock().await;
+        self.models.stop().await?;
+        self.stopped();
+        Ok(())
     }
 
     /// The user stopped the model themselves: it is not loaded again on a mere hint.
     pub fn stopped(&self) {
-        self.inner().asleep = None;
-        self.publish(false);
+        {
+            let mut inner = self.inner();
+            inner.asleep = None;
+            inner.loading = false;
+            inner.holds_memory = None;
+            inner.last_use = Instant::now();
+        }
+        self.publish();
     }
 
     /// Nothing is running at start: remember what to load when it is first needed.
     pub fn sleep_until_needed(&self, recipe: String) {
         self.inner().asleep = Some(recipe);
-        self.publish(false);
+        self.publish();
     }
 
     pub async fn set_mode(self: &Arc<Self>, mode: KeepMode) -> Result<()> {
-        if let Some(dir) = self.mode_file.parent() {
-            std::fs::create_dir_all(dir)?;
+        {
+            let mut inner = self.inner();
+            crate::hub::write_atomic(&self.mode_file, &format!("{}\n", mode_name(mode)))?;
+            inner.mode = mode;
+            inner.last_use = Instant::now();
         }
-        std::fs::write(&self.mode_file, format!("{}\n", mode_name(mode)))?;
-        self.inner().mode = mode;
-        self.touch();
-        self.publish(false);
+        self.publish();
         if mode == KeepMode::AlwaysOn {
             let keeper = self.clone();
             tokio::spawn(async move {
@@ -186,7 +237,7 @@ impl Keeper {
             tx
         });
         tracing::info!(%recipe, "loading the model: it is needed");
-        self.publish(true);
+        self.set_loading(true);
         let started = Instant::now();
         let outcome = self.models.use_recipe(&recipe, progress).await;
         match &outcome {
@@ -194,7 +245,7 @@ impl Keeper {
                 tracing::info!(%recipe, ms = started.elapsed().as_millis() as u64, "model loaded");
                 self.started().await;
             }
-            Err(_) => self.publish(false),
+            Err(_) => self.set_loading(false),
         }
         outcome.map(|_| true)
     }
@@ -206,10 +257,13 @@ impl Keeper {
         gpu_usage().await.is_some_and(|now| now.iter().any(|(pid, mib)| !baseline.contains(pid) && *mib >= GPU_WANTED_MIB))
     }
 
-    /// Run until the daemon stops: put the model to sleep when [`decide`] says so.
-    pub async fn run(self: Arc<Self>) {
+    /// Run until `shutdown` is cancelled: put the model to sleep when [`decide`] says so.
+    pub async fn run(self: Arc<Self>, shutdown: omakai_core::CancellationToken) {
         loop {
-            tokio::time::sleep(TICK).await;
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {}
+                _ = shutdown.cancelled() => break,
+            }
             if self.mode() == KeepMode::AlwaysOn {
                 continue;
             }
@@ -223,32 +277,46 @@ impl Keeper {
             if idle < GRACE_GPU {
                 continue;
             }
-            let known = self.inner().holds_memory;
+            let known = self.inner().holds_memory.as_ref().and_then(|(r, h)| (r == &active.recipe).then_some(*h));
             let holds = match known {
                 Some(holds) => holds,
                 None => {
                     // An endpoint runs somewhere else: there is nothing here to free.
-                    let holds = self.models.list().await.ok().is_some_and(|all| {
-                        all.iter().any(|r| r.name == active.recipe && matches!(r.provider.as_str(), "capyctl" | "omarchy"))
-                    });
-                    self.inner().holds_memory = Some(holds);
+                    // Only cache when `models.list()` succeeded so transient errors do not
+                    // permanently disable sleeping.
+                    let Ok(all) = self.models.list().await else { continue };
+                    let holds = all
+                        .iter()
+                        .any(|r| r.name == active.recipe && matches!(r.provider.as_str(), "capyctl" | "omarchy"));
+                    self.inner().holds_memory = Some((active.recipe.clone(), holds));
                     holds
                 }
             };
             if !holds {
                 continue;
             }
-            let signals = Signals { on_battery: on_battery(), locked: locked().await, gpu_contended: self.gpu_contended().await };
+            let battery = tokio::task::spawn_blocking(on_battery).await.unwrap_or(false);
+            let signals = Signals { on_battery: battery, locked: locked().await, gpu_contended: self.gpu_contended().await };
             let Some(why) = decide(self.mode(), idle, busy, &signals, &self.config) else { continue };
             let _one_at_a_time = self.waking.lock().await;
-            if self.hub.busy() || self.inner().last_use.elapsed() < GRACE_GPU {
-                continue; // someone came back while we looked
+            if shutdown.is_cancelled()
+                || self.mode() == KeepMode::AlwaysOn
+                || self.hub.busy()
+                || self.inner().last_use.elapsed() < GRACE_GPU
+            {
+                continue; // someone came back or switched mode while we looked
+            }
+            // Confirm the same model is still running (an explicit `ModelStop` or `ModelUse`
+            // may have run before we acquired `waking`).
+            let still_same = self.models.active().await.is_some_and(|now| now.recipe == active.recipe);
+            if !still_same {
+                continue;
             }
             tracing::info!(recipe = %active.recipe, why, idle_secs = idle.as_secs(), "putting the model to sleep");
             match self.models.stop().await {
                 Ok(()) => {
                     self.inner().asleep = Some(active.recipe.clone());
-                    self.publish(false);
+                    self.publish();
                 }
                 Err(e) => tracing::warn!("could not put the model to sleep: {e:#}"),
             }

@@ -124,10 +124,43 @@ pub fn search_dirs(
     unique
 }
 
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+
 /// True when `path` really lives in Omarchy's own skills directory.
 fn ships_with_omarchy(path: &Path) -> bool {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    real.to_string_lossy().contains("/omarchy/default/agents/skills/")
+    if real.to_string_lossy().contains("/default/agents/skills/") {
+        return true;
+    }
+    if let Some(root) = std::env::var_os("OMARCHY_PATH").filter(|p| !p.is_empty()) {
+        let omarchy_skills = PathBuf::from(root).join("default/agents/skills");
+        let omarchy_skills = std::fs::canonicalize(&omarchy_skills).unwrap_or(omarchy_skills);
+        if real.starts_with(&omarchy_skills) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_skill_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("file exceeds {} bytes", MAX_SKILL_FILE_BYTES),
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_SKILL_FILE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SKILL_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("file exceeds {} bytes", MAX_SKILL_FILE_BYTES),
+        ));
+    }
+    Ok(text)
 }
 
 fn scan(dirs: &[PathBuf], skip_omarchy: bool) -> State {
@@ -149,7 +182,7 @@ fn scan(dirs: &[PathBuf], skip_omarchy: bool) -> State {
             if skip_omarchy && ships_with_omarchy(&path) {
                 continue;
             }
-            let text = match std::fs::read_to_string(&path) {
+            let text = match read_skill_bounded(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     state.warn(format!("Skipped skill {}: the file is not UTF-8 text. Save it as UTF-8.", path.display()));

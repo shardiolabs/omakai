@@ -93,7 +93,11 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
 /// Returned on one line with single spaces, which is how it is shown in the index.
 fn read_value(rest: &str, front: &[&str], i: &mut usize) -> String {
     let first = rest.trim();
-    let is_block = first.starts_with(['>', '|']) && first[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'));
+    let header = match first.find(" #") {
+        Some(at) if first.starts_with(['>', '|']) => first[..at].trim_end(),
+        _ => first,
+    };
+    let is_block = header.starts_with(['>', '|']) && header[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'));
 
     let mut parts: Vec<String> = Vec::new();
     if !is_block {
@@ -111,13 +115,44 @@ fn read_value(rest: &str, front: &[&str], i: &mut usize) -> String {
 }
 
 fn unquote(value: &str) -> String {
-    if value.len() >= 2 {
-        if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-            return inner.replace("''", "'");
+    if let Some(rest) = value.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return out;
+                }
+            } else {
+                out.push(c);
+            }
         }
-        if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-            return inner.replace("\\\"", "\"").replace("\\n", " ").replace("\\\\", "\\");
+        return value.to_string();
+    }
+    if let Some(rest) = value.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push(' '),
+                    Some('t') => out.push(' '),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                '"' => return out,
+                other => out.push(other),
+            }
         }
+        return value.to_string();
     }
     // A plain value ends at a ` #` comment.
     match value.find(" #") {

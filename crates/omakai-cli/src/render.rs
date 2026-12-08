@@ -11,7 +11,7 @@ pub fn tokens(n: u32) -> String {
     match n {
         0..1000 => n.to_string(),
         _ if n.is_multiple_of(1024) => format!("{}k", n / 1024),
-        _ => format!("{}k", (n + 500) / 1000),
+        _ => format!("{}k", (u64::from(n) + 500) / 1000),
     }
 }
 
@@ -81,7 +81,7 @@ pub fn model(model: &ActiveModel) -> String {
 
 /// How long ago `then` was, in the largest sensible unit.
 pub fn age(now: i64, then: i64) -> String {
-    let secs = (now - then).max(0);
+    let secs = now.saturating_sub(then).max(0);
     match secs {
         0..60 => "now".into(),
         60..3600 => format!("{}m", secs / 60),
@@ -90,12 +90,62 @@ pub fn age(now: i64, then: i64) -> String {
     }
 }
 
+/// Strip ANSI CSI/OSC escape sequences and C0/C1 control characters from untrusted
+/// daemon/model/tool text so it cannot spoof approval prompts or manipulate the terminal.
+pub fn sanitize_terminal(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7e
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Other 2-byte escape sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if !c.is_control() || (keep_newlines && matches!(c, '\n' | '\t')) {
+            out.push(c);
+        } else if !keep_newlines && matches!(c, '\n' | '\r' | '\t') {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 pub fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
 }
 
 /// Cut to `width` terminal columns, ending in `…` when something was dropped.
 pub fn truncate(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if text.width() <= width {
         return text.to_string();
     }
@@ -322,8 +372,16 @@ mod tests {
     #[test]
     fn truncate_fits_the_width() {
         assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("short", 0), "");
         assert_eq!(truncate("a long sentence", 7), "a long…");
         assert!(truncate("日本語のテキスト", 7).width() <= 7);
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_escapes_and_controls() {
+        assert_eq!(sanitize_terminal("rm -rf /tmp/x\x1b[2K\rls", false), "rm -rf /tmp/x ls");
+        assert_eq!(sanitize_terminal("hi\x1b]52;c;YQ==\x07there", false), "hithere");
+        assert_eq!(sanitize_terminal("line1\nline2\x1b[31mred\x1b[0m", true), "line1\nline2red");
     }
 
     #[test]

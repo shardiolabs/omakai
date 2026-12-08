@@ -75,11 +75,18 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
     match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
         Some(wrapper) => stricter(verdict, inner_verdict(catalog, wrapper, args, depth)),
         // Other commands may still run what an argument says (`notification send --exec
-        // <program>`, `restart app <name>`), so every argument list gets the shell screening.
-        None => match policy::shell_deny_reason(&args.join(" ")) {
-            Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}") },
-            None => verdict,
-        },
+        // <program>`, `restart app <name>`, `tui install ...`): screen both shell rules
+        // and any denied Omarchy commands hidden inside the arguments.
+        None => {
+            let line = args.join(" ");
+            if let Some(why) = policy::shell_deny_reason(&line) {
+                return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}") };
+            }
+            if let Some(inner) = screen_omarchy_commands(catalog, &line, false, depth) {
+                return stricter(verdict, inner);
+            }
+            verdict
+        }
     }
 }
 
@@ -100,37 +107,61 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
     if let Some(why) = policy::shell_deny_reason(&line) {
         return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}") };
     }
-    let mut verdict = ask;
-    for command in policy::shell_commands(&line) {
-        // An Omarchy command inside: `omarchy pkg add foo`, `omarchy-pkg-add foo`.
-        let Some(at) = command.iter().position(|w| {
-            let name = w.rsplit('/').next().unwrap_or(w);
-            name == "omarchy" || name.starts_with("omarchy-")
-        }) else {
-            continue;
-        };
-        let name = command[at].rsplit('/').next().unwrap_or(&command[at]);
-        let mut route: Vec<String> = command[at..].to_vec();
-        if name == "omarchy" {
-            route.remove(0);
-        } else {
-            route[0] = name.to_string();
-        }
-        let Some((inner_entry, used)) = catalog.resolve(&route) else { continue };
-        let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
-        if own.risk == Risk::Deny {
-            return Verdict { risk: Risk::Deny, reason: format!("{} inside the window is {}", inner_entry.route, own.reason) };
-        }
-        verdict = stricter(verdict, own);
-        // A wrapper inside a wrapper: look one level further, but not forever.
-        if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
-            if depth >= 3 {
-                return Verdict { risk: Risk::Deny, reason: "blocked: too many nested launch commands".into() };
+    match screen_omarchy_commands(catalog, &line, wrapper.visible_terminal, depth) {
+        Some(v) => stricter(ask, v),
+        None => ask,
+    }
+}
+
+/// Inspect every shell segment in `line` for embedded `omarchy` / `omarchy-*` routes,
+/// skipping inline env assignments (`X=/omarchy`) and checking every occurrence.
+fn screen_omarchy_commands(catalog: &Catalog, line: &str, visible_terminal: bool, depth: usize) -> Option<Verdict> {
+    let mut worst: Option<Verdict> = None;
+    for command in policy::shell_commands(line) {
+        for (at, word) in command.iter().enumerate() {
+            // Skip inline environment variable assignments such as `X=/omarchy`.
+            if word.contains('=') && !word.starts_with(['-', '/']) {
+                continue;
             }
-            verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1));
+            let name = word.rsplit('/').next().unwrap_or(word);
+            if name != "omarchy" && !name.starts_with("omarchy-") {
+                continue;
+            }
+            let mut route: Vec<String> = command[at..].to_vec();
+            if name == "omarchy" {
+                route.remove(0);
+            } else {
+                route[0] = name.to_string();
+            }
+            let Some((inner_entry, used)) = catalog.resolve(&route) else { continue };
+            let own = if visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
+            if own.risk == Risk::Deny {
+                return Some(Verdict {
+                    risk: Risk::Deny,
+                    reason: format!("{} inside the command is {}", inner_entry.route, own.reason),
+                });
+            }
+            worst = Some(match worst {
+                Some(prev) => stricter(prev, own),
+                None => own,
+            });
+            // A wrapper inside a wrapper: look one level further, but not forever.
+            if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
+                if depth >= 3 {
+                    return Some(Verdict { risk: Risk::Deny, reason: "blocked: too many nested launch commands".into() });
+                }
+                let nested_v = inner_verdict(catalog, nested, &route[used..], depth + 1);
+                if nested_v.risk == Risk::Deny {
+                    return Some(nested_v);
+                }
+                worst = Some(match worst {
+                    Some(prev) => stricter(prev, nested_v),
+                    None => nested_v,
+                });
+            }
         }
     }
-    verdict
+    worst
 }
 
 /// `~` and `~/x` become the home directory: the command does not go through a shell.
@@ -200,7 +231,10 @@ impl OmarchyTool {
             return Err(text);
         };
         let args = tokens[used..].to_vec();
-        if args.iter().any(|a| a == "--help" || a == "-h") {
+        let is_wrapper = WRAPPERS.iter().any(|w| w.route == bare_route(entry));
+        if (!is_wrapper && args.iter().any(|a| a == "--help" || a == "-h"))
+            || (is_wrapper && args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h"))
+        {
             return Ok(Plan::Describe(entry));
         }
         let verdict = run_verdict(catalog, entry, &args, 0);

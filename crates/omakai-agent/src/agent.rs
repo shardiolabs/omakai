@@ -32,6 +32,16 @@ const PREVIEW_CHARS: usize = 200;
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 
+/// Command suggester hook: maps user text to relevant Omarchy commands.
+pub type HintsFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Desktop context provider hook.
+pub type ContextFn = Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>;
+
+const MAX_ALLOWED_SESSIONS: usize = 256;
+const STEP_LIMIT_NOTE: &str = "[Stopped: reached the step limit for this turn.]";
+const PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct AgentDeps {
     pub config: Config,
     pub store: Arc<Store>,
@@ -44,9 +54,9 @@ pub struct AgentDeps {
     pub approver: Arc<dyn Approver>,
     /// The Omarchy commands that may fit a request, one per line. Used when
     /// `agent.command_hints` is on.
-    pub hints: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    pub hints: Option<HintsFn>,
     /// Desktop context (date, active window). Called once per turn; goes in the user message.
-    pub context: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>,
+    pub context: ContextFn,
 }
 
 pub struct Agent {
@@ -55,13 +65,13 @@ pub struct Agent {
     core: Vec<(String, Arc<dyn Tool>)>,
     /// Tool specs for new sessions: the core tools, then `find_tools` and `call_tool`.
     specs: Vec<ToolSpec>,
-    /// Per session: `(tool, summary)` pairs the user allowed for the rest of the session.
+    /// Per session: `(tool, canonical_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
     next_approval: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
-    /// Held by the prime call that is talking to the model.
-    priming: tokio::sync::Mutex<()>,
+    /// Serializes all model requests across turns and read-ahead primes (single-slot local server).
+    model_slot: tokio::sync::Mutex<()>,
     /// Prime calls so far; a waiting call runs only if it is still the newest.
     prime_calls: AtomicU64,
 }
@@ -91,7 +101,16 @@ impl Agent {
         let core: Vec<(String, Arc<dyn Tool>)> = deps.core_tools.iter().map(|t| (t.spec().name, t.clone())).collect();
         let mut specs: Vec<ToolSpec> = deps.core_tools.iter().map(|t| t.spec()).collect();
         specs.extend(prompt::meta_tool_specs());
-        Self { deps, core, specs, allowed: Mutex::default(), next_approval: AtomicU64::new(1), turns: Default::default(), priming: Default::default(), prime_calls: AtomicU64::new(0) }
+        Self {
+            deps,
+            core,
+            specs,
+            allowed: Mutex::default(),
+            next_approval: AtomicU64::new(1),
+            turns: Default::default(),
+            model_slot: Default::default(),
+            prime_calls: AtomicU64::new(0),
+        }
     }
 
     pub fn sessions(&self, limit: u32) -> Result<Vec<SessionInfo>> {
@@ -116,12 +135,10 @@ impl Agent {
         if text.is_empty() {
             bail!("The prompt is empty. Type what you want Omakai to do.");
         }
-        // The model serves one request at a time. A prime that is running is let finish
-        // (it is short, and mostly reading what this turn needs read anyway); none starts
-        // while a turn runs.
+        // The model serves one request at a time. Increment `turns` first so no new prime
+        // starts while this turn runs; each model call acquires `model_slot`.
         self.turns.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.turns);
-        drop(self.priming.lock().await);
         let store = &self.deps.store;
         let client = self
             .deps
@@ -197,6 +214,14 @@ impl Agent {
                 reasoning_effort: reasoning_effort.clone(),
             };
 
+            // Serialize model calls across sessions and primes (single-slot local server).
+            let _slot = tokio::select! {
+                slot = self.model_slot.lock() => slot,
+                _ = cancel.cancelled() => {
+                    self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
+                    return reply(last_text, StopReason::Cancelled);
+                }
+            };
             // Run the call and forward its deltas as they arrive.
             let (tx, mut rx) = mpsc::channel::<ModelEvent>(64);
             let chat = client.chat(request, tx, cancel.clone());
@@ -214,6 +239,7 @@ impl Agent {
                     _ = cancel.cancelled() => break None,
                 }
             };
+            drop(_slot);
             let outcome = match outcome {
                 Some(Ok(outcome)) => outcome,
                 None | Some(Err(_)) if cancel.is_cancelled() => {
@@ -273,6 +299,7 @@ impl Agent {
                 history.push((seq, result));
             }
         }
+        self.close_open_turn(&session.id, &history, STEP_LIMIT_NOTE);
         reply(last_text, StopReason::StepLimit)
     }
 
@@ -301,7 +328,7 @@ impl Agent {
             Some(id) => {
                 let Some(session) = self.deps.store.session(id)? else { return Ok(()) };
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
-                if history.last().is_some_and(|(_, m)| m.role == Role::User) {
+                if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
                     return Ok(()); // a turn is open; the next request is not a new question
                 }
                 (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools)
@@ -318,14 +345,23 @@ impl Agent {
             reasoning_effort: self.reasoning_effort(&active),
         };
         let client = self.deps.models.client().await?;
-        let _one_at_a_time = self.priming.lock().await;
+        let _one_at_a_time = self.model_slot.lock().await;
         if superseded() {
             return Ok(()); // a newer call, or a turn, came while this one waited
         }
         let started = std::time::Instant::now();
         let (events, receiver) = mpsc::channel(1);
         drop(receiver);
-        client.chat(request, events, CancellationToken::new()).await?;
+        let prime_cancel = CancellationToken::new();
+        match tokio::time::timeout(PRIME_TIMEOUT, client.chat(request, events, prime_cancel.clone())).await {
+            Ok(result) => {
+                result?;
+            }
+            Err(_) => {
+                prime_cancel.cancel();
+                bail!("priming the model timed out after {} s", PRIME_TIMEOUT.as_secs());
+            }
+        }
         tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
         Ok(())
     }
@@ -337,7 +373,7 @@ impl Agent {
 
     fn fresh_system_prompt(&self) -> String {
         let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
-        let budget = (self.deps.config.agent.fixed_prompt_tokens as usize * 4).saturating_sub(tools_bytes);
+        let budget = (self.deps.config.agent.fixed_prompt_tokens as usize).saturating_mul(4).saturating_sub(tools_bytes);
         let index = self.deps.skills.index();
         // Only when it is installed: asking for a skill that is not there is an error, not news.
         let quick = index.iter().any(|s| s.name == prompt::QUICK_SKILL).then(|| self.deps.skills.load(prompt::QUICK_SKILL).ok()).flatten();
@@ -359,9 +395,10 @@ impl Agent {
     }
 
     /// A turn that ends without an answer still gets an assistant message, so the next
-    /// turn does not put two user messages in a row (strict chat templates reject that).
+    /// turn does not put a user message directly after user or tool messages (strict chat
+    /// templates reject both).
     fn close_open_turn(&self, session: &str, history: &[(i64, Message)], note: &str) {
-        if history.last().is_some_and(|(_, m)| m.role == Role::User)
+        if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool))
             && let Err(e) = self.deps.store.append(session, &Message::assistant(note, vec![]))
         {
             tracing::warn!(session, "cannot store the end-of-turn note: {e:#}");
@@ -475,7 +512,10 @@ impl Agent {
                 )));
             }
             Risk::Ask => {
-                let key = (name.to_string(), decision.summary.clone());
+                // Key session approvals on full serialized arguments rather than truncated
+                // display summaries so arguments past a truncation boundary cannot bypass approval.
+                let full_args = serde_json::to_string(&args).unwrap_or_else(|_| decision.summary.clone());
+                let key = (name.to_string(), full_args);
                 if let Some(unattended) = turn.unattended {
                     // Nobody to ask, and "allow everything" is a choice made for attended use.
                     if !unattended.allows(name, &decision.summary) {
@@ -554,6 +594,12 @@ impl Agent {
 
     fn remember(&self, session: &str, key: (String, String)) {
         let mut allowed = self.allowed.lock().unwrap_or_else(|p| p.into_inner());
+        if !allowed.contains_key(session)
+            && allowed.len() >= MAX_ALLOWED_SESSIONS
+            && let Some(evict) = allowed.keys().next().cloned()
+        {
+            allowed.remove(&evict);
+        }
         allowed.entry(session.to_string()).or_default().insert(key);
     }
 
@@ -645,7 +691,7 @@ fn cap(output: ToolOutput, max_bytes: usize) -> ToolOutput {
         return output;
     }
     let text = &output.content;
-    let head = floor_boundary(text, max_bytes * 3 / 4);
+    let head = floor_boundary(text, (max_bytes / 4).saturating_mul(3));
     let mut tail = text.len() - max_bytes / 4;
     while !text.is_char_boundary(tail) {
         tail += 1;

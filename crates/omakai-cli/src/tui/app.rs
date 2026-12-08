@@ -479,7 +479,13 @@ impl App {
                     self.approvals.push_back(approval);
                 }
             }
-            Event::ApprovalResolved { approval_id, .. } => self.approvals.retain(|a| a.id != approval_id),
+            Event::ApprovalResolved { approval_id, .. } => {
+                let was_front = self.approvals.front().is_some_and(|a| a.id == approval_id);
+                self.approvals.retain(|a| a.id != approval_id);
+                if was_front {
+                    self.approval_shown = (!self.approvals.is_empty()).then(std::time::Instant::now);
+                }
+            }
             Event::Metrics { metrics } => self.cache = Some((metrics.cached_tokens, metrics.prompt_tokens)),
             Event::Progress { stage, message } => match &mut self.overlay {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),

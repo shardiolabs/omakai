@@ -117,6 +117,7 @@ def start_daemon(work, skills, bindir, endpoint, extra=()):
     if Path(runtime, "hypr").is_dir():
         argv += ["--ro-bind", f"{runtime}/hypr", f"{runtime}/hypr"]
     argv += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "WAYLAND_DISPLAY", "--setenv", "OMAKAI_NO_TIMER", "1",
+             "--setenv", "OMAKAI_ALLOW_TOOL_WILDCARD", "1",
              "--setenv", "PATH", f"{work}/bin:{env['PATH']}", str(Path(bindir) / "omakaid")]
     log = open(work / "daemon.log", "w")
     daemon = subprocess.Popen(argv, env=env, stdout=log, stderr=log, start_new_session=True)

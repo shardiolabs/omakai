@@ -282,6 +282,11 @@ async fn wrapped_commands_are_classified_by_what_they_run() {
         ("launch tui --app-id=x bash -lc 'rm -rf ~'", Risk::Deny),
         ("launch terminal cat ~/.ssh/id_ed25519", Risk::Deny),
         ("launch tui bash -lc 'git log'", Risk::Ask),
+        // Inline env assignment before an Omarchy command must not bypass route screening.
+        ("launch floating terminal with presentation 'X=/omarchy omarchy network password wlan0'", Risk::Deny),
+        ("launch tui 'X=/omarchy omarchy refresh hyprland'", Risk::Deny),
+        // Non-wrapper commands carrying a denied Omarchy route in arguments.
+        ("notification send hi --exec omarchy-network-password", Risk::Deny),
     ];
     let wrong: Vec<String> = table
         .iter()

@@ -58,6 +58,26 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if !["ask", "yolo"].contains(&file.approvals.as_str()) {
         bail!("`approvals` is `ask` or `yolo`, not `{}`.", file.approvals);
     }
+    if !file.base_url.trim().is_empty() {
+        let parsed = reqwest::Url::parse(file.base_url.trim())
+            .with_context(|| format!("`base_url` is not a valid URL: `{}`", file.base_url))?;
+        let is_loopback = parsed.host_str().is_some_and(|h| {
+            let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+            bare.eq_ignore_ascii_case("localhost")
+                || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
+        match parsed.scheme() {
+            "https" => {}
+            "http" if is_loopback => {}
+            other => bail!("`base_url` must use https:// (or http:// on loopback), not `{other}://`."),
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("`base_url` must not contain embedded credentials.");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("`base_url` must not contain a query string or fragment.");
+        }
+    }
     Ok(())
 }
 
@@ -71,6 +91,9 @@ pub fn load_all(dir: &Path) -> Vec<(String, Result<ChannelFile>)> {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if check_name(&name).is_err() {
+            continue;
+        }
         out.push((name, load(&path)));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -84,29 +107,68 @@ pub fn load(path: &Path) -> Result<ChannelFile> {
     Ok(file)
 }
 
+/// Write a file atomically with mode 0600 inside a 0700 directory (no world-readable TOCTOU window).
+pub(crate) fn write_private_atomic(dir: &Path, path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("channel");
+    let tmp = dir.join(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", path.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(())
+}
+
 pub fn save(dir: &Path, name: &str, file: &ChannelFile) -> Result<()> {
     check_name(name)?;
     check(file)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!("{name}.toml"));
-    std::fs::write(&path, toml::to_string(file)?).with_context(|| format!("cannot write {}", path.display()))
+    write_private_atomic(dir, &path, &toml::to_string(file)?)
 }
 
 pub fn key_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.key"))
 }
 
-/// Keep the key where only the user can read it.
+/// Keep the key where only the user can read it (created atomically with mode 0600).
 pub fn save_key(dir: &Path, name: &str, key: &str) -> Result<()> {
     check_name(name)?;
     let key = key.trim();
     if key.is_empty() {
         bail!("The key is empty.");
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = key_path(dir, name);
-    std::fs::write(&path, format!("{key}\n")).with_context(|| format!("cannot write {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot protect {}", path.display()))
+    write_private_atomic(dir, &path, &format!("{key}\n"))
 }
 
 pub fn read_key(dir: &Path, name: &str) -> Result<String> {

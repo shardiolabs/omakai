@@ -108,7 +108,11 @@ prune_up() {
 }
 
 same_json() {
-  [[ -f $1 && -f $2 ]] && have jq && [[ $(jq -S . "$1" 2>/dev/null) == "$(jq -S . "$2" 2>/dev/null)" ]]
+  local a b
+  [[ -f $1 && -f $2 ]] && have jq || return 1
+  a=$(jq -S . "$1" 2>/dev/null) || return 1
+  b=$(jq -S . "$2" 2>/dev/null) || return 1
+  [[ $a == "$b" ]]
 }
 
 # An edited file is back to its original: drop the copy. Otherwise keep it.

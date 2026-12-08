@@ -14,7 +14,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 |---|---|
 | `/model` | pick another model (`/model use <name>`, `/model stop`) |
 | `/new` | start a new session |
-| `/sessions` | open an earlier session (chat only) |
+| `/sessions` | open or list earlier sessions |
 | `/status` | what is running |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |

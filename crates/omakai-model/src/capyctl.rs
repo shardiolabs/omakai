@@ -169,6 +169,9 @@ impl Capyctl {
             let environment = yaml_scalars(&text).get("environment").cloned().ok_or_else(|| {
                 anyhow!("{} has no `environment:` (the directory holding llama-server), so the engine cannot be registered", manifest.display())
             })?;
+            if environment.is_empty() || environment.starts_with('-') || environment.contains("..") {
+                bail!("{} has an invalid `environment: {environment}`", manifest.display());
+            }
             let executable = format!("{}/llama-server", environment.trim_end_matches('/'));
             let manifest = manifest.to_string_lossy();
             let out = self

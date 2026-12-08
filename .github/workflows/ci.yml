@@ -50,10 +50,8 @@ jobs:
       # no rustfmt.toml). Add it here once `cargo fmt --all` has been applied:
       #   rustup component add rustfmt && cargo fmt --all -- --check
 
-      # Warnings are reported but do not fail the build: the tree still has a few
-      # (clippy::collapsible_if). Append `-- -D warnings` once they are gone.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked

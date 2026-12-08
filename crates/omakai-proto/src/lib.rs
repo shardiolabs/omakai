@@ -124,18 +124,45 @@ impl Unattended {
 
 /// `*` matches any run of characters that cannot start another command: a pattern like
 /// `gio trash *` must not also cover `gio trash x; rm -rf ~`. Everything else matches itself.
+/// Uses O(P * T) dynamic programming so multi-wildcard patterns cannot trigger backtracking DoS.
 fn glob(pattern: &str, text: &str) -> bool {
-    fn plain(wild: &str) -> bool {
-        !wild.contains([';', '&', '|', '`', '\n', '>', '<']) && !wild.contains("$(")
-    }
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, rest)) => {
-            let Some(after) = text.strip_prefix(head) else { return false };
-            // Try every length for this `*`, shortest first.
-            (0..=after.len()).filter(|at| after.is_char_boundary(*at)).any(|at| plain(&after[..at]) && glob(rest, &after[at..]))
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let n = t.len();
+    // Can a wildcard step over `t[j]` (and not form `$()` with `t[j-1]`)?
+    let wild_ok = |j: usize| -> bool {
+        let c = t[j];
+        if matches!(c, ';' | '&' | '|' | '`' | '\n' | '>' | '<') {
+            return false;
         }
+        if c == '(' && j > 0 && t[j - 1] == '$' {
+            return false;
+        }
+        true
+    };
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for &pc in &p {
+        let mut next = vec![false; n + 1];
+        if pc == '*' {
+            // Zero chars matched by `*`.
+            next[0] = dp[0];
+            for j in 0..n {
+                // Either `*` matched empty at `j + 1`, or extended a prior match by `t[j]`.
+                // Also reject a wildcard that splits `$(` by matching `$` at the boundary.
+                let extends = next[j] && wild_ok(j) && !(t[j] == '$' && t.get(j + 1) == Some(&'('));
+                next[j + 1] = dp[j + 1] || extends;
+            }
+        } else {
+            for j in 0..n {
+                if dp[j] && pc == t[j] {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
     }
+    dp[n]
 }
 
 /// An endpoint to add. The key is never sent: only where the daemon finds it.
@@ -388,7 +415,7 @@ pub struct TranscriptEntry {
 
 /// Encode one protocol line, including the trailing newline.
 pub fn encode<T: Serialize>(value: &T) -> String {
-    let mut line = serde_json::to_string(value).expect("protocol types always serialize");
+    let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
     line
 }
@@ -464,5 +491,7 @@ mod tests {
         let whole_tool = Unattended { allow: vec!["tool:shell".into()] };
         assert!(whole_tool.allows("shell", "anything; at all") && !whole_tool.allows("omarchy", "theme set nord"));
         assert!(glob("a*c*e", "abcde") && !glob("a*c*e", "abcd") && glob("*", "anything") && glob("a*", "a") && !glob("*", "a;b"));
+        // Multi-wildcard mismatch must not backtrack exponentially.
+        assert!(!glob("a*a*a*a*a*a*a*a*a*z", &"a".repeat(80)));
     }
 }

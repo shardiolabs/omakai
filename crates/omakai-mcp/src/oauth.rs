@@ -92,9 +92,13 @@ impl Loopback {
         format!("http://127.0.0.1:{}/callback", self.port)
     }
 
-    /// Wait for `GET /callback?...` and return the full redirect URL. Other requests
-    /// (favicon, a port scanner) get a 404 and do not end the wait.
-    pub(crate) async fn wait(self) -> Result<String> {
+    /// Wait for `GET /callback?...` and return `(callback_url, stream)`. The caller keeps
+    /// `stream` open until token exchange succeeds so the browser sees the true result.
+    /// Other requests (favicon, wrong `state`, port scanner) do not end the wait.
+    pub(crate) async fn wait_with_stream(
+        self,
+        expected_state: Option<&str>,
+    ) -> Result<(String, tokio::net::TcpStream)> {
         loop {
             let (mut stream, _) = self.listener.accept().await.context("the local login port stopped accepting")?;
             let Some(path) = read_request_path(&mut stream).await else {
@@ -109,6 +113,12 @@ impl Loopback {
                 .map(|u| u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
                 .unwrap_or_default();
             let get = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            if let Some(expected) = expected_state
+                && get("state") != Some(expected)
+            {
+                respond(&mut stream, "400 Bad Request", "This login link is not for this session.").await;
+                continue;
+            }
             if let Some(error) = get("error") {
                 let why = get("error_description").unwrap_or("no details given");
                 respond(&mut stream, "200 OK", "Login was not completed. You can close this tab and try again.").await;
@@ -118,9 +128,45 @@ impl Loopback {
                 respond(&mut stream, "400 Bad Request", "This login link is incomplete.").await;
                 continue;
             }
-            respond(&mut stream, "200 OK", "Omakai is logged in. You can close this tab.").await;
-            return Ok(url);
+            return Ok((url, stream));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait(self) -> Result<String> {
+        let (url, mut stream) = self.wait_with_stream(None).await?;
+        respond(&mut stream, "200 OK", "Omakai is logged in. You can close this tab.").await;
+        Ok(url)
+    }
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") || bare.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => false,
+    }
+}
+
+/// Ensure a remote MCP server cannot hand back `file://` or arbitrary desktop URI schemes
+/// that `xdg-open` would launch.
+pub(crate) fn validate_auth_url(server_url: &str, auth_url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(auth_url).context("the authorization address is not a valid URL")?;
+    let server = reqwest::Url::parse(server_url).ok();
+    let allow_http = is_loopback_host(&parsed) && server.as_ref().is_some_and(is_loopback_host);
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_http => Ok(()),
+        scheme => bail!(
+            "refusing to open `{scheme}://` login URL; only https:// authorization URLs (or http:// on loopback) are allowed"
+        ),
     }
 }
 
@@ -189,27 +235,45 @@ pub(crate) async fn login(
     if let Some(challenge) = request.challenge {
         authorization = authorization.with_challenge(challenge);
     }
-    state.start_authorization(authorization).await.map_err(|e| explain_start(server, e))?;
+    tokio::time::timeout(Duration::from_secs(60), state.start_authorization(authorization))
+        .await
+        .map_err(|_| anyhow!("starting the login for `{server}` timed out"))?
+        .map_err(|e| explain_start(server, e))?;
     let url = state
         .get_authorization_url()
         .await
         .map_err(|e| anyhow!("`{server}` did not give a login address: {e}"))?;
+    validate_auth_url(request.url, &url).with_context(|| format!("`{server}` returned an unsafe login address"))?;
+    let expected_state = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()));
     if auth_url.send(url).await.is_err() {
         bail!("the login for `{server}` was abandoned before the browser could be opened");
     }
 
-    let callback = match tokio::time::timeout(request.timeout, loopback.wait()).await {
-        Ok(callback) => callback?,
-        Err(_) => bail!(
-            "no login arrived for `{server}` within {} minutes. Run `omakai mcp login {server}` again.",
-            request.timeout.as_secs().div_ceil(60)
-        ),
-    };
-    state
-        .handle_callback_url(&callback)
-        .await
-        .map_err(|e| anyhow!("`{server}` rejected the login: {e}. Run `omakai mcp login {server}` again."))?;
-    Ok(())
+    let (callback, mut stream) =
+        match tokio::time::timeout(request.timeout, loopback.wait_with_stream(expected_state.as_deref())).await {
+            Ok(callback) => callback?,
+            Err(_) => bail!(
+                "no login arrived for `{server}` within {} minutes. Run `omakai mcp login {server}` again.",
+                request.timeout.as_secs().div_ceil(60)
+            ),
+        };
+    let exchanged = tokio::time::timeout(Duration::from_secs(60), state.handle_callback_url(&callback)).await;
+    match exchanged {
+        Ok(Ok(())) => {
+            respond(&mut stream, "200 OK", "Omakai is logged in. You can close this tab.").await;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            respond(&mut stream, "400 Bad Request", "Login could not be completed. You can close this tab and try again.").await;
+            Err(anyhow!("`{server}` rejected the login: {e}. Run `omakai mcp login {server}` again."))
+        }
+        Err(_) => {
+            respond(&mut stream, "504 Gateway Timeout", "Login timed out. You can close this tab and try again.").await;
+            Err(anyhow!("`{server}` did not finish the login in time. Run `omakai mcp login {server}` again."))
+        }
+    }
 }
 
 fn explain_start(server: &str, error: AuthError) -> anyhow::Error {
@@ -282,5 +346,14 @@ mod tests {
         assert!(at("https://a.example/mcp").load().await.unwrap().is_none());
         at("https://a.example/mcp").clear().await.unwrap();
         assert!(store.load("srv").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn auth_url_rejects_unsafe_schemes() {
+        assert!(validate_auth_url("https://mcp.example/mcp", "https://auth.example/authorize").is_ok());
+        assert!(validate_auth_url("http://127.0.0.1:9999/mcp", "http://127.0.0.1:9999/authorize").is_ok());
+        assert!(validate_auth_url("https://mcp.example/mcp", "file:///etc/passwd").is_err());
+        assert!(validate_auth_url("https://mcp.example/mcp", "http://127.0.0.1:9999/authorize").is_err());
+        assert!(validate_auth_url("https://mcp.example/mcp", "vscode://evil/open").is_err());
     }
 }

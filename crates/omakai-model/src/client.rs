@@ -24,13 +24,24 @@ pub struct OpenAiClient {
     http: Result<reqwest::Client, String>,
 }
 
+/// Idle read timeout for a single streaming chunk (long enough for cold local prompt prefill).
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// Cap on a single SSE line buffer (8 MiB) and on non-2xx error response bodies (64 KiB).
+const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
 impl OpenAiClient {
     /// `base_url` ends in `/v1` (a trailing slash is fine); `model` is sent as `model`.
     pub fn new(base_url: &str, api_key: Option<String>, model: &str) -> Self {
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string());
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(READ_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string());
         Self {
             url: format!("{}/chat/completions", base_url.trim_end_matches('/')),
-            api_key: api_key.filter(|k| !k.is_empty()),
+            api_key: api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
             model: model.to_string(),
             http,
         }
@@ -73,9 +84,24 @@ impl OpenAiClient {
         })?;
 
         let status = response.status();
+        let is_json_body = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = read_capped_text(response, MAX_ERROR_BYTES).await;
             bail!("the model endpoint returned HTTP {}: {}", status.as_u16(), server_message(&text));
+        }
+        if is_json_body {
+            // Some OpenAI proxies return HTTP 200 with `Content-Type: application/json` for errors.
+            let text = read_capped_text(response, MAX_ERROR_BYTES).await;
+            if let Ok(v) = serde_json::from_str::<Value>(&text)
+                && v.get("error").is_some_and(|e| !e.is_null())
+            {
+                bail!("the model endpoint reported an error: {}", server_message(&text));
+            }
+            bail!("the model endpoint returned JSON instead of an event stream: {}", server_message(&text));
         }
 
         let mut acc = Accumulator::default();
@@ -86,29 +112,55 @@ impl OpenAiClient {
             buf.extend_from_slice(&chunk);
             // Lines are cut on the newline byte before decoding, so a multi-byte character
             // split across two network chunks is never decoded in halves.
-            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line);
-                let events_out = acc.feed_line(line.trim_end_matches(['\n', '\r']))?;
+            let mut offset = 0;
+            while let Some(rel) = buf[offset..].iter().position(|b| *b == b'\n') {
+                let end = offset + rel;
+                let line = String::from_utf8_lossy(&buf[offset..end]);
+                offset = end + 1;
+                let events_out = acc.feed_line(line.trim_end_matches('\r'))?;
                 if acc.first_token && acc.ttft_ms.is_none() {
-                    acc.ttft_ms = Some(started.elapsed().as_millis() as u32);
+                    acc.ttft_ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
                 }
                 for event in events_out {
                     let _ = events.send(event).await;
                 }
                 if acc.done {
+                    buf.clear();
                     break 'read;
                 }
+            }
+            if offset > 0 {
+                buf.drain(..offset);
+            }
+            if buf.len() > MAX_SSE_LINE_BYTES {
+                bail!("the model endpoint sent a line longer than {} bytes without a newline", MAX_SSE_LINE_BYTES);
             }
         }
         if !buf.is_empty() && !acc.done {
             let line = String::from_utf8_lossy(&buf).to_string();
-            for event in acc.feed_line(line.trim_end_matches(['\n', '\r']))? {
+            let events_out = acc.feed_line(line.trim_end_matches(['\n', '\r']))?;
+            if acc.first_token && acc.ttft_ms.is_none() {
+                acc.ttft_ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+            }
+            for event in events_out {
                 let _ = events.send(event).await;
             }
         }
-        acc.finish(started.elapsed().as_millis() as u32)
+        acc.finish(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX))
     }
+}
+
+async fn read_capped_text(response: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let take = max_bytes.saturating_sub(bytes.len()).min(chunk.len());
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[async_trait]
@@ -271,18 +323,35 @@ impl Accumulator {
         }
         for (pos, call) in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
             self.first_token = true;
-            let index = call.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+            let incoming_id = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let index = match call.get("index").and_then(Value::as_u64) {
+                Some(idx) => idx,
+                None => {
+                    // Some OpenAI-compatible servers omit `index` across separate chunks.
+                    // If this chunk carries a brand-new `id`, allocate a new slot rather than
+                    // merging its arguments into index 0.
+                    let candidate = pos as u64;
+                    let collision = incoming_id.is_some_and(|id| {
+                        self.calls.get(&candidate).is_some_and(|c| !c.id.is_empty() && c.id != id)
+                    });
+                    if collision {
+                        self.calls.keys().next_back().map_or(0, |k| k.saturating_add(1))
+                    } else {
+                        candidate
+                    }
+                }
+            };
             let entry = self.calls.entry(index).or_default();
-            if let Some(id) = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            if let Some(id) = incoming_id
                 && entry.id.is_empty()
             {
                 entry.id = id.to_string();
             }
             if let Some(f) = call.get("function") {
                 if let Some(name) = f.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
-                    && entry.name.is_empty()
+                    && entry.name != name
                 {
-                    entry.name = name.to_string();
+                    entry.name.push_str(name);
                 }
                 if let Some(args) = f.get("arguments").and_then(Value::as_str) {
                     entry.arguments.push_str(args);
@@ -308,13 +377,13 @@ impl Accumulator {
             for key in path {
                 cur = cur.get(key)?;
             }
-            cur.as_u64().map(|n| n as u32)
+            cur.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX))
         };
         // llama.cpp: `prompt_n` counts the prompt tokens it had to process, `cache_n` the reused ones.
         let cache_n = num(&self.timings, &["cache_n"]);
         let usage = Usage {
             prompt_tokens: num(&self.usage, &["prompt_tokens"])
-                .or_else(|| Some(num(&self.timings, &["prompt_n"])? + cache_n.unwrap_or(0)))
+                .or_else(|| Some(num(&self.timings, &["prompt_n"])?.saturating_add(cache_n.unwrap_or(0))))
                 .unwrap_or(0),
             cached_tokens: num(&self.usage, &["prompt_tokens_details", "cached_tokens"]).or(cache_n).unwrap_or(0),
             completion_tokens: num(&self.usage, &["completion_tokens"]).or_else(|| num(&self.timings, &["predicted_n"])).unwrap_or(0),

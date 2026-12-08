@@ -182,7 +182,7 @@ put_file() {
     return 1
   fi
   if [[ -e $dst || -L $dst ]]; then
-    [[ -f $dst ]] || die "cannot replace $dst: it is not a regular file. Move it aside and run this again."
+    [[ ! -L $dst && -f $dst ]] || die "cannot replace $dst: it is not a regular file. Move it aside and run this again."
     ours=$(recorded_checksum "$dst")
     current=$(checksum "$dst")
     if [[ -z $ours || $ours != "$current" ]]; then
@@ -492,10 +492,16 @@ step_package() {
 
   work_dir
   unit="$WORK_DIR/$SERVICE"
-  awk -v bin="$BIN_DIR/omakaid" -v share="$SHARE_DIR" '
+  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" awk '
+    function sd_escape(s) {
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/%/, "%%", s)
+      return s
+    }
     /^ExecStart=/ {
-      print "ExecStart=" bin
-      print "Environment=OMAKAI_SHARE_DIR=" share
+      print "ExecStart=\"" sd_escape(ENVIRON["OMAKAI_BIN_PATH"]) "\""
+      print "Environment=\"OMAKAI_SHARE_DIR=" sd_escape(ENVIRON["OMAKAI_SHARE_PATH"]) "\""
       next
     }
     { print }
@@ -955,7 +961,7 @@ main() {
   fi
 
   say ""
-  say "Omakai is installed. Click the robot in the bar, or run: omakai"
+  say "Omakai is installed. Click the cube in the bar, or run: omakai"
   local undo="$ASSETS/install/uninstall.sh"
   if [[ -f $SHARE_DIR/install/uninstall.sh ]]; then
     undo="$SHARE_DIR/install/uninstall.sh"

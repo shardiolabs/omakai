@@ -31,6 +31,62 @@ pub struct Hub {
     /// Allow without asking. Set in the config or with `omakai yolo`, which is remembered in `yolo_file`.
     yolo: std::sync::atomic::AtomicBool,
     yolo_file: std::path::PathBuf,
+    /// In-flight daemon work (turns before session assignment and read-ahead primes).
+    active_work: std::sync::atomic::AtomicUsize,
+}
+
+/// Decrements `Hub::active_work` on drop.
+pub struct WorkGuard<'a>(&'a Hub);
+
+impl Drop for WorkGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_work.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Removes a pending approval even when `Hub::request` is dropped mid-select (turn cancel).
+struct PendingGuard<'a> {
+    hub: &'a Hub,
+    id: String,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.hub.lock().pending.remove(&self.id).is_some() {
+            self.hub.touch();
+        }
+    }
+}
+
+/// Write a tiny state file atomically through a unique temporary file.
+pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Hub {
@@ -47,6 +103,7 @@ impl Hub {
                 _ => config.approvals.yolo,
             }),
             yolo_file,
+            active_work: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -64,11 +121,10 @@ impl Hub {
 
     /// Stop or resume asking. Remembered across restarts.
     pub fn set_yolo(&self, on: bool) -> std::io::Result<()> {
-        if let Some(dir) = self.yolo_file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&self.yolo_file, if on { "on\n" } else { "off\n" })?;
+        let _guard = self.lock();
+        write_atomic(&self.yolo_file, if on { "on\n" } else { "off\n" })?;
         self.yolo.store(on, std::sync::atomic::Ordering::SeqCst);
+        drop(_guard);
         tracing::info!(on, "yolo mode changed");
         self.touch();
         Ok(())
@@ -85,9 +141,15 @@ impl Hub {
         self.touch();
     }
 
-    /// Whether any turn is running.
+    /// Whether any turn or read-ahead prime is running.
     pub fn busy(&self) -> bool {
-        !self.lock().busy.is_empty()
+        self.active_work.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.lock().busy.is_empty()
+    }
+
+    /// Track work (an unassigned turn or read-ahead prime) so the keeper does not sleep mid-flight.
+    pub fn track_work(&self) -> WorkGuard<'_> {
+        self.active_work.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WorkGuard(self)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -163,6 +225,7 @@ impl Approver for Hub {
         let (answer, wait) = oneshot::channel();
         let id = approval.id.clone();
         self.lock().pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
+        let _cleanup = PendingGuard { hub: self, id: id.clone() };
         self.touch();
 
         // The desktop notification is a second way to answer; whichever comes first wins.
@@ -185,8 +248,7 @@ impl Approver for Hub {
                 Decision::Deny
             }
         };
-        self.lock().pending.remove(&id);
-        self.touch();
+        drop(_cleanup);
         decision
     }
 }

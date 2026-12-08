@@ -5,12 +5,17 @@ use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchPr
 use omakai_mcp::McpHost;
 use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, SkillInfo};
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
+
+/// Maximum JSON request line length accepted over the unix socket (4 MiB).
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent in-flight requests per client connection.
+const MAX_INFLIGHT_PER_CONN: usize = 32;
 
 pub struct Parts {
     pub config: Config,
@@ -27,16 +32,21 @@ pub struct Daemon {
     /// Cancel tokens of running turns, by session.
     turns: Mutex<HashMap<String, CancellationToken>>,
     shutdown: Notify,
+    shutdown_token: CancellationToken,
     /// Set once, right after the daemon exists: the channels call back into it.
     channels: std::sync::OnceLock<Arc<omakai_channels::Manager>>,
 }
 
 /// The daemon as a channel sees it: a message is a turn like any other client's.
-struct ChannelHost(Arc<Daemon>);
+/// Holds a `Weak` reference so `Daemon -> Manager -> ChannelHost` does not form a leak cycle.
+struct ChannelHost(Weak<Daemon>);
 
 #[async_trait::async_trait]
 impl omakai_channels::Host for ChannelHost {
     async fn prompt(&self, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+        let Some(daemon) = self.0.upgrade() else {
+            return Err("Omakai is shutting down.".into());
+        };
         let (out, mut frames) = mpsc::channel::<Frame>(256);
         let forward = tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
@@ -45,14 +55,14 @@ impl omakai_channels::Host for ChannelHost {
                 }
             }
         });
-        let result = self.0.prompt(0, params, &out, cancel).await;
+        let result = daemon.prompt(0, params, &out, cancel).await;
         drop(out);
         let _ = forward.await;
         result.map_err(|f| f.message)
     }
 
     fn answer(&self, approval_id: &str, decision: omakai_proto::Decision) -> bool {
-        self.0.parts.hub.resolve(approval_id, decision)
+        self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 }
 
@@ -76,9 +86,19 @@ impl From<anyhow::Error> for Failure {
 
 impl Daemon {
     pub fn new(parts: Parts) -> Arc<Self> {
-        let daemon = Arc::new(Self { parts, turns: Mutex::new(HashMap::new()), shutdown: Notify::new(), channels: std::sync::OnceLock::new() });
-        let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(daemon.clone()))));
+        let daemon = Arc::new(Self {
+            parts,
+            turns: Mutex::new(HashMap::new()),
+            shutdown: Notify::new(),
+            shutdown_token: CancellationToken::new(),
+            channels: std::sync::OnceLock::new(),
+        });
+        let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(Arc::downgrade(&daemon)))));
         daemon
+    }
+
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.clone()
     }
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
@@ -90,7 +110,7 @@ impl Daemon {
 
     /// Listen on `socket` until `Shutdown` is called or SIGTERM/SIGINT arrives.
     pub async fn serve(self: &Arc<Self>, socket: &Path) -> Result<()> {
-        let listener = bind(socket).await?;
+        let (listener, _lock) = bind(socket).await?;
         tracing::info!(socket = %socket.display(), "omakaid listening");
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
@@ -105,12 +125,15 @@ impl Daemon {
                 _ = tokio::signal::ctrl_c() => break,
             }
         }
+        self.shutdown_token.cancel();
         for token in self.turns.lock().unwrap_or_else(|p| p.into_inner()).values() {
             token.cancel();
         }
         if let Some(channels) = self.channels.get() {
             channels.stop();
         }
+        // Brief grace so a `Call::Shutdown` reply flushes to its client before exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = std::fs::remove_file(socket);
         tracing::info!("omakaid stopped");
         Ok(())
@@ -127,19 +150,42 @@ impl Daemon {
             }
         });
 
-        // Turns started on this connection stop when it closes: nobody is left to read them.
-        let closed = CancellationToken::new();
-        let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        // Turns started on this connection stop when it closes or the daemon shuts down.
+        let closed = self.shutdown_token.child_token();
+        let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CONN));
+        let mut reader = BufReader::new(read);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match read_bounded_line(&mut reader, &mut raw, MAX_LINE_BYTES).await {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::TooLong) => {
+                    let error = ErrorBody {
+                        code: "bad_request".into(),
+                        message: format!("request exceeds the {MAX_LINE_BYTES}-byte limit"),
+                    };
+                    let _ = out.send(Frame::Error { id: 0, error }).await;
+                    break;
+                }
+                Ok(LineRead::Line) => {}
+                Err(_) => break,
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                let error = ErrorBody { code: "bad_request".into(), message: "request is not valid UTF-8".into() };
+                let _ = out.send(Frame::Error { id: 0, error }).await;
+                continue;
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Request>(&line) {
+            match serde_json::from_str::<Request>(line) {
                 Ok(request) => {
+                    let Ok(permit) = inflight.clone().acquire_owned().await else { break };
                     let daemon = self.clone();
                     let out = out.clone();
                     let closed = closed.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let id = request.id;
                         let frame = match daemon.handle(request, &out, closed).await {
                             Ok(result) => Frame::Result { id, result },
@@ -149,7 +195,7 @@ impl Daemon {
                     });
                 }
                 Err(e) => {
-                    let id = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
+                    let id = serde_json::from_str::<serde_json::Value>(line).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
                     let error = ErrorBody { code: "bad_request".into(), message: format!("cannot parse request: {e}") };
                     let _ = out.send(Frame::Error { id, error }).await;
                 }
@@ -187,7 +233,16 @@ impl Daemon {
                 Ok(Reply::Ok)
             }
 
-            Call::Prompt(params) => self.prompt(id, params, out, closed).await,
+            Call::Prompt(mut params) => {
+                // `tool:<name>` wildcards are only honored when the daemon explicitly opted
+                // in (the benchmark sandbox), so arbitrary socket clients cannot bypass approvals.
+                if let Some(unattended) = &mut params.unattended
+                    && !allow_tool_wildcard()
+                {
+                    unattended.allow.retain(|p| !p.trim().starts_with("tool:"));
+                }
+                self.prompt(id, params, out, closed).await
+            }
 
             Call::Approve { approval_id, decision } => {
                 if p.hub.resolve(&approval_id, decision) {
@@ -199,10 +254,10 @@ impl Daemon {
 
             Call::Prime { session } => {
                 // A question is coming: load a sleeping model now, then read ahead.
-                let (keeper, agent) = (p.keeper.clone(), p.agent.clone());
+                let (keeper, hub, agent) = (p.keeper.clone(), p.hub.clone(), p.agent.clone());
                 tokio::spawn(async move {
                     match keeper.ensure_awake(false, None).await {
-                        Ok(true) => crate::prime(agent, session, std::time::Duration::ZERO).await,
+                        Ok(true) => crate::prime(agent, hub, session, std::time::Duration::ZERO).await,
                         Ok(false) => {}
                         Err(e) => tracing::warn!("could not load the model ahead of a question: {e:#}"),
                     }
@@ -235,13 +290,12 @@ impl Daemon {
                         }
                     })
                 };
-                let result = p.models.use_recipe(&name, tx).await;
+                let result = p.keeper.use_recipe(&name, tx).await;
                 let _ = forward.await;
                 p.hub.touch();
                 if result.is_ok() {
-                    p.keeper.started().await;
                     // In the background: a question asked meanwhile waits behind it and then finds the prompt read.
-                    tokio::spawn(crate::prime(p.agent.clone(), None, std::time::Duration::ZERO));
+                    tokio::spawn(crate::prime(p.agent.clone(), p.hub.clone(), None, std::time::Duration::ZERO));
                 }
                 Ok(Reply::Model { model: result.map_err(|e| Failure::new("model_switch_failed", format!("{e:#}")))? })
             }
@@ -254,8 +308,7 @@ impl Daemon {
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
             }
             Call::ModelStop => {
-                p.models.stop().await?;
-                p.keeper.stopped();
+                p.keeper.stop().await?;
                 p.hub.touch();
                 Ok(Reply::Ok)
             }
@@ -344,6 +397,7 @@ impl Daemon {
         closed: CancellationToken,
     ) -> Result<Reply, Failure> {
         let p = &self.parts;
+        let _work = p.hub.track_work();
         {
             // Asleep, or stopped: a question is reason enough to load it, and the client sees
             // the steps. Always asked, also with a model running: one that is being put to
@@ -365,11 +419,14 @@ impl Daemon {
                 Err(e) => return Err(Failure::new("model_down", format!("The model could not be loaded: {e:#}"))),
             }
         }
+        if closed.is_cancelled() {
+            return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
+        }
         p.keeper.touch();
-        if let Some(session) = &params.session {
-            if !p.hub.begin(session) {
-                return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
-            }
+        if let Some(session) = &params.session
+            && !p.hub.begin(session)
+        {
+            return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
         }
 
         let cancel = closed.child_token();
@@ -392,8 +449,17 @@ impl Daemon {
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
             }
-            // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
-            let _ = out.send(Frame::Event { id, event }).await;
+            let frame = Frame::Event { id, event };
+            // Streaming deltas drop if the client falls behind; control/approval events wait briefly.
+            let is_delta = matches!(
+                frame,
+                Frame::Event { event: Event::TextDelta { .. } | Event::ReasoningDelta { .. }, .. }
+            );
+            if is_delta {
+                let _ = out.try_send(frame);
+            } else {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), out.send(frame)).await;
+            }
         }
 
         let result = turn.await;
@@ -401,9 +467,15 @@ impl Daemon {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
             p.hub.end(session);
             p.keeper.touch();
-            // A follow-up is the likeliest next question: read ahead for it, unless the
-            // client says otherwise in the next moment (a one-shot asks for a new session).
-            tokio::spawn(crate::prime(p.agent.clone(), Some(session.clone()), std::time::Duration::from_millis(400)));
+            // A follow-up is the likeliest next question: read ahead only after a clean turn.
+            if matches!(&result, Ok(Ok(Reply::Turn { stopped: omakai_proto::StopReason::Done, .. }))) {
+                tokio::spawn(crate::prime(
+                    p.agent.clone(),
+                    p.hub.clone(),
+                    Some(session.clone()),
+                    std::time::Duration::from_millis(400),
+                ));
+            }
         }
         match result {
             Ok(Ok(reply)) => Ok(reply),
@@ -413,11 +485,70 @@ impl Daemon {
     }
 }
 
-/// Bind the socket: private directory, private socket, and take over a stale file left by a crash.
-async fn bind(socket: &Path) -> Result<UnixListener> {
+fn allow_tool_wildcard() -> bool {
+    std::env::var_os("OMAKAI_ALLOW_TOOL_WILDCARD").is_some_and(|v| v == "1")
+}
+
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() { LineRead::Eof } else { LineRead::Line });
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len() + pos > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(LineRead::TooLong);
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(LineRead::Line);
+        }
+        if out.len() + buf.len() > max_bytes {
+            let n = buf.len();
+            reader.consume(n);
+            return Ok(LineRead::TooLong);
+        }
+        out.extend_from_slice(buf);
+        let n = buf.len();
+        reader.consume(n);
+    }
+}
+
+/// Bind the socket under an exclusive lockfile: private directory, private socket, and
+/// take over a stale file left by a crash without racing another daemon.
+async fn bind(socket: &Path) -> Result<(UnixListener, std::fs::File)> {
     let dir = socket.parent().context("socket path has no parent directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let lock_path = dir.join("omakaid.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open {}", lock_path.display()))?;
+    if lock_file.try_lock().is_err() {
+        anyhow::bail!("omakaid is already running on {}", socket.display());
+    }
     if socket.exists() {
         if UnixStream::connect(socket).await.is_ok() {
             anyhow::bail!("omakaid is already running on {}", socket.display());
@@ -426,5 +557,5 @@ async fn bind(socket: &Path) -> Result<UnixListener> {
     }
     let listener = UnixListener::bind(socket).with_context(|| format!("cannot bind {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    Ok((listener, lock_file))
 }

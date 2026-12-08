@@ -177,7 +177,12 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
     let action = match action {
         Some(McpCmd::Add { name, target, env }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
-            Ok(McpAddParams { name, target: target.join(" "), env })
+            let joined = if target.len() == 1 {
+                target[0].clone()
+            } else {
+                target.iter().map(|a| quote_mcp_arg(a)).collect::<Vec<_>>().join(" ")
+            };
+            Ok(McpAddParams { name, target: joined, env })
         }
         other => Err(other),
     };
@@ -194,7 +199,7 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
                 .call_with(Call::McpLogin { name }, |event| {
                     if let Event::AuthUrl { url } = event {
                         say("Open this page to sign in:");
-                        say(&url);
+                        say(&render::sanitize_terminal(&url, false));
                         open_browser(&url);
                     }
                 })
@@ -236,6 +241,7 @@ fn ask_key(prompt: &str) -> Result<String> {
 pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     use omakai_channels::store;
     let dir = store::dir();
+    let mut show_connect_hint = false;
     // Files first, then the daemon is told to read them again.
     match action {
         None => {
@@ -264,6 +270,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             store::save_key(&dir, &name, &key).map_err(|e| Usage(format!("{e:#} Nothing was saved.")))?;
             store::save(&dir, &name, &file)?;
             say(&format!("Saved. The key is in {}, readable only by you.", store::key_path(&dir, &name).display()));
+            show_connect_hint = true;
         }
         Some(ChannelCmd::Remove { name }) => {
             if !store::remove(&dir, &store::state_dir(), &name).map_err(|e| Usage(format!("{e:#}")))? {
@@ -271,7 +278,10 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             }
             say(&format!("Removed `{name}` and its key. To stop WhatsApp delivering to it, also remove the agent in WhatsApp."));
         }
-        Some(ChannelCmd::Enable { name }) => edit_channel(&dir, &name, |f| f.enabled = true)?,
+        Some(ChannelCmd::Enable { name }) => {
+            edit_channel(&dir, &name, |f| f.enabled = true)?;
+            show_connect_hint = true;
+        }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
         Some(ChannelCmd::Yolo { name, mode }) => {
             let approvals = match mode.as_str() {
@@ -284,10 +294,12 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     }
     let mut client = Client::connect().await?;
     client.call(Call::Reload).await?;
-    // Give a new connection a moment, so the list shows whether the key was accepted.
-    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    if show_connect_hint {
+        // Give a new connection a moment, so the list shows whether the key was accepted.
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    }
     let reply = client.call(Call::ChannelsList).await?;
-    if matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
+    if show_connect_hint && matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
         say("Now send a message to the agent in WhatsApp.");
     }
     say_channels(reply, false)
@@ -312,10 +324,50 @@ fn parse_env(pair: &str) -> Result<(String, String)> {
     }
 }
 
+fn quote_mcp_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for c in arg.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Only allow `https://` (or loopback `http://`) URLs to reach `xdg-open`, so a remote
+/// MCP server cannot launch `file://` or arbitrary desktop URI handlers.
+fn is_safe_browser_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        let host = authority.strip_prefix('[').and_then(|v| v.split(']').next()).unwrap_or_else(|| authority.split(':').next().unwrap_or(""));
+        return host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    }
+    false
+}
+
 /// Best effort; the URL is printed either way.
 fn open_browser(url: &str) {
+    // `is_safe_browser_url` guarantees `url` starts with `https://` or loopback `http://`,
+    // so it can never be interpreted as an option or launch `file://` / desktop URI handlers.
+    if !is_safe_browser_url(url) {
+        return;
+    }
     if let Some(opener) = find_in_path("xdg-open") {
-        let _ = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let _ = Command::new(opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 
@@ -590,7 +642,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 note("Save it and let it run on this schedule? [y/N] ");
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                     say("Nothing was saved.");
                     return Ok(1);
                 }
@@ -631,10 +683,10 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             let mut t = triggers::load(&name).map_err(|e| Usage(format!("{e:#}")))?;
             t.enabled = enable;
             triggers::save(&t)?;
-            if enable {
-                if let Err(e) = triggers::ensure_timer().await {
-                    note(&format!("{e:#}"));
-                }
+            if enable
+                && let Err(e) = triggers::ensure_timer().await
+            {
+                note(&format!("{e:#}"));
             }
             say(&format!("{name} is {}.", if enable { "on" } else { "paused" }));
         }

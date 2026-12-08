@@ -333,9 +333,10 @@ BarWidget {
   }
 
   // Models answer in Markdown, and Markdown can embed HTML and images, which would be
-  // fetched from wherever the text says. Neither is ever wanted here: show them as text.
+  // fetched from wherever the text says. Strip all leading `!` before `[` (so `!![...]`
+  // cannot collapse into `![...]`) and escape `<`.
   function markdownSafe(text) {
-    return String(text || "").replace(/</g, "&lt;").replace(/!\[/g, "[")
+    return String(text || "").replace(/</g, "&lt;").replace(/!+\[/g, "[")
   }
 
   // Also stops turns started elsewhere, such as in the chat.
@@ -450,8 +451,15 @@ BarWidget {
   Component.onCompleted: startWatch()
   Component.onDestruction: {
     retry.stop()
+    cmdLimit.stop()
+    focusInput.stop()
+    triggerRefresh.stop()
     watchProc.running = false
     askProc.running = false
+    cmdProc.running = false
+    triggersProc.running = false
+    modelsProc.running = false
+    useProc.running = false
   }
 
   Process {

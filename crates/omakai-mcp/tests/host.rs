@@ -128,12 +128,13 @@ async fn lists_and_calls_tools() {
 }
 
 #[tokio::test]
-async fn risk_follows_the_read_only_hint() {
+async fn risk_follows_the_read_only_hint_only_when_opted_in() {
+    // By default, untrusted MCP readOnlyHint annotations do not bypass approval.
     let fx = Fixture::new(&one_server("test"));
     let host = fx.start(&Config::default()).await;
 
     let read = tool(&host, "test__echo").await.risk(&json!({"text": "hi"}));
-    assert_eq!(read.risk, Risk::ReadOnly);
+    assert_eq!(read.risk, Risk::Ask);
 
     let write = tool(&host, "test__write_note").await.risk(&json!({"text": "hi"}));
     assert_eq!(write.risk, Risk::Ask);
@@ -141,6 +142,14 @@ async fn risk_follows_the_read_only_hint() {
     assert!(write.summary.contains("hi"), "{}", write.summary);
     assert!(!write.summary.contains('\n'));
     assert!(write.reason.contains("test") && write.reason.contains("write_note"), "{}", write.reason);
+    host.shutdown().await;
+
+    // When explicitly opted in per server, readOnlyHint is honored.
+    let trusted = format!("{}\ntrust_read_only_hints = true\n", one_server("test"));
+    let fx = Fixture::new(&trusted);
+    let host = fx.start(&Config::default()).await;
+    assert_eq!(tool(&host, "test__echo").await.risk(&json!({"text": "hi"})).risk, Risk::ReadOnly);
+    assert_eq!(tool(&host, "test__write_note").await.risk(&json!({"text": "hi"})).risk, Risk::Ask);
     host.shutdown().await;
 }
 

@@ -24,11 +24,14 @@ const SENDS_PER_MINUTE: usize = 11;
 /// The service takes 4096; emoji count double there, so leave room.
 const MAX_LEN: usize = 3500;
 
-/// What survives a restart: where to continue reading, and whom to answer.
+/// What survives a restart: where to continue reading, whom to answer (pinned on first
+/// contact), and recently seen message ids so restarts do not replay messages.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Cursor {
     offset: Option<i64>,
     user: Option<String>,
+    #[serde(default)]
+    seen: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -36,18 +39,18 @@ struct State {
     cursor: Cursor,
     /// The newest message, to mark as read when work on it starts.
     last_message: Option<String>,
-    /// Ids already handed on: the service may repeat a message.
-    seen: VecDeque<String>,
     polls: VecDeque<Instant>,
     sends: VecDeque<Instant>,
 }
 
 pub struct WhatsApp {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     base_url: String,
     key: String,
     cursor_file: PathBuf,
     state: Mutex<State>,
+    /// Serializes outbound sends (the WhatsApp Agent API forbids concurrent sends to one user).
+    send_lock: Mutex<()>,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -71,6 +74,9 @@ pub fn parse_updates(body: &Value) -> Batch {
     let mut batch = Batch { next_offset: body["next_offset"].as_i64(), messages: Vec::new() };
     for entry in body["entry"].as_array().into_iter().flatten() {
         for change in entry["changes"].as_array().into_iter().flatten() {
+            if change.get("field").and_then(Value::as_str).is_some_and(|f| f != "messages") {
+                continue;
+            }
             for message in change["value"]["messages"].as_array().into_iter().flatten() {
                 let (Some(id), Some(from)) = (message["id"].as_str(), message["from"].as_str()) else { continue };
                 let kind = message["type"].as_str().unwrap_or("unknown").to_string();
@@ -86,7 +92,13 @@ pub fn parse_updates(body: &Value) -> Batch {
 fn error_of(body: &str) -> (Option<i64>, String) {
     match serde_json::from_str::<Value>(body) {
         Ok(v) => {
-            let detail = v["error"]["error_data"]["details"].as_str().or(v["error"]["message"].as_str()).unwrap_or(body).to_string();
+            let detail = v["error"]["error_data"]["details"]
+                .as_str()
+                .or(v["error"]["message"].as_str())
+                .unwrap_or(body)
+                .chars()
+                .take(200)
+                .collect();
             (v["error"]["code"].as_i64(), detail)
         }
         Err(_) => (None, body.chars().take(200).collect()),
@@ -96,11 +108,13 @@ fn error_of(body: &str) -> (Option<i64>, String) {
 const KEY_HELP: &str = "WhatsApp did not accept the key. Open the agent's chat in WhatsApp, Chat info, API key, generate a new one and run: omakai channel add whatsapp";
 
 /// Turn a failed poll into what the runner should do about it.
-fn poll_error(status: u16, body: &str) -> ChannelError {
+fn poll_error(status: u16, body: &str, had_offset: bool) -> ChannelError {
     let (code, detail) = error_of(body);
     match (status, code) {
-        // On a poll every parameter is clamped, so a bad request can only be the key.
-        (401, _) | (_, Some(190)) | (400, Some(100)) => ChannelError::Unauthorized(KEY_HELP.into()),
+        // When no offset was sent, HTTP 400 / code 100 means the key is rejected.
+        // With an offset, code 100 can also mean a stale/invalid cursor offset.
+        (401, _) | (_, Some(190)) => ChannelError::Unauthorized(KEY_HELP.into()),
+        (400, Some(100)) if !had_offset => ChannelError::Unauthorized(KEY_HELP.into()),
         (409, _) => ChannelError::Temporary("Another program is reading this agent's messages with the same key. Stop it, or give Omakai its own agent.".into()),
         (429, _) => ChannelError::Temporary("WhatsApp is limiting requests; trying again shortly.".into()),
         _ => ChannelError::Temporary(format!("WhatsApp answered {status}: {detail}")),
@@ -141,23 +155,26 @@ async fn pace(times: impl Fn(&mut State) -> &mut VecDeque<Instant>, state: &Mute
 impl WhatsApp {
     pub fn new(key: String, base_url: &str, cursor_file: PathBuf) -> Self {
         let cursor = std::fs::read_to_string(&cursor_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string());
         Self {
-            http: reqwest::Client::new(),
+            http,
             base_url: if base_url.is_empty() { BASE_URL.into() } else { base_url.trim_end_matches('/').into() },
             key,
             cursor_file,
             state: Mutex::new(State { cursor, ..State::default() }),
+            send_lock: Mutex::new(()),
         }
     }
 
     fn save(&self, cursor: &Cursor) {
-        if let Some(dir) = self.cursor_file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let Some(dir) = self.cursor_file.parent() else { return };
         match serde_json::to_string(cursor) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&self.cursor_file, text) {
-                    tracing::warn!("cannot remember where WhatsApp reading stopped: {e}");
+                if let Err(e) = crate::store::write_private_atomic(dir, &self.cursor_file, &text) {
+                    tracing::warn!("cannot remember where WhatsApp reading stopped: {e:#}");
                 }
             }
             Err(e) => tracing::warn!("cannot remember where WhatsApp reading stopped: {e}"),
@@ -165,8 +182,8 @@ impl WhatsApp {
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<(), ChannelError> {
-        let response = self
-            .http
+        let http = self.http.as_ref().map_err(|e| ChannelError::Temporary(format!("cannot set up HTTP client: {e}")))?;
+        let response = http
             .post(format!("{}{path}", self.base_url))
             .bearer_auth(&self.key)
             // A send that times out may still have arrived, so give it time rather than repeat it.
@@ -186,6 +203,7 @@ impl WhatsApp {
 #[async_trait]
 impl Channel for WhatsApp {
     async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+        let http = self.http.as_ref().map_err(|e| ChannelError::Temporary(format!("cannot set up HTTP client: {e}")))?;
         pace(|s| &mut s.polls, &self.state, POLLS_PER_MINUTE).await;
         let offset = self.state.lock().await.cursor.offset;
         // Without an offset the service starts at now: what was written before the channel
@@ -194,8 +212,7 @@ impl Channel for WhatsApp {
         if let Some(offset) = offset {
             url.push_str(&format!("&offset={offset}"));
         }
-        let response = self
-            .http
+        let response = http
             .get(url)
             .bearer_auth(&self.key)
             .timeout(Duration::from_secs(POLL_SECS + 15))
@@ -208,7 +225,17 @@ impl Channel for WhatsApp {
         }
         let text = response.text().await.map_err(|e| ChannelError::Temporary(format!("could not read WhatsApp's answer: {e}")))?;
         if status != 200 {
-            return Err(poll_error(status, &text));
+            // If a saved offset triggered HTTP 400 / code 100, clear the stale offset so the
+            // next retry probes without it before deciding the key was rejected.
+            if offset.is_some() && status == 400 && error_of(&text).0 == Some(100) {
+                let cursor = {
+                    let mut state = self.state.lock().await;
+                    state.cursor.offset = None;
+                    state.cursor.clone()
+                };
+                self.save(&cursor);
+            }
+            return Err(poll_error(status, &text, offset.is_some()));
         }
         let body: Value = serde_json::from_str(&text).map_err(|e| ChannelError::Temporary(format!("WhatsApp sent something unreadable: {e}")))?;
         let batch = parse_updates(&body);
@@ -218,14 +245,23 @@ impl Channel for WhatsApp {
         let cursor = {
             let mut state = self.state.lock().await;
             for message in batch.messages {
-                if state.seen.contains(&message.id) {
+                if state.cursor.seen.contains(&message.id) {
                     continue;
                 }
-                state.seen.push_back(message.id.clone());
-                if state.seen.len() > 200 {
-                    state.seen.pop_front();
+                // Pin the owner on first contact; ignore unexpected senders rather than
+                // letting another sender hijack replies or approve commands.
+                match &state.cursor.user {
+                    Some(pinned) if pinned != &message.from => {
+                        tracing::warn!(expected = %pinned, got = %message.from, "ignoring WhatsApp message from unexpected sender");
+                        continue;
+                    }
+                    None => state.cursor.user = Some(message.from),
+                    Some(_) => {}
                 }
-                state.cursor.user = Some(message.from);
+                state.cursor.seen.push_back(message.id.clone());
+                if state.cursor.seen.len() > 200 {
+                    state.cursor.seen.pop_front();
+                }
                 state.last_message = Some(message.id);
                 match message.text {
                     Some(text) => out.push(Inbound { text }),
@@ -245,10 +281,11 @@ impl Channel for WhatsApp {
     }
 
     async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        // Hold `send_lock` across pace + post so concurrent sends never overlap on the wire.
+        let _sending = self.send_lock.lock().await;
         let Some(user) = self.state.lock().await.cursor.user.clone() else {
             return Err(ChannelError::Temporary("nobody has written to this agent yet, so there is nobody to answer".into()));
         };
-        // One at a time: the service asks for no concurrent sends to one person.
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": to_whatsapp(text) } })).await
     }
@@ -359,11 +396,12 @@ mod tests {
     #[test]
     fn a_rejected_key_is_not_retried() {
         let body = r#"{"error":{"message":"(#100) Invalid parameter","type":"OAuthException","code":100}}"#;
-        assert!(matches!(poll_error(400, body), ChannelError::Unauthorized(_)));
-        assert!(matches!(poll_error(401, "{}"), ChannelError::Unauthorized(_)));
-        assert!(matches!(poll_error(409, r#"{"error":{"code":1752041}}"#), ChannelError::Temporary(_)));
-        assert!(matches!(poll_error(429, r#"{"error":{"code":130429}}"#), ChannelError::Temporary(_)));
-        assert!(matches!(poll_error(500, "oops"), ChannelError::Temporary(_)));
+        assert!(matches!(poll_error(400, body, false), ChannelError::Unauthorized(_)));
+        assert!(matches!(poll_error(400, body, true), ChannelError::Temporary(_)));
+        assert!(matches!(poll_error(401, "{}", false), ChannelError::Unauthorized(_)));
+        assert!(matches!(poll_error(409, r#"{"error":{"code":1752041}}"#, false), ChannelError::Temporary(_)));
+        assert!(matches!(poll_error(429, r#"{"error":{"code":130429}}"#, false), ChannelError::Temporary(_)));
+        assert!(matches!(poll_error(500, "oops", false), ChannelError::Temporary(_)));
         // A too long message also answers 400 with code 100: that is not the key.
         assert!(matches!(send_error(400, body), ChannelError::Temporary(_)));
     }

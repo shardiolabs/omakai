@@ -29,7 +29,7 @@ impl KeySource {
         match self {
             KeySource::None => Ok(None),
             KeySource::Env(name) => {
-                let key = std::env::var(name).ok().filter(|k| !k.is_empty());
+                let key = std::env::var(name).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
                 if key.is_none() {
                     tracing::warn!("the environment variable {name} holds no API key; calling the model without one");
                 }
@@ -48,7 +48,7 @@ pub fn read_key_file(path: &Path) -> Result<String> {
         let v: Value = serde_json::from_str(text).with_context(|| format!("{} looks like JSON but does not parse", path.display()))?;
         v.get("api_key")
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .map(|s| s.trim().to_string())
             .ok_or_else(|| anyhow!("{} is JSON without an `api_key` field", path.display()))?
     } else {
         text.to_string()

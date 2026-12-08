@@ -72,6 +72,8 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                     for request in app.on_reconnect() {
                         if client.send_request(&request).await.is_err() {
                             connected = false;
+                            app.on_disconnect();
+                            break;
                         }
                     }
                 }

@@ -57,12 +57,11 @@ pub async fn load_catalog(env: &Env) -> anyhow::Result<Catalog> {
     let mut cmd = env.command(&omarchy);
     cmd.args(["commands", "--json"]);
     // The catalog is about 300 kB of JSON; leave generous room.
-    let finished = run::run(cmd, Duration::from_secs(20), 8 << 20, &CancellationToken::new()).await;
+    let finished = run::run_stdout(cmd, Duration::from_secs(20), 8 << 20, &CancellationToken::new()).await;
     if !finished.success() {
         let (text, _) = finished.into_text();
         anyhow::bail!("`omarchy commands --json` failed: {}", cap_output(&text, 400));
     }
-    // stderr shares the capture; the JSON document starts at the first brace.
     let json = finished.output.find('{').map(|at| &finished.output[at..]).unwrap_or(&finished.output);
     Catalog::from_json(json)
 }

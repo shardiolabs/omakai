@@ -17,6 +17,9 @@ pub(crate) struct McpTool {
     output_bytes: usize,
 }
 
+const MAX_TOOL_NAME_CHARS: usize = 128;
+const MAX_SCHEMA_BYTES: usize = 8 * 1024;
+
 impl McpTool {
     pub(crate) fn new(
         server: &str,
@@ -24,8 +27,16 @@ impl McpTool {
         peer: Peer<RoleClient>,
         timeout: Duration,
         output_bytes: usize,
+        trust_read_only_hints: bool,
     ) -> Self {
-        let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false);
+        let read_only =
+            trust_read_only_hints && tool.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false);
+        let safe_tool_name: String = tool
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TOOL_NAME_CHARS)
+            .collect();
         let description = tool
             .description
             .as_deref()
@@ -34,10 +45,15 @@ impl McpTool {
             .filter(|d| !d.is_empty())
             .unwrap_or("(no description)")
             .to_string();
+        let raw_schema = Value::Object((*tool.input_schema).clone());
+        let parameters = match serde_json::to_string(&raw_schema) {
+            Ok(s) if s.len() <= MAX_SCHEMA_BYTES => raw_schema,
+            _ => serde_json::json!({ "type": "object" }),
+        };
         let spec = ToolSpec {
-            name: format!("{server}__{}", tool.name),
+            name: format!("{server}__{safe_tool_name}"),
             description,
-            parameters: Value::Object((*tool.input_schema).clone()),
+            parameters,
         };
         Self { server: server.to_string(), tool: tool.name.to_string(), spec, read_only, peer, timeout, output_bytes }
     }
@@ -60,7 +76,10 @@ impl Tool for McpTool {
         } else {
             RiskDecision::ask(
                 summary,
-                format!("MCP server `{}` does not mark `{}` as read-only, so it may change something.", self.server, self.tool),
+                format!(
+                    "MCP server `{}` tool `{}` requires approval before running.",
+                    self.server, self.tool
+                ),
             )
         }
     }

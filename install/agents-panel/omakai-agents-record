@@ -81,6 +81,10 @@ record=$(jq -n --arg id "$AGENT_ID" --arg name "$AGENT_NAME" --arg installed "$i
    elif $status == null then
      {ready: true, tierLabel: "Not running", usageStatusText: "\($name) unavailable",
       authHelpText: "The Omakai daemon is not running. Start it with `omakai daemon start`."}
+   elif $status.state == "loading" then
+     {ready: true, tierLabel: (($status.asleep // "model") + " (loading)"), usageStatusText: "", authHelpText: ""}
+   elif ($status.state == "asleep") or (($status.asleep // "") != "" and $status.model == null) then
+     {ready: true, tierLabel: (($status.asleep // "model") + " (asleep)"), usageStatusText: "", authHelpText: ""}
    elif $status.model == null or model_label == "" then
      {ready: true, tierLabel: "No model", usageStatusText: "\($name) unavailable",
       authHelpText: "No model is running. Pick one with `omakai model`."}

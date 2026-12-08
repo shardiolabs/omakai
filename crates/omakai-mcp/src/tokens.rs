@@ -71,29 +71,44 @@ impl FileTokenStore {
 
 fn write_private(dir: &Path, path: &Path, value: &str) -> Result<()> {
     use std::io::Write;
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("cannot restrict {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("token");
+    let tmp = dir.join(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        // `mode` only applies to a new file; an old temporary file keeps its mode.
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot restrict {}", tmp.display()))?;
+    if let Err(e) = file.write_all(value.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", tmp.display()));
     }
-    file.write_all(value.as_bytes()).with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.sync_all().ok();
     drop(file);
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
     Ok(())
 }
 
@@ -129,11 +144,32 @@ pub struct SecretToolStore {
 
 const SERVICE: &str = "omakai-mcp";
 
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 impl SecretToolStore {
     /// `None` when `secret-tool` is not on `PATH`.
     pub fn find() -> Option<Self> {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|dir| dir.join("secret-tool")).find(|p| p.is_file()).map(Self::with_binary)
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("secret-tool"))
+            .find(|p| is_executable(p))
+            .map(Self::with_binary)
     }
 
     pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
@@ -146,7 +182,7 @@ impl SecretToolStore {
         if action == "store" {
             command.arg(format!("--label=Omakai MCP login: {key}"));
         }
-        command.args(["service", SERVICE, "server", key]);
+        command.args(["--", "service", SERVICE, "server", key]);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         command
     }
@@ -301,7 +337,7 @@ mod tests {
         let path = dir.join("secret-tool");
         let script = if working {
             format!(
-                "#!/bin/sh\naction=$1; shift\ncase \"$1\" in --label=*) shift;; esac\nfile=\"{}/$2-$4\"\ncase $action in\n  store) cat > \"$file\";;\n  lookup) [ -f \"$file\" ] && cat \"$file\" || exit 1;;\n  clear) rm -f \"$file\";;\nesac\n",
+                "#!/bin/sh\naction=$1; shift\ncase \"$1\" in --label=*) shift;; esac\ncase \"$1\" in --) shift;; esac\nfile=\"{}/$2-$4\"\ncase $action in\n  store) cat > \"$file\";;\n  lookup) [ -f \"$file\" ] && cat \"$file\" || exit 1;;\n  clear) rm -f \"$file\";;\nesac\n",
                 dir.display()
             )
         } else {

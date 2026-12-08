@@ -98,6 +98,9 @@ struct State {
     client: Option<Arc<dyn ModelClient>>,
     /// The user stopped the model: an endpoint is not picked up again until one is chosen.
     stopped: bool,
+    /// Monotonic generation bumped on every `set_active` so concurrent `probe`/`client`
+    /// calls cannot clobber a newer switch or cache a stale client.
+    epoch: u64,
 }
 
 struct Manager {
@@ -143,6 +146,7 @@ impl Manager {
         let mut state = self.state();
         state.active = active;
         state.client = None;
+        state.epoch = state.epoch.wrapping_add(1);
         model
     }
 
@@ -214,6 +218,11 @@ impl Manager {
     /// Look at what is serving and adopt it: the preferred model if it is up (an endpoint
     /// always is), else any other model that is.
     async fn probe(&self) -> Option<ActiveModel> {
+        // Do not race a model switch or stop that is already in progress.
+        let Ok(_guard) = self.switching.try_lock() else {
+            return self.state().active.as_ref().map(|a| a.model.clone());
+        };
+        let start_epoch = self.state().epoch;
         let catalog = self.catalog().await;
         let preferred = preferred_recipe(&self.config, &self.dirs).and_then(|p| self.resolve(&catalog, &p).ok());
         let ready: Vec<Choice> = self.up(&catalog, None).await.unwrap_or_default().into_iter().filter(|(_, ready)| *ready).map(|(c, _)| c).collect();
@@ -230,6 +239,11 @@ impl Manager {
                 Err(e) => tracing::debug!("{} looks ready but cannot be reached: {e:#}", choice.shown),
             }
         }
+        let state = self.state();
+        if state.epoch != start_epoch {
+            return state.active.as_ref().map(|a| a.model.clone());
+        }
+        drop(state);
         self.set_active(adopted)
     }
 
@@ -331,11 +345,18 @@ impl ModelManager for Manager {
             // Someone may have started the model outside Omakai since we last looked.
             self.probe().await;
         }
-        let Some(serving) = self.state().active.as_ref().map(|a| a.serving.clone()) else {
-            bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
+        let (read_epoch, serving) = {
+            let state = self.state();
+            let Some(active) = state.active.as_ref() else {
+                bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
+            };
+            (state.epoch, active.serving.clone())
         };
         let client = Self::build_client(&serving)?;
-        self.state().client = Some(client.clone());
+        let mut state = self.state();
+        if state.epoch == read_epoch {
+            state.client = Some(client.clone());
+        }
         Ok(client)
     }
 
@@ -424,6 +445,7 @@ impl ModelManager for Manager {
     }
 
     async fn add_endpoint(&self, endpoint: EndpointEntry) -> Result<()> {
+        let _one_at_a_time = self.switching.lock().await;
         self.endpoints.add(endpoint)
     }
 
@@ -486,15 +508,22 @@ pub async fn add_recipes(dirs: &Dirs, source: &str) -> Result<Vec<String>> {
         bail!("{} already exists. Update it with `git -C {} pull`, or remove it and add it again.", dest.display(), dest.display());
     }
     std::fs::create_dir_all(dirs.community_recipes()).with_context(|| format!("cannot create {}", dirs.community_recipes().display()))?;
-    let out = tokio::process::Command::new("git")
-        .args(["clone", "--depth", "1", "--quiet", source])
-        .arg(&dest)
-        .stdin(std::process::Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("cannot run `git`; install git to add recipe repositories")?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("git")
+            .args(["clone", "--depth", "1", "--quiet", "--", source])
+            .arg(&dest)
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        let _ = std::fs::remove_dir_all(&dest);
+        anyhow!("Cloning {source} timed out after 120 s.")
+    })?
+    .context("cannot run `git`; install git to add recipe repositories")?;
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(&dest);
         bail!("Cloning {source} failed. git said:\n{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -508,11 +537,16 @@ pub async fn add_recipes(dirs: &Dirs, source: &str) -> Result<Vec<String>> {
 }
 
 fn is_git_url(source: &str) -> bool {
-    ["http://", "https://", "ssh://", "git://", "file://", "git@"].iter().any(|p| source.starts_with(p)) || source.ends_with(".git")
+    if source.starts_with('-') {
+        return false;
+    }
+    ["http://", "https://", "ssh://", "git://", "file://", "git@"].iter().any(|p| source.starts_with(p))
 }
 
 fn safe_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn user_recipe_dir(dirs: &Dirs, name: &str) -> Result<PathBuf> {
@@ -527,16 +561,29 @@ fn user_recipe_dir(dirs: &Dirs, name: &str) -> Result<PathBuf> {
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_dir_depth(from, to, 0)
+}
+
+fn copy_dir_depth(from: &Path, to: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > 16 {
+        return Err(std::io::Error::other("recipe directory nesting is too deep"));
+    }
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let (path, target) = (entry.path(), to.join(entry.file_name()));
         if entry.file_name() == ".git" {
             continue;
         }
-        if path.is_dir() {
-            copy_dir(&path, &target)?;
-        } else {
+        // `file_type()` does not follow symlinks, preventing symlink-loop DoS and
+        // arbitrary file exfiltration into user recipes.
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
+        if ft.is_dir() {
+            copy_dir_depth(&path, &target, depth + 1)?;
+        } else if ft.is_file() {
             std::fs::copy(&path, &target)?;
         }
     }

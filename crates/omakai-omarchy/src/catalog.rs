@@ -238,7 +238,8 @@ impl Catalog {
                 })
                 .collect()
         }
-        let docs: Vec<(&CommandEntry, Vec<String>, Vec<String>, Vec<String>)> = self
+        type IndexedEntry<'a> = (&'a CommandEntry, Vec<String>, Vec<String>, Vec<String>);
+        let docs: Vec<IndexedEntry<'_>> = self
             .entries
             .iter()
             .filter(|e| !e.hidden)
@@ -421,10 +422,10 @@ impl Catalog {
                 _ => groups.push((group, 1)),
             }
         }
+        let total: usize = groups.iter().map(|(_, n)| *n).sum();
         let list: Vec<String> = groups.iter().map(|(g, n)| format!("{g} ({n})")).collect();
         format!(
-            "{} Omarchy commands in these groups:\n{}\n\nAsk for one group or topic, e.g. `help theme` or `help screenshot`.",
-            self.entries.len(),
+            "{total} Omarchy commands in these groups:\n{}\n\nAsk for one group or topic, e.g. `help theme` or `help screenshot`.",
             list.join(", ")
         )
     }

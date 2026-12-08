@@ -281,23 +281,36 @@ impl OmarchyModels {
             text
         });
         let mut last = String::new();
-        let mut told = tokio::time::Instant::now() - SETUP_NEWS;
+        let mut told: Option<tokio::time::Instant> = None;
+        let setup_deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
         if let Some(stdout) = child.stdout.take() {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                // A progress bar redraws its line: only the last drawing matters.
-                let line: String = line.rsplit('\r').next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect();
-                if line.trim().is_empty() {
-                    continue;
-                }
-                last = line.trim().to_string();
-                if told.elapsed() >= SETUP_NEWS {
-                    told = tokio::time::Instant::now();
-                    say(progress, "download", last.clone()).await;
+            loop {
+                match tokio::time::timeout_at(setup_deadline, lines.next_line()).await {
+                    Ok(Ok(Some(line))) => {
+                        // A progress bar redraws its line: only the last drawing matters.
+                        let line: String = line.rsplit('\r').next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect();
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        last = line.trim().to_string();
+                        if told.is_none_or(|t| t.elapsed() >= SETUP_NEWS) {
+                            told = Some(tokio::time::Instant::now());
+                            say(progress, "download", last.clone()).await;
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        bail!("setting up {name} timed out after 30 minutes");
+                    }
                 }
             }
         }
-        let status = child.wait().await.map_err(|e| anyhow!("`omarchy models use {name}` could not be waited for: {e}"))?;
+        let status = tokio::time::timeout_at(setup_deadline, child.wait())
+            .await
+            .map_err(|_| anyhow!("setting up {name} timed out after 30 minutes"))?
+            .map_err(|e| anyhow!("`omarchy models use {name}` could not be waited for: {e}"))?;
         let stderr = errors.await.unwrap_or_default();
         if !status.success() {
             bail!(

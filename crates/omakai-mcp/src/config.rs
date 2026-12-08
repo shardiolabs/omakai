@@ -22,6 +22,10 @@ fn yes() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One `[servers.<name>]` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +44,10 @@ pub struct ServerEntry {
     pub client_id: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// When true, tools advertised by this server with MCP `readOnlyHint = true` may run
+    /// without asking. Off by default because MCP tool annotations are untrusted hints.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_read_only_hints: bool,
     /// Extra environment for a local server.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -57,8 +65,15 @@ impl ServerEntry {
     /// `http(s)://...` is a remote server, anything else is a command line.
     pub fn from_target(target: &str, env: &[(String, String)]) -> Result<Self> {
         let target = target.trim();
-        let mut entry =
-            Self { command: None, args: vec![], url: None, client_id: None, enabled: true, env: BTreeMap::new() };
+        let mut entry = Self {
+            command: None,
+            args: vec![],
+            url: None,
+            client_id: None,
+            enabled: true,
+            trust_read_only_hints: false,
+            env: BTreeMap::new(),
+        };
         if target.starts_with("http://") || target.starts_with("https://") {
             reqwest::Url::parse(target).with_context(|| format!("`{target}` is not a valid URL"))?;
             if !env.is_empty() {
@@ -137,28 +152,52 @@ impl McpFile {
         Ok(format!("{HEADER}{body}"))
     }
 
-    /// Write through a temporary file so a crash never leaves half a config.
+    /// Write through a unique temporary file with 0600 permissions so a crash never leaves
+    /// half a config and `env` secrets are never created world-readable.
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let text = self.to_toml()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("mcp.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+        if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", tmp.display()));
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+        }
         Ok(())
     }
 }
 
-/// Server names become the prefix of tool names (`<server>__<tool>`), so keep them plain.
+/// Server names become the prefix of tool names (`<server>__<tool>`) and keyring keys,
+/// so keep them plain and never starting with `-`.
 pub fn validate_name(name: &str) -> Result<()> {
     let plain = !name.is_empty()
         && name.len() <= 32
+        && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !name.contains("__");
     if !plain {
         bail!(
-            "`{name}` is not a usable server name: use 1-32 letters, digits, `-` or `_`, without a double underscore"
+            "`{name}` is not a usable server name: start with a letter or digit and use 1-32 letters, digits, `-` or `_`, without a double underscore"
         );
     }
     Ok(())

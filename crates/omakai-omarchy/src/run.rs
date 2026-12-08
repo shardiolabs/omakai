@@ -85,10 +85,10 @@ impl Env {
     /// from the directory name inside `$XDG_RUNTIME_DIR/hypr` (the newest one that has a
     /// control socket, because crashed instances leave their directory behind).
     pub fn hyprland_signature(&self) -> Option<String> {
-        if self.runtime_dir.is_none() {
-            if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty()) {
-                return Some(sig);
-            }
+        if self.runtime_dir.is_none()
+            && let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty())
+        {
+            return Some(sig);
         }
         let hypr = self.xdg_runtime_dir()?.join("hypr");
         let mut best: Option<(bool, std::time::SystemTime, String)> = None;
@@ -129,10 +129,10 @@ impl Env {
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         let mut path: Vec<PathBuf> = self.bin_dirs.clone().unwrap_or_default();
-        if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) {
-            if !path.contains(&dir.to_path_buf()) {
-                path.push(dir.to_path_buf());
-            }
+        if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty())
+            && !path.contains(&dir.to_path_buf())
+        {
+            path.push(dir.to_path_buf());
         }
         let inherited: Vec<PathBuf> =
             std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
@@ -152,15 +152,15 @@ impl Env {
         }
         if let Some(dir) = &self.runtime_dir {
             cmd.env("XDG_RUNTIME_DIR", dir);
-        } else if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            if let Some(dir) = self.xdg_runtime_dir() {
-                cmd.env("XDG_RUNTIME_DIR", dir);
-            }
+        } else if std::env::var_os("XDG_RUNTIME_DIR").is_none()
+            && let Some(dir) = self.xdg_runtime_dir()
+        {
+            cmd.env("XDG_RUNTIME_DIR", dir);
         }
-        if std::env::var_os("OMARCHY_PATH").is_none() {
-            if let Some(root) = omarchy_root(program) {
-                cmd.env("OMARCHY_PATH", root);
-            }
+        if std::env::var_os("OMARCHY_PATH").is_none()
+            && let Some(root) = omarchy_root(program)
+        {
+            cmd.env("OMARCHY_PATH", root);
         }
         cmd
     }
@@ -328,9 +328,51 @@ async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) 
     }
 }
 
+/// Ensures the spawned child's process group is killed even if the caller drops
+/// `run()` mid-flight (e.g., inside an outer `tokio::select!` on cancellation).
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: plain syscall on a process group we created (process_group(0) makes
+            // the child's pid the group id). Failure only means it is already gone.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 /// Run `cmd` to the end, to `timeout`, or until `cancel`, whichever comes first. The
 /// child gets its own process group so stopping it also stops what it started.
-pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+pub async fn run(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, true).await
+}
+
+/// Like [`run`], but captures only stdout on success (stderr is kept only when the
+/// process fails) so stderr warnings cannot corrupt machine-parsed JSON output.
+pub async fn run_stdout(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, false).await
+}
+
+async fn run_inner(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    cancel: &CancellationToken,
+    merge_stderr: bool,
+) -> Finished {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -339,29 +381,29 @@ pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &Cance
             return Finished { outcome: Outcome::NotStarted(format!("could not start {program}: {e}")), output: String::new() };
         }
     };
-    let capture = Arc::new(Mutex::new(Capture::new(cap)));
+    let mut pg_guard = ProcessGroupGuard { pid: child.id() };
+    let stdout_cap = Arc::new(Mutex::new(Capture::new(cap)));
+    let stderr_cap = if merge_stderr { stdout_cap.clone() } else { Arc::new(Mutex::new(Capture::new(cap.min(64 * 1024)))) };
     let mut pumps = tokio::task::JoinSet::new();
     if let Some(out) = child.stdout.take() {
-        pumps.spawn(pump(out, capture.clone()));
+        pumps.spawn(pump(out, stdout_cap.clone()));
     }
     if let Some(err) = child.stderr.take() {
-        pumps.spawn(pump(err, capture.clone()));
+        pumps.spawn(pump(err, stderr_cap.clone()));
     }
-    let pid = child.id();
     let outcome = tokio::select! {
-        status = child.wait() => match status {
-            Ok(status) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
-            Err(e) => Outcome::NotStarted(format!("lost track of the process: {e}")),
-        },
+        status = child.wait() => {
+            pg_guard.disarm();
+            match status {
+                Ok(status) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
+                Err(e) => Outcome::NotStarted(format!("lost track of the process: {e}")),
+            }
+        }
         _ = tokio::time::sleep(timeout) => Outcome::TimedOut(timeout),
         _ = cancel.cancelled() => Outcome::Cancelled,
     };
     if matches!(outcome, Outcome::TimedOut(_) | Outcome::Cancelled) {
-        if let Some(pid) = pid {
-            // SAFETY: plain syscall on a process group we created (process_group(0) makes
-            // the child's pid the group id). Failure only means it is already gone.
-            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-        }
+        pg_guard.kill_now();
         let _ = child.wait().await;
     }
     // A background grandchild can keep the pipes open; do not wait for it.
@@ -369,7 +411,16 @@ pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &Cance
     if tokio::time::timeout(Duration::from_millis(300), drain).await.is_err() {
         pumps.abort_all();
     }
-    let output = capture.lock().map(|c| c.render()).unwrap_or_default();
+    let mut output = stdout_cap.lock().map(|c| c.render()).unwrap_or_default();
+    if !merge_stderr && !matches!(outcome, Outcome::Exited(0)) {
+        let err = stderr_cap.lock().map(|c| c.render()).unwrap_or_default();
+        if !err.is_empty() {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&err);
+        }
+    }
     Finished { outcome, output }
 }
 
@@ -377,18 +428,31 @@ pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &Cance
 /// when it closes. Waits `grace` to catch an immediate failure; output written in that
 /// time is returned. `Ok(None)` exit code means it is still running.
 pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Output goes to an unlinked file, not a pipe: a pipe would break the program the
-    // moment nobody reads it any more.
-    let path = std::env::temp_dir().join(format!("omakai-launch-{}-{n}.log", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Keep the unlinked launch log in a private 0700 directory with 0600 permissions so
+    // other local users cannot predict, pre-create or read it.
+    let dir = omakai_proto::paths::runtime_dir().join("launch");
     let files = (|| -> std::io::Result<(std::fs::File, std::fs::File, std::fs::File)> {
-        let out = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let path = dir.join(format!("omakai-launch-{}-{n}-{stamp:x}.log", std::process::id()));
+        let out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
         let err = out.try_clone()?;
-        let read = std::fs::File::open(&path)?;
+        let read = out.try_clone()?;
+        let _ = std::fs::remove_file(&path);
         Ok((out, err, read))
     })();
-    let _ = std::fs::remove_file(&path);
     let mut log = None;
     match files {
         Ok((out, err, read)) => {
@@ -412,18 +476,35 @@ pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
         Ok(Err(e)) => Outcome::NotStarted(format!("lost track of the process: {e}")),
         Err(_) => Outcome::Launched,
     };
-    let mut capture = Capture::new(cap);
-    if let Some(mut log) = log {
-        use std::io::Read;
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = log.read(&mut buf) {
-            if n == 0 {
-                break;
+    let output = if let Some(mut log) = log {
+        // Bound the snapshot read and run it on a blocking thread so a chatty launched
+        // process can neither hang `launch()` nor block a Tokio worker.
+        let read_limit = cap.saturating_mul(4).clamp(64 * 1024, 2 * 1024 * 1024);
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut capture = Capture::new(cap);
+            let snapshot_len = log.metadata().map(|m| m.len() as usize).unwrap_or(read_limit).min(read_limit);
+            let _ = log.seek(SeekFrom::Start(0));
+            let mut remaining = snapshot_len;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                match log.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        capture.push(&buf[..n]);
+                        remaining -= n;
+                    }
+                }
             }
-            capture.push(&buf[..n]);
-        }
-    }
-    Finished { outcome, output: capture.render() }
+            capture.render()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Finished { outcome, output }
 }
 
 #[cfg(test)]

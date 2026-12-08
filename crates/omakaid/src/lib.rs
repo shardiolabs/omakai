@@ -19,6 +19,7 @@ pub struct Built {
     config: Config,
     agent: Arc<omakai_agent::Agent>,
     keeper: Arc<keeper::Keeper>,
+    hub: Arc<Hub>,
 }
 
 /// Wire every crate together from the directories in `paths`.
@@ -65,7 +66,7 @@ pub async fn build(config: Config) -> Result<Built> {
     };
     let daemon =
         Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), skills, keeper: keeper.clone() });
-    Ok(Built { daemon, mcp, models, config, agent, keeper })
+    Ok(Built { daemon, mcp, models, config, agent, keeper, hub })
 }
 
 impl Built {
@@ -77,29 +78,37 @@ impl Built {
         let models = self.models.clone();
         let agent = self.agent.clone();
         let keeper = self.keeper.clone();
+        let hub = self.hub.clone();
+        let shutdown = self.daemon.shutdown_token();
         tokio::spawn(async move {
             // Starting a serving model again would only run the tool check, which makes
             // the model forget what it has read.
             let _ = models.client().await;
             if models.active().await.is_some() {
                 keeper.started().await;
-                prime(agent, None, std::time::Duration::ZERO).await;
+                prime(agent, hub, None, std::time::Duration::ZERO).await;
             } else if let Some(recipe) = recipe {
                 keeper.sleep_until_needed(recipe);
                 if keeper.mode() == omakai_proto::KeepMode::AlwaysOn {
                     match keeper.ensure_awake(false, None).await {
-                        Ok(_) => prime(agent, None, std::time::Duration::ZERO).await,
+                        Ok(_) => prime(agent, hub, None, std::time::Duration::ZERO).await,
                         Err(e) => tracing::warn!("could not start the model: {e:#}"),
                     }
                 }
             }
-            keeper.run().await;
+            keeper.run(shutdown).await;
         });
     }
 }
 
 /// Have the model read ahead for the next question; a failure only costs that question its speed.
-pub(crate) async fn prime(agent: Arc<omakai_agent::Agent>, session: Option<String>, wait: std::time::Duration) {
+pub(crate) async fn prime(
+    agent: Arc<omakai_agent::Agent>,
+    hub: Arc<Hub>,
+    session: Option<String>,
+    wait: std::time::Duration,
+) {
+    let _work = hub.track_work();
     if let Err(e) = agent.prime(session.as_deref(), wait).await {
         tracing::warn!("could not prime the model: {e:#}");
     }

@@ -113,6 +113,14 @@ pub struct Recipe {
     pub check_path: Option<PathBuf>,
 }
 
+/// Recipe and engine identifiers are passed as CLI arguments to capyctl; disallow
+/// leading dashes and path/whitespace characters.
+fn valid_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 impl Recipe {
     /// Load the recipe in `dir`. The index file is optional, and a broken one is ignored
     /// with a warning: the recipe still works, the picker just shows less.
@@ -125,6 +133,15 @@ impl Recipe {
             .filter(|n| !n.is_empty())
             .cloned()
             .ok_or_else(|| anyhow!("{} has no `name:`; a CapyCTL deployment needs one", deployment_file.display()))?;
+        if !valid_identifier(&name) {
+            anyhow::bail!("{} has an invalid recipe `name: {name}`", deployment_file.display());
+        }
+        let engine = yaml.get("engine").cloned();
+        if let Some(ref eng) = engine
+            && !valid_identifier(eng)
+        {
+            anyhow::bail!("{} has an invalid `engine: {eng}`", deployment_file.display());
+        }
 
         let index_file = dir.join("omakai.toml");
         let index: Index = match std::fs::read_to_string(&index_file) {
@@ -138,7 +155,7 @@ impl Recipe {
         let manifest = Some(dir.join("manifest.yaml")).filter(|p| p.is_file());
         let check_path = index.download.check_path.as_deref().map(|p| expand(p, dir));
         Ok(Self {
-            engine: yaml.get("engine").cloned(),
+            engine,
             description: index.description.unwrap_or_default(),
             context_tokens: index.context_tokens.or_else(|| yaml.get("engine_config.context_length")?.parse().ok()),
             tokens_per_second: index.tokens_per_second,

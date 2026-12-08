@@ -244,6 +244,7 @@ impl McpHost {
         // The server may have been removed or changed while the browser was open.
         let current = McpFile::load(&self.options.config_path)?.servers.remove(name);
         if current.as_ref() != Some(&entry) {
+            let _ = self.options.tokens.clear(name).await;
             bail!("`{name}` changed in mcp.toml during the login. Run `omakai mcp login {name}` again.");
         }
         let slot = self.connect(name, entry).await;
@@ -431,7 +432,14 @@ impl Connector {
         let mut seen = std::collections::BTreeSet::new();
         for tool in listed {
             if seen.insert(tool.name.to_string()) {
-                tools.push(Arc::new(McpTool::new(name, tool, client.peer().clone(), self.call_timeout, self.output_bytes)));
+                tools.push(Arc::new(McpTool::new(
+                    name,
+                    tool,
+                    client.peer().clone(),
+                    self.call_timeout,
+                    self.output_bytes,
+                    entry.trust_read_only_hints,
+                )));
             }
         }
         tools.sort_by(|a, b| a.name().cmp(b.name()));
@@ -447,25 +455,31 @@ impl Connector {
     ) -> Result<Client, ConnectError> {
         let mut process = tokio::process::Command::new(command);
         process.args(args).envs(env);
+        #[cfg(unix)]
+        process.process_group(0);
         let (transport, stderr) = TokioChildProcess::builder(process).stderr(Stdio::piped()).spawn().map_err(|e| {
             ConnectError::Failed(format!("cannot start `{command}`: {e}. Check that it is installed and on PATH."))
         })?;
         // Keep draining stderr for the life of the process (a full pipe would block the
-        // server), remembering the last lines to explain a failed start.
+        // server), remembering the last lines only while the handshake is still running.
         let tail = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let keep_tail = Arc::new(std::sync::atomic::AtomicBool::new(true));
         if let Some(mut stderr) = stderr {
             let tail = tail.clone();
+            let keep_tail = keep_tail.clone();
             tokio::spawn(async move {
                 let mut chunk = [0u8; 1024];
                 while let Ok(n) = stderr.read(&mut chunk).await {
                     if n == 0 {
                         break;
                     }
-                    let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    tail.extend_from_slice(&chunk[..n]);
-                    if tail.len() > STDERR_TAIL {
-                        let cut = tail.len() - STDERR_TAIL;
-                        tail.drain(..cut);
+                    if keep_tail.load(std::sync::atomic::Ordering::Relaxed) {
+                        let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        tail.extend_from_slice(&chunk[..n]);
+                        if tail.len() > STDERR_TAIL {
+                            let cut = tail.len() - STDERR_TAIL;
+                            tail.drain(..cut);
+                        }
                     }
                 }
             });
@@ -475,7 +489,7 @@ impl Connector {
             let text = String::from_utf8_lossy(&bytes).trim().to_string();
             if text.is_empty() { String::new() } else { format!(" It printed: {text}") }
         };
-        match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
+        let outcome = match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
             Ok(Ok(client)) => Ok(client),
             Ok(Err(e)) => {
                 // Give the stderr reader a moment to catch the last words.
@@ -490,7 +504,9 @@ impl Connector {
                 CONNECT_TIMEOUT.as_secs(),
                 said(&tail)
             ))),
-        }
+        };
+        keep_tail.store(false, std::sync::atomic::Ordering::Relaxed);
+        outcome
     }
 
     async fn connect_http(&self, name: &str, url: &str) -> Result<Client, ConnectError> {
@@ -500,8 +516,10 @@ impl Connector {
             .map_err(|e| ConnectError::Failed(format!("cannot prepare a connection to {url}: {e}")))?;
         // With a stored login this looks up the authorization server (needed to refresh the
         // token). Without one it does nothing, and the request goes out without a token.
-        if let Err(e) = manager.initialize_from_store().await {
-            return Err(ConnectError::Failed(format!("cannot use the stored login for {url}: {e}")));
+        match tokio::time::timeout(CONNECT_TIMEOUT, manager.initialize_from_store()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(ConnectError::Failed(format!("cannot use the stored login for {url}: {e}"))),
+            Err(_) => return Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
         }
         let http = AuthClient::new(reqwest::Client::default(), manager);
         let transport = StreamableHttpClientTransport::with_client(http, StreamableHttpClientTransportConfig::with_uri(url));

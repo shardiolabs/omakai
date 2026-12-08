@@ -29,7 +29,7 @@ omakai trigger enable <name>
 omakai trigger remove <name>
 ```
 
-`--every` takes a number and a unit: `30m`, `12h`, `3d`, `1w`. The first run is one interval after you add the trigger. `add` shows what the trigger will do and asks before saving; `--yes` skips the question.
+`--every` takes a number and a unit (`10m` minimum): `30m`, `12h`, `3d`, `1w`. The first run is one interval after you add the trigger. `add` shows what the trigger will do and asks before saving; `--yes` skips the question.
 
 ## Staying in control
 

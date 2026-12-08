@@ -101,25 +101,70 @@ impl Endpoints {
         self.known().into_iter().find(|k| k.entry.name == name).ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))
     }
 
+    /// Read `endpoints.toml`, failing on syntax errors so `add`/`remove` never wipe a broken file.
+    fn added_strict(&self) -> Result<Vec<EndpointEntry>> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => toml::from_str::<Added>(&text)
+                .map(|a| a.endpoints)
+                .with_context(|| format!("{} is not valid TOML; fix it before modifying endpoints", self.file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", self.file.display())),
+        }
+    }
+
     fn write(&self, endpoints: Vec<EndpointEntry>) -> Result<()> {
+        use std::io::Write;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let body = toml::to_string(&Added { endpoints }).context("cannot write endpoints.toml")?;
         let text = format!("# Written by Omakai: endpoints added with `omakai model endpoint add`. Keys are never stored here.\n{body}");
         let dir = self.file.parent().unwrap_or(std::path::Path::new("."));
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let tmp = self.file.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &self.file)).with_context(|| format!("cannot write {}", self.file.display()))
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.file.with_file_name(format!(".endpoints.toml.{}.{n}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", self.file.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &self.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", self.file.display()));
+        }
+        Ok(())
     }
 
     pub fn add(&self, entry: EndpointEntry) -> Result<()> {
         let name = entry.name.as_str();
-        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only.");
+        if name.is_empty() || name.starts_with(['.', '-']) || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only (no leading `-` or `.`).");
         }
-        if !(entry.base_url.starts_with("http://") || entry.base_url.starts_with("https://")) {
-            bail!(
+        let parsed = reqwest::Url::parse(&entry.base_url).map_err(|_| {
+            anyhow!(
                 "`{}` is not a URL. Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
                 entry.base_url
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            bail!(
+                "`{}` is not a URL (expected http:// or https://). Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
+                entry.base_url
             );
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("Do not put credentials in the endpoint URL; use `--key-env` or `--key-file` instead.");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("The endpoint base URL must not contain a query string or fragment.");
         }
         if entry.model.trim().is_empty() {
             bail!("The endpoint needs a model: pass `--model <id>`, the name the server knows the model by.");
@@ -133,13 +178,13 @@ impl Endpoints {
         if self.known().iter().any(|k| k.entry.name == name) {
             bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
         }
-        let mut added = self.added();
+        let mut added = self.added_strict()?;
         added.push(entry);
         self.write(added)
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        let mut added = self.added();
+        let mut added = self.added_strict()?;
         let before = added.len();
         added.retain(|e| e.name != name);
         if added.len() == before {
@@ -153,15 +198,23 @@ impl Endpoints {
 }
 
 /// `local` when the address is this machine, else `cloud` (anything off the machine).
+/// Uses the same WHATWG URL parser as `reqwest` so backslash/userinfo tricks cannot
+/// misclassify a remote host as `local`.
 fn location(base_url: &str) -> &'static str {
-    let rest = base_url.split_once("://").map_or(base_url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return "cloud";
     };
-    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let Some(host) = url.host_str() else {
+        return "cloud";
+    };
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    let local = bare.eq_ignore_ascii_case("localhost")
+        || bare.eq_ignore_ascii_case("localhost.")
+        || match bare.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            Err(_) => false,
+        };
     if local { "local" } else { "cloud" }
 }
 
@@ -232,10 +285,24 @@ mod tests {
 
     #[test]
     fn only_this_machine_is_local() {
-        for url in ["http://127.0.0.1:8080/v1", "http://localhost/v1", "http://[::1]:9/v1", "http://LOCALHOST:1", "http://user@127.0.0.2/v1"] {
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost/v1",
+            "http://[::1]:9/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://LOCALHOST:1",
+            "http://user@127.0.0.2/v1",
+        ] {
             assert_eq!(location(url), "local", "{url}");
         }
-        for url in ["https://api.example.invalid/v1", "http://192.168.1.20:8080/v1", "http://127.example.invalid/v1", "http://localhost@example.invalid/v1", "http://[2001:db8::1]/v1"] {
+        for url in [
+            "https://api.example.invalid/v1",
+            "http://192.168.1.20:8080/v1",
+            "http://127.example.invalid/v1",
+            "http://localhost@example.invalid/v1",
+            "http://evil.example\\@127.0.0.1/v1",
+            "http://[2001:db8::1]/v1",
+        ] {
             assert_eq!(location(url), "cloud", "{url}");
         }
     }

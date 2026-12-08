@@ -105,11 +105,17 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     let rows = app.visible(width, height);
     // Short transcripts sit at the bottom, next to the input.
     let top = transcript.height.saturating_sub(u16::try_from(rows.len()).unwrap_or(u16::MAX));
-    let lines: Vec<Line> = rows.into_iter().map(|r| Line::styled(r.text, row_style(r.kind))).collect();
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .map(|r| Line::styled(render::sanitize_terminal(&r.text, false), row_style(r.kind)))
+        .collect();
     frame.render_widget(Paragraph::new(lines), Rect { y: transcript.y + top, height: transcript.height - top, ..transcript });
 
     if let Some((_, keys)) = approval {
-        let mut lines: Vec<Line> = question_rows.iter().map(|row| Line::styled(row.clone(), Style::new().fg(Color::Yellow))).collect();
+        let mut lines: Vec<Line> = question_rows
+            .iter()
+            .map(|row| Line::styled(render::sanitize_terminal(row, false), Style::new().fg(Color::Yellow)))
+            .collect();
         lines.push(Line::styled(keys, Style::new().add_modifier(Modifier::BOLD)));
         frame.render_widget(Paragraph::new(lines), approval_area);
     }
@@ -129,8 +135,11 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
 
     match &app.overlay {
         Overlay::None => {
-            let x = input.x + 2 + u16::try_from(shown.width()).unwrap_or(0);
-            frame.set_cursor_position((x, input.y));
+            if input.width > 0 && input.height > 0 {
+                let max_x = input.right().saturating_sub(1);
+                let x = input.x.saturating_add(2).saturating_add(u16::try_from(shown.width()).unwrap_or(0)).min(max_x);
+                frame.set_cursor_position((x, input.y));
+            }
         }
         Overlay::Models(p) => {
             let inner = popup(frame, transcript, " Model ", p.recipes.len() + 2);

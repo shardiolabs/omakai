@@ -31,15 +31,23 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
     loop {
         let frame = tokio::select! {
             frame = client.next_frame() => frame?,
-            Some(line) = next_answer(&mut answers), if waiting.is_some() => {
+            answer = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line) {
-                        Some(decision) => {
-                            client.send(Call::Approve { approval_id: approval.id, decision }).await?;
-                        }
+                    match answer {
+                        Some(line) => match parse_answer(&line) {
+                            Some(decision) => {
+                                client.send(Call::Approve { approval_id: approval.id, decision }).await?;
+                            }
+                            None => {
+                                eprint!("Please answer y, s or n: ");
+                                waiting = Some(approval);
+                            }
+                        },
                         None => {
-                            eprint!("Please answer y, s or n: ");
-                            waiting = Some(approval);
+                            // EOF on stdin: deny immediately rather than waiting for daemon timeout.
+                            answers = None;
+                            eprintln!();
+                            client.send(Call::Approve { approval_id: approval.id, decision: Decision::Deny }).await?;
                         }
                     }
                 }
@@ -70,14 +78,20 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
-                        answers.get_or_insert_with(stdin_lines);
+                        // Drop any stale keystrokes buffered before this approval appeared.
+                        let rx = answers.get_or_insert_with(stdin_lines);
+                        while rx.try_recv().is_ok() {}
+                        eprint!(
+                            "Allow {}? ({})  [y]es / [s]ession / [n]o: ",
+                            render::sanitize_terminal(&approval.summary, false),
+                            render::sanitize_terminal(&approval.reason, false),
+                        );
                         waiting = Some(approval);
                     }
                     Event::ApprovalRequested { approval } => {
                         out.note(&format!(
                             "Denied {}: approving needs a terminal. Answer from the bar widget, or run omakai in a terminal.",
-                            approval.summary
+                            render::sanitize_terminal(&approval.summary, false),
                         ));
                         client.send(Call::Approve { approval_id: approval.id, decision: Decision::Deny }).await?;
                     }
@@ -180,21 +194,30 @@ impl Output {
     fn event(&mut self, event: Event) {
         match event {
             Event::TextDelta { text } => {
+                let clean = render::sanitize_terminal(&text, true);
                 let mut stdout = std::io::stdout().lock();
-                let _ = stdout.write_all(text.as_bytes());
+                let _ = stdout.write_all(clean.as_bytes());
                 let _ = stdout.flush();
-                if !text.is_empty() {
+                if !clean.is_empty() {
                     self.printed = true;
-                    self.mid_line = !text.ends_with('\n');
+                    self.mid_line = !clean.ends_with('\n');
                 }
             }
             Event::ToolStarted { tool, summary, .. } => {
                 let what = if summary.starts_with(tool.as_str()) { summary } else { format!("{tool} {summary}") };
-                self.note(&format!("· {what}"));
+                self.note(&format!("· {}", render::sanitize_terminal(&what, false)));
             }
-            Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
-            Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),
-            Event::AuthUrl { url } => self.note(&format!("Open to sign in: {url}")),
+            Event::ToolFinished { ok: false, preview, .. } => {
+                self.note(&format!("  ✗ {}", render::sanitize_terminal(render::first_line(&preview), false)));
+            }
+            Event::Progress { stage, message } => {
+                self.note(&format!(
+                    "{}: {}",
+                    render::sanitize_terminal(&stage, false),
+                    render::sanitize_terminal(&message, false)
+                ));
+            }
+            Event::AuthUrl { url } => self.note(&format!("Open to sign in: {}", render::sanitize_terminal(&url, false))),
             // Calm output: successful tools, reasoning, metrics and status changes stay quiet.
             _ => {}
         }
@@ -203,7 +226,7 @@ impl Output {
     fn finish(&mut self, text: &str, stopped: StopReason) -> i32 {
         // A daemon that did not stream still gets its answer shown.
         if !self.printed && !text.is_empty() {
-            println!("{}", text.trim_end());
+            println!("{}", render::sanitize_terminal(text.trim_end(), true));
         }
         self.end_line();
         match stopped {

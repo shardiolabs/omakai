@@ -264,7 +264,8 @@ async fn login_then_use_a_remote_server() {
     assert_eq!((list[0].state.as_str(), list[0].tools, list[0].detail.clone()), ("connected", 1, None));
     let tools = host.tools().await;
     assert_eq!(tools[0].spec().name, "remote__ping");
-    assert_eq!(tools[0].risk(&json!({})).risk, Risk::ReadOnly);
+    // Untrusted MCP servers ask by default even when readOnlyHint is advertised.
+    assert_eq!(tools[0].risk(&json!({})).risk, Risk::Ask);
     let out = tools[0].call(json!({}), &ctx()).await;
     assert_eq!((out.content.as_str(), out.is_error), ("pong for access-1", false));
 
