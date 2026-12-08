@@ -1,0 +1,14 @@
+# Keeps Omakai's line in the Omarchy Agents bar panel current: whether the
+# daemon answers and which model it runs. Omarchy's own refresh only runs the
+# collectors it ships, so Omakai's record needs its own clock.
+
+[Unit]
+Description=Refresh Omakai's line in the Omarchy Agents panel
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

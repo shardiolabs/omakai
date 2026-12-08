@@ -1,0 +1,192 @@
+//! Shared daemon state: what the status line shows, and approvals waiting for an answer.
+
+use async_trait::async_trait;
+use omakai_core::{Approver, Config, ModelManager};
+use omakai_proto::{Approval, Decision, KeepMode, State, Status};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{oneshot, watch};
+
+struct Pending {
+    approval: Approval,
+    answer: oneshot::Sender<Decision>,
+}
+
+#[derive(Default)]
+struct Inner {
+    pending: BTreeMap<String, Pending>,
+    busy: Vec<String>,
+    keep: KeepMode,
+    asleep: Option<String>,
+    loading: bool,
+}
+
+pub struct Hub {
+    inner: Mutex<Inner>,
+    /// Bumped on every change; subscribers recompute the status when it moves.
+    changed: watch::Sender<u64>,
+    timeout: Duration,
+    notify: bool,
+    /// Allow without asking. Set in the config or with `omakai yolo`, which is remembered in `yolo_file`.
+    yolo: std::sync::atomic::AtomicBool,
+    yolo_file: std::path::PathBuf,
+}
+
+impl Hub {
+    pub fn new(config: &Config) -> Arc<Self> {
+        let yolo_file = omakai_core::paths::state_dir().join("yolo");
+        Arc::new(Self {
+            inner: Mutex::new(Inner::default()),
+            changed: watch::channel(0).0,
+            timeout: Duration::from_secs(config.approvals.timeout_secs),
+            notify: config.approvals.notify,
+            yolo: std::sync::atomic::AtomicBool::new(match std::fs::read_to_string(&yolo_file).as_deref().map(str::trim) {
+                Ok("on") => true,
+                Ok("off") => false,
+                _ => config.approvals.yolo,
+            }),
+            yolo_file,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn touch(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    pub fn yolo(&self) -> bool {
+        self.yolo.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop or resume asking. Remembered across restarts.
+    pub fn set_yolo(&self, on: bool) -> std::io::Result<()> {
+        if let Some(dir) = self.yolo_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.yolo_file, if on { "on\n" } else { "off\n" })?;
+        self.yolo.store(on, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(on, "yolo mode changed");
+        self.touch();
+        Ok(())
+    }
+
+    /// What the keeper wants shown: its mode, the sleeping model and whether one is loading.
+    pub fn set_keep(&self, keep: KeepMode, asleep: Option<String>, loading: bool) {
+        {
+            let mut inner = self.lock();
+            inner.keep = keep;
+            inner.asleep = asleep;
+            inner.loading = loading;
+        }
+        self.touch();
+    }
+
+    /// Whether any turn is running.
+    pub fn busy(&self) -> bool {
+        !self.lock().busy.is_empty()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Mark a session as running a turn. False when it already is.
+    pub fn begin(&self, session: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.busy.iter().any(|s| s == session) {
+            return false;
+        }
+        inner.busy.push(session.to_string());
+        drop(inner);
+        self.touch();
+        true
+    }
+
+    pub fn end(&self, session: &str) {
+        self.lock().busy.retain(|s| s != session);
+        self.touch();
+    }
+
+    /// Answer a pending approval. False when the id is unknown (already answered or timed out).
+    pub fn resolve(&self, approval_id: &str, decision: Decision) -> bool {
+        let Some(pending) = self.lock().pending.remove(approval_id) else { return false };
+        let _ = pending.answer.send(decision);
+        self.touch();
+        true
+    }
+
+    pub async fn status(&self, models: &dyn ModelManager) -> Status {
+        let model = models.active().await;
+        let model_running = model.is_some();
+        let inner = self.lock();
+        let state = if !inner.pending.is_empty() {
+            State::WaitingApproval
+        } else if !inner.busy.is_empty() {
+            State::Thinking
+        } else if inner.loading {
+            State::Loading
+        } else if model.is_none() && inner.asleep.is_some() {
+            State::Asleep
+        } else if model.is_none() {
+            State::ModelDown
+        } else {
+            State::Idle
+        };
+        Status {
+            protocol: omakai_proto::PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            state,
+            model,
+            pending_approvals: inner.pending.values().map(|p| p.approval.clone()).collect(),
+            busy_sessions: inner.busy.clone(),
+            yolo: self.yolo(),
+            keep: inner.keep,
+            asleep: if model_running { None } else { inner.asleep.clone() },
+        }
+    }
+}
+
+#[async_trait]
+impl Approver for Hub {
+    fn allows_everything(&self) -> bool {
+        self.yolo()
+    }
+
+    async fn request(&self, approval: Approval) -> Decision {
+        if self.yolo() && !approval.always_ask {
+            return Decision::Allow; // turned on while this one was on its way
+        }
+        let (answer, wait) = oneshot::channel();
+        let id = approval.id.clone();
+        self.lock().pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
+        self.touch();
+
+        // The desktop notification is a second way to answer; whichever comes first wins.
+        let notification = async {
+            if self.notify {
+                match omakai_omarchy::notify_approval(&approval).await {
+                    Some(decision) => decision,
+                    None => std::future::pending().await,
+                }
+            } else {
+                std::future::pending().await
+            }
+        };
+
+        let decision = tokio::select! {
+            answered = wait => answered.unwrap_or(Decision::Deny),
+            decision = notification => decision,
+            _ = tokio::time::sleep(self.timeout) => {
+                tracing::info!(approval = %id, "approval timed out; denying");
+                Decision::Deny
+            }
+        };
+        self.lock().pending.remove(&id);
+        self.touch();
+        decision
+    }
+}

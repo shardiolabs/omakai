@@ -1,0 +1,134 @@
+//! Channel files: `~/.config/omakai/channels/<name>.toml`, with the service's key beside
+//! it in `<name>.key`, readable by the user only.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+pub const KINDS: [&str; 1] = ["whatsapp"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelFile {
+    pub kind: String,
+    pub enabled: bool,
+    /// `ask`: anything that changes the system is asked about in the chat, whatever the
+    /// desktop's yolo setting. `yolo`: nothing is asked for messages from this channel.
+    pub approvals: String,
+    /// A conversation left alone this long starts fresh, so it cannot outgrow the model.
+    pub new_session_after_hours: u64,
+    /// Another address for the service; empty for its own.
+    pub base_url: String,
+}
+
+impl Default for ChannelFile {
+    fn default() -> Self {
+        Self { kind: String::new(), enabled: true, approvals: "ask".into(), new_session_after_hours: 4, base_url: String::new() }
+    }
+}
+
+impl ChannelFile {
+    pub fn yolo(&self) -> bool {
+        self.approvals == "yolo"
+    }
+}
+
+pub fn dir() -> PathBuf {
+    omakai_core::paths::config_dir().join("channels")
+}
+
+pub fn state_dir() -> PathBuf {
+    omakai_core::paths::state_dir().join("channels")
+}
+
+/// Names double as file names and are typed in commands.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !name.starts_with('-');
+    if !ok {
+        bail!("A channel name is lowercase letters, digits and dashes, such as `whatsapp`. `{name}` is not.");
+    }
+    Ok(())
+}
+
+pub fn check(file: &ChannelFile) -> Result<()> {
+    if !KINDS.contains(&file.kind.as_str()) {
+        bail!("Unknown channel kind `{}`. Known: {}.", file.kind, KINDS.join(", "));
+    }
+    if !["ask", "yolo"].contains(&file.approvals.as_str()) {
+        bail!("`approvals` is `ask` or `yolo`, not `{}`.", file.approvals);
+    }
+    Ok(())
+}
+
+/// Every channel file in `dir`, by name. A file that cannot be read is returned with its error.
+pub fn load_all(dir: &Path) -> Vec<(String, Result<ChannelFile>)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        out.push((name, load(&path)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn load(path: &Path) -> Result<ChannelFile> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let file: ChannelFile = toml::from_str(&text).with_context(|| format!("{} is not a valid channel file", path.display()))?;
+    check(&file)?;
+    Ok(file)
+}
+
+pub fn save(dir: &Path, name: &str, file: &ChannelFile) -> Result<()> {
+    check_name(name)?;
+    check(file)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join(format!("{name}.toml"));
+    std::fs::write(&path, toml::to_string(file)?).with_context(|| format!("cannot write {}", path.display()))
+}
+
+pub fn key_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.key"))
+}
+
+/// Keep the key where only the user can read it.
+pub fn save_key(dir: &Path, name: &str, key: &str) -> Result<()> {
+    check_name(name)?;
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("The key is empty.");
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = key_path(dir, name);
+    std::fs::write(&path, format!("{key}\n")).with_context(|| format!("cannot write {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot protect {}", path.display()))
+}
+
+pub fn read_key(dir: &Path, name: &str) -> Result<String> {
+    let path = key_path(dir, name);
+    let key = std::fs::read_to_string(&path).with_context(|| format!("cannot read the key in {}", path.display()))?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        bail!("{} is empty.", path.display());
+    }
+    Ok(key)
+}
+
+/// Remove the channel's file and key, and what was remembered about its conversation in
+/// `state`. False when there was no such channel.
+pub fn remove(dir: &Path, state: &Path, name: &str) -> Result<bool> {
+    check_name(name)?;
+    let path = dir.join(format!("{name}.toml"));
+    let existed = path.exists();
+    for file in [path, key_path(dir, name), state.join(format!("{name}.cursor")), state.join(format!("{name}.session"))] {
+        if file.exists() {
+            std::fs::remove_file(&file).with_context(|| format!("cannot remove {}", file.display()))?;
+        }
+    }
+    Ok(existed)
+}

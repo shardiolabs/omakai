@@ -1,0 +1,270 @@
+//! One channel's loop: wait for a message, run it as a turn, send the answer back. While
+//! a turn runs the loop keeps listening, because the next message may be the answer to an
+//! approval or a request to stop.
+
+use crate::{Channel, ChannelError, Host, Inbound};
+use omakai_core::CancellationToken;
+use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc;
+
+/// What `omakai channel list` shows about a running channel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Live {
+    /// `connecting`, `connected`, `key rejected` or `unreachable`.
+    pub state: String,
+    pub detail: Option<String>,
+    pub messages: u64,
+}
+
+pub struct Runner {
+    pub name: String,
+    pub channel: Arc<dyn Channel>,
+    pub host: Arc<dyn Host>,
+    pub yolo: bool,
+    /// Where the conversation's session id is kept between messages and restarts.
+    pub session_file: PathBuf,
+    pub new_session_after: Duration,
+    pub live: Arc<Mutex<Live>>,
+    /// Longest wait between attempts while the service cannot be reached.
+    pub max_backoff: Duration,
+}
+
+enum Note {
+    Event(Event),
+    Done(Result<Reply, String>),
+}
+
+struct Turn {
+    cancel: CancellationToken,
+    asking: Option<Approval>,
+}
+
+impl Runner {
+    fn set(&self, state: &str, detail: Option<String>) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.state = state.into();
+        live.detail = detail;
+    }
+
+    pub async fn run(self, stop: CancellationToken) {
+        self.set("connecting", None);
+        let (notes_tx, mut notes) = mpsc::channel::<Note>(256);
+        // Reading runs by itself, so a long wait for messages is never cut short by what
+        // a running turn reports.
+        let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
+        let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
+        let mut turn: Option<Turn> = None;
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+            }
+        }
+        reader.abort();
+        if let Some(turn) = turn {
+            turn.cancel.cancel();
+        }
+    }
+
+    async fn say(&self, text: &str) {
+        for part in split_message(text, self.channel.max_len()) {
+            if let Err(e) = self.channel.send(&part).await {
+                tracing::warn!(channel = %self.name, "could not send a message: {e}");
+                return;
+            }
+        }
+    }
+
+    async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+        let text = message.text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let word = text.to_lowercase();
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+
+        if let Some(running) = turn {
+            if let Some(approval) = &running.asking {
+                let decision = match word {
+                    "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
+                    "always" => Some(Decision::AllowSession),
+                    "no" | "n" | "deny" => Some(Decision::Deny),
+                    _ => None,
+                };
+                match decision {
+                    Some(decision) => {
+                        if !self.host.answer(&approval.id, decision) {
+                            self.say("That question was already answered or timed out.").await;
+                        }
+                        running.asking = None;
+                    }
+                    None if matches!(word, "stop" | "cancel") => running.cancel.cancel(),
+                    None => self.say(&format!("Waiting for your answer about `{}`. Reply yes or no.", approval.summary)).await,
+                }
+            } else if matches!(word, "stop" | "cancel" | "/stop") {
+                running.cancel.cancel();
+                self.say("Stopping.").await;
+            } else {
+                self.say("Still working on your last message. Send stop to cancel it.").await;
+            }
+            return;
+        }
+
+        if matches!(word, "/new" | "new") {
+            let _ = std::fs::remove_file(&self.session_file);
+            self.say("Started a new conversation.").await;
+            return;
+        }
+
+        self.channel.working().await;
+        let cancel = CancellationToken::new();
+        let params = PromptParams {
+            session: self.session(),
+            text: text.to_string(),
+            cwd: std::env::var("HOME").ok(),
+            unattended: None,
+            asking: Some(if self.yolo { Asking::Never } else { Asking::Always }),
+        };
+        let (events_tx, mut events) = mpsc::channel::<Event>(256);
+        let forward = {
+            let notes = notes.clone();
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    // Only what the chat acts on: the text arrives whole at the end.
+                    if matches!(event, Event::Session { .. } | Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. }) {
+                        let _ = notes.send(Note::Event(event)).await;
+                    }
+                }
+            })
+        };
+        let (host, notes, turn_cancel) = (self.host.clone(), notes.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let result = host.prompt(params, events_tx, turn_cancel).await;
+            // Every event first, so the answer is the last thing sent.
+            let _ = forward.await;
+            let _ = notes.send(Note::Done(result)).await;
+        });
+        *turn = Some(Turn { cancel, asking: None });
+    }
+
+    async fn on_note(&self, note: Note, turn: &mut Option<Turn>) {
+        match note {
+            Note::Event(Event::Session { session }) => self.remember(&session),
+            Note::Event(Event::ApprovalRequested { approval }) => {
+                self.say(&format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason)).await;
+                if let Some(turn) = turn {
+                    turn.asking = Some(approval);
+                }
+            }
+            Note::Event(Event::ApprovalResolved { .. }) => {
+                // Answered here, on the desktop, or timed out: either way it is no longer open.
+                if let Some(turn) = turn {
+                    turn.asking = None;
+                }
+            }
+            Note::Event(_) => {}
+            Note::Done(result) => {
+                *turn = None;
+                match result {
+                    Ok(Reply::Turn { session, text, .. }) => {
+                        self.remember(&session);
+                        let text = text.trim();
+                        self.say(if text.is_empty() { "Done." } else { text }).await;
+                    }
+                    Ok(_) => {}
+                    Err(why) => self.say(&format!("That did not work: {why}")).await,
+                }
+            }
+        }
+    }
+
+    /// The session to continue: the last one, unless it has been quiet for too long.
+    fn session(&self) -> Option<String> {
+        let age = std::fs::metadata(&self.session_file).and_then(|m| m.modified()).ok()?;
+        if SystemTime::now().duration_since(age).unwrap_or_default() > self.new_session_after {
+            return None;
+        }
+        let id = std::fs::read_to_string(&self.session_file).ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_string())
+    }
+
+    fn remember(&self, session: &str) {
+        if let Some(dir) = self.session_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&self.session_file, session) {
+            tracing::warn!(channel = %self.name, "cannot remember the session: {e}");
+        }
+    }
+}
+
+/// Wait for messages over and over, and keep the channel's state up to date.
+async fn read(name: String, channel: Arc<dyn Channel>, live: Arc<Mutex<Live>>, max_backoff: Duration, inbox: mpsc::Sender<Inbound>, stop: CancellationToken) {
+    let set = |state: &str, detail: Option<String>| {
+        let mut live = live.lock().unwrap_or_else(|p| p.into_inner());
+        live.state = state.into();
+        live.detail = detail;
+    };
+    let mut backoff = Duration::from_secs(1).min(max_backoff);
+    loop {
+        match channel.receive().await {
+            Ok(messages) => {
+                backoff = Duration::from_secs(1).min(max_backoff);
+                set("connected", None);
+                for message in messages {
+                    live.lock().unwrap_or_else(|p| p.into_inner()).messages += 1;
+                    if inbox.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(ChannelError::Unauthorized(why)) => {
+                // A wrong key stays wrong: stop asking until the channel is set up again.
+                tracing::warn!(channel = %name, "key rejected: {why}");
+                set("key rejected", Some(why));
+                return;
+            }
+            Err(ChannelError::Temporary(why)) => {
+                tracing::warn!(channel = %name, "cannot reach the service: {why}");
+                set("unreachable", Some(why));
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
+
+/// Cut `text` into pieces of at most `max` characters, at a paragraph or line end where one is near.
+pub fn split_message(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut rest: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    while rest.len() > max {
+        let window = &rest[..max];
+        let half = max / 2;
+        let cut = window
+            .windows(2)
+            .rposition(|w| w == ['\n', '\n'])
+            .filter(|&i| i >= half)
+            .or_else(|| window.iter().rposition(|&c| c == '\n').filter(|&i| i >= half))
+            .or_else(|| window.iter().rposition(|&c| c == ' ').filter(|&i| i >= half))
+            .unwrap_or(max);
+        let piece: String = rest[..cut].iter().collect();
+        out.push(piece.trim().to_string());
+        rest = rest[cut..].iter().skip_while(|c| c.is_whitespace()).copied().collect();
+    }
+    let last: String = rest.iter().collect();
+    if !last.trim().is_empty() || out.is_empty() {
+        out.push(last.trim().to_string());
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}

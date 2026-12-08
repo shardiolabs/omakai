@@ -1,0 +1,92 @@
+use crate::message::ToolSpec;
+use async_trait::async_trait;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// How much trust a single tool call needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    /// Reads state only. Runs without asking.
+    ReadOnly,
+    /// Changes state. The user approves once per call (or once per session).
+    Ask,
+    /// Destructive or out of bounds. Never runs; the model is told why.
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskDecision {
+    pub risk: Risk,
+    /// One line a person can judge, e.g. `omarchy theme set nord`.
+    pub summary: String,
+    /// Why this tier applies. Shown with the approval and returned to the model on deny.
+    pub reason: String,
+}
+
+impl RiskDecision {
+    pub fn read_only(summary: impl Into<String>) -> Self {
+        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new() }
+    }
+    pub fn ask(summary: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into() }
+    }
+    pub fn deny(summary: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCtx {
+    pub session: String,
+    /// Working directory of the client that sent the prompt.
+    pub cwd: PathBuf,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    /// Text returned to the model. Tools cap their own output (suggested: 8,000 bytes)
+    /// and say when they truncated it; a 32k-context model cannot absorb a large dump.
+    pub content: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: false }
+    }
+    pub fn error(content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: true }
+    }
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    /// Must return the same value on every call: it becomes part of the cached prompt.
+    fn spec(&self) -> ToolSpec;
+    /// Classify one call before it runs. `args` is the parsed arguments object.
+    fn risk(&self, args: &serde_json::Value) -> RiskDecision;
+    /// Run the call. Never panics; failures are returned as `ToolOutput::error`.
+    async fn call(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput;
+}
+
+/// A source of tools that can change at runtime (MCP servers come and go).
+/// These tools are *deferred*: they are not listed in the prompt. The model finds them
+/// with `find_tools` and runs them with `call_tool`, so the prompt prefix never changes.
+#[async_trait]
+pub trait ToolProvider: Send + Sync {
+    /// Current tools. Names are globally unique, e.g. `github__create_issue`.
+    async fn tools(&self) -> Vec<Arc<dyn Tool>>;
+}
+
+/// Asks the user to allow or deny one `Risk::Ask` call. The daemon implements this by
+/// publishing the approval to connected clients and the desktop, then waiting.
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn request(&self, approval: omakai_proto::Approval) -> omakai_proto::Decision;
+    /// The user turned asking off: nothing is requested and no client is told to ask.
+    fn allows_everything(&self) -> bool {
+        false
+    }
+}

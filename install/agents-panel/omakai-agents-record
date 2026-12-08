@@ -1,0 +1,148 @@
+#!/bin/bash
+
+# omakai-agents-record: keep Omakai's line in the Omarchy Agents bar panel.
+#
+# The panel (omarchy.agents) draws one section for every JSON record in
+# ~/.local/state/omarchy/agents/usage/, whoever wrote it. Omarchy's own records
+# come from collectors under /usr, which a user install cannot add to, so this
+# writes Omakai's record itself, from `omakai status --json`. The file is only
+# rewritten when what it says changed, so the panel is not woken for nothing.
+#
+#   omakai-agents-record           write or refresh the record
+#   omakai-agents-record --print   print the record, write nothing
+#
+# Needs jq, which Omarchy's own usage update needs too.
+
+set -euo pipefail
+
+AGENT_ID="omakai"
+AGENT_NAME="Omakai"
+
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+USAGE_DIR="$STATE_HOME/omarchy/agents/usage"
+RECORD="$USAGE_DIR/$AGENT_ID.json"
+
+print_only="no"
+case "${1:-}" in
+"") ;;
+--print) print_only="yes" ;;
+*)
+  echo "usage: omakai-agents-record [--print]" >&2
+  exit 2
+  ;;
+esac
+
+command -v jq >/dev/null 2>&1 || {
+  echo "omakai-agents-record: jq is not installed" >&2
+  exit 1
+}
+
+omakai_bin() {
+  if [[ -n ${OMAKAI_BIN:-} ]]; then
+    printf '%s\n' "$OMAKAI_BIN"
+  elif command -v omakai >/dev/null 2>&1; then
+    command -v omakai
+  elif [[ -x $HOME/.local/bin/omakai ]]; then
+    printf '%s\n' "$HOME/.local/bin/omakai"
+  else
+    return 1
+  fi
+}
+
+# "absent" when there is no omakai command, "down" when the daemon does not
+# answer, otherwise the status object the daemon printed.
+installed="yes"
+status="null"
+if bin=$(omakai_bin); then
+  if command -v timeout >/dev/null 2>&1; then
+    answer=$(timeout 5 "$bin" status --json 2>/dev/null) || answer=""
+  else
+    answer=$("$bin" status --json 2>/dev/null) || answer=""
+  fi
+  if [[ -n $answer ]] && jq -e 'type == "object" and has("state")' >/dev/null 2>&1 <<<"$answer"; then
+    status=$answer
+  fi
+else
+  installed="no"
+fi
+
+# The fields are the ones Omarchy's collectors print (schemaVersion 1). Omakai
+# has no subscription, limits or balance, and reports no token counts yet, so
+# the stats block is the empty one. The panel gives a section to a record that
+# is ready and has a tierLabel; that label is where the running model goes.
+record=$(jq -n --arg id "$AGENT_ID" --arg name "$AGENT_NAME" --arg installed "$installed" --argjson status "$status" '
+  def days: [range(6; -1; -1)] | map({date: ((now - . * 86400) | strflocaltime("%Y-%m-%d")), messageCount: 0});
+  def model_label:
+    ($status.model.location // "" | tostring) as $where
+    | ($status.model.recipe // $status.model.model // "" | tostring) as $what
+    | [$where, $what] | map(select(. != "")) | join(" · ");
+  (if $installed != "yes" then
+     {ready: false, tierLabel: "", usageStatusText: "", authHelpText: ""}
+   elif $status == null then
+     {ready: true, tierLabel: "Not running", usageStatusText: "\($name) unavailable",
+      authHelpText: "The Omakai daemon is not running. Start it with `omakai daemon start`."}
+   elif $status.model == null or model_label == "" then
+     {ready: true, tierLabel: "No model", usageStatusText: "\($name) unavailable",
+      authHelpText: "No model is running. Pick one with `omakai model`."}
+   else
+     {ready: true, tierLabel: model_label, usageStatusText: "", authHelpText: ""}
+   end) as $shown
+  | {
+      schemaVersion: 1,
+      id: $id,
+      name: $name,
+      updatedAt: (now | todate),
+      ready: $shown.ready,
+      hasLocalStats: false,
+      hasPromptStats: true,
+      tierLabel: $shown.tierLabel,
+      usageStatusText: $shown.usageStatusText,
+      authHelpText: $shown.authHelpText,
+      limits: [],
+      limitsStale: false,
+      limitsFetchedAt: 0,
+      todayPrompts: 0,
+      todaySessions: 0,
+      todayTotalTokens: 0,
+      todayTokensByModel: {},
+      recentDays: days,
+      totalPrompts: 0,
+      totalSessions: 0,
+      activeDays: 0,
+      activeDates: [],
+      modelUsage: {}
+    }')
+
+if [[ $print_only == "yes" ]]; then
+  printf '%s\n' "$record"
+  exit 0
+fi
+
+# Unchanged but for the timestamp: leave the file, and the panel, alone.
+same() {
+  [[ -f $RECORD ]] || return 1
+  local old new
+  old=$(jq -cS 'del(.updatedAt)' "$RECORD" 2>/dev/null) || return 1
+  new=$(jq -cS 'del(.updatedAt)' <<<"$record")
+  [[ $old == "$new" ]]
+}
+
+if same; then
+  exit 0
+fi
+
+# Another program's record under this name is not ours to overwrite.
+if [[ -s $RECORD ]] && ! jq -e --arg id "$AGENT_ID" '.id == $id' "$RECORD" >/dev/null 2>&1; then
+  echo "omakai-agents-record: $RECORD is not an Omakai record; leaving it" >&2
+  exit 1
+fi
+
+# The panel reads the file the moment it changes, so it is put in place whole,
+# the way omarchy-agent-usage-update does it. The dot keeps the temporary file
+# out of the panel's *.json listing.
+mkdir -p -- "$USAGE_DIR"
+tmp=$(mktemp "$USAGE_DIR/.$AGENT_ID.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' "$record" >"$tmp"
+chmod 644 "$tmp"
+mv -f -- "$tmp" "$RECORD"

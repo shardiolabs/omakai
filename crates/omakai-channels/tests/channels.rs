@@ -1,0 +1,281 @@
+//! The channel loop against a fake chat service and a fake daemon.
+
+use async_trait::async_trait;
+use omakai_channels::runner::Live;
+use omakai_channels::{Channel, ChannelError, Host, Inbound, Runner, split_message, store};
+use omakai_core::CancellationToken;
+use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, StopReason};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
+
+/// A chat service: the test writes messages in and reads what was sent back.
+struct Chat {
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+    sent: mpsc::UnboundedSender<String>,
+    polls: Mutex<u32>,
+}
+
+#[async_trait]
+impl Channel for Chat {
+    async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+        *self.polls.lock().unwrap() += 1;
+        match self.inbox.lock().await.recv().await {
+            Some(message) => Ok(vec![message?]),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        let _ = self.sent.send(text.to_string());
+        Ok(())
+    }
+
+    fn max_len(&self) -> usize {
+        120
+    }
+}
+
+/// A daemon that answers "echo: <text>", after asking for approval when the text says "change".
+#[derive(Default)]
+struct Daemon {
+    prompts: Mutex<Vec<PromptParams>>,
+    answers: Mutex<Vec<(String, Decision)>>,
+    answered: Notify,
+    /// A turn whose text is "wait" runs until it is cancelled.
+    cancelled: Mutex<bool>,
+}
+
+#[async_trait]
+impl Host for Daemon {
+    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+        self.prompts.lock().unwrap().push(params.clone());
+        let session = params.session.clone().unwrap_or_else(|| "s1".to_string());
+        let _ = events.send(Event::Session { session: session.clone() }).await;
+        if params.text == "fail" {
+            return Err("No model is running. Start one with: omakai model".into());
+        }
+        if params.text == "wait" {
+            cancel.cancelled().await;
+            *self.cancelled.lock().unwrap() = true;
+            return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
+        }
+        let mut text = format!("echo: {}", params.text);
+        if params.text.contains("change") {
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true };
+            let _ = events.send(Event::ApprovalRequested { approval }).await;
+            self.answered.notified().await;
+            let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
+            let _ = events.send(Event::ApprovalResolved { approval_id: "a1".into(), decision }).await;
+            text = if decision == Decision::Deny { "Not done.".into() } else { "Changed.".into() };
+        }
+        Ok(Reply::Turn { session, text, stopped: StopReason::Done })
+    }
+
+    fn answer(&self, approval_id: &str, decision: Decision) -> bool {
+        self.answers.lock().unwrap().push((approval_id.to_string(), decision));
+        self.answered.notify_one();
+        true
+    }
+}
+
+struct Setup {
+    write: mpsc::UnboundedSender<Result<Inbound, ChannelError>>,
+    sent: mpsc::UnboundedReceiver<String>,
+    daemon: Arc<Daemon>,
+    chat: Arc<Chat>,
+    live: Arc<Mutex<Live>>,
+    stop: CancellationToken,
+    _dir: tempfile::TempDir,
+}
+
+impl Setup {
+    fn say(&self, text: &str) {
+        self.write.send(Ok(Inbound { text: text.into() })).unwrap();
+    }
+
+    async fn next(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(5), self.sent.recv()).await.expect("an answer in time").expect("the chat is open")
+    }
+
+    fn state(&self) -> String {
+        self.live.lock().unwrap().state.clone()
+    }
+}
+
+fn start(yolo: bool) -> Setup {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let live = Arc::new(Mutex::new(Live::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "test".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo,
+        session_file: dir.path().join("state/test.session"),
+        new_session_after: Duration::from_secs(3600),
+        live: live.clone(),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+    Setup { write, sent, daemon, chat, live, stop, _dir: dir }
+}
+
+#[tokio::test]
+async fn a_message_is_answered_and_the_conversation_continues() {
+    let mut s = start(false);
+    s.say("  hello  ");
+    assert_eq!(s.next().await, "echo: hello");
+    s.say("again");
+    assert_eq!(s.next().await, "echo: again");
+
+    let prompts = s.daemon.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0].session, None);
+    assert_eq!(prompts[1].session.as_deref(), Some("s1"), "the second message continues the first one's session");
+    assert_eq!(prompts[0].asking, Some(Asking::Always), "a channel asks unless it was set to yolo");
+    assert_eq!(prompts[0].unattended, None);
+    assert_eq!(s.state(), "connected");
+    assert_eq!(s.live.lock().unwrap().messages, 2);
+}
+
+#[tokio::test]
+async fn new_starts_a_fresh_conversation() {
+    let mut s = start(true);
+    s.say("hello");
+    s.next().await;
+    s.say("/new");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    s.say("hello");
+    s.next().await;
+    let prompts = s.daemon.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "/new is not a question for the model");
+    assert_eq!(prompts[1].session, None);
+    assert_eq!(prompts[1].asking, Some(Asking::Never), "set to yolo, nothing is asked");
+}
+
+#[tokio::test]
+async fn an_approval_is_asked_in_the_chat_and_answered_with_yes() {
+    let mut s = start(false);
+    s.say("change it");
+    let question = s.next().await;
+    assert!(question.contains("rm x") && question.contains("yes or no"), "{question}");
+    s.say("maybe");
+    assert!(s.next().await.contains("Reply yes or no"));
+    s.say("Yes!");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "the yes was not sent to the model");
+}
+
+#[tokio::test]
+async fn no_denies_the_approval() {
+    let mut s = start(false);
+    s.say("change it");
+    s.next().await;
+    s.say("no");
+    assert_eq!(s.next().await, "Not done.");
+    assert_eq!(s.daemon.answers.lock().unwrap()[0].1, Decision::Deny);
+}
+
+#[tokio::test]
+async fn a_second_message_waits_and_stop_cancels() {
+    let mut s = start(false);
+    s.say("wait");
+    s.say("are you there?");
+    assert!(s.next().await.contains("Still working"));
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    assert!(*s.daemon.cancelled.lock().unwrap());
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_turn_says_why() {
+    let mut s = start(false);
+    s.say("fail");
+    assert_eq!(s.next().await, "That did not work: No model is running. Start one with: omakai model");
+}
+
+#[tokio::test]
+async fn a_long_answer_is_sent_in_pieces() {
+    let mut s = start(false);
+    let words = (1..=40).map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
+    s.say(&words);
+    let mut pieces = vec![s.next().await, s.next().await, s.next().await];
+    assert!(pieces.iter().all(|p| p.chars().count() <= 120), "{pieces:?}");
+    pieces[0] = pieces[0].replace("echo: ", "");
+    assert_eq!(pieces.join(" "), words, "nothing is lost or repeated between pieces");
+}
+
+#[tokio::test]
+async fn a_rejected_key_stops_the_polling() {
+    let s = start(false);
+    s.write.send(Err(ChannelError::Unauthorized("WhatsApp did not accept the key.".into()))).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.state(), "key rejected");
+    assert_eq!(*s.chat.polls.lock().unwrap(), 1, "it is not asked again until the channel is set up anew");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_unreachable_service_is_tried_again() {
+    let mut s = start(false);
+    s.write.send(Err(ChannelError::Temporary("no network".into()))).unwrap();
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(s.state(), "connected");
+}
+
+#[test]
+fn messages_split_at_paragraphs_then_lines_then_words() {
+    assert_eq!(split_message("short", 10), ["short"]);
+    assert_eq!(split_message("first part.\n\nsecond part.", 16), ["first part.", "second part."]);
+    assert_eq!(split_message("aaaa bbbb cccc dddd", 10), ["aaaa bbbb", "cccc dddd"]);
+    assert_eq!(split_message("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+    assert!(split_message("", 5).is_empty());
+}
+
+#[test]
+fn channel_files_round_trip_and_the_key_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = store::ChannelFile { kind: "whatsapp".into(), ..store::ChannelFile::default() };
+    store::save(dir.path(), "whatsapp", &file).unwrap();
+    store::save_key(dir.path(), "whatsapp", "  secret-key \n").unwrap();
+
+    let all = store::load_all(dir.path());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].0, "whatsapp");
+    let loaded = all[0].1.as_ref().unwrap();
+    assert_eq!((loaded.approvals.as_str(), loaded.enabled, loaded.yolo()), ("ask", true, false), "a channel asks by default");
+    assert_eq!(store::read_key(dir.path(), "whatsapp").unwrap(), "secret-key");
+    let mode = std::fs::metadata(store::key_path(dir.path(), "whatsapp")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), "{}").unwrap();
+    assert!(store::remove(dir.path(), &state, "whatsapp").unwrap());
+    assert!(!store::key_path(dir.path(), "whatsapp").exists(), "the key goes with the channel");
+    assert!(!state.join("whatsapp.cursor").exists(), "and so does where reading stopped");
+    assert!(!store::remove(dir.path(), &state, "whatsapp").unwrap());
+}
+
+#[test]
+fn bad_names_kinds_and_keys_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["", "../x", "Whats App", "-x", "a/b"] {
+        assert!(store::check_name(name).is_err(), "{name}");
+    }
+    let unknown = store::ChannelFile { kind: "carrier-pigeon".into(), ..store::ChannelFile::default() };
+    assert!(store::save(dir.path(), "x", &unknown).unwrap_err().to_string().contains("whatsapp"));
+    let odd = store::ChannelFile { kind: "whatsapp".into(), approvals: "sometimes".into(), ..store::ChannelFile::default() };
+    assert!(store::check(&odd).is_err());
+    assert!(store::save_key(dir.path(), "x", "   ").is_err());
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing was written");
+}

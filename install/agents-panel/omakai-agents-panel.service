@@ -1,0 +1,14 @@
+# Refreshes Omakai's line in the Omarchy Agents bar panel. Started by
+# omakai-agents-panel.timer; see install/agents-panel/README.md.
+#
+# apply.sh writes this to ~/.config/systemd/user/ with @RECORD_SCRIPT@ replaced
+# by where it put omakai-agents-record.
+
+[Unit]
+Description=Omakai line for the Omarchy Agents panel
+
+[Service]
+Type=oneshot
+ExecStart=@RECORD_SCRIPT@
+# Omarchy's state directory is readable by the panel; the record holds no secret.
+UMask=0022

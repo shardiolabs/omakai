@@ -1,0 +1,61 @@
+//! Channels: ways to talk to Omakai from outside the desktop, such as a WhatsApp chat.
+//! A channel only carries text in and out. A message becomes an ordinary turn in the
+//! daemon; an approval becomes a question in the chat that is answered with yes or no.
+
+mod manager;
+pub mod runner;
+pub mod store;
+pub mod whatsapp;
+
+pub use manager::Manager;
+pub use runner::{Runner, split_message};
+
+use async_trait::async_trait;
+use omakai_core::CancellationToken;
+use omakai_proto::{Decision, Event, PromptParams, Reply};
+use tokio::sync::mpsc;
+
+/// One message from the person on the other end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inbound {
+    pub text: String,
+}
+
+#[derive(Debug)]
+pub enum ChannelError {
+    /// The service refused the key: asking again will not help until the user fixes it.
+    Unauthorized(String),
+    /// Anything that may pass: the network, the service being down.
+    Temporary(String),
+}
+
+impl std::fmt::Display for ChannelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(m) | Self::Temporary(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The connection to one chat service.
+#[async_trait]
+pub trait Channel: Send + Sync {
+    /// Wait for messages. Returns an empty list when the wait ran out with nothing new.
+    async fn receive(&self) -> Result<Vec<Inbound>, ChannelError>;
+    async fn send(&self, text: &str) -> Result<(), ChannelError>;
+    /// Show that an answer is being worked on, where the service can.
+    async fn working(&self) {}
+    /// Longest message the service takes, in characters.
+    fn max_len(&self) -> usize {
+        4000
+    }
+}
+
+/// What a channel needs from the daemon.
+#[async_trait]
+pub trait Host: Send + Sync {
+    /// Run one turn. Its events arrive on `events` while it runs.
+    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
+    /// Answer a pending approval. False when it is no longer pending.
+    fn answer(&self, approval_id: &str, decision: Decision) -> bool;
+}

@@ -1,0 +1,365 @@
+mod common;
+
+use common::{Fake, Resp, Stub, install_recipe, serve, text_chunk, tool_call_stream};
+use omakai_core::{Config, ModelManager, SwitchProgress};
+use omakai_model::{Dirs, Hardware, add_recipes, manager_with, preferred_recipe};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+const FAST: &str = "inkling-2-mini-fast";
+const LONG: &str = "inkling-2-mini-long";
+
+struct World {
+    tmp: tempfile::TempDir,
+    stub: Stub,
+    dirs: Dirs,
+    config: Config,
+}
+
+/// Two user recipes (fast, long), a stub capyctl where `long` is serving, `fast` is
+/// stopped and an unrelated deployment is running.
+fn world(endpoint: &str) -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share") };
+    install_recipe("recipe-fast", &dirs.user_recipes());
+    let long = dirs.user_recipes().join("long");
+    std::fs::create_dir_all(&long).unwrap();
+    std::fs::write(long.join("deployment.yaml"), format!("name: {LONG}\nengine: llamacpp\nengine_config:\n  context_length: 81920\n")).unwrap();
+
+    let stub = Stub::new();
+    stub.set_deployments(&[(FAST, "stopped", 0, 32768), (LONG, "running", 1, 81920), ("someone-elses", "running", 1, 4096)]);
+    let key = tmp.path().join("key.json");
+    std::fs::write(&key, r#"{"api_key":"sk-test"}"#).unwrap();
+
+    let mut config = Config::default();
+    config.capyctl.binary = stub.binary();
+    config.capyctl.base_url = endpoint.to_string();
+    config.capyctl.api_key_file = Some(key);
+    // No Omarchy local models here: `providers.rs` covers those.
+    config.omarchy_models.binary = tmp.path().join("no-omarchy-models").to_string_lossy().to_string();
+    World { tmp, stub, dirs, config }
+}
+
+impl World {
+    async fn manager(&self) -> Arc<dyn ModelManager> {
+        manager_with(&self.config, self.dirs.clone(), Hardware::default()).await.unwrap()
+    }
+}
+
+async fn switch(m: &Arc<dyn ModelManager>, recipe: &str) -> (anyhow::Result<omakai_proto::ActiveModel>, Vec<SwitchProgress>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let out = m.use_recipe(recipe, tx).await;
+    let mut progress = vec![];
+    while let Ok(p) = rx.try_recv() {
+        progress.push(p);
+    }
+    (out, progress)
+}
+
+fn stages(progress: &[SwitchProgress]) -> Vec<&str> {
+    let mut s: Vec<&str> = progress.iter().map(|p| p.stage.as_str()).collect();
+    s.dedup();
+    s
+}
+
+async fn tool_caller() -> Fake {
+    let chunks = tool_call_stream("ping", "{\"message\":\"ok\"}");
+    serve(vec![Resp::sse(&chunks.iter().map(String::as_str).collect::<Vec<_>>())]).await
+}
+
+async fn text_only() -> Fake {
+    serve(vec![Resp::sse(&[
+        &text_chunk("Sure! ping ok"),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ])])
+    .await
+}
+
+#[tokio::test]
+async fn manager_adopts_a_running_recipe_but_starts_nothing() {
+    let w = world("http://127.0.0.1:1/v1");
+    // Nothing recorded: the running known recipe is adopted.
+    let m = w.manager().await;
+    assert_eq!(m.active().await.unwrap().recipe, LONG);
+    assert_eq!(m.active().await.unwrap().context_tokens, 81920);
+
+    // Recorded recipe is stopped, nothing else of ours runs: no active model, and no start.
+    std::fs::create_dir_all(&w.dirs.config).unwrap();
+    std::fs::write(w.dirs.model_toml(), format!("recipe = \"{FAST}\"\n")).unwrap();
+    w.stub.set_deployments(&[(FAST, "stopped", 0, 32768), (LONG, "stopped", 0, 81920)]);
+    let m = w.manager().await;
+    assert_eq!(m.active().await, None);
+    let err = format!("{:#}", m.client().await.err().unwrap());
+    assert!(err.contains("No model is running") && err.contains("omakai model use"), "{err}");
+    assert!(w.stub.log().iter().all(|l| l.starts_with("list deployments")), "{:?}", w.stub.log());
+
+    // The model comes up outside Omakai: client() notices.
+    w.stub.set_deployments(&[(FAST, "running", 1, 32768)]);
+    assert!(m.client().await.is_ok());
+    assert_eq!(m.active().await.unwrap().recipe, FAST);
+}
+
+#[tokio::test]
+async fn manager_works_without_capyctl() {
+    let mut w = world("http://127.0.0.1:1/v1");
+    w.config.capyctl.binary = "/nonexistent/capyctl".into();
+    let m = w.manager().await;
+    assert_eq!(m.active().await, None);
+    assert_eq!(m.list().await.unwrap().len(), 2);
+}
+
+#[test]
+fn preferred_recipe_is_recorded_then_default() {
+    let w = world("http://127.0.0.1:1/v1");
+    let mut config = w.config.clone();
+    assert_eq!(preferred_recipe(&config, &w.dirs), None);
+    config.model.default_recipe = Some("the-default".into());
+    assert_eq!(preferred_recipe(&config, &w.dirs).as_deref(), Some("the-default"));
+    std::fs::create_dir_all(&w.dirs.config).unwrap();
+    std::fs::write(w.dirs.model_toml(), "recipe = \"recorded\"\n").unwrap();
+    assert_eq!(preferred_recipe(&config, &w.dirs).as_deref(), Some("recorded"));
+}
+
+#[tokio::test]
+async fn switch_stops_the_other_recipe_starts_checks_and_records() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let m = w.manager().await;
+    let (out, progress) = switch(&m, FAST).await;
+    let active = out.unwrap();
+
+    assert_eq!((active.recipe.as_str(), active.model.as_str(), active.context_tokens, active.location.as_str()), (FAST, FAST, 32768, "local"));
+    assert_eq!(stages(&progress), vec!["stop", "start", "check"]);
+    // The unrelated deployment is left alone; the existing deployment is not re-created.
+    assert_eq!(w.stub.acts(), vec![format!("stop deployment {LONG}"), format!("start deployment {FAST} --wait")]);
+    // The stop was followed by a look: the new model is not started while the old one is loaded.
+    let log = w.stub.log();
+    let stop = log.iter().position(|l| l.starts_with("stop deployment")).unwrap();
+    assert_eq!(log[stop + 1], "list deployments --json");
+    let recorded = std::fs::read_to_string(w.dirs.model_toml()).unwrap();
+    assert!(recorded.contains(&format!("recipe = \"{FAST}\"")) && recorded.contains("provider = \"capyctl\""), "{recorded}");
+    assert_eq!(preferred_recipe(&w.config, &w.dirs), Some(format!("capyctl:{FAST}")));
+    assert_eq!(m.active().await, Some(active));
+
+    let list = m.list().await.unwrap();
+    assert_eq!(list.iter().map(|r| (r.name.as_str(), r.active)).collect::<Vec<_>>(), vec![(FAST, true), (LONG, false)]);
+    assert_eq!((list[0].source.as_str(), list[0].provider.as_str()), ("user", "capyctl"));
+
+    // The check: one call, one tool, the recipe name as model, the key from the key file.
+    let body: serde_json::Value = serde_json::from_str(&fake.requests.lock().unwrap()[0]).unwrap();
+    assert_eq!(body["model"], FAST);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert!(fake.headers.lock().unwrap()[0].contains("authorization: bearer sk-test"));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+
+    // The client for the active model talks to the same endpoint.
+    assert!(m.client().await.is_ok());
+}
+
+#[tokio::test]
+async fn failed_check_goes_back_to_the_previous_recipe() {
+    let fake = text_only().await;
+    let w = world(&fake.url);
+    let m = w.manager().await;
+    let (out, progress) = switch(&m, FAST).await;
+    let err = format!("{:#}", out.unwrap_err());
+
+    assert!(err.contains("tool-call check"), "{err}");
+    assert!(err.contains("Sure! ping ok"), "says what the model did instead: {err}");
+    assert!(err.contains(&format!("Went back to {LONG}")), "{err}");
+    assert_eq!(stages(&progress), vec!["stop", "start", "check", "rollback"]);
+    assert_eq!(
+        w.stub.acts(),
+        [
+            format!("stop deployment {LONG}"),
+            format!("start deployment {FAST} --wait"),
+            format!("stop deployment {FAST}"),
+            format!("start deployment {LONG} --wait"),
+        ]
+    );
+    assert_eq!(m.active().await.unwrap().recipe, LONG);
+    assert!(!w.dirs.model_toml().exists(), "a failed switch is not recorded");
+}
+
+#[tokio::test]
+async fn failed_start_goes_back_too() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    w.stub.flag(&format!("start-exit-{FAST}"), "13");
+    let m = w.manager().await;
+    let (out, progress) = switch(&m, FAST).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("failed to launch") && err.contains(&format!("Went back to {LONG}")), "{err}");
+    assert_eq!(stages(&progress), vec!["stop", "start", "rollback"]);
+    assert_eq!(m.active().await.unwrap().recipe, LONG);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_check_with_nothing_to_go_back_to() {
+    let fake = text_only().await;
+    let w = world(&fake.url);
+    w.stub.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    let m = w.manager().await;
+    let (out, _) = switch(&m, FAST).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("No model is running now"));
+    assert_eq!(m.active().await, None);
+}
+
+#[tokio::test]
+async fn capyctl_down_is_reported_before_anything_is_touched() {
+    let w = world("http://127.0.0.1:1/v1");
+    let m = w.manager().await;
+    w.stub.flag("unavailable", "");
+    let (out, _) = switch(&m, FAST).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("capyctl start server"));
+}
+
+#[tokio::test]
+async fn unknown_and_unfit_recipes_are_refused() {
+    let w = world("http://127.0.0.1:1/v1");
+    let m = manager_with(&w.config, w.dirs.clone(), Hardware { gpu_mib: Some(4096), ram_mib: None }).await.unwrap();
+    let before = w.stub.log().len();
+
+    let (out, _) = switch(&m, "nope").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("nope") && err.contains(FAST) && err.contains(LONG), "{err}");
+
+    let (out, _) = switch(&m, FAST).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("does not fit") && err.contains("4096"), "{err}");
+    assert_eq!(w.stub.log().len(), before, "capyctl was not called");
+
+    let list = m.list().await.unwrap();
+    assert!(list[0].unfit_reason.as_deref().unwrap().contains("GPU"));
+    assert_eq!(list[1].unfit_reason, None);
+}
+
+#[tokio::test]
+async fn switch_downloads_and_creates_a_missing_deployment() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let dir = install_recipe("recipe-indexed", &w.dirs.user_recipes());
+    let m = w.manager().await;
+    assert!(!m.list().await.unwrap().iter().find(|r| r.name == "tiny-indexed").unwrap().downloaded);
+
+    let (out, progress) = switch(&m, "tiny-indexed").await;
+    assert_eq!(out.unwrap().context_tokens, 32768);
+    assert_eq!(stages(&progress), vec!["download", "stop", "start", "check"]);
+    assert!(progress[0].message.contains("2400 MiB"));
+    assert!(dir.join("model.gguf").exists(), "the download command ran in the recipe directory");
+    assert_eq!(
+        w.stub.acts(),
+        [
+            format!("stop deployment {LONG}"),
+            format!("deploy model --file {}", dir.join("deployment.yaml").display()),
+            "start deployment tiny-indexed --wait".to_string(),
+        ]
+    );
+    assert!(m.list().await.unwrap().iter().find(|r| r.name == "tiny-indexed").unwrap().downloaded);
+}
+
+#[tokio::test]
+async fn missing_model_without_a_download_command_is_explained() {
+    let w = world("http://127.0.0.1:1/v1");
+    let dir = install_recipe("recipe-indexed", &w.dirs.user_recipes());
+    std::fs::write(dir.join("omakai.toml"), "[download]\ncheck_path = \"model.gguf\"\n").unwrap();
+    let m = w.manager().await;
+    let (out, _) = switch(&m, "tiny-indexed").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("not downloaded") && err.contains("model.gguf"), "{err}");
+
+    std::fs::write(dir.join("omakai.toml"), "[download]\ncommand = \"echo boom >&2; exit 3\"\ncheck_path = \"model.gguf\"\n").unwrap();
+    let (out, _) = switch(&m, "tiny-indexed").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("boom"), "{err}");
+    assert_eq!(m.active().await.unwrap().recipe, LONG, "the running model was not touched");
+}
+
+#[tokio::test]
+async fn stop_stops_our_deployments_only() {
+    let w = world("http://127.0.0.1:1/v1");
+    let m = w.manager().await;
+    m.stop().await.unwrap();
+    assert_eq!(w.stub.acts(), [format!("stop deployment {LONG}")]);
+    assert_eq!(m.active().await, None);
+}
+
+#[tokio::test]
+async fn stop_reports_a_model_that_is_still_loaded() {
+    let mut w = world("http://127.0.0.1:1/v1");
+    w.config.capyctl.stop_timeout_secs = 0;
+    w.stub.flag(&format!("stop-polls-{LONG}"), "100000");
+    let m = w.manager().await;
+    let err = format!("{:#}", m.stop().await.unwrap_err());
+    assert!(err.contains(LONG) && err.contains("still `running`") && err.contains("may still hold the GPU"), "{err}");
+
+    // A switch does not load the next model on top of one that would not go.
+    let (out, progress) = switch(&m, FAST).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("still `running`"));
+    assert_eq!(stages(&progress), vec!["stop"]);
+    assert!(w.stub.acts().iter().all(|l| l.starts_with("stop deployment")), "{:?}", w.stub.acts());
+}
+
+#[tokio::test]
+async fn add_copies_a_directory_or_a_file_into_user_recipes() {
+    let w = world("http://127.0.0.1:1/v1");
+    let m = w.manager().await;
+    let src = install_recipe("recipe-indexed", &w.tmp.path().join("elsewhere"));
+
+    m.add(&src.to_string_lossy()).await.unwrap();
+    let dest = w.dirs.user_recipes().join("tiny-indexed");
+    assert!(dest.join("deployment.yaml").is_file() && dest.join("omakai.toml").is_file());
+    assert!(m.list().await.unwrap().iter().any(|r| r.name == "tiny-indexed" && r.source == "user"));
+
+    // Adding it again does not overwrite.
+    let err = format!("{:#}", m.add(&src.to_string_lossy()).await.unwrap_err());
+    assert!(err.contains("already"), "{err}");
+
+    // A single deployment.yaml.
+    let file = w.tmp.path().join("solo.yaml");
+    std::fs::write(&file, "name: solo\nengine: llamacpp\n").unwrap();
+    assert_eq!(add_recipes(&w.dirs, &file.to_string_lossy()).await.unwrap(), vec!["solo"]);
+    assert!(w.dirs.user_recipes().join("solo/deployment.yaml").is_file());
+
+    // Names cannot escape the recipes directory.
+    std::fs::write(&file, "name: ../evil\n").unwrap();
+    assert!(add_recipes(&w.dirs, &file.to_string_lossy()).await.is_err());
+
+    let err = format!("{:#}", m.add("definitely not a thing").await.unwrap_err());
+    assert!(err.contains("not a directory, a file or a git URL"), "{err}");
+}
+
+fn git(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn add_clones_a_git_url_into_community_recipes() {
+    let w = world("http://127.0.0.1:1/v1");
+    let repo = w.tmp.path().join("upstream/capy-recipes");
+    install_recipe("recipe-indexed", &repo.join("recipes"));
+    if !(git(&repo, &["init", "-q"]) && git(&repo, &["add", "."]) && git(&repo, &["commit", "-q", "-m", "recipes"])) {
+        eprintln!("git is not usable here; skipping");
+        return;
+    }
+    let url = format!("file://{}", repo.display());
+    let m = w.manager().await;
+    m.add(&url).await.unwrap();
+
+    assert!(w.dirs.community_recipes().join("capy-recipes/recipes/recipe-indexed/deployment.yaml").is_file());
+    assert!(m.list().await.unwrap().iter().any(|r| r.name == "tiny-indexed" && r.source == "community"));
+    assert!(format!("{:#}", m.add(&url).await.unwrap_err()).contains("already exists"));
+
+    let err = format!("{:#}", m.add(&format!("file://{}/missing.git", w.tmp.path().display())).await.unwrap_err());
+    assert!(err.contains("Cloning"), "{err}");
+    assert!(!w.dirs.community_recipes().join("missing").exists());
+}

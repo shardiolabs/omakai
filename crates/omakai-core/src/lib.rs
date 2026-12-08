@@ -1,0 +1,17 @@
+//! The seams every Omakai crate builds against: chat types, the model and tool traits,
+//! the skill and approval traits, and configuration. No IO beyond reading config files.
+
+pub mod config;
+pub mod message;
+pub mod model;
+pub mod skill;
+pub mod tool;
+
+pub use config::Config;
+pub use message::{Message, Role, ToolCall, ToolSpec};
+pub use model::{ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
+pub use omakai_proto as proto;
+pub use omakai_proto::paths;
+pub use skill::{SkillMeta, SkillSource};
+pub use tool::{Approver, Risk, RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider};
+pub use tokio_util::sync::CancellationToken;

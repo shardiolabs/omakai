@@ -1,0 +1,57 @@
+<img src="docs/header.svg" width="545" alt="Omakai">
+
+A local-first personal assistant for the Omarchy desktop.
+
+Omakai runs a small model on your own machine and uses it to operate your desktop: change themes, install software, manage windows, find files, troubleshoot hardware and drivers, and run chores on a schedule. Nothing leaves the machine unless you point it at a remote model or connect a chat. Alpha.
+
+![Omakai changing the theme from the bar, then scheduling a chore from the chat](docs/demo.gif)
+
+## Install
+
+On an Omarchy desktop, as your user:
+
+```
+curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
+```
+
+It installs the latest release, or builds from source when there is none (that needs `git` and Rust). You also need one source for a model: a running [CapyCTL](https://github.com/edurdias/capyctl) with a recipe, Omarchy's local models, or any OpenAI-compatible endpoint.
+
+The installer sets up the user service, the bar widget, the menu entries and a keybinding (`SUPER + ALT + O`). To build it yourself or see what it changes, read [docs/install.md](docs/install.md). `install/uninstall.sh` takes it all back.
+
+## Use
+
+| Where | How |
+|---|---|
+| Bar widget | Click it and type. Right-click for models and settings. |
+| Chat window | `SUPER + ALT + O`, or `omakai` in a terminal |
+| One question | `omakai "switch to a dark theme"` |
+| Continue the last chat | `omakai -c` |
+| From your phone | A WhatsApp chat: `omakai channel add whatsapp` |
+
+Omakai asks before it changes anything. Answer in the popup, the chat, or the notification.
+
+```
+omakai status                     what is running
+omakai model                      pick a model
+omakai model keep always|smart    keep the model loaded, or let it sleep while unused
+omakai yolo on|off                stop or resume asking for approval
+omakai skill list                 what it knows how to do
+omakai trigger list               what it does on a schedule
+omakai channel                    chats that reach it, such as WhatsApp
+omakai doctor                     check the setup
+```
+
+## Documentation
+
+- [Install and remove](docs/install.md)
+- [Using Omakai](docs/usage.md): chat, approvals, yolo, sessions
+- [Models](docs/models.md): sources, switching, sleeping and speed
+- [Skills](docs/skills.md): what ships, and teaching it new ones
+- [Triggers](docs/triggers.md): chores on a schedule
+- [Channels](docs/channels.md): reach it from WhatsApp
+- [MCP servers](docs/mcp.md)
+- [Configuration](docs/configuration.md): every setting and file
+
+## License
+
+MIT. Omakai is an independent project and is not affiliated with or endorsed by Omarchy.
