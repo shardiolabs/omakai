@@ -1,0 +1,242 @@
+//! Endpoints as a model provider: OpenAI-compatible servers Omakai does not start or stop,
+//! on this machine or anywhere else. They come from `[[model.endpoints]]` in config.toml,
+//! from `endpoints.toml` (written by `omakai model endpoint add`), and from the older
+//! `[model.endpoint]` and `[cloud]` sections. None exists unless the user adds one.
+
+use crate::provider::{KeySource, Provider, Serving, Up};
+use crate::recipe::Dirs;
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use omakai_core::config::EndpointEntry;
+use omakai_core::{Config, SwitchProgress};
+use omakai_proto::RecipeInfo;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+/// `endpoints.toml`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Added {
+    endpoints: Vec<EndpointEntry>,
+}
+
+/// An endpoint with where it comes from.
+struct Known {
+    entry: EndpointEntry,
+    /// Set for the `[cloud]` section: `cloud` whatever the address.
+    cloud: bool,
+}
+
+pub(crate) struct Endpoints {
+    config: Config,
+    file: PathBuf,
+}
+
+/// The name the old `[model.endpoint]` or `[cloud]` section is listed under: its model, as before.
+pub(crate) fn legacy_name(config: &Config) -> Option<String> {
+    match config.model.provider.as_str() {
+        "endpoint" => Some(config.model.endpoint.model.clone()),
+        "cloud" if config.cloud.enabled => Some(config.cloud.model.clone()),
+        _ => None,
+    }
+}
+
+impl Endpoints {
+    pub fn new(config: &Config, dirs: &Dirs) -> Self {
+        Self { config: config.clone(), file: dirs.config.join("endpoints.toml") }
+    }
+
+    /// The entries in `endpoints.toml`. A broken file is reported and counts as empty.
+    fn added(&self) -> Vec<EndpointEntry> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => toml::from_str::<Added>(&text).map(|a| a.endpoints).unwrap_or_else(|e| {
+                tracing::warn!("ignoring {}: {e}", self.file.display());
+                vec![]
+            }),
+            Err(_) => vec![],
+        }
+    }
+
+    /// Every endpoint, sorted by name. First name wins: config.toml, endpoints.toml, then
+    /// the old sections.
+    fn known(&self) -> Vec<Known> {
+        let model = &self.config.model;
+        let mut all: Vec<Known> = model.endpoints.iter().cloned().chain(self.added()).map(|entry| Known { entry, cloud: false }).collect();
+        let old = &model.endpoint;
+        if model.provider == "endpoint" || *old != Default::default() {
+            let entry = EndpointEntry {
+                name: old.model.clone(),
+                base_url: old.base_url.clone(),
+                model: old.model.clone(),
+                api_key_env: old.api_key_env.clone(),
+                api_key_file: None,
+                context_tokens: old.context_tokens,
+            };
+            all.push(Known { entry, cloud: false });
+        }
+        let cloud = &self.config.cloud;
+        if cloud.enabled && !cloud.base_url.is_empty() && !cloud.model.is_empty() {
+            let entry = EndpointEntry {
+                name: cloud.model.clone(),
+                base_url: cloud.base_url.clone(),
+                model: cloud.model.clone(),
+                api_key_env: cloud.api_key_env.clone(),
+                api_key_file: None,
+                context_tokens: cloud.context_tokens,
+            };
+            all.push(Known { entry, cloud: true });
+        } else if model.provider == "cloud" {
+            tracing::warn!(
+                "[model] provider is `cloud`, but [cloud] is not enabled or lacks base_url and model, so no cloud model is listed. Nothing is sent off this machine."
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        all.retain(|k| !k.entry.name.is_empty() && seen.insert(k.entry.name.clone()));
+        all.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
+        all
+    }
+
+    fn find(&self, name: &str) -> Result<Known> {
+        self.known().into_iter().find(|k| k.entry.name == name).ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))
+    }
+
+    fn write(&self, endpoints: Vec<EndpointEntry>) -> Result<()> {
+        let body = toml::to_string(&Added { endpoints }).context("cannot write endpoints.toml")?;
+        let text = format!("# Written by Omakai: endpoints added with `omakai model endpoint add`. Keys are never stored here.\n{body}");
+        let dir = self.file.parent().unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let tmp = self.file.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &self.file)).with_context(|| format!("cannot write {}", self.file.display()))
+    }
+
+    pub fn add(&self, entry: EndpointEntry) -> Result<()> {
+        let name = entry.name.as_str();
+        if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only.");
+        }
+        if !(entry.base_url.starts_with("http://") || entry.base_url.starts_with("https://")) {
+            bail!(
+                "`{}` is not a URL. Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
+                entry.base_url
+            );
+        }
+        if entry.model.trim().is_empty() {
+            bail!("The endpoint needs a model: pass `--model <id>`, the name the server knows the model by.");
+        }
+        if !entry.api_key_env.is_empty() && entry.api_key_file.is_some() {
+            bail!("Give the key as an environment variable (--key-env) or as a file (--key-file), not both.");
+        }
+        if entry.context_tokens == 0 {
+            bail!("The context size must be more than 0 tokens.");
+        }
+        if self.known().iter().any(|k| k.entry.name == name) {
+            bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
+        }
+        let mut added = self.added();
+        added.push(entry);
+        self.write(added)
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let mut added = self.added();
+        let before = added.len();
+        added.retain(|e| e.name != name);
+        if added.len() == before {
+            if self.known().iter().any(|k| k.entry.name == name) {
+                bail!("The endpoint {name} is defined in config.toml, not added from the command line. Remove it there.");
+            }
+            bail!("There is no endpoint named `{name}`. `omakai model list` shows them.");
+        }
+        self.write(added)
+    }
+}
+
+/// `local` when the address is this machine, else `cloud` (anything off the machine).
+fn location(base_url: &str) -> &'static str {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if local { "local" } else { "cloud" }
+}
+
+fn reach(known: &Known) -> Serving {
+    let e = &known.entry;
+    let key = match (&e.api_key_file, e.api_key_env.is_empty()) {
+        (Some(file), _) => KeySource::File(file.clone()),
+        (None, false) => KeySource::Env(e.api_key_env.clone()),
+        (None, true) => KeySource::None,
+    };
+    let location = if known.cloud { "cloud" } else { location(&e.base_url) };
+    Serving { base_url: e.base_url.clone(), key, model: e.model.clone(), context_tokens: e.context_tokens, location: location.into() }
+}
+
+#[async_trait]
+impl Provider for Endpoints {
+    fn id(&self) -> &'static str {
+        "endpoint"
+    }
+
+    fn holds_memory(&self) -> bool {
+        false
+    }
+
+    async fn list(&self) -> Vec<RecipeInfo> {
+        self.known()
+            .iter()
+            .map(|k| {
+                let serving = reach(k);
+                let what = if serving.location == "cloud" { "Model off this machine" } else { "OpenAI-compatible server" };
+                RecipeInfo {
+                    name: k.entry.name.clone(),
+                    description: format!("{what} at {} ({})", k.entry.base_url, k.entry.model),
+                    context_tokens: Some(k.entry.context_tokens),
+                    downloaded: true,
+                    source: "user".into(),
+                    provider: self.id().into(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    async fn up(&self) -> Result<Vec<Up>> {
+        Ok(vec![])
+    }
+
+    async fn serving(&self, name: &str) -> Result<Serving> {
+        Ok(reach(&self.find(name)?))
+    }
+
+    async fn prepare(&self, name: &str, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+        self.find(name).map(|_| ())
+    }
+
+    async fn start(&self, name: &str, _progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
+        self.serving(name).await
+    }
+
+    async fn stop(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::location;
+
+    #[test]
+    fn only_this_machine_is_local() {
+        for url in ["http://127.0.0.1:8080/v1", "http://localhost/v1", "http://[::1]:9/v1", "http://LOCALHOST:1", "http://user@127.0.0.2/v1"] {
+            assert_eq!(location(url), "local", "{url}");
+        }
+        for url in ["https://api.example.invalid/v1", "http://192.168.1.20:8080/v1", "http://127.example.invalid/v1", "http://localhost@example.invalid/v1", "http://[2001:db8::1]/v1"] {
+            assert_eq!(location(url), "cloud", "{url}");
+        }
+    }
+}

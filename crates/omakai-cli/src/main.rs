@@ -1,0 +1,425 @@
+//! `omakai`: the command line and chat client of the Omakai assistant.
+//!
+//! A thin client: every command sends protocol calls to `omakaid` and renders the frames
+//! that come back. Exit codes: 0 success, 1 daemon or turn error, 2 usage error.
+
+mod client;
+mod commands;
+mod oneshot;
+mod render;
+mod triggers;
+mod tui;
+
+use std::fmt;
+use std::io::IsTerminal;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use omakai_proto::Decision;
+
+use client::{Client, DaemonError};
+
+/// A mistake in how omakai was called; exits with 2.
+#[derive(Debug)]
+pub struct Usage(pub String);
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Usage {}
+
+#[derive(Parser)]
+#[command(
+    name = "omakai",
+    version,
+    about = "Omakai, the assistant for your Omarchy desktop",
+    long_about = "Omakai, the assistant for your Omarchy desktop.\n\n  omakai              open the chat\n  omakai \"do x\"       ask once and print the answer\n  omakai -c           continue the last session",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    /// Continue the last session instead of starting a new one
+    #[arg(short = 'c', long = "continue")]
+    continue_last: bool,
+    /// Continue this session (an id from `omakai sessions`)
+    #[arg(long, value_name = "SESSION", conflicts_with = "continue_last")]
+    resume: Option<String>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    /// Ask once and print the answer; without it the chat opens
+    #[arg(value_name = "PROMPT")]
+    prompt: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show the daemon's state, model and pending approvals
+    Status {
+        /// Print the protocol Status as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pick, list, switch or stop models: CapyCTL recipes, Omarchy's local models, endpoints
+    Model {
+        #[command(subcommand)]
+        action: Option<ModelCmd>,
+    },
+    /// Manage MCP servers
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpCmd>,
+    },
+    /// List skills or create one
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillCmd>,
+    },
+    /// List recent sessions
+    Sessions {
+        /// One JSON SessionInfo per line
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Answer a pending approval (allow unless --deny)
+    Approve {
+        id: String,
+        #[arg(long, conflicts_with = "session")]
+        deny: bool,
+        /// Allow this and identical requests for the rest of the session
+        #[arg(long)]
+        session: bool,
+    },
+    /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
+    Yolo { mode: Option<String> },
+    /// Things Omakai does by itself on a schedule: list, add, remove, pause, run, log
+    Trigger {
+        #[command(subcommand)]
+        action: Option<TriggerCmd>,
+    },
+    /// Reach Omakai from outside the desktop, such as a WhatsApp chat: list, add, remove
+    Channel {
+        #[command(subcommand)]
+        action: Option<ChannelCmd>,
+    },
+    /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
+    #[command(hide = true)]
+    Prime {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Stop the running turn of a session (every running turn when no session is given)
+    Cancel { session: Option<String> },
+    /// Print a line on every status change until the daemon stops
+    Watch {
+        /// One JSON Status per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask once; with --json print every protocol event as a JSON line
+    Ask {
+        #[arg(long)]
+        json: bool,
+        /// Continue this session
+        #[arg(long, conflicts_with = "continue_last")]
+        session: Option<String>,
+        /// Continue the last session
+        #[arg(short = 'c', long = "continue")]
+        continue_last: bool,
+        /// Run with nobody to approve: what would ask is refused unless --allow covers it
+        #[arg(long, hide = true)]
+        unattended: bool,
+        /// With --unattended: a command pattern that may run (repeat for more)
+        #[arg(long, hide = true, requires = "unattended", value_name = "PATTERN")]
+        allow: Vec<String>,
+        #[arg(required = true, value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Start, stop or inspect the omakai user service
+    Daemon {
+        #[arg(value_enum, default_value_t = DaemonCmd::Status)]
+        action: DaemonCmd,
+    },
+    /// Check that the daemon, the model, capyctl and omarchy are there
+    Doctor,
+}
+
+#[derive(Subcommand)]
+pub enum ModelCmd {
+    /// List every model with who runs it, context, speed, tool-call score and size
+    List {
+        /// One JSON RecipeInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch to a model: a name from the list, or `provider:name` when two share one
+    Use { recipe: String },
+    /// Stop the running model
+    Stop,
+    /// Keep the local model loaded (`always`), or let it sleep while unused and load when
+    /// a question is coming (`smart`). Without a mode: show the current one
+    Keep { mode: Option<String> },
+    /// Add a recipe directory, file or git URL
+    Add { source: String },
+    /// Add or remove an OpenAI-compatible endpoint, on this machine or elsewhere
+    Endpoint {
+        #[command(subcommand)]
+        action: EndpointCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum EndpointCmd {
+    /// Remember an endpoint as a model to switch to
+    Add {
+        /// What to call it in the model list
+        name: String,
+        /// Base URL of the API, e.g. http://127.0.0.1:8080/v1
+        base_url: String,
+        /// The model id the server knows
+        #[arg(long)]
+        model: String,
+        /// Environment variable of the daemon that holds the API key
+        #[arg(long, value_name = "VAR", conflicts_with = "key_file")]
+        key_env: Option<String>,
+        /// File that holds the API key (the bare key, or JSON with `api_key`)
+        #[arg(long, value_name = "PATH")]
+        key_file: Option<std::path::PathBuf>,
+        /// Context size in tokens (default 32768)
+        #[arg(long, value_name = "N")]
+        context: Option<u32>,
+    },
+    /// Forget an endpoint added with `add`
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum McpCmd {
+    /// List servers and their state
+    List {
+        /// One JSON McpServerInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a server: a URL for a remote one, a command line for a local one
+    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server")]
+    Add {
+        name: String,
+        /// URL or command line; quote it, or put it after `--`
+        #[arg(required = true, num_args = 1..)]
+        target: Vec<String>,
+        /// Environment for a local server, KEY=VALUE; repeat for more
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
+    Remove { name: String },
+    Enable { name: String },
+    Disable { name: String },
+    /// Sign in to a remote server in the browser
+    Login { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum ChannelCmd {
+    /// Every channel and whether it is connected
+    List {
+        /// One JSON ChannelInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect a chat. Asks for the key the service gave you
+    #[command(after_help = "Example:\n  omakai channel add whatsapp\n\nIn WhatsApp: Settings, Agents, create an agent, and copy its API key.")]
+    Add {
+        /// The service: whatsapp
+        kind: String,
+        /// What to call it here (default: the service's name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Read the key from this file instead of asking for it
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<std::path::PathBuf>,
+        /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
+        #[arg(long)]
+        yolo: bool,
+    },
+    /// Disconnect a chat and delete its key
+    Remove { name: String },
+    Enable { name: String },
+    Disable { name: String },
+    /// Stop (`on`) or resume (`off`) asking in the chat before changing the system
+    Yolo { name: String, mode: String },
+}
+
+#[derive(Subcommand)]
+pub enum SkillCmd {
+    List {
+        /// One JSON SkillInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create ~/.config/omakai/skills/<name>/SKILL.md from a template
+    New { name: String },
+    /// Read the skill files again, after adding, editing or removing one
+    Reload,
+}
+
+#[derive(Subcommand)]
+pub enum TriggerCmd {
+    /// Every trigger with its interval, next run and last result
+    List {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Schedule something. Shows what it will do and asks before saving
+    Add {
+        /// Lowercase words joined by hyphens, like clean-downloads
+        name: String,
+        /// How often: a number and m, h, d or w (30m, 12h, 3d, 1w)
+        #[arg(long)]
+        every: String,
+        /// A shell command to run as it is, without the model
+        #[arg(long, conflicts_with = "prompt")]
+        command: Option<String>,
+        /// A request for Omakai, run with nobody to approve
+        #[arg(long)]
+        prompt: Option<String>,
+        /// With --prompt: a command that may run, `*` for anything (repeat for more)
+        #[arg(long, value_name = "PATTERN")]
+        allow: Vec<String>,
+        /// What it is for, in a few words
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Stop a run that takes longer than this many seconds
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Replace a trigger of the same name
+        #[arg(long)]
+        replace: bool,
+        /// Do not ask before saving (needed without a terminal)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show one trigger in full
+    Show { name: String },
+    /// Delete a trigger
+    Remove { name: String },
+    /// Let a paused trigger run again
+    Enable { name: String },
+    /// Pause a trigger without deleting it
+    Disable { name: String },
+    /// Run a trigger now, whatever its schedule
+    Run { name: String },
+    /// What the last runs printed
+    Log {
+        name: String,
+        /// How many lines from the end
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// Run every trigger that is due (the timer calls this)
+    #[command(hide = true)]
+    Tick,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum DaemonCmd {
+    Start,
+    Stop,
+    Restart,
+    Status,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let json_errors = matches!(cli.command, Some(Cmd::Ask { json: true, .. }));
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("omakai could not start: {e}");
+            std::process::exit(1);
+        }
+    };
+    let code = match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(error) => {
+            let message = format!("{error:#}");
+            if json_errors {
+                // The widget reads stdout only, so the error goes there too, shaped like an event.
+                let code = error.downcast_ref::<DaemonError>().map_or("client", |d| d.code.as_str());
+                commands::say(&serde_json::json!({"type": "error", "code": code, "message": message}).to_string());
+            }
+            eprintln!("{message}");
+            if error.downcast_ref::<Usage>().is_some() { 2 } else { 1 }
+        }
+    };
+    // Exit directly: a thread may still be waiting on the terminal for an approval answer.
+    std::process::exit(code);
+}
+
+async fn run(cli: Cli) -> Result<i32> {
+    let Some(command) = cli.command else {
+        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, false).await;
+    };
+    match command {
+        Cmd::Status { json } => commands::status(json).await?,
+        Cmd::Model { action } => commands::model(action).await?,
+        Cmd::Mcp { action } => commands::mcp(action).await?,
+        Cmd::Skill { action } => commands::skill(action).await?,
+        Cmd::Sessions { json, limit } => commands::sessions(json, limit).await?,
+        Cmd::Approve { id, deny, session } => {
+            let decision = match (deny, session) {
+                (true, _) => Decision::Deny,
+                (_, true) => Decision::AllowSession,
+                _ => Decision::Allow,
+            };
+            commands::approve(id, decision).await?;
+        }
+        Cmd::Yolo { mode } => commands::yolo(mode).await?,
+        Cmd::Trigger { action } => return commands::trigger(action).await,
+        Cmd::Channel { action } => commands::channel(action).await?,
+        Cmd::Prime { session } => commands::prime(session).await?,
+        Cmd::Cancel { session } => commands::cancel(session).await?,
+        Cmd::Watch { json } => commands::watch(json).await?,
+        Cmd::Ask { json, session, continue_last, unattended, allow, text } => {
+            if unattended {
+                let mut client = Client::connect().await?;
+                let unattended = Some(omakai_proto::Unattended { allow });
+                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, json, unattended }).await;
+            }
+            return chat_or_ask(text, continue_last, session, json).await;
+        }
+        Cmd::Daemon { action } => return commands::daemon(action),
+        Cmd::Doctor => return commands::doctor().await,
+    }
+    Ok(0)
+}
+
+/// No prompt opens the chat; a prompt runs one turn.
+async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, json: bool) -> Result<i32> {
+    let text = prompt.join(" ");
+    if text.trim().is_empty() {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
+        }
+        tui::chat(Client::connect().await?, continue_last, session).await?;
+        return Ok(0);
+    }
+    let mut client = Client::connect().await?;
+    let session = match session {
+        Some(session) => Some(session),
+        None if continue_last => commands::last_session(&mut client).await?,
+        None => None,
+    };
+    // A plain one-shot is followed by another one, in a new session: say so, so the model
+    // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
+    let fresh_next = session.is_none() && !json;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, session, json, unattended: None }).await?;
+    if fresh_next {
+        let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
+    }
+    Ok(code)
+}

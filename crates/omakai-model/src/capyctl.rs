@@ -1,0 +1,212 @@
+//! Drives the `capyctl` command line: list, start, stop and create deployments.
+//! Commands and JSON as verified against CapyCTL 0.1.12 and 0.2.2.
+
+use crate::provider::{read_key_file, run_command};
+use crate::recipe::{Recipe, yaml_scalars};
+use anyhow::{Context, Result, anyhow, bail};
+use omakai_core::config::CapyctlConfig;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deployment {
+    pub name: String,
+    pub observed_state: String,
+    pub ready_instances: u32,
+    pub context_tokens: Option<u32>,
+}
+
+impl Deployment {
+    /// Serving requests now.
+    pub fn is_ready(&self) -> bool {
+        self.ready_instances > 0
+    }
+    /// Anything but stopped holds memory (starting, running, stopping, failed-but-retained).
+    pub fn is_up(&self) -> bool {
+        self.ready_instances > 0 || self.observed_state != "stopped"
+    }
+}
+
+#[derive(Debug)]
+struct Output {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+    fn mentions(&self, needle: &str) -> bool {
+        self.stdout.contains(needle) || self.stderr.contains(needle)
+    }
+    /// What CapyCTL said, for an error message.
+    fn said(&self) -> String {
+        let text = if self.stderr.trim().is_empty() { self.stdout.trim() } else { self.stderr.trim() };
+        if text.is_empty() {
+            return "it printed nothing".into();
+        }
+        let tail: Vec<&str> = text.lines().rev().take(6).collect();
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Capyctl {
+    binary: String,
+    server_config: Option<PathBuf>,
+    start_timeout: Duration,
+    stop_timeout: Duration,
+}
+
+/// How often a stopping deployment is looked at.
+const STOP_POLL: Duration = Duration::from_millis(250);
+
+impl Capyctl {
+    pub fn new(config: &CapyctlConfig) -> Self {
+        Self {
+            binary: config.binary.clone(),
+            server_config: config.server_config.clone(),
+            start_timeout: Duration::from_secs(config.start_timeout_secs.max(1)),
+            stop_timeout: Duration::from_secs(config.stop_timeout_secs),
+        }
+    }
+
+    /// Run `capyctl <args> [--config <server_config>]`.
+    async fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+        let mut extra: Vec<&std::ffi::OsStr> = vec![];
+        if let Some(config) = &self.server_config {
+            extra.push("--config".as_ref());
+            extra.push(config.as_os_str());
+        }
+        let missing =
+            format!("CapyCTL was not found (looked for `{}`). Install CapyCTL, or set [capyctl] binary in config.toml to its path.", self.binary);
+        let hint = " Raise [capyctl] start_timeout_secs in config.toml if the model needs longer to load.";
+        let (code, stdout, stderr) = run_command(&self.binary, args, &extra, timeout, &missing, hint).await?;
+        let out = Output { code, stdout, stderr };
+        if !out.ok() && out.mentions("management_unavailable") {
+            bail!(
+                "CapyCTL's server role is not running (management_unavailable), so models cannot be listed or started. Start it with `capyctl start server` (and `capyctl start host` on the machine with the GPU), then try again."
+            );
+        }
+        Ok(out)
+    }
+
+    fn fail(&self, what: &str, out: &Output) -> anyhow::Error {
+        let code = out.code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed by a signal".into());
+        anyhow!("{what} failed ({code}). CapyCTL said:\n{}", out.said())
+    }
+
+    pub async fn list(&self) -> Result<Vec<Deployment>> {
+        let out = self.run(&["list", "deployments", "--json"], Duration::from_secs(30)).await?;
+        if !out.ok() {
+            return Err(self.fail("`capyctl list deployments`", &out));
+        }
+        parse_deployments(&out.stdout)
+    }
+
+    /// `capyctl start deployment <name> --wait`. A `runtime_retained` failure is cleared
+    /// with one stop and one more start.
+    pub async fn start(&self, name: &str) -> Result<()> {
+        let mut out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
+        if !out.ok() && out.mentions("runtime_retained") {
+            tracing::info!("{name}: runtime retained, stopping and starting once more");
+            self.stop(name).await?;
+            out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
+        }
+        if out.ok() {
+            return Ok(());
+        }
+        let why = match out.code {
+            Some(4) => "there is no room for it: another model is holding the GPU or RAM. Stop it with `omakai model stop` and try again",
+            Some(13) => "the model server failed to launch. See `capyctl list deployments` and the CapyCTL logs",
+            Some(10) => "it did not become ready in time",
+            Some(15) => "no CapyCTL host can run it. Start one with `capyctl start host`",
+            _ => "CapyCTL reported an error",
+        };
+        Err(anyhow!("starting {name} failed: {why}. CapyCTL said:\n{}", out.said()))
+    }
+
+    /// `capyctl stop deployment <name>`, then wait until the deployment is seen stopped.
+    /// CapyCTL answers as soon as it accepts the request, while the model is still loaded;
+    /// only `observed_state == "stopped"` means the GPU is free and CapyCTL may be shut down.
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        let out = self.run(&["stop", "deployment", name], Duration::from_secs(120)).await?;
+        if !out.ok() {
+            return Err(self.fail(&format!("stopping {name}"), &out));
+        }
+        let deadline = tokio::time::Instant::now() + self.stop_timeout;
+        loop {
+            // A deployment that is gone from the list holds nothing either.
+            let seen = self.list().await?.into_iter().find(|d| d.name == name);
+            let Some(still) = seen.filter(Deployment::is_up) else { return Ok(()) };
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "CapyCTL accepted the stop of {name}, but {} s later it is still `{}` ({} ready). It may still hold the GPU. Look with `capyctl list deployments`, and do not shut CapyCTL down before it shows `stopped`. If it only needs longer, raise [capyctl] stop_timeout_secs in config.toml.",
+                    self.stop_timeout.as_secs(),
+                    still.observed_state,
+                    still.ready_instances
+                );
+            }
+            tokio::time::sleep(STOP_POLL).await;
+        }
+    }
+
+    /// Create the recipe's deployment when CapyCTL does not have it yet: register the
+    /// custom engine first when the recipe has a `manifest.yaml`, then deploy.
+    /// `known` is the current deployment list. Returns whether anything was created.
+    pub async fn ensure_deployed(&self, recipe: &Recipe, known: &[Deployment]) -> Result<bool> {
+        if known.iter().any(|d| d.name == recipe.name) {
+            return Ok(false);
+        }
+        if let Some(manifest) = &recipe.manifest {
+            let engine = recipe.engine.as_deref().ok_or_else(|| {
+                anyhow!("recipe {} has a manifest.yaml but no `engine:` in deployment.yaml to name the custom engine", recipe.name)
+            })?;
+            let text = std::fs::read_to_string(manifest).with_context(|| format!("cannot read {}", manifest.display()))?;
+            let environment = yaml_scalars(&text).get("environment").cloned().ok_or_else(|| {
+                anyhow!("{} has no `environment:` (the directory holding llama-server), so the engine cannot be registered", manifest.display())
+            })?;
+            let executable = format!("{}/llama-server", environment.trim_end_matches('/'));
+            let manifest = manifest.to_string_lossy();
+            let out = self
+                .run(&["engine", "add", "--custom", &executable, "--name", engine, "--manifest", &manifest, "--yes"], Duration::from_secs(120))
+                .await?;
+            // An engine left from an earlier attempt is fine.
+            if !out.ok() && !out.mentions("already") {
+                return Err(self.fail(&format!("registering the engine {engine} for recipe {}", recipe.name), &out));
+            }
+        }
+        let file = recipe.deployment_file.to_string_lossy();
+        let out = self.run(&["deploy", "model", "--file", &file], Duration::from_secs(300)).await?;
+        if !out.ok() {
+            return Err(self.fail(&format!("creating the deployment for recipe {}", recipe.name), &out));
+        }
+        Ok(true)
+    }
+}
+
+/// Parse `capyctl list deployments --json`.
+pub fn parse_deployments(json: &str) -> Result<Vec<Deployment>> {
+    let v: Value = serde_json::from_str(json).context("`capyctl list deployments --json` did not print JSON; is this CapyCTL 0.1.12 or later?")?;
+    let rows = v.as_array().ok_or_else(|| anyhow!("`capyctl list deployments --json` printed JSON that is not a list"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|d| {
+            Some(Deployment {
+                name: d.get("name")?.as_str()?.to_string(),
+                observed_state: d.get("observed_state").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                ready_instances: d.get("ready_instances").and_then(Value::as_u64).unwrap_or(0) as u32,
+                context_tokens: d.get("context").and_then(|c| c.get("tokens")).and_then(Value::as_u64).map(|n| n as u32),
+            })
+        })
+        .collect())
+}
+
+/// The inference API key from `[capyctl] api_key_file`: the bare key, or JSON with `api_key`.
+pub fn read_api_key(config: &CapyctlConfig) -> Result<Option<String>> {
+    let Some(path) = &config.api_key_file else { return Ok(None) };
+    read_key_file(path).context("([capyctl] api_key_file in config.toml)").map(Some)
+}

@@ -1,0 +1,139 @@
+//! CapyCTL recipes as a model provider: a recipe is a deployment CapyCTL starts and stops.
+
+use crate::capyctl::{Capyctl, Deployment};
+use crate::provider::{FALLBACK_CONTEXT, KeySource, Provider, Serving, Up, say};
+use crate::recipe::{Dirs, Hardware, Recipe, discover};
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use omakai_core::{Config, SwitchProgress};
+use omakai_proto::RecipeInfo;
+use tokio::sync::mpsc;
+
+pub(crate) struct CapyRecipes {
+    pub config: Config,
+    pub dirs: Dirs,
+    pub hardware: Hardware,
+    pub capyctl: Capyctl,
+}
+
+impl CapyRecipes {
+    pub fn new(config: &Config, dirs: Dirs, hardware: Hardware) -> Self {
+        Self { capyctl: Capyctl::new(&config.capyctl), config: config.clone(), dirs, hardware }
+    }
+
+    fn recipes(&self) -> Vec<Recipe> {
+        discover(&self.dirs, &self.config.model.recipe_dirs)
+    }
+
+    fn recipe(&self, name: &str) -> Result<Recipe> {
+        self.recipes().into_iter().find(|r| r.name == name).ok_or_else(|| anyhow!("There is no CapyCTL recipe named `{name}`."))
+    }
+
+    fn reach(&self, recipe: &Recipe, deployments: &[Deployment]) -> Serving {
+        let from_capyctl = deployments.iter().find(|d| d.name == recipe.name).and_then(|d| d.context_tokens);
+        let context_tokens = recipe.context_tokens.or(from_capyctl).unwrap_or_else(|| {
+            tracing::warn!("recipe {} states no context size; assuming {FALLBACK_CONTEXT} tokens", recipe.name);
+            FALLBACK_CONTEXT
+        });
+        Serving {
+            base_url: self.config.capyctl.base_url.clone(),
+            key: self.config.capyctl.api_key_file.clone().map_or(KeySource::None, KeySource::File),
+            model: recipe.name.clone(),
+            context_tokens,
+            location: "local".into(),
+        }
+    }
+
+    async fn download(&self, recipe: &Recipe, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+        if recipe.downloaded() {
+            return Ok(());
+        }
+        let missing = recipe.check_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let Some(command) = &recipe.download_command else {
+            bail!(
+                "The model for {} is not downloaded ({missing} is missing) and the recipe has no download command. Download it by hand, or add a [download] command to {}.",
+                recipe.name,
+                recipe.dir.join("omakai.toml").display()
+            );
+        };
+        let size = recipe.download_mib.map(|m| format!(" ({m} MiB)")).unwrap_or_default();
+        say(progress, "download", format!("Downloading the model for {}{size}. This can take a while.", recipe.name)).await;
+        let out = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&recipe.dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(|| format!("cannot run the download command of recipe {}", recipe.name))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let tail: Vec<&str> = stderr.trim().lines().rev().take(6).collect();
+            bail!(
+                "Downloading the model for {} failed. The command was `{command}`. It said:\n{}",
+                recipe.name,
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
+        if !recipe.downloaded() {
+            bail!(
+                "The download command of {} finished, but {missing} is still missing. Check `command` and `check_path` in {}.",
+                recipe.name,
+                recipe.dir.join("omakai.toml").display()
+            );
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Provider for CapyRecipes {
+    fn id(&self) -> &'static str {
+        "capyctl"
+    }
+
+    async fn list(&self) -> Vec<RecipeInfo> {
+        self.recipes().iter().map(|r| r.info(&self.hardware, false)).collect()
+    }
+
+    /// Only our recipes: other people's deployments are left alone.
+    async fn up(&self) -> Result<Vec<Up>> {
+        let deployments = self.capyctl.list().await?;
+        Ok(self
+            .recipes()
+            .iter()
+            .filter_map(|r| deployments.iter().find(|d| d.name == r.name && d.is_up()))
+            .map(|d| Up { name: d.name.clone(), ready: d.is_ready() })
+            .collect())
+    }
+
+    async fn serving(&self, name: &str) -> Result<Serving> {
+        Ok(self.reach(&self.recipe(name)?, &self.capyctl.list().await?))
+    }
+
+    async fn prepare(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+        let recipe = self.recipe(name)?;
+        if let Some(reason) = recipe.unfit_reason(&self.hardware) {
+            bail!("The recipe {name} does not fit this machine: it {reason}.");
+        }
+        self.download(&recipe, progress).await
+    }
+
+    async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
+        let recipe = self.recipe(name)?;
+        let deployments = self.capyctl.list().await?;
+        if self.capyctl.ensure_deployed(&recipe, &deployments).await? {
+            say(progress, "start", format!("Registered {name} with CapyCTL.")).await;
+        }
+        if !deployments.iter().any(|d| d.name == name && d.is_ready()) {
+            say(progress, "start", format!("Starting {name}. Loading a model can take a minute.")).await;
+            self.capyctl.start(name).await?;
+        }
+        Ok(self.reach(&recipe, &deployments))
+    }
+
+    async fn stop(&self, name: &str) -> Result<()> {
+        self.capyctl.stop(name).await
+    }
+}

@@ -1,0 +1,13 @@
+# A small made-up recipe with an Omakai index file and block-style resources.
+schema_version: 1
+kind: deployment
+name: tiny-indexed
+engine: llamacpp
+model: Tiny-GGUF
+devices:
+  - id: gpu0
+resources:
+  gpu: 3000MiB   # block style
+  ram: 2GiB
+engine_config:
+  context_length: 16384

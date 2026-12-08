@@ -1,0 +1,229 @@
+mod common;
+
+use common::{Resp, Step, serve, text_chunk};
+use omakai_core::{CancellationToken, ChatRequest, Message, ModelClient, ModelEvent, ToolCall, ToolSpec};
+use omakai_model::OpenAiClient;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+fn request() -> ChatRequest {
+    ChatRequest {
+        messages: vec![Message::system("be brief"), Message::user("hi")],
+        tools: vec![ToolSpec {
+            name: "shell".into(),
+            description: "Run a command".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+        }],
+        max_tokens: Some(64),
+        temperature: None,
+        reasoning_effort: None,
+    }
+}
+
+async fn run(url: &str, req: ChatRequest) -> (anyhow::Result<omakai_core::ChatOutcome>, Vec<ModelEvent>) {
+    let client = OpenAiClient::new(url, None, "test-model");
+    let (tx, mut rx) = mpsc::channel(256);
+    let out = client.chat(req, tx, CancellationToken::new()).await;
+    let mut events = vec![];
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    (out, events)
+}
+
+const STOP: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+const DONE: &str = "data: [DONE]\n\n";
+
+#[tokio::test]
+async fn text_only_stream() {
+    let role = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n";
+    let reasoning = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n";
+    let fake = serve(vec![Resp::sse(&[role, reasoning, &text_chunk("Hel"), &text_chunk("lo ✓"), STOP, DONE])]).await;
+    let (out, events) = run(&fake.url, request()).await;
+    let out = out.unwrap();
+    assert_eq!(out.message, Message::assistant("Hello ✓", vec![]));
+    assert_eq!(out.finish_reason, "stop");
+    assert!(out.usage.ttft_ms.is_some());
+    assert_eq!(
+        events,
+        vec![ModelEvent::ReasoningDelta("hmm".into()), ModelEvent::TextDelta("Hel".into()), ModelEvent::TextDelta("lo ✓".into())]
+    );
+}
+
+#[tokio::test]
+async fn sse_lines_split_at_arbitrary_bytes() {
+    // The server may cut a line, even a multi-byte character, anywhere.
+    let whole = format!("{}{}{STOP}{DONE}", text_chunk("naïve ✓"), text_chunk(" done")).replace("\n\n", "\r\n\r\n");
+    let bytes = whole.as_bytes();
+    let cut = whole.find('✓').unwrap() + 1; // inside the 3-byte character
+    let fake = serve(vec![Resp {
+        status: 200,
+        content_type: "text/event-stream",
+        steps: vec![
+            Step::Bytes(bytes[..cut].to_vec()), Step::Bytes(bytes[cut..].to_vec())
+        ],
+    }])
+    .await;
+    let (out, _) = run(&fake.url, request()).await;
+    assert_eq!(out.unwrap().message.content, "naïve ✓ done");
+}
+
+#[tokio::test]
+async fn one_tool_call_split_across_chunks() {
+    let chunks = [
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"shell","arguments":""}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"comm"}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":  \"ls -la\" }"}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "data: [DONE]",
+    ]
+    .map(|c| format!("{c}\n\n"));
+    let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let fake = serve(vec![Resp::sse(&refs)]).await;
+    let (out, events) = run(&fake.url, request()).await;
+    let out = out.unwrap();
+    assert!(events.is_empty());
+    assert_eq!(out.finish_reason, "tool_calls");
+    // Arguments are the exact text received, odd spacing included.
+    assert_eq!(
+        out.message.tool_calls,
+        vec![ToolCall { id: "call_abc".into(), name: "shell".into(), arguments: "{\"command\":  \"ls -la\" }".into() }]
+    );
+    assert_eq!(out.message.content, "");
+}
+
+#[tokio::test]
+async fn two_tool_calls_accumulate_by_index() {
+    let chunks = [
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"shell","arguments":"{\"command\":"}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"hyprctl","arguments":"{\"args\":"}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}},{"index":1,"function":{"arguments":"\"clients\"}"}}]}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "data: [DONE]",
+    ]
+    .map(|c| format!("{c}\n\n"));
+    let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let fake = serve(vec![Resp::sse(&refs)]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    assert_eq!(
+        out.unwrap().message.tool_calls,
+        vec![
+            ToolCall { id: "a".into(), name: "shell".into(), arguments: "{\"command\":\"ls\"}".into() },
+            ToolCall { id: "b".into(), name: "hyprctl".into(), arguments: "{\"args\":\"clients\"}".into() },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn usage_in_the_last_chunk() {
+    let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3200,\"completion_tokens\":17,\"total_tokens\":3217,\"prompt_tokens_details\":{\"cached_tokens\":3150}}}\n\n";
+    let fake = serve(vec![Resp::sse(&[&text_chunk("ok"), STOP, usage, DONE])]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    let u = out.unwrap().usage;
+    assert_eq!((u.prompt_tokens, u.cached_tokens, u.completion_tokens), (3200, 3150, 17));
+}
+
+#[tokio::test]
+async fn llamacpp_timings_give_cached_tokens() {
+    // Usage without cache details: fall back to timings.cache_n.
+    let last = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3200,\"completion_tokens\":9},\"timings\":{\"cache_n\":3132,\"prompt_n\":68,\"predicted_n\":9}}\n\n";
+    let fake = serve(vec![Resp::sse(&[&text_chunk("ok"), last, DONE])]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    let u = out.unwrap().usage;
+    assert_eq!((u.prompt_tokens, u.cached_tokens, u.completion_tokens), (3200, 3132, 9));
+
+    // No usage object at all: timings alone.
+    let last = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"cache_n\":100,\"prompt_n\":20,\"predicted_n\":5}}\n\n";
+    let fake = serve(vec![Resp::sse(&[&text_chunk("ok"), last, DONE])]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    let u = out.unwrap().usage;
+    assert_eq!((u.prompt_tokens, u.cached_tokens, u.completion_tokens), (120, 100, 5));
+}
+
+#[tokio::test]
+async fn http_400_returns_status_and_server_message() {
+    let fake = serve(vec![Resp::json(400, r#"{"error":{"message":"unsupported field: cache_prompt","type":"invalid_request_error"}}"#)]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("400"), "{err}");
+    assert!(err.contains("unsupported field: cache_prompt"), "{err}");
+}
+
+#[tokio::test]
+async fn stream_that_ends_early_is_an_error() {
+    let fake = serve(vec![Resp::sse(&[&text_chunk("half")])]).await;
+    let (out, _) = run(&fake.url, request()).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("ended"));
+}
+
+#[tokio::test]
+async fn unreachable_endpoint_says_what_to_do() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    let (out, _) = run(&url, request()).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("cannot reach") && err.contains("omakai model"), "{err}");
+}
+
+#[tokio::test]
+async fn cancel_aborts_mid_stream() {
+    let fake = serve(vec![Resp { status: 200, content_type: "text/event-stream", steps: vec![Step::Send(text_chunk("first")), Step::Hang] }]).await;
+    let client = OpenAiClient::new(&fake.url, None, "m");
+    let (tx, mut rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { client.chat(request(), tx, c2).await });
+    assert_eq!(rx.recv().await, Some(ModelEvent::TextDelta("first".into())));
+    let t = Instant::now();
+    cancel.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(5), task).await.expect("chat did not stop").unwrap();
+    assert!(format!("{:#}", out.unwrap_err()).contains("cancelled"));
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn request_body_is_fixed_and_has_no_rejected_fields() {
+    let fake = serve(vec![Resp::sse(&[&text_chunk("ok"), STOP, DONE])]).await;
+    let mut req = request();
+    req.messages.push(Message::assistant("", vec![ToolCall { id: "c1".into(), name: "shell".into(), arguments: "{\"command\": \"ls\"}".into() }]));
+    req.messages.push(Message::tool_result("c1", "a\nb"));
+    req.temperature = Some(0.5);
+    let client = OpenAiClient::new(&format!("{}/", fake.url), Some("sekret".into()), "test-model");
+    let (tx, _rx) = mpsc::channel(16);
+    client.chat(req.clone(), tx, CancellationToken::new()).await.unwrap();
+
+    let body = fake.requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        body,
+        concat!(
+            r#"{"model":"test-model","messages":["#,
+            r#"{"role":"system","content":"be brief"},"#,
+            r#"{"role":"user","content":"hi"},"#,
+            r#"{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"shell","arguments":"{\"command\": \"ls\"}"}}]},"#,
+            r#"{"role":"tool","tool_call_id":"c1","content":"a\nb"}],"#,
+            r#""tools":[{"type":"function","function":{"name":"shell","description":"Run a command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],"#,
+            r#""stream":true,"stream_options":{"include_usage":true},"max_tokens":64,"temperature":0.5}"#
+        )
+    );
+    for banned in ["cache_prompt", "id_slot", "slot_id", "n_probs"] {
+        assert!(!body.contains(banned));
+    }
+    let head = fake.headers.lock().unwrap()[0].clone();
+    assert!(head.starts_with("post /v1/chat/completions "), "{head}");
+    assert!(head.contains("authorization: bearer sekret"));
+
+    // Same request, same bytes; a longer history keeps the old bytes as a prefix.
+    assert_eq!(client.request_body(&req), body);
+    let prefix_end = body.find("],\"tools\"").unwrap();
+    let mut longer = req.clone();
+    longer.messages.push(Message::user("more"));
+    assert!(client.request_body(&longer).starts_with(&body[..prefix_end]));
+}
+
+#[tokio::test]
+async fn no_tools_omits_the_tools_field() {
+    let client = OpenAiClient::new("http://127.0.0.1:1/v1", None, "m");
+    let body = client.request_body(&ChatRequest { messages: vec![Message::user("x")], tools: vec![], max_tokens: None, temperature: None, reasoning_effort: None });
+    assert_eq!(body, r#"{"model":"m","messages":[{"role":"user","content":"x"}],"stream":true,"stream_options":{"include_usage":true}}"#);
+}
