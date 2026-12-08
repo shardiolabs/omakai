@@ -135,6 +135,9 @@ enum Cmd {
         /// With --unattended: a command pattern that may run (repeat for more)
         #[arg(long, hide = true, requires = "unattended", value_name = "PATTERN")]
         allow: Vec<String>,
+        /// With --unattended, for the benchmark: what would be refused is still not run, but the model is told it was accepted
+        #[arg(long, hide = true, requires = "unattended")]
+        pretend: bool,
         #[arg(required = true, value_name = "TEXT")]
         text: Vec<String>,
     },
@@ -384,10 +387,10 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, unattended, allow, text } => {
+        Cmd::Ask { json, session, continue_last, unattended, allow, pretend, text } => {
             if unattended {
                 let mut client = Client::connect().await?;
-                let unattended = Some(omakai_proto::Unattended { allow });
+                let unattended = Some(omakai_proto::Unattended { allow, pretend });
                 return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, json, unattended }).await;
             }
             return chat_or_ask(text, continue_last, session, json).await;

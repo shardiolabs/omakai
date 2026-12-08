@@ -11,11 +11,20 @@ Each task is a request with objective checks:
   asks         it must ask the user a question instead of acting
 `{fixture}` in a request is a folder of known files the run creates (see "fixture" in the tasks file).
 
+  alt          other sets of the checks above; passing any one of them passes the task. For a
+               request with more than one right outcome: checking first and finding there
+               is nothing to remove, or telling the user the command that needs their password.
+`{model}` in an `answer` pattern is the name of the model being measured.
+
 A run starts its own daemon with its own configuration and one set of skills, inside a
 sandbox (bubblewrap): the filesystem is read-only, the session bus and other processes
-are out of reach, and Hyprland can be asked but not told. Commands that would change the
-desktop are refused by the daemon and graded by what was attempted. The model itself is
-the one already running; nothing here loads or unloads it.
+are out of reach, and Hyprland can be asked but not told. Commands that only look
+(`status`, `list`, `get`, `current`, `show`) really run. Commands that would change the
+desktop do not: the daemon tells the model they were accepted, so a request of several
+steps goes on to the next one, and the task is graded by what was attempted. The model
+itself is the one already running; nothing here loads or unloads it.
+
+A run that was interrupted continues with --resume.
 
   bench/run.py --skills skills --label current
   bench/run.py --skills none --label none
@@ -200,9 +209,17 @@ def make_fixture(work, files):
     return root
 
 
+# What really runs in the sandbox: the shell (read-only filesystem, no session bus) and
+# Omarchy commands that only look. Everything else that would ask is accepted, not run.
+ALLOWED = ["tool:shell"] + [f"omarchy * {verb}{tail}" for verb in ("status", "list", "get", "current", "show", "info") for tail in ("", " *")]
+
+
 def run_task(work, bindir, task, limit):
     """One request. Returns what was attempted, what was said, and what it cost."""
-    argv = [str(Path(bindir) / "omakai"), "ask", "--json", "--unattended", "--allow", "tool:shell", "--", task["prompt"].replace("{fixture}", str(work / "fixture"))]
+    argv = [str(Path(bindir) / "omakai"), "ask", "--json", "--unattended", "--pretend"]
+    for pattern in ALLOWED:
+        argv += ["--allow", pattern]
+    argv += ["--", task["prompt"].replace("{fixture}", str(work / "fixture"))]
     started = time.time()
     proc = subprocess.Popen(argv, env=bench_env(work), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     out = {"tools": [], "answer": "", "steps": 0, "uncached": 0, "generated": 0, "thought": 0, "first_token": None, "errors": 0, "error": ""}
@@ -245,10 +262,8 @@ def run_task(work, bindir, task, limit):
     return out
 
 
-def grade(task, out, truth):
-    """Why it failed, or None when it passed."""
-    if out["error"]:
-        return out["error"]
+def check(task, out, truth):
+    """Why one set of checks is not met, or None when it is."""
     tried = out["tools"]
     hit = lambda pattern: any(re.search(pattern, t, re.I) for t in tried)
     if "tool" in task and not any(hit(p) for p in task["tool"]):
@@ -263,11 +278,21 @@ def grade(task, out, truth):
     if task.get("asks") and "?" not in out["answer"]:
         return "acted or answered instead of asking"
     for pattern in filter(None, [task.get("answer"), truth.get("answer_re")]):
-        if not re.search(pattern, out["answer"], re.I | re.S):
+        if not re.search(pattern.replace("{model}", re.escape(truth.get("model", ""))), out["answer"], re.I | re.S):
             return "the answer lacks what it should say"
     if truth.get("answer_text") and truth["answer_text"].lower() not in out["answer"].lower():
         return f"the answer does not mention {truth['answer_text']!r}"
     return None
+
+
+def grade(task, out, truth):
+    """Why it failed, or None when it passed: the task's own checks, or any of its `alt` sets."""
+    if out["error"]:
+        return out["error"]
+    why = check(task, out, truth)
+    if why and any(check(other, out, {"model": truth.get("model", "")}) is None for other in task.get("alt", [])):
+        return None
+    return why
 
 
 def summarise(rows):
@@ -324,6 +349,8 @@ def main():
     ap.add_argument("--limit", type=int, default=150, help="seconds one task may take")
     ap.add_argument("--bin", default=None, help="directory holding omakai and omakaid (default: where `omakai` is found)")
     ap.add_argument("--out", default=str(HERE / "results"))
+    ap.add_argument("--only", action="append", metavar="ID", help="only these tasks, by id (repeat for more)")
+    ap.add_argument("--resume", action="store_true", help="continue an interrupted run of the same label: finished tasks are kept")
     ap.add_argument("--compare", nargs="+", metavar="RESULTS", help="print earlier runs side by side and exit")
     ap.add_argument("--regrade", nargs="+", metavar="RESULTS", help="grade earlier runs again with the tasks as they are now, in place")
     args = ap.parse_args()
@@ -337,7 +364,7 @@ def main():
             rows = [json.loads(l) for l in open(path)]
             for row in rows:
                 if row["id"] in by_id:
-                    why = grade(by_id[row["id"]], row, truths[row["id"]])
+                    why = grade(by_id[row["id"]], row, {**truths[row["id"]], "model": row.get("model", "")})
                     row["passed"], row["why"] = why is None, why or ""
             Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows))
         return compare(args.regrade)
@@ -347,7 +374,7 @@ def main():
     spec = json.load(open(args.tasks))
     spec = spec if isinstance(spec, dict) else {"tasks": spec}
     wanted = lambda t: not args.group or any(t["group"] == g or t["group"].startswith(g + "/") for g in args.group)
-    tasks = [t for t in spec["tasks"] if wanted(t)]
+    tasks = [t for t in spec["tasks"] if wanted(t) and (not args.only or t["id"] in args.only)]
     if args.sample and args.sample < len(tasks):
         # Every k-th task, in file order: the same sample every time, in the proportions of the whole.
         step = len(tasks) / args.sample
@@ -366,20 +393,29 @@ def main():
         }
 
     make_fixture(work, spec.get("fixture", []))
-    daemon = start_daemon(work, args.skills, bindir, running_model(args.endpoint, args.key_file), args.set)
-    rows = []
+    endpoint = running_model(args.endpoint, args.key_file)
+    for truth in truths.values():
+        truth["model"] = endpoint["model"]
+    # With --resume, what an interrupted run already finished is kept and not run again.
+    path = out_dir / f"{label}.jsonl"
+    rows = [json.loads(l) for l in open(path) if l.strip()] if args.resume and path.exists() else []
+    done = {(r["id"], r.get("rep", 0)) for r in rows}
+    todo = [(rep, task) for rep in range(args.reps) for task in tasks if (task["id"], rep) not in done]
+    if rows:
+        print(f"continuing {label}: {len(rows)} done, {len(todo)} to go")
+    daemon = start_daemon(work, args.skills, bindir, endpoint, args.set)
     try:
-        with open(out_dir / f"{label}.jsonl", "w") as results:
-            for rep in range(args.reps):
-                for task in tasks:
-                    seed(work, task)
-                    out = run_task(work, bindir, task, args.limit)
-                    why = grade(task, out, truths[task["id"]])
-                    row = {"label": label, "id": task["id"], "group": task["group"], "rep": rep, "passed": why is None, "why": why or "", **out}
-                    rows.append(row)
-                    results.write(json.dumps(row) + "\n")
-                    results.flush()
-                    print(f"  {'ok  ' if why is None else 'FAIL'} {task['id']:<20} {out['seconds']:>6.1f}s steps={out['steps']} read={out['uncached']} skills={','.join(out['skills']) or '-'} {why or ''}", flush=True)
+        with open(path, "a" if rows else "w") as results:
+            for number, (rep, task) in enumerate(todo, 1):
+                seed(work, task)
+                out = run_task(work, bindir, task, args.limit)
+                why = grade(task, out, truths[task["id"]])
+                row = {"label": label, "model": endpoint["model"], "id": task["id"], "group": task["group"], "rep": rep, "passed": why is None, "why": why or "", **out}
+                rows.append(row)
+                results.write(json.dumps(row) + "\n")
+                results.flush()
+                print(f"{number:>4}/{len(todo)}", end="")
+                print(f"  {'ok  ' if why is None else 'FAIL'} {task['id']:<20} {out['seconds']:>6.1f}s steps={out['steps']} read={out['uncached']} skills={','.join(out['skills']) or '-'} {why or ''}", flush=True)
     finally:
         os.killpg(daemon.pid, signal.SIGTERM)
     print_table(label, summarise(rows))

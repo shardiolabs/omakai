@@ -325,6 +325,12 @@ impl Harness {
         cancel: CancellationToken,
         asking: Option<omakai_core::proto::Asking>,
     ) -> anyhow::Result<Turn> {
+        let params = PromptParams { session: session.map(str::to_string), text: text.into(), cwd: Some("/tmp".into()), unattended: None, asking };
+        self.turn_params(params, cancel).await
+    }
+
+    /// A turn with every parameter chosen by the test.
+    pub async fn turn_params(&self, params: PromptParams, cancel: CancellationToken) -> anyhow::Result<Turn> {
         let (tx, mut rx) = mpsc::channel(8);
         let collector = tokio::spawn(async move {
             let mut events = vec![];
@@ -333,7 +339,6 @@ impl Harness {
             }
             events
         });
-        let params = PromptParams { session: session.map(str::to_string), text: text.into(), cwd: Some("/tmp".into()), unattended: None, asking };
         let reply = self.agent.run_turn(params, tx, cancel).await;
         let events = collector.await.unwrap();
         match reply? {

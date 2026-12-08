@@ -701,7 +701,7 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
         session: None,
         text: prompt.to_string(),
         cwd: std::env::var("HOME").ok(),
-        unattended: Some(omakai_proto::Unattended { allow: allow.to_vec() }),
+        unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
         asking: None,
     };
     let mut log = String::new();

@@ -159,6 +159,62 @@ async fn a_channel_set_to_yolo_is_not_asked_even_with_yolo_off() {
     assert_eq!(h.omarchy.calls().len(), 1);
 }
 
+fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams {
+    omakai_core::proto::PromptParams {
+        session: None,
+        text: "use nord".into(),
+        cwd: Some("/tmp".into()),
+        unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
+        asking: None,
+    }
+}
+
+#[tokio::test]
+async fn an_unattended_run_refuses_what_is_not_on_its_list_and_nobody_is_asked() {
+    let h = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
+    *h.approver.everything.lock().unwrap() = true;
+    h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Could not.")]);
+    let t = h.turn_params(unattended(&["omarchy theme current"], false), CancellationToken::new()).await.unwrap();
+    assert!(h.omarchy.calls().is_empty(), "not on the list: not run, yolo or not");
+    assert!(h.approver.seen().is_empty());
+    assert!(tool_results(&h.model.requests()[1])[0].contains("not approved for this unattended run"));
+    assert!(t.events.iter().any(|e| matches!(e, Event::ToolFinished { ok: false, .. })));
+
+    h.model.push(vec![Step::Calls(vec![("c2", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
+    h.turn_params(unattended(&["omarchy set *"], false), CancellationToken::new()).await.unwrap();
+    assert_eq!(h.omarchy.calls().len(), 1, "on the list: runs");
+}
+
+#[tokio::test]
+async fn a_test_run_accepts_a_command_without_running_it_so_the_next_step_follows() {
+    let h = harness(Opts::default());
+    h.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]),
+        Step::Say("Done."),
+    ]);
+    let t = h.turn_params(unattended(&["omarchy set gruvbox"], true), CancellationToken::new()).await.unwrap();
+
+    let calls = h.omarchy.calls();
+    assert_eq!(calls.len(), 1, "only what the list allows really runs");
+    assert_eq!(calls[0]["command"], "set gruvbox");
+    assert!(h.approver.seen().is_empty(), "and nobody is asked");
+    let first = &tool_results(&h.model.requests()[1])[0];
+    assert!(first.contains("test run") && first.contains("not executed"), "{first}");
+    // Both attempts are reported, which is what the benchmark grades.
+    let tried: Vec<&str> = t.events.iter().filter_map(|e| if let Event::ToolStarted { summary, .. } = e { Some(summary.as_str()) } else { None }).collect();
+    assert_eq!(tried, ["omarchy set nord", "omarchy set gruvbox"]);
+}
+
+#[tokio::test]
+async fn a_test_run_still_never_runs_what_is_refused_outright() {
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Calls(vec![("c1", "shell", r#"{"command":"rm -rf /"}"#)]), Step::Say("No.")]);
+    h.turn_params(unattended(&["tool:shell"], true), CancellationToken::new()).await.unwrap();
+    assert!(h.shell.calls().is_empty());
+    assert!(tool_results(&h.model.requests()[1])[0].contains("blocked"), "refused as always, not accepted");
+}
+
 #[tokio::test]
 async fn approval_deny_tells_the_model() {
     let h = harness(Opts { decisions: vec![Decision::Deny], ..Opts::default() });

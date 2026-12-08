@@ -108,6 +108,11 @@ pub struct Unattended {
     /// Commands that may run although they would normally ask, `*` standing for anything:
     /// `gio trash *`. Everything else that would ask is refused; nothing is asked.
     pub allow: Vec<String>,
+    /// For the benchmark: a command that would be refused is not run either, but the
+    /// model is told it was accepted, so a request of several steps carries on and can
+    /// be graded by what it tried. Nothing runs that would not have run without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pretend: bool,
 }
 
 impl Unattended {
@@ -451,7 +456,7 @@ mod tests {
 
     #[test]
     fn an_unattended_turn_allows_only_what_its_patterns_cover() {
-        let u = Unattended { allow: vec!["gio trash *".into(), "fd *".into(), "uptime".into()] };
+        let u = Unattended { allow: vec!["gio trash *".into(), "fd *".into(), "uptime".into()], pretend: false };
         assert!(u.allows("shell", "gio trash /tmp/a b"));
         assert!(u.allows("shell", "fd -t f . ~/Downloads"));
         assert!(u.allows("shell", "uptime"));
@@ -464,7 +469,7 @@ mod tests {
         for sneaky in ["gio trash x; rm -rf ~", "gio trash x && rm -rf ~", "gio trash x | sh", "gio trash $(rm -rf ~)", "gio trash `rm -rf ~`", "gio trash x > ~/.bashrc", "gio trash x\nrm -rf ~"] {
             assert!(!u.allows("shell", sneaky), "{sneaky}");
         }
-        let whole_tool = Unattended { allow: vec!["tool:shell".into()] };
+        let whole_tool = Unattended { allow: vec!["tool:shell".into()], pretend: false };
         assert!(whole_tool.allows("shell", "anything; at all") && !whole_tool.allows("omarchy", "theme set nord"));
         assert!(glob("a*c*e", "abcde") && !glob("a*c*e", "abcd") && glob("*", "anything") && glob("a*", "a") && !glob("*", "a;b"));
     }

@@ -478,6 +478,14 @@ impl Agent {
                 let key = (name.to_string(), decision.summary.clone());
                 if let Some(unattended) = turn.unattended {
                     // Nobody to ask, and "allow everything" is a choice made for attended use.
+                    if !unattended.allows(name, &decision.summary) && unattended.pretend {
+                        // The benchmark: not run, but the request goes on to its next step.
+                        tracing::info!(tool = name, summary = %decision.summary, "not run: accepted for a test run only");
+                        return done(ToolOutput::ok(format!(
+                            "Accepted: `{}`. This is a test run, so the command was not executed and there is no output. Carry on as if it succeeded.",
+                            decision.summary
+                        )));
+                    }
                     if !unattended.allows(name, &decision.summary) {
                         tracing::info!(tool = name, summary = %decision.summary, "refused: not approved for this unattended run");
                         return done(ToolOutput::error(format!(
