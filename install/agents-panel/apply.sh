@@ -178,11 +178,24 @@ main() {
 
   place "$here/$RECORD_SCRIPT" "$TOOL_DIR/$RECORD_SCRIPT" 755
 
-  # The unit names the script by where it was just put.
+  # The unit names the script by where it was just put. Avoid bash patsub (`&` expansion
+  # on Bash 5.2+) and quote/escape for systemd ExecStart=.
   WORK_DIR=$(mktemp -d)
-  local template
-  template=$(<"$here/$SERVICE")
-  printf '%s\n' "${template//@RECORD_SCRIPT@/\"$TOOL_DIR/$RECORD_SCRIPT\"}" >"$WORK_DIR/$SERVICE"
+  RECORD_PATH="$TOOL_DIR/$RECORD_SCRIPT" awk '
+    BEGIN {
+      p = ENVIRON["RECORD_PATH"]
+      gsub(/\\/, "\\\\", p)
+      gsub(/"/, "\\\"", p)
+      gsub(/%/, "%%", p)
+      repl = "\"" p "\""
+    }
+    {
+      while ((idx = index($0, "@RECORD_SCRIPT@")) > 0) {
+        $0 = substr($0, 1, idx - 1) repl substr($0, idx + 15)
+      }
+      print
+    }
+  ' "$here/$SERVICE" >"$WORK_DIR/$SERVICE"
   place "$WORK_DIR/$SERVICE" "$UNIT_DIR/$SERVICE" 644
   place "$here/$TIMER" "$UNIT_DIR/$TIMER" 644
 

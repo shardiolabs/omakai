@@ -46,6 +46,8 @@ jobs:
           useradd --create-home builder
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Read the version and check the tag
         id: version
