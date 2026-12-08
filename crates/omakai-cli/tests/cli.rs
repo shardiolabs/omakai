@@ -145,6 +145,7 @@ fn recipes() -> Vec<RecipeInfo> {
             active: true,
             source: "shipped".into(),
             provider: "capyctl".into(),
+            recommended: false,
             ..Default::default()
         },
         RecipeInfo {
@@ -154,6 +155,7 @@ fn recipes() -> Vec<RecipeInfo> {
             unfit_reason: Some("needs 24 GB of GPU memory".into()),
             source: "community".into(),
             provider: "omarchy".into(),
+            recommended: false,
             ..Default::default()
         },
     ]

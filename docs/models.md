@@ -4,9 +4,26 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | `omakai model add <directory-or-git-url>` |
+| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | One ships with Omakai; add more with `omakai model add <directory-or-git-url>` |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
+
+## The recommended model
+
+Omakai ships one recipe and marks the model it suggests for your machine in `omakai model`:
+
+- **With an NVIDIA GPU of 8 GB or more and 20 GB of RAM:** `qwen4-35b-a3b-8gib`, Qwen4 35B-A3B at about 40 tokens a second. It needs CapyCTL 0.2.3 or later with a `llamacpp` engine registered (`capyctl engine add <path to llama-server> --name llamacpp`).
+- **Otherwise:** one of Omarchy's local models that is already set up.
+
+`omakai model use qwen4-35b-a3b-8gib` downloads the model first, about 20 GB, into `~/models`. Nothing is downloaded unless you ask for it.
+
+Which model starts when the daemon does:
+
+1. the one you chose last with `omakai model use`,
+2. else `default_recipe` under `[model]` in the configuration,
+3. else the recommended model, when it is already downloaded.
+
+See [Benchmark](benchmark.md) for how the models compare.
 
 ## Switch
 

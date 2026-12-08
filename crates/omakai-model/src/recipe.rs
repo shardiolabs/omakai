@@ -192,6 +192,7 @@ impl Recipe {
             unfit_reason: self.unfit_reason(hw),
             source: self.source.clone(),
             provider: "capyctl".into(),
+            recommended: false,
         }
     }
 }

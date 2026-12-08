@@ -1,0 +1,13 @@
+# What Omakai's model picker shows for this recipe, and how to fetch its model.
+description = "Qwen4 35B-A3B for an 8 GB NVIDIA GPU: about 40 tokens a second. Needs CapyCTL 0.2.3 or later with a llamacpp engine."
+context_tokens = 32768
+# Measured through Omakai on an 8 GB laptop GPU; see docs/benchmark.md.
+tokens_per_second = 40
+tool_call_score = "113/140"
+gpu_mib = 7168
+ram_mib = 20480
+download_mib = 20285
+
+[download]
+command = "bash download.sh"
+check_path = "~/models/Qwen4-35B-A3B-UD-IQ1_S/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf"

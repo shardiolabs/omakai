@@ -199,6 +199,7 @@ impl Provider for Endpoints {
                     downloaded: true,
                     source: "user".into(),
                     provider: self.id().into(),
+                    recommended: false,
                     ..Default::default()
                 }
             })
