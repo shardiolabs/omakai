@@ -51,6 +51,7 @@ omakai doctor                     check the setup
 - [Channels](docs/channels.md): reach it from WhatsApp
 - [MCP servers](docs/mcp.md)
 - [Configuration](docs/configuration.md): every setting and file
+- [Benchmark](docs/benchmark.md): pass rates and speed by model, and what the skills add
 
 ## License
 
