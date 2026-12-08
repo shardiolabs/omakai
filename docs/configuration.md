@@ -14,7 +14,7 @@ command_hints = true           # hand the model the Omarchy commands that may fi
                                # more right answers and faster overall, but the answer starts about a second later
 
 [model]
-default_recipe = "my-recipe"   # used when no model was chosen yet
+default_recipe = "my-recipe"   # used when no model was chosen yet; without it, the recommended one if downloaded
 autostart = true
 recipe_dirs = []               # extra CapyCTL recipe directories
 keep = "smart"                 # or "always_on"

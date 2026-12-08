@@ -151,3 +151,75 @@ fn sizes_and_yaml_scalars() {
     let manifest = yaml_scalars(&std::fs::read_to_string(format!("{FIXTURES}/recipe-fast/manifest.yaml")).unwrap());
     assert_eq!(manifest.get("environment").map(String::as_str), Some("/opt/llama.cpp/build/bin"));
 }
+
+/// The recipes that ship with Omakai, in the repository's `recipes/` directory.
+const SHIPPED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes");
+
+#[test]
+fn the_shipped_recipes_load_and_say_what_they_need() {
+    let dirs = omakai_model::recipe::recipe_dirs(Path::new(SHIPPED));
+    assert!(!dirs.is_empty(), "no recipe under {SHIPPED}");
+    for dir in dirs {
+        let r = Recipe::load(&dir, "shipped").unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()));
+        assert!(!r.description.is_empty(), "{}: the picker needs a description", r.name);
+        assert!(r.context_tokens.is_some() && r.gpu_mib.is_some() && r.ram_mib.is_some(), "{}: say what it needs", r.name);
+        // Without both, a new install cannot fetch the model or tell that it has it.
+        assert!(r.download_command.is_some() && r.check_path.is_some() && r.download_mib.is_some(), "{}: say how to download it", r.name);
+        if let Some(script) = r.download_command.as_deref().and_then(|c| c.strip_prefix("bash ")) {
+            assert!(dir.join(script).is_file(), "{}: {script} is not in the recipe", r.name);
+        }
+    }
+}
+
+#[test]
+fn the_shipped_qwen4_recipe_fits_an_8_gb_gpu_and_no_smaller_one() {
+    let r = Recipe::load(&Path::new(SHIPPED).join("qwen4-35b-a3b-iq1s-8gib"), "shipped").unwrap();
+    assert_eq!(r.name, "qwen4-35b-a3b-8gib");
+    assert_eq!(r.engine.as_deref(), Some("llamacpp"));
+    assert_eq!(r.context_tokens, Some(32768));
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(32 * 1024) }).is_none());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(6144), ram_mib: Some(32 * 1024) }).is_some());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(16 * 1024) }).is_some());
+}
+
+fn row(name: &str, provider: &str, source: &str, downloaded: bool, fits: bool) -> omakai_core::proto::RecipeInfo {
+    omakai_core::proto::RecipeInfo {
+        name: name.into(),
+        provider: provider.into(),
+        source: source.into(),
+        downloaded,
+        unfit_reason: (!fits).then(|| "needs more memory".to_string()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_recommended_model_is_a_shipped_recipe_that_fits_else_an_omarchy_model_that_is_set_up() {
+    use omakai_model::recommended;
+    let shipped = row("qwen", "capyctl", "shipped", false, true);
+    let mine = row("mine", "capyctl", "user", true, true);
+    let omarchy = row("inkling", "omarchy", "shipped", true, true);
+    let rows = [mine.clone(), omarchy.clone(), shipped.clone()];
+    assert_eq!(recommended(&rows), Some(2), "a shipped recipe that fits, downloaded or not");
+
+    let too_big = row("qwen", "capyctl", "shipped", false, false);
+    assert_eq!(recommended(&[mine.clone(), omarchy.clone(), too_big.clone()]), Some(1), "it does not fit: Omarchy's model that is set up");
+    let not_set_up = row("inkling", "omarchy", "shipped", false, true);
+    assert_eq!(recommended(&[mine.clone(), not_set_up, too_big]), None, "the user's own recipes are theirs to choose");
+
+    let other = row("a-first-by-name", "capyctl", "shipped", false, true);
+    let ready = row("qwen", "capyctl", "shipped", true, true);
+    assert_eq!(recommended(&[other, ready]), Some(1), "one that is already downloaded comes first");
+}
+
+#[test]
+fn nothing_is_started_by_default_that_would_have_to_be_downloaded() {
+    use omakai_model::built_in_default;
+    let shipped = |downloaded| row("qwen", "capyctl", "shipped", downloaded, true);
+    let omarchy = |downloaded| row("inkling", "omarchy", "shipped", downloaded, true);
+    assert_eq!(built_in_default(&[shipped(true), omarchy(true)]).as_deref(), Some("capyctl:qwen"));
+    assert_eq!(built_in_default(&[shipped(false), omarchy(true)]).as_deref(), Some("omarchy:inkling"), "the recommended one is not here yet");
+    assert_eq!(built_in_default(&[shipped(false), omarchy(false)]), None);
+    assert_eq!(built_in_default(&[row("mine", "capyctl", "user", true, true)]), None, "never the user's own without being told");
+    assert_eq!(built_in_default(&[]), None);
+}

@@ -208,6 +208,8 @@ pub fn recipe_cells(r: &RecipeInfo) -> Vec<String> {
     let unknown = || "-".to_string();
     let note = match &r.unfit_reason {
         Some(reason) => format!("does not fit: {reason}"),
+        None if r.recommended && r.description.is_empty() => "recommended for this machine".to_string(),
+        None if r.recommended => format!("recommended for this machine. {}", r.description),
         None => r.description.clone(),
     };
     vec![
@@ -336,5 +338,13 @@ mod tests {
     fn recipe_row_shows_unknowns_as_dashes() {
         let r = RecipeInfo { name: "x".into(), description: "d".into(), ..Default::default() };
         assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  d"]);
+    }
+
+    #[test]
+    fn the_recommended_recipe_says_so() {
+        let r = RecipeInfo { name: "x".into(), description: "Fast.".into(), recommended: true, ..Default::default() };
+        assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  recommended for this machine. Fast."]);
+        let unfit = RecipeInfo { name: "x".into(), unfit_reason: Some("needs 8 GB".into()), ..Default::default() };
+        assert_eq!(recipe_rows(&[unfit]), ["  x  -  -  -  -  -  not downloaded  does not fit: needs 8 GB"]);
     }
 }

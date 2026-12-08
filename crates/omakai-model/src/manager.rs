@@ -64,6 +64,33 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
     recorded.or_else(|| config.model.default_recipe.clone()).or_else(|| legacy_name(config).map(|name| format!("endpoint:{name}")))
 }
 
+/// The row to suggest on this machine when nothing was chosen: a recipe shipped with
+/// Omakai that fits it, else one of Omarchy's local models that is already set up.
+/// Among several, one that is downloaded comes first, then the first by name.
+pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
+    let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
+    let pick = |wanted: &dyn Fn(&RecipeInfo) -> bool| {
+        let mut found: Vec<usize> = (0..rows.len()).filter(|&i| wanted(&rows[i])).collect();
+        found.sort_by(|&a, &b| rows[b].downloaded.cmp(&rows[a].downloaded).then_with(|| rows[a].name.cmp(&rows[b].name)));
+        found.first().copied()
+    };
+    pick(&|r| r.provider == "capyctl" && r.source == "shipped" && fits(r)).or_else(|| pick(&|r| r.provider == "omarchy" && r.downloaded && fits(r)))
+}
+
+/// The model to start when none was chosen and the configuration names none: the
+/// recommended one, or failing that one of Omarchy's models that is set up. Only ever a
+/// model that is already downloaded: nothing is fetched without being asked for.
+pub fn built_in_default(rows: &[RecipeInfo]) -> Option<String> {
+    let ready = |r: &&RecipeInfo| r.downloaded && r.unfit_reason.is_none();
+    let row = recommended(rows).map(|i| &rows[i]).filter(ready).or_else(|| {
+        let mut omarchy: Vec<&RecipeInfo> = rows.iter().filter(|r| r.provider == "omarchy").filter(ready).collect();
+        omarchy.sort_by(|a, b| a.name.cmp(&b.name));
+        omarchy.first().copied()
+    })?;
+    // A name two providers share already carries its provider.
+    Some(if row.name.contains(':') || row.provider.is_empty() { row.name.clone() } else { format!("{}:{}", row.provider, row.name) })
+}
+
 fn record_choice(dirs: &Dirs, provider: &str, name: &str) -> Result<()> {
     let path = dirs.model_toml();
     let mut table = toml::Table::new();
@@ -310,13 +337,17 @@ impl Manager {
 impl ModelManager for Manager {
     async fn list(&self) -> Result<Vec<RecipeInfo>> {
         let active = self.was_active();
-        Ok(self
+        let mut rows: Vec<RecipeInfo> = self
             .catalog()
             .await
             .rows
             .into_iter()
             .map(|(choice, info)| RecipeInfo { active: active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name), ..info })
-            .collect())
+            .collect();
+        if let Some(index) = recommended(&rows) {
+            rows[index].recommended = true;
+        }
+        Ok(rows)
     }
 
     async fn active(&self) -> Option<ActiveModel> {

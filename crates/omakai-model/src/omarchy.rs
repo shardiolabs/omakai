@@ -373,6 +373,7 @@ impl Provider for OmarchyModels {
                     unfit_reason: r.unfit_reason.filter(|_| set_up.is_none()),
                     source: "omarchy".into(),
                     provider: self.id().into(),
+                    recommended: false,
                     name: r.id,
                     ..Default::default()
                 }

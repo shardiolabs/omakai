@@ -347,6 +347,9 @@ pub struct RecipeInfo {
     /// Empty in JSON written before providers existed.
     #[serde(default)]
     pub provider: String,
+    /// The model Omakai suggests for this machine when none was chosen: at most one row.
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

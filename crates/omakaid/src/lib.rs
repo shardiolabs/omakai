@@ -71,9 +71,12 @@ pub async fn build(config: Config) -> Result<Built> {
 impl Built {
     /// Take a model that is already serving as it is. Otherwise, with `model.autostart`:
     /// load the last used (or default) recipe now in always-on mode, or leave it asleep
-    /// until it is first needed in smart mode. Then keep watch for the rest of the run.
+    /// until it is first needed in smart mode. When none was ever chosen and the
+    /// configuration names none, that is the recommended model for this machine, if it is
+    /// already downloaded. Then keep watch for the rest of the run.
     pub fn autostart_model(&self) {
-        let recipe = if self.config.model.autostart { omakai_model::preferred_recipe(&self.config, &omakai_model::Dirs::from_env()) } else { None };
+        let autostart = self.config.model.autostart;
+        let recipe = if autostart { omakai_model::preferred_recipe(&self.config, &omakai_model::Dirs::from_env()) } else { None };
         let models = self.models.clone();
         let agent = self.agent.clone();
         let keeper = self.keeper.clone();
@@ -84,7 +87,11 @@ impl Built {
             if models.active().await.is_some() {
                 keeper.started().await;
                 prime(agent, None, std::time::Duration::ZERO).await;
-            } else if let Some(recipe) = recipe {
+            } else if let Some(recipe) = match recipe {
+                Some(recipe) => Some(recipe),
+                None if autostart => models.list().await.ok().and_then(|rows| omakai_model::built_in_default(&rows)),
+                None => None,
+            } {
                 keeper.sleep_until_needed(recipe);
                 if keeper.mode() == omakai_proto::KeepMode::AlwaysOn {
                     match keeper.ensure_awake(false, None).await {
