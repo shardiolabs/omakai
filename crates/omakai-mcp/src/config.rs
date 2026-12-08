@@ -137,15 +137,37 @@ impl McpFile {
         Ok(format!("{HEADER}{body}"))
     }
 
-    /// Write through a temporary file so a crash never leaves half a config.
+    /// Write through a unique temporary file with 0600 permissions so a crash never leaves
+    /// half a config and `env` secrets are never created world-readable.
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let text = self.to_toml()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("mcp.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+        if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", tmp.display()));
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+        }
         Ok(())
     }
 }
@@ -159,6 +181,19 @@ pub fn validate_name(name: &str) -> Result<()> {
     if !plain {
         bail!(
             "`{name}` is not a usable server name: use 1-32 letters, digits, `-` or `_`, without a double underscore"
+        );
+    }
+    Ok(())
+}
+
+/// Stricter check applied when adding a new server so newly added names never start with
+/// `-` or `_` (avoiding flag confusion in CLIs and keyring tools), while existing entries
+/// in `mcp.toml` keep loading.
+pub fn validate_new_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        bail!(
+            "`{name}` is not a usable server name: start with a letter or digit, then use 1-32 letters, digits, `-` or `_`, without a double underscore"
         );
     }
     Ok(())
@@ -314,5 +349,26 @@ mod tests {
         for bad in ["", "a b", "a__b", "a.b", "a/b", &"x".repeat(33)] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
+        // Existing `_foo` still loads, while `validate_new_name` rejects leading `-` / `_`.
+        validate_name("_legacy").unwrap();
+        assert!(validate_new_name("_legacy").is_err());
+        assert!(validate_new_name("-flag").is_err());
+        validate_new_name("github").unwrap();
+    }
+
+    #[test]
+    fn save_writes_atomically_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+        let mut file = McpFile::default();
+        file.servers.insert("_legacy".into(), ServerEntry::from_target("echo hi", &[]).unwrap());
+        file.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let reloaded = McpFile::load(&path).unwrap();
+        assert!(reloaded.servers.contains_key("_legacy"));
     }
 }
