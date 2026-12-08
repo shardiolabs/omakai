@@ -1,0 +1,69 @@
+kind: custom_engine
+schema_version: 1
+api: chat
+version: "1.1.0-dev.0f72a8695.loopfix"
+# The llama.cpp build bin directory: llama-server and the libggml*/libllama .so files it loads.
+environment: /opt/llama.cpp/build/bin
+# llama-server as CapyCTL's built-in llama.cpp profile renders it (--fit off, --cache-ram 0,
+# --no-kv-unified, /metrics and /slots on, no web UI), plus this recipe's split:
+# experts of the loop-core layers 6-13 on the GPU (they run three times per token), every other layer's experts in RAM.
+# Vision encoder on the CPU. One slot, q8_0 KV cache. Built with
+# patches/ggml-sched-per-split-host-weight-copies.diff, so op offload (prompt experts computed
+# on the GPU from host weights) fits an 8 GB card.
+args:
+  - --host
+  - "{host}"
+  - --port
+  - "{port}"
+  - --alias
+  - "{served_name}"
+  - --model
+  - "{model_dir}/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+  - --mmproj
+  - "{model_dir}/mmproj-F16.gguf"
+  - --no-mmproj-offload
+  - --n-gpu-layers
+  - "999"
+  - --override-tensor
+  - blk\.([0-5]|1[4-9]|2[0-3])\.ffn_(gate_up|down)_exps\.weight=CPU
+  - --batch-size
+  - "2048"
+  - --ubatch-size
+  - "1024"
+  - --ctx-size
+  - "{context_length}"
+  - --parallel
+  - "1"
+  - --no-kv-unified
+  - --cache-type-k
+  - q8_0
+  - --cache-type-v
+  - q8_0
+  - --flash-attn
+  - "on"
+  - --threads
+  - "8"
+  - --fit
+  - "off"
+  - --cache-ram
+  - "0"
+  - --no-context-shift
+  - --metrics
+  - --slots
+  - --no-webui
+  - --jinja
+  - --temp
+  - "1.0"
+  - --top-p
+  - "1.0"
+  - --top-k
+  - "0"
+  - --min-p
+  - "0.0"
+# llama-server reads its key from LLAMA_API_KEY: off the argument list, out of /proc/<pid>/cmdline.
+env:
+  LLAMA_API_KEY: "{api_key}"
+health: /health
+idle:
+  url: /metrics
+  gauges: ["llamacpp:requests_processing", "llamacpp:requests_deferred"]

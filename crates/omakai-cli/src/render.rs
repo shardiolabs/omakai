@@ -1,0 +1,340 @@
+//! Text for people: compact rows built from protocol types. No IO here.
+
+use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillInfo, State, Status};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub const DIM: &str = "\x1b[2m";
+pub const RESET: &str = "\x1b[0m";
+
+/// `32768` and `32000` are both `32k`.
+pub fn tokens(n: u32) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        _ if n.is_multiple_of(1024) => format!("{}k", n / 1024),
+        _ => format!("{}k", (n + 500) / 1000),
+    }
+}
+
+pub fn size(mib: u32) -> String {
+    if mib < 1024 {
+        return format!("{mib} MB");
+    }
+    let gb = format!("{:.1}", f64::from(mib) / 1024.0);
+    format!("{} GB", gb.trim_end_matches(".0"))
+}
+
+pub fn state(state: State) -> &'static str {
+    match state {
+        State::Idle => "idle",
+        State::Thinking => "thinking",
+        State::WaitingApproval => "waiting for approval",
+        State::ModelDown => "model not running",
+        State::Asleep => "model asleep",
+        State::Loading => "loading the model",
+    }
+}
+
+/// The logo: a cube, twelve pixels square. `1` is its top face, `2` the left, `3` the
+/// right, `0` nothing. Two pixel rows make one row of text (see `tui::draw`).
+pub const LOGO: [&str; 12] = [
+    "000001100000",
+    "000111111000",
+    "011111111110",
+    "211111111113",
+    "222111111333",
+    "222221133333",
+    "222222333333",
+    "222222333333",
+    "222222333333",
+    "022222333330",
+    "000222333000",
+    "000002300000",
+];
+
+/// The name, drawn to sit beside the cube. Five rows, 41 columns.
+pub const WORDMARK: [&str; 5] = [
+    r"                       _         _ ",
+    r"  ___  _ __ ___   __ _| | ____ _(_)",
+    r" / _ \| '_ ` _ \ / _` | |/ / _` | |",
+    r"| (_) | | | | | | (_| |   < (_| | |",
+    r" \___/|_| |_| |_|\__,_|_|\_\__,_|_|",
+];
+
+pub fn yolo(on: bool) -> &'static str {
+    if on {
+        "Yolo is on: Omakai runs everything without asking. What it refuses outright is still refused. Turn it off with: omakai yolo off"
+    } else {
+        "Yolo is off: Omakai asks before anything that changes your system."
+    }
+}
+
+pub fn keep(mode: omakai_proto::KeepMode) -> &'static str {
+    match mode {
+        omakai_proto::KeepMode::Smart => "Smart: the model sleeps while unused and loads when a question is coming.",
+        omakai_proto::KeepMode::AlwaysOn => "Always on: the model stays loaded.",
+    }
+}
+
+pub fn model(model: &ActiveModel) -> String {
+    format!("{} ({} context, {})", model.recipe, tokens(model.context_tokens), model.location)
+}
+
+/// How long ago `then` was, in the largest sensible unit.
+pub fn age(now: i64, then: i64) -> String {
+    let secs = (now - then).max(0);
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+pub fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+}
+
+/// Cut to `width` terminal columns, ending in `…` when something was dropped.
+pub fn truncate(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Word-wrap to `width` columns, keeping the text's own line breaks.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        // Keep indentation (code, lists) on the first line of each paragraph.
+        let body = raw.trim_start_matches(' ');
+        let mut used = (raw.len() - body.len()).min(width / 2);
+        let mut line = " ".repeat(used);
+        let mut fresh = true;
+        for word in body.split(' ') {
+            let w = word.width();
+            if !fresh && used + 1 + w > width {
+                out.push(std::mem::take(&mut line));
+                used = 0;
+                fresh = true;
+            }
+            if !fresh {
+                line.push(' ');
+                used += 1;
+            }
+            fresh = false;
+            // A word longer than the line is broken by characters.
+            for c in word.chars() {
+                let cw = c.width().unwrap_or(0);
+                if used + cw > width && used > 0 {
+                    out.push(std::mem::take(&mut line));
+                    used = 0;
+                }
+                line.push(c);
+                used += cw;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Left-align cells into columns; the last column is not padded.
+pub fn table(rows: &[Vec<String>]) -> Vec<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> =
+        (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.width()).max().unwrap_or(0)).collect();
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (c, cell) in row.iter().enumerate() {
+                line.push_str(cell);
+                if c + 1 < row.len() {
+                    line.push_str(&" ".repeat(widths[c] - cell.width() + 2));
+                }
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+pub fn status_lines(s: &Status) -> Vec<String> {
+    let mut out = vec![format!("omakaid {} · {}", s.version, state(s.state))];
+    out.push(match (&s.model, &s.asleep) {
+        (Some(m), _) => format!("model    {}", model(m)),
+        (None, Some(name)) if s.state == State::Loading => format!("model    {name} is loading"),
+        (None, Some(name)) => format!("model    {name} is asleep; it loads when you ask"),
+        (None, None) => "model    none running. Choose one with: omakai model".into(),
+    });
+    if s.yolo {
+        out.push("approve  yolo: everything is allowed without asking".into());
+    }
+    if s.keep == omakai_proto::KeepMode::AlwaysOn {
+        out.push("keep     always on".into());
+    }
+    if !s.pending_approvals.is_empty() {
+        let list: Vec<String> = s.pending_approvals.iter().map(|a| format!("{} {}", a.id, a.summary)).collect();
+        out.push(format!("approve  {}", list.join(" · ")));
+    }
+    if !s.busy_sessions.is_empty() {
+        out.push(format!("busy     {}", s.busy_sessions.join(" ")));
+    }
+    out
+}
+
+/// One line for `omakai watch` without `--json`.
+pub fn status_brief(s: &Status) -> String {
+    let model = s.model.as_ref().map(|m| m.recipe.as_str()).or(s.asleep.as_deref()).unwrap_or("no model");
+    match s.pending_approvals.len() {
+        0 => format!("{} · {}", state(s.state), model),
+        n => format!("{} · {} · {} to approve", state(s.state), model, n),
+    }
+}
+
+/// The cells of one recipe row; shared by `model list` and the picker.
+pub fn recipe_cells(r: &RecipeInfo) -> Vec<String> {
+    let unknown = || "-".to_string();
+    let note = match &r.unfit_reason {
+        Some(reason) => format!("does not fit: {reason}"),
+        None => r.description.clone(),
+    };
+    vec![
+        format!("{} {}", if r.active { "*" } else { " " }, r.name),
+        // Who runs it. Blank from a daemon older than providers.
+        if r.provider.is_empty() { unknown() } else { r.provider.clone() },
+        r.context_tokens.map_or_else(unknown, tokens),
+        r.tokens_per_second.map_or_else(unknown, |t| format!("{t:.0} t/s")),
+        r.tool_call_score.clone().unwrap_or_else(unknown),
+        r.download_mib.map_or_else(unknown, size),
+        if r.downloaded { "downloaded".into() } else { "not downloaded".into() },
+        note,
+    ]
+}
+
+pub fn recipe_rows(recipes: &[RecipeInfo]) -> Vec<String> {
+    table(&recipes.iter().map(recipe_cells).collect::<Vec<_>>())
+}
+
+pub fn mcp_rows(servers: &[McpServerInfo]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = servers
+        .iter()
+        .map(|s| {
+            let tools = match s.tools {
+                1 => "1 tool".to_string(),
+                n => format!("{n} tools"),
+            };
+            let mut target = s.target.clone();
+            if let Some(detail) = &s.detail {
+                target = format!("{target} ({})", first_line(detail));
+            }
+            vec![s.name.clone(), s.state.replace('_', " "), s.transport.clone(), tools, target]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = channels
+        .iter()
+        .map(|c| {
+            let approvals = if c.approvals == "yolo" { "yolo, nothing is asked" } else { "asks in the chat" };
+            let mut state = c.state.clone();
+            if let Some(detail) = &c.detail {
+                state = format!("{state}: {}", first_line(detail));
+            }
+            vec![c.name.clone(), c.kind.clone(), approvals.to_string(), state]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
+    table(&skills.iter().map(|s| vec![s.name.clone(), first_line(&s.description).to_string()]).collect::<Vec<_>>())
+}
+
+pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
+    let rows: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|s| {
+            let turns = match s.turns {
+                1 => "1 turn".to_string(),
+                n => format!("{n} turns"),
+            };
+            vec![s.id.clone(), age(now, s.updated_at), turns, first_line(&s.title).to_string()]
+        })
+        .collect();
+    table(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_counts_are_short() {
+        assert_eq!(tokens(900), "900");
+        assert_eq!(tokens(32768), "32k");
+        assert_eq!(tokens(32000), "32k");
+        assert_eq!(tokens(80000), "80k");
+        assert_eq!(tokens(300000), "300k");
+    }
+
+    #[test]
+    fn sizes_use_gb_from_1024_mib() {
+        assert_eq!(size(512), "512 MB");
+        assert_eq!(size(1024), "1 GB");
+        assert_eq!(size(5200), "5.1 GB");
+    }
+
+    #[test]
+    fn ages() {
+        assert_eq!(age(100, 90), "now");
+        assert_eq!(age(1000, 100), "15m");
+        assert_eq!(age(10_000, 0), "2h");
+        assert_eq!(age(200_000, 0), "2d");
+        assert_eq!(age(0, 50), "now");
+    }
+
+    #[test]
+    fn wrap_keeps_line_breaks_and_breaks_long_words() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
+        assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap("", 5), [""]);
+        assert_eq!(wrap("ab cdefgh", 4), ["ab", "cdef", "gh"]);
+        for line in wrap("the quick brown fox jumps over the lazy dog 日本語のテキスト", 9) {
+            assert!(line.width() <= 9, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn truncate_fits_the_width() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("a long sentence", 7), "a long…");
+        assert!(truncate("日本語のテキスト", 7).width() <= 7);
+    }
+
+    #[test]
+    fn tables_align_and_do_not_pad_the_end() {
+        let rows = vec![vec!["a".to_string(), "bb".into(), "c".into()], vec!["aaa".into(), "b".into(), String::new()]];
+        assert_eq!(table(&rows), ["a    bb  c", "aaa  b"]);
+    }
+
+    #[test]
+    fn recipe_row_shows_unknowns_as_dashes() {
+        let r = RecipeInfo { name: "x".into(), description: "d".into(), ..Default::default() };
+        assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  d"]);
+    }
+}

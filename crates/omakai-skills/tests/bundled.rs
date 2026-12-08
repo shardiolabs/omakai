@@ -1,0 +1,217 @@
+//! The skills shipped in `skills/` are the product: a small model follows them literally.
+//! Every one must parse, stay short, and name only Omarchy commands that exist on 4.5.
+
+use omakai_core::SkillSource;
+use omakai_skills::{Skills, index_text};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+const EXPECTED: [&str; 11] = [
+    "create-skill",
+    "find-files",
+    "manage-triggers",
+    "omakai-self",
+    "omarchy-displays",
+    "omarchy-keybindings",
+    "omarchy-packages",
+    "omarchy-themes",
+    "omarchy-troubleshooting",
+    "omarchy-windows",
+    "quick-reference",
+];
+
+fn skills_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
+}
+
+fn bundled() -> std::sync::Arc<Skills> {
+    Skills::with_dirs(vec![skills_dir()]).unwrap()
+}
+
+struct Catalog {
+    /// Routes without the leading `omarchy `, e.g. `theme set`. Aliases included.
+    routes: BTreeSet<String>,
+    binaries: BTreeSet<String>,
+    longest: usize,
+}
+
+fn catalog() -> Catalog {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../omakai-omarchy/tests/fixtures/commands.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut routes = BTreeSet::new();
+    let mut binaries = BTreeSet::new();
+    for c in json["commands"].as_array().unwrap() {
+        binaries.insert(c["binary"].as_str().unwrap().to_string());
+        let all = c["routes"].as_array().unwrap().iter().chain(c["aliases"].as_array().unwrap());
+        for r in all.chain(std::iter::once(&c["route"])) {
+            routes.insert(r.as_str().unwrap().strip_prefix("omarchy ").unwrap().to_string());
+        }
+    }
+    assert_eq!(json["commands"].as_array().unwrap().len(), 429, "the Omarchy 4.5 fixture");
+    let longest = routes.iter().map(|r| r.split(' ').count()).max().unwrap();
+    Catalog { routes, binaries, longest }
+}
+
+/// Text inside fenced blocks and inline code spans: the only places a skill names a command.
+fn code_fragments(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            out.push(line.to_string());
+        } else {
+            out.extend(line.split('`').skip(1).step_by(2).map(str::to_string));
+        }
+    }
+    assert!(!in_fence, "unclosed code fence");
+    out
+}
+
+/// Each `omarchy <words>` / `omarchy: <words>` in a fragment, as the words that follow.
+fn omarchy_commands(fragment: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    let mut rest = fragment;
+    while let Some(at) = rest.find("omarchy") {
+        let before_ok = rest[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '/' && c != '.');
+        let after = &rest[at + "omarchy".len()..];
+        rest = after;
+        let Some(tail) = after.strip_prefix(": ").or_else(|| after.strip_prefix(' ')) else { continue };
+        // `{ omarchy = "browser" }` is a Lua table key in a keybinding, not a command.
+        if !before_ok || tail.starts_with('=') {
+            continue;
+        }
+        let words: Vec<String> = tail
+            .split(' ')
+            .take_while(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            .map(str::to_string)
+            .collect();
+        found.push(words);
+    }
+    found
+}
+
+fn check_command(words: &[String], catalog: &Catalog) -> Result<(), String> {
+    if words.first().map(String::as_str) == Some("help") {
+        return Ok(()); // the tool's own search sub-command
+    }
+    for n in (1..=words.len().min(catalog.longest)).rev() {
+        if catalog.routes.contains(&words[..n].join(" ")) {
+            return Ok(());
+        }
+    }
+    Err(format!("`omarchy {}` is not a command in Omarchy 4.5", words.join(" ")))
+}
+
+#[test]
+fn the_checker_itself_catches_a_wrong_command() {
+    let c = catalog();
+    let cmds = |s: &str| omarchy_commands(s);
+    assert_eq!(cmds("omarchy: theme set nord"), [["theme", "set", "nord"]]);
+    assert_eq!(cmds("run omarchy theme set <name> now"), [["theme", "set"]]);
+    assert_eq!(cmds("x \"omarchy pkg aur add foo\""), [["pkg", "aur", "add"]]);
+    assert!(cmds("omarchy-debug --print ~/.config/omarchy/x /usr/share/omarchy/ y").is_empty());
+    assert!(cmds("{ omarchy = \"browser\" }").is_empty());
+    assert!(check_command(&["theme".into(), "set".into(), "nord".into()], &c).is_ok());
+    assert!(check_command(&["screenshot".into()], &c).is_ok(), "aliases count");
+    assert!(check_command(&["help".into(), "wifi".into()], &c).is_ok());
+    // In the upstream source but not in 4.5:
+    assert!(check_command(&["hyprland".into(), "monitor".into(), "resolution".into()], &c).is_err());
+    assert!(check_command(&["icons".into(), "list".into()], &c).is_err());
+    assert!(check_command(&["models".into()], &c).is_err());
+    assert!(check_command(&["theme".into()], &c).is_err(), "a bare group is not a command");
+    assert!(check_command(&[], &c).is_err());
+}
+
+#[test]
+fn every_bundled_skill_parses() {
+    let skills = bundled();
+    assert!(skills.warnings().is_empty(), "{:#?}", skills.warnings());
+    let names: Vec<String> = skills.index().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, EXPECTED);
+    for meta in skills.index() {
+        let dir = meta.path.parent().unwrap().file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(dir, meta.name, "directory and name must match (Agent Skills format)");
+        let d = &meta.description;
+        assert!(d.chars().count() <= 160, "{}: description is {} chars; the index cuts at 160", meta.name, d.chars().count());
+        assert!(d.chars().count() >= 40, "{}: description too short to pick the skill by", meta.name);
+    }
+}
+
+#[test]
+fn every_bundled_skill_fits_a_small_model() {
+    let skills = bundled();
+    for meta in skills.index() {
+        let body = skills.load(&meta.name).unwrap();
+        let words = body.split_whitespace().count();
+        assert!(words <= 1200, "{}: {words} words, limit 1200", meta.name);
+        assert!(body.len() <= 6000, "{}: {} bytes; load_skill cuts at 6000", meta.name, body.len());
+        assert!(words >= 120, "{}: {words} words is too thin to be useful", meta.name);
+    }
+    // The whole index is a few lines of the fixed prompt (budget: 4k tokens for everything).
+    let index = index_text(&skills.index());
+    assert!(index.len() < 2000, "index is {} bytes", index.len());
+}
+
+#[test]
+fn every_omarchy_command_in_a_bundled_skill_exists_in_4_5() {
+    let catalog = catalog();
+    let skills = bundled();
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    for meta in skills.index() {
+        let body = skills.load(&meta.name).unwrap();
+        let mut per_skill = 0;
+        for fragment in code_fragments(&body) {
+            for words in omarchy_commands(&fragment) {
+                per_skill += 1;
+                if let Err(e) = check_command(&words, &catalog) {
+                    problems.push(format!("{}: {e}  (in: {fragment})", meta.name));
+                }
+            }
+            // Binaries called by their file name, e.g. `omarchy-debug`.
+            for token in fragment.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '/' || c == '.' || c == '_' || c == '~')) {
+                if token.starts_with("omarchy-") && !EXPECTED.contains(&token) && !catalog.binaries.contains(token) {
+                    problems.push(format!("{}: `{token}` is not a binary in Omarchy 4.5  (in: {fragment})", meta.name));
+                }
+            }
+        }
+        if meta.name.starts_with("omarchy-") {
+            assert!(per_skill >= 1, "{}: names no omarchy command; is the extractor broken?", meta.name);
+        }
+        checked += per_skill;
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    assert!(checked >= 40, "only {checked} commands checked; is the extractor broken?");
+}
+
+#[test]
+fn skills_say_which_tool_to_call() {
+    let skills = bundled();
+    for meta in skills.index() {
+        let body = skills.load(&meta.name).unwrap();
+        let fragments = code_fragments(&body);
+        let uses = |tool: &str| fragments.iter().any(|f| f.trim_start().starts_with(&format!("{tool}: ")));
+        assert!(
+            uses("omarchy") || uses("hyprctl") || uses("shell"),
+            "{}: no `tool: argument` line",
+            meta.name
+        );
+        // Tool lines never repeat the binary: the omarchy tool takes "theme set x", not "omarchy theme set x".
+        for f in &fragments {
+            let f = f.trim_start();
+            assert!(!f.starts_with("omarchy: omarchy "), "{}: {f}", meta.name);
+            assert!(!f.starts_with("hyprctl: hyprctl "), "{}: {f}", meta.name);
+        }
+        // Skills that point at each other must point at something real.
+        for f in &fragments {
+            if let Some(name) = f.strip_prefix("load_skill: ") {
+                assert!(EXPECTED.contains(&name.trim()), "{}: load_skill of unknown `{name}`", meta.name);
+            }
+        }
+    }
+}

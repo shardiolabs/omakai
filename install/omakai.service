@@ -1,0 +1,48 @@
+# Omakai assistant daemon, one per login user.
+#
+# Installed by the omakai-bin package to /usr/lib/systemd/user/omakai.service.
+# install.sh --from-dir writes a copy to ~/.config/systemd/user/ with ExecStart
+# pointing at ~/.local/bin/omakaid.
+#
+#   systemctl --user enable --now omakai.service
+#   journalctl --user -u omakai.service -f
+
+[Unit]
+Description=Omakai assistant daemon
+# The daemon drives the desktop (hyprctl, omarchy, notifications), so it wants
+# the session's environment, which the session imports into the user manager
+# before this target is reached.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omakaid
+Restart=on-failure
+RestartSec=2
+# A model switch can be mid-flight; give the daemon time to stop it cleanly.
+TimeoutStopSec=15
+
+# $XDG_RUNTIME_DIR/omakai for the socket: created 0700, removed on stop, so a
+# stale socket never survives a crash.
+RuntimeDirectory=omakai
+RuntimeDirectoryMode=0700
+# Sessions, tokens and logs are private to the user.
+UMask=0077
+
+# Hardening, and why it stops here. The daemon's job is to run commands the
+# user approved: the shell tool, omarchy commands, hyprctl, terminals it opens
+# for visible work, and the model runtime. The safety boundary is the daemon's
+# own risk policy (read-only / ask / deny), not a sandbox around it. In a user
+# unit, the sandboxing options (ProtectSystem=, ProtectHome=, PrivateTmp=,
+# SystemCallFilter=, RestrictNamespaces=, ...) all imply NoNewPrivileges=yes and
+# a private mount namespace. That breaks sudo and polkit in any terminal the
+# assistant opens, rootless containers used by model runtimes, and paths the
+# shell tool is expected to reach. So none of them are set.
+#
+# Stricter, if you never want anything started by the assistant to gain root
+# (sudo will fail in terminals it opens):
+#NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

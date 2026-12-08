@@ -1,0 +1,720 @@
+//! The agent loop: one user turn is a series of model calls and tool calls, each appended
+//! to the session as it happens.
+//!
+//! Cache discipline: a request is always `system prompt + stored messages`, with the
+//! session's stored tool specs. Nothing already sent is ever rebuilt or reordered, so
+//! request N is a byte prefix of request N+1 (compaction, logged, is the one exception).
+
+use crate::store::{SessionRecord, Store};
+use crate::{meta, prompt};
+use anyhow::{Context, Result, anyhow, bail};
+use futures::future::BoxFuture;
+use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, StopReason, TurnMetrics};
+use omakai_core::{
+    Approver, CancellationToken, ChatRequest, Config, Message, ModelEvent, ModelManager, Risk, Role, SkillSource, Tool,
+    ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
+};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// Used when the model manager does not know the context size.
+const DEFAULT_CONTEXT_TOKENS: u32 = 32768;
+/// Compact when the request is estimated above this share of the model's context...
+const COMPACT_ABOVE: f64 = 0.75;
+/// ...and drop whole turns until it is below this share, so compaction (which restarts
+/// the prompt cache) stays rare.
+const COMPACT_TO: f64 = 0.50;
+const PREVIEW_CHARS: usize = 200;
+const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
+const FAILED_NOTE: &str = "[No answer: the model call failed.]";
+
+pub struct AgentDeps {
+    pub config: Config,
+    pub store: Arc<Store>,
+    pub models: Arc<dyn ModelManager>,
+    /// `omarchy`, `hyprctl`, `shell`, `load_skill` — in this order.
+    pub core_tools: Vec<Arc<dyn Tool>>,
+    /// Deferred tools (MCP): reached through `find_tools` and `call_tool`, never listed in the prompt.
+    pub deferred: Vec<Arc<dyn ToolProvider>>,
+    pub skills: Arc<dyn SkillSource>,
+    pub approver: Arc<dyn Approver>,
+    /// The Omarchy commands that may fit a request, one per line. Used when
+    /// `agent.command_hints` is on.
+    pub hints: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    /// Desktop context (date, active window). Called once per turn; goes in the user message.
+    pub context: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>,
+}
+
+pub struct Agent {
+    deps: AgentDeps,
+    /// Core tools by name, with the specs captured once at construction.
+    core: Vec<(String, Arc<dyn Tool>)>,
+    /// Tool specs for new sessions: the core tools, then `find_tools` and `call_tool`.
+    specs: Vec<ToolSpec>,
+    /// Per session: `(tool, summary)` pairs the user allowed for the rest of the session.
+    allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
+    next_approval: AtomicU64,
+    /// Turns running now. A prime never starts while one is.
+    turns: std::sync::atomic::AtomicUsize,
+    /// Held by the prime call that is talking to the model.
+    priming: tokio::sync::Mutex<()>,
+    /// Prime calls so far; a waiting call runs only if it is still the newest.
+    prime_calls: AtomicU64,
+}
+
+/// Counts a turn out again however it ends.
+struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What one turn carries around.
+struct Turn<'a> {
+    session: &'a str,
+    cwd: PathBuf,
+    events: &'a mpsc::Sender<Event>,
+    cancel: &'a CancellationToken,
+    /// Set when nobody is there to approve: what may run anyway.
+    unattended: Option<&'a omakai_core::proto::Unattended>,
+    asking: Option<omakai_core::proto::Asking>,
+}
+
+impl Agent {
+    pub fn new(deps: AgentDeps) -> Self {
+        let core: Vec<(String, Arc<dyn Tool>)> = deps.core_tools.iter().map(|t| (t.spec().name, t.clone())).collect();
+        let mut specs: Vec<ToolSpec> = deps.core_tools.iter().map(|t| t.spec()).collect();
+        specs.extend(prompt::meta_tool_specs());
+        Self { deps, core, specs, allowed: Mutex::default(), next_approval: AtomicU64::new(1), turns: Default::default(), priming: Default::default(), prime_calls: AtomicU64::new(0) }
+    }
+
+    pub fn sessions(&self, limit: u32) -> Result<Vec<SessionInfo>> {
+        self.deps.store.list(limit)
+    }
+
+    /// `Reply::Transcript`
+    pub fn transcript(&self, session: &str) -> Result<Reply> {
+        let (session, entries) = self.deps.store.transcript(session)?;
+        Ok(Reply::Transcript { session, entries })
+    }
+
+    /// Run one user turn and return `Reply::Turn`. Every message is stored as it happens,
+    /// so a crash or cancel loses nothing that was already said.
+    pub async fn run_turn(
+        &self,
+        params: PromptParams,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> Result<Reply> {
+        let text = params.text.trim();
+        if text.is_empty() {
+            bail!("The prompt is empty. Type what you want Omakai to do.");
+        }
+        // The model serves one request at a time. A prime that is running is let finish
+        // (it is short, and mostly reading what this turn needs read anyway); none starts
+        // while a turn runs.
+        self.turns.fetch_add(1, Ordering::SeqCst);
+        let _running = Running(&self.turns);
+        drop(self.priming.lock().await);
+        let store = &self.deps.store;
+        let client = self
+            .deps
+            .models
+            .client()
+            .await
+            .context("No model is running. Start one with: omakai model use <recipe> (see: omakai model list)")?;
+        let active = self.deps.models.active().await;
+        let reasoning_effort = active.as_ref().and_then(|m| self.reasoning_effort(m));
+        let context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
+
+        let session = match &params.session {
+            Some(id) => store
+                .session(id)?
+                .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?,
+            None => self.new_session()?,
+        };
+        let _ = events.send(Event::Session { session: session.id.clone() }).await;
+
+        let desktop = (self.deps.context)().await;
+        let commands = match (&self.deps.hints, self.deps.config.agent.command_hints) {
+            (Some(hints), true) => hints(text),
+            _ => String::new(),
+        };
+        let user = Message::user(prompt::user_message_with(&desktop, text, &commands));
+        store.append(&session.id, &user)?;
+        let mut history = store.messages(&session.id, session.cut_seq)?;
+        let mut compacted = session.cut_seq > 0;
+
+        let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
+        let turn = Turn {
+            session: &session.id,
+            cwd: params
+                .cwd
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/")),
+            events: &events,
+            cancel: &cancel,
+            unattended: params.unattended.as_ref(),
+            asking: params.asking,
+        };
+        let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
+        let mut last_text = String::new();
+
+        for step in 0..self.deps.config.agent.max_steps.max(1) {
+            if cancel.is_cancelled() {
+                self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
+                return reply(last_text, StopReason::Cancelled);
+            }
+
+            let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
+            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens) {
+                store.set_cut(&session.id, cut)?;
+                let before = history.len();
+                history.retain(|(seq, _)| *seq >= cut);
+                compacted = true;
+                tracing::info!(
+                    session = %session.id,
+                    dropped_messages = before - history.len(),
+                    kept_messages = history.len(),
+                    "history compacted: the oldest turns were dropped, so the next model call misses the prompt cache once"
+                );
+            }
+
+            let request = ChatRequest {
+                messages: request_messages(&session.system_prompt, compacted, &history),
+                tools: session.tools.clone(),
+                max_tokens: Some(self.deps.config.agent.max_output_tokens),
+                temperature: None,
+                reasoning_effort: reasoning_effort.clone(),
+            };
+
+            // Run the call and forward its deltas as they arrive.
+            let (tx, mut rx) = mpsc::channel::<ModelEvent>(64);
+            let chat = client.chat(request, tx, cancel.clone());
+            tokio::pin!(chat);
+            let mut streamed = String::new();
+            let outcome = loop {
+                tokio::select! {
+                    out = &mut chat => {
+                        while let Ok(ev) = rx.try_recv() {
+                            forward(ev, &events, &mut streamed).await;
+                        }
+                        break Some(out);
+                    }
+                    Some(ev) = rx.recv() => forward(ev, &events, &mut streamed).await,
+                    _ = cancel.cancelled() => break None,
+                }
+            };
+            let outcome = match outcome {
+                Some(Ok(outcome)) => outcome,
+                None | Some(Err(_)) if cancel.is_cancelled() => {
+                    let said = if streamed.trim().is_empty() { CANCELLED_NOTE } else { streamed.as_str() };
+                    store.append(&session.id, &Message::assistant(said, vec![]))?;
+                    return reply(streamed, StopReason::Cancelled);
+                }
+                Some(Err(e)) => {
+                    self.close_open_turn(&session.id, &history, FAILED_NOTE);
+                    return Err(e.context(format!("The model call failed (step {} of this turn)", step + 1)));
+                }
+                None => bail!("The model call stopped without a result."),
+            };
+
+            let usage = &outcome.usage;
+            let _ = events
+                .send(Event::Metrics {
+                    metrics: TurnMetrics {
+                        prompt_tokens: usage.prompt_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        ttft_ms: usage.ttft_ms,
+                        total_ms: usage.total_ms,
+                    },
+                })
+                .await;
+            tracing::debug!(
+                session = %session.id,
+                step,
+                prompt_tokens = usage.prompt_tokens,
+                cached_tokens = usage.cached_tokens,
+                "model call"
+            );
+
+            // The assistant message is stored exactly as the model produced it.
+            let assistant = outcome.message;
+            let seq = store.append(&session.id, &assistant)?;
+            if !assistant.content.is_empty() {
+                last_text = assistant.content.clone();
+            }
+            let calls = assistant.tool_calls.clone();
+            history.push((seq, assistant));
+            if calls.is_empty() {
+                return reply(last_text, StopReason::Done);
+            }
+
+            // Every call gets a result message, even after a cancel: a call without a
+            // result would make the stored history invalid for the next turn.
+            for call in &calls {
+                let output = if cancel.is_cancelled() {
+                    ToolOutput::error("Not run: the user cancelled.")
+                } else {
+                    self.run_call(call, &turn).await
+                };
+                let result = Message::tool_result(call.id.clone(), output.content);
+                let seq = store.append(&session.id, &result)?;
+                history.push((seq, result));
+            }
+        }
+        reply(last_text, StopReason::StepLimit)
+    }
+
+    /// Have a local model read everything the next question will start with: the fixed
+    /// prompt, the session's messages so far (`None`: a new session) and the desktop
+    /// context. The server keeps what it read, so the question itself is then the only new
+    /// text and the answer starts at once. One token is asked for. Calls run one at a time
+    /// and only the newest of those waiting runs; a call is never cut short, because a
+    /// model server may not take a dropped request well. Nothing happens for a model that
+    /// is not local. `wait` gives a newer call that long to take this one's place.
+    pub async fn prime(&self, session: Option<&str>, wait: std::time::Duration) -> Result<()> {
+        if !self.deps.config.agent.warm_up {
+            return Ok(());
+        }
+        let mine = self.prime_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let superseded = || self.prime_calls.load(Ordering::SeqCst) != mine || self.turns.load(Ordering::SeqCst) > 0;
+        tokio::time::sleep(wait).await;
+        if superseded() {
+            return Ok(());
+        }
+        let Some(active) = self.deps.models.active().await else { return Ok(()) };
+        if active.location != "local" {
+            return Ok(());
+        }
+        let (mut messages, tools) = match session {
+            Some(id) => {
+                let Some(session) = self.deps.store.session(id)? else { return Ok(()) };
+                let history = self.deps.store.messages(&session.id, session.cut_seq)?;
+                if history.last().is_some_and(|(_, m)| m.role == Role::User) {
+                    return Ok(()); // a turn is open; the next request is not a new question
+                }
+                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools)
+            }
+            None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone()),
+        };
+        let desktop = (self.deps.context)().await;
+        messages.push(Message::user(prompt::user_message(&desktop, "")));
+        let request = ChatRequest {
+            messages,
+            tools,
+            max_tokens: Some(1),
+            temperature: None,
+            reasoning_effort: self.reasoning_effort(&active),
+        };
+        let client = self.deps.models.client().await?;
+        let _one_at_a_time = self.priming.lock().await;
+        if superseded() {
+            return Ok(()); // a newer call, or a turn, came while this one waited
+        }
+        let started = std::time::Instant::now();
+        let (events, receiver) = mpsc::channel(1);
+        drop(receiver);
+        client.chat(request, events, CancellationToken::new()).await?;
+        tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
+        Ok(())
+    }
+
+    /// The thinking effort to ask `model` for: the configured one, for a local model only.
+    fn reasoning_effort(&self, model: &omakai_core::proto::ActiveModel) -> Option<String> {
+        self.deps.config.agent.reasoning_effort.clone().filter(|e| !e.trim().is_empty() && model.location == "local")
+    }
+
+    fn fresh_system_prompt(&self) -> String {
+        let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
+        let budget = (self.deps.config.agent.fixed_prompt_tokens as usize * 4).saturating_sub(tools_bytes);
+        let index = self.deps.skills.index();
+        // Only when it is installed: asking for a skill that is not there is an error, not news.
+        let quick = index.iter().any(|s| s.name == prompt::QUICK_SKILL).then(|| self.deps.skills.load(prompt::QUICK_SKILL).ok()).flatten();
+        prompt::system_prompt_with(&index, quick.as_deref(), budget)
+    }
+
+    fn new_session(&self) -> Result<SessionRecord> {
+        let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
+        let system = self.fresh_system_prompt();
+        let fixed_tokens = (system.len() + tools_bytes) / 4;
+        if fixed_tokens > self.deps.config.agent.fixed_prompt_tokens as usize {
+            tracing::warn!(
+                fixed_tokens,
+                budget = self.deps.config.agent.fixed_prompt_tokens,
+                "the fixed prompt is over budget: tool descriptions are too long"
+            );
+        }
+        self.deps.store.create_session(&system, &self.specs)
+    }
+
+    /// A turn that ends without an answer still gets an assistant message, so the next
+    /// turn does not put two user messages in a row (strict chat templates reject that).
+    fn close_open_turn(&self, session: &str, history: &[(i64, Message)], note: &str) {
+        if history.last().is_some_and(|(_, m)| m.role == Role::User)
+            && let Err(e) = self.deps.store.append(session, &Message::assistant(note, vec![]))
+        {
+            tracing::warn!(session, "cannot store the end-of-turn note: {e:#}");
+        }
+    }
+
+    /// Run one tool call from the model: parse, classify, ask if needed, run.
+    /// Always emits `ToolStarted` then `ToolFinished`, and always returns a result for the model.
+    async fn run_call(&self, call: &ToolCall, turn: &Turn<'_>) -> ToolOutput {
+        let (tool_name, summary, output) = self.dispatch(call, turn).await;
+        let output = cap(output, self.deps.config.agent.tool_output_bytes.saturating_mul(2));
+        if !summary.is_empty() {
+            // `dispatch` could not emit ToolStarted itself: nothing ran.
+            self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: tool_name, summary }).await;
+        }
+        let event =
+            Event::ToolFinished { call_id: call.id.clone(), ok: !output.is_error, preview: preview(&output.content) };
+        self.emit(turn, event).await;
+        output
+    }
+
+    /// Returns `(tool name, summary, output)`. The summary is empty when `ToolStarted` was
+    /// already emitted (the call got as far as a risk decision).
+    async fn dispatch(&self, call: &ToolCall, turn: &Turn<'_>) -> (String, String, ToolOutput) {
+        let fail = |name: &str, message: String| {
+            let shown = if name.is_empty() { "(unnamed tool)" } else { name };
+            (shown.to_string(), shown.to_string(), ToolOutput::error(message))
+        };
+
+        let args = match parse_arguments(&call.arguments) {
+            Ok(args) => args,
+            Err(why) => return fail(&call.name, format!("The arguments for {} are {why}. Send one JSON object that matches the tool's schema.", call.name)),
+        };
+
+        match call.name.as_str() {
+            "find_tools" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let summary = format!("find_tools {query}");
+                self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary }).await;
+                let tools = self.deferred_tools().await;
+                let mut found = meta::find_tools(&tools, &query);
+                // The model asks here for anything it cannot find, Omarchy's commands included.
+                let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
+                if !commands.is_empty() {
+                    let lead = "Omarchy commands that may fit (run one with the omarchy tool; `command` is the line up to the colon):";
+                    found = ToolOutput::ok(format!("{lead}\n{commands}\n\n{}", found.content));
+                }
+                ("find_tools".into(), String::new(), found)
+            }
+            "call_tool" => {
+                let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+                    return fail("call_tool", "call_tool needs \"name\": the exact tool name returned by find_tools.".into());
+                };
+                let inner = match meta::inner_arguments(args.get("arguments")) {
+                    Ok(inner) => inner,
+                    Err(why) => return fail(name, format!("\"arguments\" for {name} is {why}. Send a JSON object that matches the tool's schema.")),
+                };
+                // A core tool named here works too; small models mix the two up.
+                let tool = match self.core_tool(name) {
+                    Some(tool) => Some(tool),
+                    None => self.deferred_tool(name).await,
+                };
+                match tool {
+                    Some(tool) => self.guarded(name, tool, inner, call, turn).await,
+                    None => {
+                        let tools = self.deferred_tools().await;
+                        fail(name, meta::unknown_tool(&tools, name))
+                    }
+                }
+            }
+            name => {
+                // A deferred tool called directly (without call_tool) is also accepted.
+                let tool = match self.core_tool(name) {
+                    Some(tool) => Some(tool),
+                    None => self.deferred_tool(name).await,
+                };
+                match tool {
+                    Some(tool) => self.guarded(name, tool, args, call, turn).await,
+                    None => fail(
+                        name,
+                        format!(
+                            "There is no tool named {name}. The tools are: {}, find_tools, call_tool. For anything else, search with find_tools.",
+                            self.core.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                        ),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Apply the tool's risk decision, then run it.
+    async fn guarded(
+        &self,
+        name: &str,
+        tool: Arc<dyn Tool>,
+        args: Value,
+        call: &ToolCall,
+        turn: &Turn<'_>,
+    ) -> (String, String, ToolOutput) {
+        let decision = tool.risk(&args);
+        let started = Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone() };
+        self.emit(turn, started).await;
+        let done = |output| (name.to_string(), String::new(), output);
+
+        match decision.risk {
+            Risk::ReadOnly => {}
+            Risk::Deny => {
+                return done(ToolOutput::error(format!(
+                    "Refused: `{}` is not allowed. {} Do not retry it or try another way; tell the user why.",
+                    decision.summary, decision.reason
+                )));
+            }
+            Risk::Ask => {
+                let key = (name.to_string(), decision.summary.clone());
+                if let Some(unattended) = turn.unattended {
+                    // Nobody to ask, and "allow everything" is a choice made for attended use.
+                    if !unattended.allows(name, &decision.summary) {
+                        tracing::info!(tool = name, summary = %decision.summary, "refused: not approved for this unattended run");
+                        return done(ToolOutput::error(format!(
+                            "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
+                            decision.summary
+                        )));
+                    }
+                } else if match turn.asking {
+                    // A channel decides for itself: yolo is a choice made at the desktop.
+                    Some(omakai_core::proto::Asking::Always) => false,
+                    Some(omakai_core::proto::Asking::Never) => true,
+                    None => self.deps.approver.allows_everything(),
+                } {
+                    tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                } else if !self.is_allowed(turn.session, &key) {
+                    let approval = Approval {
+                        id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
+                        session: turn.session.to_string(),
+                        tool: name.to_string(),
+                        summary: decision.summary.clone(),
+                        reason: decision.reason.clone(),
+                        always_ask: turn.asking == Some(omakai_core::proto::Asking::Always),
+                    };
+                    self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
+                    let approval_id = approval.id.clone();
+                    let answer = tokio::select! {
+                        answer = self.deps.approver.request(approval) => answer,
+                        _ = turn.cancel.cancelled() => Decision::Deny,
+                    };
+                    self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
+                    match answer {
+                        Decision::Allow => {}
+                        Decision::AllowSession => self.remember(turn.session, key),
+                        Decision::Deny => {
+                            return done(ToolOutput::error(format!(
+                                "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
+                                decision.summary
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let ctx = ToolCtx { session: turn.session.to_string(), cwd: turn.cwd.clone(), cancel: turn.cancel.clone() };
+        let output = tokio::select! {
+            output = tool.call(args, &ctx) => output,
+            _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),
+        };
+        done(output)
+    }
+
+    fn core_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.core.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+    }
+
+    async fn deferred_tools(&self) -> Vec<(ToolSpec, Arc<dyn Tool>)> {
+        let mut out = Vec::new();
+        for provider in &self.deps.deferred {
+            out.extend(provider.tools().await.into_iter().map(|t| (t.spec(), t)));
+        }
+        out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        out
+    }
+
+    async fn deferred_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.deferred_tools().await.into_iter().find(|(spec, _)| spec.name == name).map(|(_, t)| t)
+    }
+
+    fn is_allowed(&self, session: &str, key: &(String, String)) -> bool {
+        let allowed = self.allowed.lock().unwrap_or_else(|p| p.into_inner());
+        allowed.get(session).is_some_and(|set| set.contains(key))
+    }
+
+    fn remember(&self, session: &str, key: (String, String)) {
+        let mut allowed = self.allowed.lock().unwrap_or_else(|p| p.into_inner());
+        allowed.entry(session.to_string()).or_default().insert(key);
+    }
+
+    async fn emit(&self, turn: &Turn<'_>, event: Event) {
+        let _ = turn.events.send(event).await;
+    }
+}
+
+async fn forward(event: ModelEvent, events: &mpsc::Sender<Event>, streamed: &mut String) {
+    let event = match event {
+        ModelEvent::TextDelta(text) => {
+            streamed.push_str(&text);
+            Event::TextDelta { text }
+        }
+        ModelEvent::ReasoningDelta(text) => Event::ReasoningDelta { text },
+    };
+    let _ = events.send(event).await;
+}
+
+/// The messages of a request: the stored system prompt (plus the constant compaction
+/// note once turns were dropped), then the stored history, untouched.
+fn request_messages(system_prompt: &str, compacted: bool, history: &[(i64, Message)]) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(Message::system(if compacted {
+        format!("{system_prompt}{}", prompt::COMPACTION_NOTE)
+    } else {
+        system_prompt.to_string()
+    }));
+    messages.extend(history.iter().map(|(_, m)| m.clone()));
+    messages
+}
+
+fn message_bytes(message: &Message) -> usize {
+    // Close to what goes on the wire: content, tool-call text and a little framing.
+    32 + message.content.len()
+        + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
+        + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
+}
+
+/// Decide whether to compact. Tokens are estimated as bytes / 4. Returns the sequence
+/// number of the user message the history should now start at, or `None` to leave it.
+/// Only whole turns are dropped, oldest first; the current turn is always kept.
+fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32) -> Option<i64> {
+    let context_bytes = context_tokens as f64 * 4.0;
+    let sizes: Vec<usize> = history.iter().map(|(_, m)| message_bytes(m)).collect();
+    let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
+    if (total as f64) <= context_bytes * COMPACT_ABOVE {
+        return None;
+    }
+    let target = (context_bytes * COMPACT_TO) as usize;
+    let mut remaining = total;
+    let mut best = None;
+    for (i, (seq, message)) in history.iter().enumerate() {
+        if i > 0 && message.role == Role::User {
+            best = Some(*seq);
+            if remaining <= target {
+                break;
+            }
+        }
+        remaining -= sizes[i];
+    }
+    best
+}
+
+/// The model's argument text as a JSON object. Empty text counts as `{}`.
+fn parse_arguments(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        Ok(_) => Err("not a JSON object".into()),
+        Err(e) => Err(format!("not valid JSON ({e})")),
+    }
+}
+
+fn floor_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Last line of defence for the context window. Tools cap their own output; this only
+/// cuts a result that ignored the limit, keeping the head and the tail.
+fn cap(output: ToolOutput, max_bytes: usize) -> ToolOutput {
+    if max_bytes == 0 || output.content.len() <= max_bytes {
+        return output;
+    }
+    let text = &output.content;
+    let head = floor_boundary(text, max_bytes * 3 / 4);
+    let mut tail = text.len() - max_bytes / 4;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let content = format!("{}\n[... {} bytes cut ...]\n{}", &text[..head], tail - head, &text[tail..]);
+    ToolOutput { content, is_error: output.is_error }
+}
+
+fn preview(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim_end();
+    match line.char_indices().nth(PREVIEW_CHARS) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(seq: i64, bytes: usize) -> Vec<(i64, Message)> {
+        vec![(seq, Message::user("u".repeat(bytes))), (seq + 1, Message::assistant("ok", vec![]))]
+    }
+
+    #[test]
+    fn no_cut_below_the_threshold() {
+        let history = [turn(1, 1000), turn(3, 1000)].concat();
+        // context 1000 tokens = 4000 bytes; 2.6k bytes is under the 75% line.
+        assert_eq!(choose_cut(&history, 500, 1000), None);
+        assert_eq!(choose_cut(&history, 0, 1000), None);
+    }
+
+    #[test]
+    fn cut_lands_on_a_user_message_and_reaches_the_target() {
+        // context 1000 tokens = 4000 bytes; compact above 3000, down to 2000.
+        let history = [turn(1, 900), turn(3, 900), turn(5, 900), turn(7, 300)].concat();
+        let cut = choose_cut(&history, 400, 1000).unwrap();
+        assert_eq!(cut, 5, "drops the two oldest turns");
+        assert_eq!(history.iter().find(|(s, _)| *s == cut).unwrap().1.role, Role::User);
+    }
+
+    #[test]
+    fn the_current_turn_is_never_dropped() {
+        let history = [turn(1, 100), turn(3, 9000)].concat();
+        assert_eq!(choose_cut(&history, 0, 1000), Some(3));
+        let only = turn(1, 9000);
+        assert_eq!(choose_cut(&only, 0, 1000), None);
+    }
+
+    #[test]
+    fn arguments_must_be_an_object() {
+        assert!(parse_arguments("").unwrap().as_object().unwrap().is_empty());
+        assert_eq!(parse_arguments(r#"{"a":1}"#).unwrap()["a"], 1);
+        assert!(parse_arguments("[1]").unwrap_err().contains("JSON object"));
+        assert!(parse_arguments("{").unwrap_err().contains("not valid JSON"));
+    }
+
+    #[test]
+    fn cap_keeps_head_and_tail_on_char_boundaries() {
+        let text = format!("HEAD{}TAIL", "é".repeat(5000));
+        let out = cap(ToolOutput::ok(text.clone()), 1000);
+        assert!(out.content.starts_with("HEAD") && out.content.ends_with("TAIL"));
+        assert!(out.content.len() < 1100 && out.content.contains("bytes cut"));
+        assert_eq!(cap(ToolOutput::ok("short"), 1000).content, "short");
+    }
+
+    #[test]
+    fn preview_is_one_short_line() {
+        assert_eq!(preview("first\nsecond"), "first");
+        assert_eq!(preview(&"x".repeat(500)).chars().count(), PREVIEW_CHARS + 1);
+    }
+}

@@ -1,0 +1,546 @@
+//! The MCP host: keeps one client per enabled server in `mcp.toml` and offers their tools.
+
+use crate::config::{McpFile, ServerEntry, Target, validate_name};
+use crate::oauth::{self, LoginRequest, ServerCredentials};
+use crate::tokens::{TokenStore, default_token_store};
+use crate::tool::McpTool;
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
+use omakai_core::{Config, Tool, ToolProvider};
+use omakai_proto::{McpAddParams, McpServerInfo};
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::service::RunningService;
+use rmcp::transport::auth::AuthClient;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{RoleClient, ServiceExt};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, RwLock};
+
+/// How long a server gets to start and answer the MCP handshake. Generous, because
+/// `npx`/`uvx` servers download themselves on first run.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a failing local server's stderr is shown in `detail`.
+const STDERR_TAIL: usize = 1500;
+
+type Client = RunningService<RoleClient, ClientConfig>;
+
+/// Where the host keeps its files. `McpHost::start` uses the standard places; tests pass their own.
+#[derive(Clone)]
+pub struct HostOptions {
+    /// The `mcp.toml` to read and write.
+    pub config_path: PathBuf,
+    /// Where OAuth tokens are kept.
+    pub tokens: Arc<dyn TokenStore>,
+    /// How long `login` waits for the browser to come back.
+    pub login_timeout: Duration,
+}
+
+impl HostOptions {
+    /// `config_dir()/mcp.toml`, and the keyring (Linux) or `state_dir()/mcp-tokens/`.
+    pub fn standard() -> Self {
+        Self {
+            config_path: omakai_proto::paths::config_dir().join("mcp.toml"),
+            tokens: default_token_store(omakai_proto::paths::state_dir().join("mcp-tokens")),
+            login_timeout: oauth::LOGIN_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Connected,
+    Disabled,
+    NeedsLogin,
+    Error,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Connected => "connected",
+            State::Disabled => "disabled",
+            State::NeedsLogin => "needs_login",
+            State::Error => "error",
+        }
+    }
+}
+
+struct Slot {
+    entry: ServerEntry,
+    state: State,
+    detail: Option<String>,
+    /// `WWW-Authenticate` from the server's 401, used to seed the login.
+    challenge: Option<String>,
+    tools: Vec<Arc<McpTool>>,
+    client: Option<Client>,
+}
+
+impl Slot {
+    fn idle(entry: ServerEntry, state: State, detail: Option<String>) -> Self {
+        Self { entry, state, detail, challenge: None, tools: vec![], client: None }
+    }
+
+    fn alive(&self) -> bool {
+        self.state == State::Connected
+            && self.client.as_ref().is_some_and(|c| !c.is_closed() && !c.peer().is_transport_closed())
+    }
+
+    async fn close(mut self) {
+        if let Some(client) = self.client.take() {
+            // Closing also ends a local server's process. Do not let a stuck server hold us up.
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+        }
+    }
+}
+
+/// Connects to the MCP servers in `mcp.toml` and exposes their tools as deferred tools.
+pub struct McpHost {
+    options: HostOptions,
+    call_timeout: Duration,
+    output_bytes: usize,
+    /// One change (add, remove, enable, reload, the end of a login) at a time.
+    changes: Mutex<()>,
+    servers: RwLock<BTreeMap<String, Slot>>,
+}
+
+impl McpHost {
+    /// Read `config_dir()/mcp.toml` and connect every enabled server, all at once. A server
+    /// that fails does not fail the host: it is listed with state `error` or `needs_login`.
+    /// Only an unreadable `mcp.toml` is an error.
+    pub async fn start(config: &Config) -> Result<Arc<Self>> {
+        Self::start_with(config, HostOptions::standard()).await
+    }
+
+    /// `start` with explicit file locations and token store.
+    pub async fn start_with(config: &Config, options: HostOptions) -> Result<Arc<Self>> {
+        if config.mcp.dpop {
+            tracing::debug!("mcp.dpop is set, but DPoP is not part of MCP yet and is not implemented; ignoring it");
+        }
+        let host = Arc::new(Self {
+            options,
+            call_timeout: Duration::from_secs(config.mcp.call_timeout_secs.max(1)),
+            output_bytes: config.agent.tool_output_bytes,
+            changes: Mutex::new(()),
+            servers: RwLock::new(BTreeMap::new()),
+        });
+        host.reload().await?;
+        Ok(host)
+    }
+
+    /// Every server in `mcp.toml`, by name.
+    pub async fn list(&self) -> Vec<McpServerInfo> {
+        let servers = self.servers.read().await;
+        servers
+            .iter()
+            .map(|(name, slot)| {
+                let stopped = slot.state == State::Connected && !slot.alive();
+                let (state, detail, tools) = if stopped {
+                    let detail = format!("the server stopped. Restart it with: omakai mcp enable {name}");
+                    (State::Error, Some(detail), 0)
+                } else {
+                    (slot.state, slot.detail.clone(), slot.tools.len() as u32)
+                };
+                McpServerInfo {
+                    name: name.clone(),
+                    target: slot.entry.display_target(),
+                    transport: slot.entry.transport().to_string(),
+                    enabled: slot.entry.enabled,
+                    state: state.as_str().to_string(),
+                    detail,
+                    tools,
+                }
+            })
+            .collect()
+    }
+
+    /// Add a server to `mcp.toml` and connect it. `http(s)://...` is a remote server, anything
+    /// else is a command line. A server that cannot connect is still added (see `list`).
+    pub async fn add(&self, params: McpAddParams) -> Result<()> {
+        let name = params.name.trim().to_string();
+        validate_name(&name)?;
+        let entry = ServerEntry::from_target(&params.target, &params.env)?;
+        let _changing = self.changes.lock().await;
+        let mut file = McpFile::load(&self.options.config_path)?;
+        if file.servers.contains_key(&name) {
+            bail!("an MCP server named `{name}` already exists. Remove it first with: omakai mcp remove {name}");
+        }
+        file.servers.insert(name.clone(), entry.clone());
+        file.save(&self.options.config_path)?;
+        // A stale login under this name must not be reused for a new server.
+        self.options.tokens.clear(&name).await.ok();
+        let slot = self.connect(&name, entry).await;
+        self.replace(name, Some(slot)).await;
+        Ok(())
+    }
+
+    /// Remove a server from `mcp.toml`, stop it and forget its login.
+    pub async fn remove(&self, name: &str) -> Result<()> {
+        let _changing = self.changes.lock().await;
+        let mut file = McpFile::load(&self.options.config_path)?;
+        if file.servers.remove(name).is_none() {
+            return Err(self.unknown(name, &file));
+        }
+        file.save(&self.options.config_path)?;
+        self.replace(name.to_string(), None).await;
+        if let Err(e) = self.options.tokens.clear(name).await {
+            tracing::warn!("could not forget the login of `{name}`: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// Enable (and connect) or disable (and stop) a server, and record it in `mcp.toml`.
+    /// Enabling a server that is already running restarts it.
+    pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {
+        let _changing = self.changes.lock().await;
+        let mut file = McpFile::load(&self.options.config_path)?;
+        let Some(entry) = file.servers.get_mut(name) else {
+            return Err(self.unknown(name, &file));
+        };
+        entry.enabled = enabled;
+        let entry = entry.clone();
+        file.save(&self.options.config_path)?;
+        let slot = self.connect(name, entry).await;
+        self.replace(name.to_string(), Some(slot)).await;
+        Ok(())
+    }
+
+    /// Run the OAuth login of a remote server. The address to open in the browser is sent on
+    /// `auth_url`; this returns once the browser came back and the server is connected.
+    pub async fn login(&self, name: &str, auth_url: tokio::sync::mpsc::Sender<String>) -> Result<()> {
+        let (entry, challenge) = {
+            let servers = self.servers.read().await;
+            let Some(slot) = servers.get(name) else {
+                let known: Vec<&str> = servers.keys().map(String::as_str).collect();
+                bail!("there is no MCP server named `{name}`. {}", known_servers(&known));
+            };
+            (slot.entry.clone(), slot.challenge.clone())
+        };
+        let (url, client_id) = match entry.target() {
+            Ok(Target::Http { url, client_id }) => (url, client_id),
+            Ok(Target::Stdio { .. }) => {
+                bail!("`{name}` is a local command, so there is nothing to log in to. Only remote (https) servers use a login.")
+            }
+            Err(e) => bail!("`{name}` is not set up correctly: {e}"),
+        };
+        if !entry.enabled {
+            bail!("`{name}` is disabled. Enable it first with: omakai mcp enable {name}");
+        }
+        let request = LoginRequest {
+            server: name,
+            url: &url,
+            client_id: client_id.as_deref(),
+            challenge: challenge.as_deref(),
+            timeout: self.options.login_timeout,
+        };
+        oauth::login(request, self.credentials(name, &url), auth_url).await?;
+
+        let _changing = self.changes.lock().await;
+        // The server may have been removed or changed while the browser was open.
+        let current = McpFile::load(&self.options.config_path)?.servers.remove(name);
+        if current.as_ref() != Some(&entry) {
+            bail!("`{name}` changed in mcp.toml during the login. Run `omakai mcp login {name}` again.");
+        }
+        let slot = self.connect(name, entry).await;
+        let outcome = match slot.state {
+            State::Connected => Ok(()),
+            _ => Err(anyhow!(
+                "the login for `{name}` worked, but the server still cannot be used: {}",
+                slot.detail.as_deref().unwrap_or("no details")
+            )),
+        };
+        self.replace(name.to_string(), Some(slot)).await;
+        outcome
+    }
+
+    /// Re-read `mcp.toml`. Servers whose entry did not change and that are still running keep
+    /// their connection; the rest are (re)connected, all at once.
+    pub async fn reload(&self) -> Result<()> {
+        let _changing = self.changes.lock().await;
+        let file = McpFile::load(&self.options.config_path)?;
+
+        let mut stale = Vec::new();
+        let mut wanted = Vec::new();
+        {
+            let mut servers = self.servers.write().await;
+            let names: Vec<String> = servers.keys().cloned().collect();
+            for name in names {
+                let keep = match (servers.get(&name), file.servers.get(&name)) {
+                    (Some(slot), Some(entry)) => slot.entry == *entry && (slot.alive() || slot.state == State::Disabled),
+                    _ => false,
+                };
+                if !keep && let Some(slot) = servers.remove(&name) {
+                    stale.push(slot);
+                }
+            }
+            for (name, entry) in &file.servers {
+                if !servers.contains_key(name) {
+                    wanted.push((name.clone(), entry.clone()));
+                }
+            }
+        }
+        for slot in stale {
+            slot.close().await;
+        }
+
+        let mut connecting = tokio::task::JoinSet::new();
+        for (name, entry) in wanted {
+            let connector = self.connector();
+            connecting.spawn(async move {
+                let slot = connector.connect(&name, entry).await;
+                (name, slot)
+            });
+        }
+        let mut connected = Vec::new();
+        while let Some(joined) = connecting.join_next().await {
+            match joined {
+                Ok(pair) => connected.push(pair),
+                Err(e) => tracing::error!("connecting an MCP server crashed: {e}"),
+            }
+        }
+        let mut servers = self.servers.write().await;
+        for (name, slot) in connected {
+            servers.insert(name, slot);
+        }
+        Ok(())
+    }
+
+    /// Stop every server. The host can be started again with `reload`.
+    pub async fn shutdown(&self) {
+        let _changing = self.changes.lock().await;
+        let slots: Vec<(String, Slot)> = std::mem::take(&mut *self.servers.write().await).into_iter().collect();
+        let mut closing = tokio::task::JoinSet::new();
+        for (_, slot) in slots {
+            closing.spawn(slot.close());
+        }
+        while closing.join_next().await.is_some() {}
+    }
+
+    fn unknown(&self, name: &str, file: &McpFile) -> anyhow::Error {
+        let known: Vec<&str> = file.servers.keys().map(String::as_str).collect();
+        anyhow!("there is no MCP server named `{name}`. {}", known_servers(&known))
+    }
+
+    fn credentials(&self, name: &str, url: &str) -> ServerCredentials {
+        ServerCredentials { store: self.options.tokens.clone(), key: name.to_string(), url: url.to_string() }
+    }
+
+    fn connector(&self) -> Connector {
+        Connector { tokens: self.options.tokens.clone(), call_timeout: self.call_timeout, output_bytes: self.output_bytes }
+    }
+
+    async fn connect(&self, name: &str, entry: ServerEntry) -> Slot {
+        self.connector().connect(name, entry).await
+    }
+
+    /// Swap one server's slot and close the old connection.
+    async fn replace(&self, name: String, slot: Option<Slot>) {
+        let old = {
+            let mut servers = self.servers.write().await;
+            match slot {
+                Some(slot) => servers.insert(name, slot),
+                None => servers.remove(&name),
+            }
+        };
+        if let Some(old) = old {
+            old.close().await;
+        }
+    }
+}
+
+fn known_servers(known: &[&str]) -> String {
+    if known.is_empty() {
+        "No servers are set up yet; add one with: omakai mcp add <name> <command-or-url>".to_string()
+    } else {
+        format!("Known servers: {}.", known.join(", "))
+    }
+}
+
+#[async_trait]
+impl ToolProvider for McpHost {
+    /// The tools of every connected server, named `<server>__<tool>` and sorted by name.
+    async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let servers = self.servers.read().await;
+        let mut tools: Vec<Arc<McpTool>> =
+            servers.values().filter(|slot| slot.alive()).flat_map(|slot| slot.tools.iter().cloned()).collect();
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        tools.into_iter().map(|tool| tool as Arc<dyn Tool>).collect()
+    }
+}
+
+/// What it takes to connect one server, without borrowing the host (so it can run in a task).
+struct Connector {
+    tokens: Arc<dyn TokenStore>,
+    call_timeout: Duration,
+    output_bytes: usize,
+}
+
+enum ConnectError {
+    NeedsLogin { challenge: Option<String> },
+    Failed(String),
+}
+
+fn client_config() -> ClientConfig {
+    ClientConfig::new(ClientCapabilities::default(), Implementation::new("omakai", env!("CARGO_PKG_VERSION")))
+}
+
+impl Connector {
+    /// Never fails: a server that cannot be used becomes a slot that says why.
+    async fn connect(&self, name: &str, entry: ServerEntry) -> Slot {
+        if !entry.enabled {
+            return Slot::idle(entry, State::Disabled, None);
+        }
+        let target = match entry.target() {
+            Ok(target) => target,
+            Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}"))),
+        };
+        let connected = match &target {
+            Target::Stdio { command, args, env } => self.connect_stdio(command, args, env).await,
+            Target::Http { url, .. } => self.connect_http(name, url).await,
+        };
+        let client = match connected {
+            Ok(client) => client,
+            Err(ConnectError::NeedsLogin { challenge }) => {
+                let mut slot = Slot::idle(entry, State::NeedsLogin, Some(format!("log in with: omakai mcp login {name}")));
+                slot.challenge = challenge;
+                return slot;
+            }
+            Err(ConnectError::Failed(why)) => {
+                tracing::warn!(server = name, "MCP server unavailable: {why}");
+                return Slot::idle(entry, State::Error, Some(why));
+            }
+        };
+        let listed = match tokio::time::timeout(CONNECT_TIMEOUT, client.peer().list_all_tools()).await {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(e)) => {
+                let slot = Slot { client: Some(client), ..Slot::idle(entry, State::Error, Some(format!("connected, but listing its tools failed: {e}"))) };
+                return detach(slot).await;
+            }
+            Err(_) => {
+                let why = format!("connected, but it did not list its tools within {} s", CONNECT_TIMEOUT.as_secs());
+                let slot = Slot { client: Some(client), ..Slot::idle(entry, State::Error, Some(why)) };
+                return detach(slot).await;
+            }
+        };
+        let mut tools: Vec<Arc<McpTool>> = Vec::with_capacity(listed.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for tool in listed {
+            if seen.insert(tool.name.to_string()) {
+                tools.push(Arc::new(McpTool::new(name, tool, client.peer().clone(), self.call_timeout, self.output_bytes)));
+            }
+        }
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        tracing::info!(server = name, tools = tools.len(), "MCP server connected");
+        Slot { entry, state: State::Connected, detail: None, challenge: None, tools, client: Some(client) }
+    }
+
+    async fn connect_stdio(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Client, ConnectError> {
+        let mut process = tokio::process::Command::new(command);
+        process.args(args).envs(env);
+        let (transport, stderr) = TokioChildProcess::builder(process).stderr(Stdio::piped()).spawn().map_err(|e| {
+            ConnectError::Failed(format!("cannot start `{command}`: {e}. Check that it is installed and on PATH."))
+        })?;
+        // Keep draining stderr for the life of the process (a full pipe would block the
+        // server), remembering the last lines to explain a failed start.
+        let tail = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        if let Some(mut stderr) = stderr {
+            let tail = tail.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > STDERR_TAIL {
+                        let cut = tail.len() - STDERR_TAIL;
+                        tail.drain(..cut);
+                    }
+                }
+            });
+        }
+        let said = |tail: &StdMutex<Vec<u8>>| {
+            let bytes = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if text.is_empty() { String::new() } else { format!(" It printed: {text}") }
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(e)) => {
+                // Give the stderr reader a moment to catch the last words.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(ConnectError::Failed(format!(
+                    "`{command}` started but did not speak MCP on stdin/stdout: {e}.{}",
+                    said(&tail)
+                )))
+            }
+            Err(_) => Err(ConnectError::Failed(format!(
+                "`{command}` did not finish the MCP handshake within {} s.{}",
+                CONNECT_TIMEOUT.as_secs(),
+                said(&tail)
+            ))),
+        }
+    }
+
+    async fn connect_http(&self, name: &str, url: &str) -> Result<Client, ConnectError> {
+        let credentials = ServerCredentials { store: self.tokens.clone(), key: name.to_string(), url: url.to_string() };
+        let mut manager = oauth::manager(url, credentials)
+            .await
+            .map_err(|e| ConnectError::Failed(format!("cannot prepare a connection to {url}: {e}")))?;
+        // With a stored login this looks up the authorization server (needed to refresh the
+        // token). Without one it does nothing, and the request goes out without a token.
+        if let Err(e) = manager.initialize_from_store().await {
+            return Err(ConnectError::Failed(format!("cannot use the stored login for {url}: {e}")));
+        }
+        let http = AuthClient::new(reqwest::Client::default(), manager);
+        let transport = StreamableHttpClientTransport::with_client(http, StreamableHttpClientTransportConfig::with_uri(url));
+        match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(e)) if e.is_authorization_required() => {
+                Err(ConnectError::NeedsLogin { challenge: e.auth_challenge().map(str::to_string) })
+            }
+            Ok(Err(e)) => Err(ConnectError::Failed(format!("cannot connect to {url}: {}", error_chain(&e)))),
+            Err(_) => Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
+        }
+    }
+}
+
+/// Close the connection of a slot that ended up unusable, keeping its explanation.
+async fn detach(mut slot: Slot) -> Slot {
+    if let Some(client) = slot.client.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+    }
+    slot
+}
+
+/// An error and its causes on one line; transport errors hide the useful part in `source`.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+impl std::fmt::Debug for McpHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpHost").field("config_path", &self.options.config_path).finish_non_exhaustive()
+    }
+}

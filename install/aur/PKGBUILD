@@ -1,0 +1,74 @@
+# Maintainer: Alvaro Inckot (https://github.com/alvaroinckot)
+#
+# Binary package for Omakai. It repackages the release tarball that
+# install/make-release.sh builds and the release workflow attaches to the
+# GitHub release:
+#
+#   omakai-<version>/omakai, omakaid   -> /usr/bin
+#   omakai-<version>/LICENSE           -> /usr/share/licenses/omakai-bin
+#   omakai-<version>/skills/           -> /usr/share/omakai/skills
+#   omakai-<version>/recipes/          -> /usr/share/omakai/recipes (optional)
+#   omakai-<version>/shell-plugin/     -> /usr/share/omakai/shell-plugin
+#   omakai-<version>/install/          -> /usr/share/omakai/install
+#   omakai-<version>/install/omakai.service -> /usr/lib/systemd/user (as well)
+#
+# The package only puts files under /usr. The per-user setup (enabling the
+# service, the bar widget, the menu entry, the keybinding) is done by
+# /usr/share/omakai/install/install.sh, which is what users run.
+#
+# This copy is the template. pkgver, pkgrel and sha256sums are filled in for a
+# release by install/aur/update-pkgbuild.sh (the release workflow runs it), and
+# the result, with its .SRCINFO, is what goes to the AUR. Never publish it with
+# a SKIP checksum.
+
+# The GitHub repository, owner/name. The only place to change it in this file.
+_repo="alvaroinckot/omakai"
+
+pkgname=omakai-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Personal assistant for the Omarchy desktop: a daemon with a local model, MCP and skills"
+arch=('x86_64')
+url="https://github.com/${_repo}"
+license=('MIT')
+# glibc, gcc-libs  the two binaries link libc, libm and libgcc_s; TLS (rustls)
+#                  and SQLite are compiled in
+# systemd          the daemon runs as a systemd user unit, and omakai and
+#                  install.sh call systemctl --user
+# bash             install.sh and uninstall.sh, and the daemon's shell tool
+# jq               install.sh and uninstall.sh edit the shell and menu JSON with it
+depends=('glibc' 'gcc-libs' 'systemd' 'bash' 'jq')
+optdepends=(
+  'capyctl: provisions and switches the local model recipes'
+  'hyprland: the desktop the assistant drives (window rule, keybinding, hyprctl)'
+  'libsecret: keeps MCP OAuth tokens in the keyring (secret-tool)'
+  'git: fetches community model recipes'
+  'xdg-utils: opens the browser for MCP sign-in'
+)
+provides=("omakai=${pkgver}")
+conflicts=('omakai')
+# Prebuilt and already stripped; nothing to split into a debug package.
+options=('!strip' '!debug')
+source=("omakai-${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/omakai-${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/omakai-${pkgver}"
+
+  install -Dm755 omakai "${pkgdir}/usr/bin/omakai"
+  install -Dm755 omakaid "${pkgdir}/usr/bin/omakaid"
+  install -Dm644 install/omakai.service "${pkgdir}/usr/lib/systemd/user/omakai.service"
+
+  # The tarball's modes are already 755 for programs and directories and 644
+  # for the rest; keep them, drop the owner.
+  install -d "${pkgdir}/usr/share/omakai"
+  cp -r --preserve=mode --no-preserve=ownership skills shell-plugin install "${pkgdir}/usr/share/omakai/"
+  if [[ -d recipes ]]; then
+    cp -r --preserve=mode --no-preserve=ownership recipes "${pkgdir}/usr/share/omakai/"
+  fi
+  chmod 755 "${pkgdir}/usr/share/omakai/install/install.sh" "${pkgdir}/usr/share/omakai/install/uninstall.sh"
+
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

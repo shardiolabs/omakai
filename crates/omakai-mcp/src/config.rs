@@ -1,0 +1,318 @@
+//! `~/.config/omakai/mcp.toml`: which MCP servers exist. No servers by default.
+//!
+//! ```toml
+//! [servers.files]
+//! command = "npx"
+//! args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me"]
+//! enabled = true
+//!
+//! [servers.linear]
+//! url = "https://mcp.linear.app/mcp"
+//! enabled = true
+//! ```
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const HEADER: &str = "# Omakai MCP servers. Edit by hand (then `omakai daemon restart`) or with\n# `omakai mcp add|remove|enable|disable`. Comments in this file are not kept.\n\n";
+
+fn yes() -> bool {
+    true
+}
+
+/// One `[servers.<name>]` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerEntry {
+    /// Local server: the program to run. It speaks MCP on stdin/stdout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Remote server: its Streamable HTTP endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Remote server: an OAuth client id registered by hand, for servers without
+    /// dynamic client registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Extra environment for a local server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// How to reach a server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String> },
+    Http { url: String, client_id: Option<String> },
+}
+
+impl ServerEntry {
+    /// Build an entry from what the user typed after `omakai mcp add <name>`:
+    /// `http(s)://...` is a remote server, anything else is a command line.
+    pub fn from_target(target: &str, env: &[(String, String)]) -> Result<Self> {
+        let target = target.trim();
+        let mut entry =
+            Self { command: None, args: vec![], url: None, client_id: None, enabled: true, env: BTreeMap::new() };
+        if target.starts_with("http://") || target.starts_with("https://") {
+            reqwest::Url::parse(target).with_context(|| format!("`{target}` is not a valid URL"))?;
+            if !env.is_empty() {
+                bail!("environment variables only apply to a local command, and `{target}` is a URL");
+            }
+            entry.url = Some(target.to_string());
+        } else {
+            let mut words = split_command(target)?.into_iter();
+            let Some(command) = words.next() else {
+                bail!("the server target is empty; give a URL (https://...) or a command line");
+            };
+            entry.command = Some(command);
+            entry.args = words.collect();
+            entry.env = env.iter().cloned().collect();
+        }
+        Ok(entry)
+    }
+
+    pub fn target(&self) -> Result<Target> {
+        match (&self.command, &self.url) {
+            (Some(command), None) if !command.trim().is_empty() => {
+                Ok(Target::Stdio { command: command.clone(), args: self.args.clone(), env: self.env.clone() })
+            }
+            (None, Some(url)) => {
+                if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err() {
+                    bail!("`url` must be an http(s) URL, got `{url}`");
+                }
+                Ok(Target::Http { url: url.clone(), client_id: self.client_id.clone() })
+            }
+            (Some(_), Some(_)) => bail!("set either `command` or `url` in mcp.toml, not both"),
+            _ => bail!("set `command` (local server) or `url` (remote server) in mcp.toml"),
+        }
+    }
+
+    /// `stdio` or `http`, as shown in `omakai mcp list`.
+    pub fn transport(&self) -> &'static str {
+        if self.url.is_some() && self.command.is_none() { "http" } else { "stdio" }
+    }
+
+    /// The URL, or the command line quoted so it can be pasted back.
+    pub fn display_target(&self) -> String {
+        if let (Some(url), None) = (&self.url, &self.command) {
+            return url.clone();
+        }
+        let mut words = vec![quote(self.command.as_deref().unwrap_or_default())];
+        words.extend(self.args.iter().map(|a| quote(a)));
+        words.join(" ")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpFile {
+    #[serde(default)]
+    pub servers: BTreeMap<String, ServerEntry>,
+}
+
+impl McpFile {
+    /// A missing file is an empty list.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        let file: Self = toml::from_str(&text)
+            .with_context(|| format!("{} is not valid; fix it or delete it and add the servers again", path.display()))?;
+        for name in file.servers.keys() {
+            validate_name(name).with_context(|| format!("in {}", path.display()))?;
+        }
+        Ok(file)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        let body = toml::to_string(self).context("cannot write mcp.toml")?;
+        Ok(format!("{HEADER}{body}"))
+    }
+
+    /// Write through a temporary file so a crash never leaves half a config.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = self.to_toml()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Server names become the prefix of tool names (`<server>__<tool>`), so keep them plain.
+pub fn validate_name(name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !name.contains("__");
+    if !plain {
+        bail!(
+            "`{name}` is not a usable server name: use 1-32 letters, digits, `-` or `_`, without a double underscore"
+        );
+    }
+    Ok(())
+}
+
+/// Split a command line like a shell would: whitespace separates words, single and double
+/// quotes group, backslash escapes. No variables, globs or pipes; the command is never run
+/// through a shell.
+pub fn split_command(line: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => bail!("unclosed single quote in `{line}`"),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('"' | '\\' | '$' | '`')) => word.push(c),
+                            Some(c) => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                            None => bail!("unclosed double quote in `{line}`"),
+                        },
+                        Some(c) => word.push(c),
+                        None => bail!("unclosed double quote in `{line}`"),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match chars.next() {
+                    Some(c) => word.push(c),
+                    None => bail!("`{line}` ends with a lone backslash"),
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+fn quote(word: &str) -> String {
+    let safe = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+    if safe { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_like_a_shell() {
+        assert_eq!(split_command("npx -y pkg /home/me").unwrap(), ["npx", "-y", "pkg", "/home/me"]);
+        assert_eq!(split_command("  run  'a b'  \"c \\\"d\\\"\" e\\ f ''").unwrap(), ["run", "a b", "c \"d\"", "e f", ""]);
+        assert!(split_command("run 'oops").is_err());
+        assert!(split_command("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn target_decides_the_transport() {
+        let http = ServerEntry::from_target("https://mcp.example.com/mcp", &[]).unwrap();
+        assert_eq!(http.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert_eq!(http.transport(), "http");
+        assert_eq!(http.display_target(), "https://mcp.example.com/mcp");
+
+        let env = [("TOKEN".to_string(), "abc".to_string())];
+        let stdio = ServerEntry::from_target("npx -y 'some pkg'", &env).unwrap();
+        assert_eq!(stdio.command.as_deref(), Some("npx"));
+        assert_eq!(stdio.args, ["-y", "some pkg"]);
+        assert_eq!(stdio.env["TOKEN"], "abc");
+        assert_eq!(stdio.transport(), "stdio");
+        assert_eq!(stdio.display_target(), "npx -y 'some pkg'");
+
+        assert!(ServerEntry::from_target("   ", &[]).is_err());
+        assert!(ServerEntry::from_target("https://x.example", &env).is_err());
+    }
+
+    #[test]
+    fn file_round_trips_and_stays_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("mcp.toml");
+        assert_eq!(McpFile::load(&path).unwrap(), McpFile::default());
+
+        let mut file = McpFile::default();
+        let env = [("TOKEN".to_string(), "abc".to_string())];
+        file.servers.insert("files".into(), ServerEntry::from_target("npx -y pkg", &env).unwrap());
+        let mut remote = ServerEntry::from_target("https://mcp.example.com/mcp", &[]).unwrap();
+        remote.enabled = false;
+        file.servers.insert("remote".into(), remote);
+        file.save(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[servers.files]"), "{text}");
+        assert!(text.contains("command = \"npx\""), "{text}");
+        assert!(text.contains("args = [\"-y\", \"pkg\"]"), "{text}");
+        assert!(text.contains("[servers.remote]"), "{text}");
+        assert!(text.contains("url = \"https://mcp.example.com/mcp\""), "{text}");
+        assert!(text.contains("enabled = false"), "{text}");
+        assert_eq!(McpFile::load(&path).unwrap(), file);
+        // Byte-stable: saving what was loaded changes nothing.
+        McpFile::load(&path).unwrap().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn hand_written_file_defaults_to_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+        std::fs::write(&path, "[servers.a]\ncommand = \"x\"\n").unwrap();
+        let file = McpFile::load(&path).unwrap();
+        assert!(file.servers["a"].enabled);
+
+        std::fs::write(&path, "[servers.a]\ncommand = \"x\"\nurl = \"https://y.example\"\n").unwrap();
+        assert!(McpFile::load(&path).unwrap().servers["a"].target().is_err());
+
+        std::fs::write(&path, "[servers.a\n").unwrap();
+        let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+        assert!(err.contains("mcp.toml"), "{err}");
+    }
+
+    #[test]
+    fn names_are_checked() {
+        for good in ["github", "my-server", "a_b", "S3"] {
+            validate_name(good).unwrap();
+        }
+        for bad in ["", "a b", "a__b", "a.b", "a/b", &"x".repeat(33)] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+    }
+}

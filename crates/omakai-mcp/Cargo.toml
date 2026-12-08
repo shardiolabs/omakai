@@ -1,0 +1,35 @@
+[package]
+name = "omakai-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+omakai-core.workspace = true
+omakai-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+toml.workspace = true
+# The MCP SDK. Client only: stdio child processes, Streamable HTTP, OAuth 2.1.
+rmcp = { version = "3.12", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+    "auth",
+] }
+# Same reqwest as rmcp; needed to name `reqwest::Client` and `reqwest::Url`.
+reqwest = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+# The test MCP server (examples/mcp_test_server.rs) is built with rmcp's server side.
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
+sha2 = "0.10"
+base64 = "0.22"

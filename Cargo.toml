@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+[workspace.dependencies]
+omakai-proto = { path = "crates/omakai-proto" }
+omakai-core = { path = "crates/omakai-core" }
+omakai-model = { path = "crates/omakai-model" }
+omakai-mcp = { path = "crates/omakai-mcp" }
+omakai-skills = { path = "crates/omakai-skills" }
+omakai-omarchy = { path = "crates/omakai-omarchy" }
+omakai-agent = { path = "crates/omakai-agent" }
+omakai-channels = { path = "crates/omakai-channels" }
+
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rmcp = "3.12"
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

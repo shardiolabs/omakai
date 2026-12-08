@@ -1,0 +1,172 @@
+//! The terminal side of the chat and the picker: read keys and frames, feed the reducers
+//! in `app.rs` and `picker.rs`, draw what they hold.
+
+pub mod app;
+mod draw;
+pub mod picker;
+
+use anyhow::{Context, Result};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};
+use futures::StreamExt;
+use omakai_proto::{ActiveModel, Call, Event, Frame, RecipeInfo, Reply};
+use ratatui::{TerminalOptions, Viewport};
+
+use crate::client::{Client, DaemonError, LOST};
+use app::App;
+use picker::{Outcome, Picker};
+
+/// Run the full-screen chat until the user quits.
+pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String>) -> Result<()> {
+    let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+    let mut app = App::new(continue_last, cwd);
+    app.resume = resume;
+    for request in app.start() {
+        client.send_request(&request).await?;
+    }
+    let mut terminal = ratatui::try_init().context("Could not set up the terminal for the chat")?;
+    // Best effort: without bracketed paste a pasted line break submits, nothing worse.
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
+    let result = chat_loop(&mut terminal, &mut client, &mut app).await;
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, app: &mut App) -> Result<()> {
+    let mut keys = EventStream::new();
+    let mut connected = true;
+    // What `omakai` commands run for slash commands printed.
+    let (printed, mut outputs) = tokio::sync::mpsc::channel::<String>(8);
+    while !app.quit {
+        terminal.draw(|frame| draw::chat(frame, app)).context("Drawing the chat failed")?;
+        let requests = tokio::select! {
+            frame = client.next_frame(), if connected => match frame {
+                Ok(Some(frame)) => app.on_frame(frame),
+                Ok(None) | Err(_) => {
+                    connected = false;
+                    app.on_disconnect();
+                    vec![]
+                }
+            },
+            Some(output) = outputs.recv() => {
+                app.on_command_output(output);
+                vec![]
+            }
+            event = keys.next() => match event {
+                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.on_key(key),
+                Some(Ok(TermEvent::Paste(text))) => {
+                    app.on_paste(&text);
+                    vec![]
+                }
+                Some(Ok(_)) => vec![],
+                Some(Err(e)) => return Err(e).context("Reading the keyboard failed"),
+                None => return Ok(()),
+            },
+        };
+        if !connected && !requests.is_empty() {
+            // The daemon went away (a restart, most likely): try once more before giving up on this request.
+            match Client::connect().await {
+                Ok(fresh) => {
+                    *client = fresh;
+                    connected = true;
+                    for request in app.on_reconnect() {
+                        if client.send_request(&request).await.is_err() {
+                            connected = false;
+                        }
+                    }
+                }
+                Err(_) => app.on_disconnect(),
+            }
+        }
+        for request in requests {
+            if connected && client.send_request(&request).await.is_err() {
+                connected = false;
+                app.on_disconnect();
+            }
+        }
+        for argv in app.to_run.drain(..) {
+            let printed = printed.clone();
+            tokio::spawn(async move {
+                let _ = printed.send(run_omakai(argv).await).await;
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Run this same program with `argv`, away from the terminal the chat owns, and return
+/// what it printed. A command that would wait for an answer gets none and says so.
+async fn run_omakai(argv: Vec<String>) -> String {
+    let Ok(exe) = std::env::current_exe() else { return "Cannot tell where the omakai command is.".into() };
+    let run = tokio::process::Command::new(exe)
+        .args(&argv)
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    // A trigger may run for as long as its own limit allows; everything else is quick.
+    let limit = if argv.first().map(String::as_str) == Some("trigger") && argv.get(1).map(String::as_str) == Some("run") { 3600 } else { 120 };
+    match tokio::time::timeout(std::time::Duration::from_secs(limit), run).await {
+        Err(_) => format!("omakai {} ran longer than {} minutes and was stopped.", argv.join(" "), limit / 60),
+        Ok(Err(e)) => format!("Could not run omakai {}: {e}", argv.join(" ")),
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let errors = String::from_utf8_lossy(&out.stderr);
+            if !errors.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(errors.trim_end());
+            }
+            text
+        }
+    }
+}
+
+/// `omakai model` with no subcommand: pick a recipe in place, switch, report.
+/// Returns the new model, or `None` when the user closed the picker.
+pub async fn pick_model(client: &mut Client, recipes: Vec<RecipeInfo>) -> Result<Option<ActiveModel>> {
+    let mut picker = Picker::new(recipes);
+    let height = u16::try_from(picker.recipes.len()).unwrap_or(u16::MAX).saturating_add(2).min(20);
+    let options = TerminalOptions { viewport: Viewport::Inline(height) };
+    let mut terminal = ratatui::try_init_with_options(options).context("Could not set up the terminal for the picker")?;
+    let result = pick_loop(&mut terminal, client, &mut picker).await;
+    // Leave the cursor below the picker so the result prints on its own line.
+    let _ = terminal.clear();
+    ratatui::restore();
+    result
+}
+
+async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, picker: &mut Picker) -> Result<Option<ActiveModel>> {
+    let mut keys = EventStream::new();
+    let mut switch = None;
+    loop {
+        terminal.draw(|frame| draw::picker(frame, frame.area(), picker)).context("Drawing the picker failed")?;
+        tokio::select! {
+            frame = client.next_frame() => match frame? {
+                None => return Err(DaemonError::new("daemon_down", LOST).into()),
+                Some(Frame::Event { id, event: Event::Progress { stage, message } }) if Some(id) == switch => {
+                    picker.on_progress(&stage, &message);
+                }
+                Some(Frame::Result { id, result: Reply::Model { model } }) if Some(id) == switch => return Ok(Some(model)),
+                Some(Frame::Error { id, error }) if Some(id) == switch => {
+                    switch = None;
+                    picker.on_error(error.message);
+                }
+                Some(_) => {}
+            },
+            event = keys.next() => match event {
+                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => match picker.on_key(key) {
+                    Outcome::Stay => {}
+                    Outcome::Close => return Ok(None),
+                    Outcome::Use(name) => switch = Some(client.send(Call::ModelUse { name }).await?),
+                },
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e).context("Reading the keyboard failed"),
+                None => return Ok(None),
+            },
+        }
+    }
+}
