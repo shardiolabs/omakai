@@ -279,3 +279,164 @@ fn bad_names_kinds_and_keys_are_refused() {
     assert!(store::save_key(dir.path(), "x", "   ").is_err());
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing was written");
 }
+
+#[test]
+fn split_message_counts_utf16_units_for_emoji() {
+    // Each 😀 is 2 UTF-16 code units, so max=4 fits at most 2 emoji per chunk.
+    let parts = split_message("😀😀😀😀😀", 4);
+    assert_eq!(parts, ["😀😀", "😀😀", "😀"]);
+    for part in &parts {
+        assert!(part.encode_utf16().count() <= 4);
+    }
+}
+
+#[test]
+fn channel_base_url_rejects_credentials_and_plaintext_remote() {
+    let ok_https = store::ChannelFile { kind: "whatsapp".into(), base_url: "https://graph.example.com".into(), ..Default::default() };
+    assert!(store::check(&ok_https).is_ok());
+    let ok_local = store::ChannelFile { kind: "whatsapp".into(), base_url: "http://127.0.0.1:8080".into(), ..Default::default() };
+    assert!(store::check(&ok_local).is_ok());
+
+    for bad in [
+        "http://remote.example.com",
+        "https://user:pass@graph.example.com",
+        "https://graph.example.com?foo=bar",
+        "file:///etc/passwd",
+    ] {
+        let f = store::ChannelFile { kind: "whatsapp".into(), base_url: bad.into(), ..Default::default() };
+        assert!(store::check(&f).is_err(), "{bad} should be rejected");
+    }
+}
+
+#[tokio::test]
+async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
+    struct FlakyChat {
+        inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+        fail_sends: Mutex<bool>,
+        sent: mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait]
+    impl Channel for FlakyChat {
+        async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+            match self.inbox.lock().await.recv().await {
+                Some(message) => Ok(vec![message?]),
+                None => std::future::pending().await,
+            }
+        }
+        async fn send(&self, text: &str) -> Result<(), ChannelError> {
+            if *self.fail_sends.lock().unwrap() {
+                return Err(ChannelError::Temporary("network down".into()));
+            }
+            let _ = self.sent.send(text.to_string());
+            Ok(())
+        }
+        fn max_len(&self) -> usize { 120 }
+    }
+
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(FlakyChat {
+        inbox: tokio::sync::Mutex::new(inbox),
+        fail_sends: Mutex::new(true),
+        sent: sent_tx,
+    });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "test".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // The approval prompt failed to send: must NOT have auto-denied it!
+    assert!(daemon.answers.lock().unwrap().is_empty(), "failed prompt send must not auto-deny an approval the desktop can still answer");
+
+    // Re-enable sends and answer the approval from the desktop side; turn finishes cleanly.
+    *chat.fail_sends.lock().unwrap() = false;
+    daemon.answer("a1", Decision::Allow);
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
+    struct SlowSendChat {
+        inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+        sent: mpsc::UnboundedSender<String>,
+        send_started: Notify,
+        allow_send_finish: Notify,
+    }
+
+    #[async_trait]
+    impl Channel for SlowSendChat {
+        async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+            match self.inbox.lock().await.recv().await {
+                Some(message) => Ok(vec![message?]),
+                None => std::future::pending().await,
+            }
+        }
+        async fn send(&self, text: &str) -> Result<(), ChannelError> {
+            if text.starts_with("Allow this?") {
+                self.send_started.notify_one();
+                self.allow_send_finish.notified().await;
+            }
+            let _ = self.sent.send(text.to_string());
+            Ok(())
+        }
+        fn max_len(&self) -> usize { 120 }
+    }
+
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(SlowSendChat {
+        inbox: tokio::sync::Mutex::new(inbox),
+        sent: sent_tx,
+        send_started: Notify::new(),
+        allow_send_finish: Notify::new(),
+    });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "test".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    // Trigger an approval; pause while the prompt is in-flight (simulating rate pacing).
+    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), chat.send_started.notified()).await.unwrap();
+
+    // User sends "yes" BEFORE the approval prompt finished sending: must be drained, not accepted!
+    write.send(Ok(Inbound { text: "yes".into() })).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    chat.allow_send_finish.notify_one();
+
+    let prompt_msg = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt_msg.starts_with("Allow this?"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(daemon.answers.lock().unwrap().is_empty(), "stale 'yes' sent while prompt was in-flight must not approve");
+
+    // A fresh "yes" AFTER the prompt was delivered approves cleanly.
+    write.send(Ok(Inbound { text: "yes".into() })).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(done, "Changed.");
+    stop.cancel();
+}

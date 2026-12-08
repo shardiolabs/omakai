@@ -58,6 +58,26 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if !["ask", "yolo"].contains(&file.approvals.as_str()) {
         bail!("`approvals` is `ask` or `yolo`, not `{}`.", file.approvals);
     }
+    if !file.base_url.trim().is_empty() {
+        let parsed = reqwest::Url::parse(file.base_url.trim())
+            .with_context(|| format!("`base_url` is not a valid URL: `{}`", file.base_url))?;
+        let is_loopback = parsed.host_str().is_some_and(|h| {
+            let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+            bare.eq_ignore_ascii_case("localhost")
+                || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
+        match parsed.scheme() {
+            "https" => {}
+            "http" if is_loopback => {}
+            other => bail!("`base_url` must use https:// (or http:// on loopback), not `{other}://`."),
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("`base_url` must not contain embedded credentials.");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("`base_url` must not contain a query string or fragment.");
+        }
+    }
     Ok(())
 }
 
@@ -71,6 +91,9 @@ pub fn load_all(dir: &Path) -> Vec<(String, Result<ChannelFile>)> {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if check_name(&name).is_err() {
+            continue;
+        }
         out.push((name, load(&path)));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
