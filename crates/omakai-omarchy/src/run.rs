@@ -1,0 +1,489 @@
+//! Running child processes: where programs are found, which environment they get, and
+//! how their output is bounded.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+/// Where Omarchy keeps its commands when they are not on `PATH` (a systemd user service
+/// starts with a short `PATH`).
+const OMARCHY_BIN_FALLBACKS: &[&str] = &["/usr/share/omarchy/bin", "~/.local/share/omarchy/bin"];
+
+/// The machine as the tools see it. Tests replace the directories; nothing here reads
+/// the graphical environment from the process, because the daemon is a systemd service.
+#[derive(Debug, Clone, Default)]
+pub struct Env {
+    /// When set, programs are looked up *only* here (tests put stub scripts in it).
+    /// Children still get these directories in front of the inherited `PATH`.
+    pub bin_dirs: Option<Vec<PathBuf>>,
+    /// Replaces `$XDG_RUNTIME_DIR` when looking for the Hyprland and Wayland sockets.
+    /// When set, `HYPRLAND_INSTANCE_SIGNATURE` from the process environment is ignored.
+    pub runtime_dir: Option<PathBuf>,
+    /// How long a launched program is watched for an immediate failure before it is
+    /// reported as launched. Default 1.5 s.
+    pub launch_grace: Option<Duration>,
+}
+
+impl Env {
+    pub fn launch_grace(&self) -> Duration {
+        self.launch_grace.unwrap_or(Duration::from_millis(1500))
+    }
+
+    fn home() -> Option<PathBuf> {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    }
+
+    fn search_dirs(&self) -> Vec<PathBuf> {
+        if let Some(dirs) = &self.bin_dirs {
+            return dirs.clone();
+        }
+        let mut dirs: Vec<PathBuf> =
+            std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        for fallback in OMARCHY_BIN_FALLBACKS {
+            let dir = match fallback.strip_prefix("~/") {
+                Some(rest) => match Self::home() {
+                    Some(home) => home.join(rest),
+                    None => continue,
+                },
+                None => PathBuf::from(fallback),
+            };
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    /// Full path of an executable called `program`, or `None` when it is not installed.
+    pub fn find(&self, program: &str) -> Option<PathBuf> {
+        if program.contains('/') {
+            return None;
+        }
+        self.search_dirs().into_iter().map(|dir| dir.join(program)).find(|path| is_executable(path))
+    }
+
+    fn xdg_runtime_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.runtime_dir {
+            return Some(dir.clone());
+        }
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let dir = PathBuf::from(format!("/run/user/{uid}"));
+        dir.is_dir().then_some(dir)
+    }
+
+    /// The running Hyprland instance. Taken from the environment when present; otherwise
+    /// from the directory name inside `$XDG_RUNTIME_DIR/hypr` (the newest one that has a
+    /// control socket, because crashed instances leave their directory behind).
+    pub fn hyprland_signature(&self) -> Option<String> {
+        if self.runtime_dir.is_none() {
+            if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty()) {
+                return Some(sig);
+            }
+        }
+        let hypr = self.xdg_runtime_dir()?.join("hypr");
+        let mut best: Option<(bool, std::time::SystemTime, String)> = None;
+        for entry in std::fs::read_dir(hypr).ok()?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let has_socket = path.join(".socket.sock").exists();
+            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let candidate = (has_socket, modified, name);
+            if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, name)| name)
+    }
+
+    fn wayland_display(&self) -> Option<String> {
+        if self.runtime_dir.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None; // already inherited
+        }
+        let dir = self.xdg_runtime_dir()?;
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names.into_iter().next()
+    }
+
+    /// A command for `program` with the desktop environment filled in: stub/Omarchy
+    /// directories on `PATH`, the Hyprland instance, the Wayland display and
+    /// `OMARCHY_PATH` when the process does not have them.
+    pub fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        let mut path: Vec<PathBuf> = self.bin_dirs.clone().unwrap_or_default();
+        if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if !path.contains(&dir.to_path_buf()) {
+                path.push(dir.to_path_buf());
+            }
+        }
+        let inherited: Vec<PathBuf> =
+            std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        for dir in inherited {
+            if !path.contains(&dir) {
+                path.push(dir);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(path) {
+            cmd.env("PATH", joined);
+        }
+        if let Some(sig) = self.hyprland_signature() {
+            cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+        }
+        if let Some(display) = self.wayland_display() {
+            cmd.env("WAYLAND_DISPLAY", display);
+        }
+        if let Some(dir) = &self.runtime_dir {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        } else if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            if let Some(dir) = self.xdg_runtime_dir() {
+                cmd.env("XDG_RUNTIME_DIR", dir);
+            }
+        }
+        if std::env::var_os("OMARCHY_PATH").is_none() {
+            if let Some(root) = omarchy_root(program) {
+                cmd.env("OMARCHY_PATH", root);
+            }
+        }
+        cmd
+    }
+}
+
+/// Omarchy's scripts read `$OMARCHY_PATH`. The packaged install is `/usr/share/omarchy`;
+/// a checkout is the parent of the `bin` directory the program was found in, when that
+/// parent holds Omarchy's `default` directory.
+fn omarchy_root(program: &Path) -> Option<OsString> {
+    let bin = program.parent()?;
+    if bin.file_name().is_some_and(|n| n == "bin") {
+        // `/usr/bin/omarchy` also sits in a `bin`, so ask for the `default` directory that only
+        // an Omarchy tree has; otherwise `/usr` would be taken for the root.
+        if let Some(root) = bin.parent().filter(|r| r.join("bin").join("omarchy").exists() && r.join("default").is_dir()) {
+            return Some(root.as_os_str().to_owned());
+        }
+    }
+    let packaged = Path::new("/usr/share/omarchy");
+    packaged.is_dir().then(|| packaged.as_os_str().to_owned())
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Bounded output
+// ---------------------------------------------------------------------------------------
+
+/// Room kept for the "N bytes cut" line inside the cap.
+const MARKER_ROOM: usize = 64;
+
+/// Keeps the first and the last bytes of a stream and counts the rest, so a command
+/// that prints gigabytes costs a few kilobytes of memory.
+#[derive(Debug)]
+pub struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+    head_cap: usize,
+    tail_cap: usize,
+}
+
+impl Capture {
+    /// `cap` is the largest rendered size in bytes.
+    pub fn new(cap: usize) -> Self {
+        let usable = cap.saturating_sub(MARKER_ROOM).max(2);
+        let head_cap = usable / 2;
+        Self { head: Vec::new(), tail: VecDeque::new(), total: 0, head_cap, tail_cap: usable - head_cap }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len();
+        let room = self.head_cap - self.head.len();
+        let (to_head, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(to_head);
+        // Only the last `tail_cap` bytes of `rest` can survive.
+        let rest = &rest[rest.len().saturating_sub(self.tail_cap)..];
+        let overflow = (self.tail.len() + rest.len()).saturating_sub(self.tail_cap);
+        self.tail.drain(..overflow.min(self.tail.len()));
+        self.tail.extend(rest);
+    }
+
+    /// Head, a line saying how much was cut, tail. Whole when nothing was cut.
+    pub fn render(&self) -> String {
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        let cut = self.total - self.head.len() - tail.len();
+        if cut == 0 {
+            let mut all = self.head.clone();
+            all.extend_from_slice(&tail);
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        // Do not start or end in the middle of a UTF-8 character.
+        let mut head = &self.head[..];
+        while !head.is_empty() && std::str::from_utf8(head).is_err_and(|e| e.error_len().is_none()) {
+            head = &head[..head.len() - 1];
+        }
+        let mut tail = &tail[..];
+        while !tail.is_empty() && (tail[0] & 0xC0) == 0x80 {
+            tail = &tail[1..];
+        }
+        let cut = self.total - head.len() - tail.len();
+        format!(
+            "{}\n[... {cut} bytes of output cut ...]\n{}",
+            String::from_utf8_lossy(head).trim_end_matches('\n'),
+            String::from_utf8_lossy(tail)
+        )
+    }
+}
+
+/// Cap a finished text: keep the head and the tail, say how much was cut.
+pub fn cap_output(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut capture = Capture::new(cap);
+    capture.push(text.as_bytes());
+    capture.render()
+}
+
+// ---------------------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Exited(i32),
+    /// Killed by a signal that was not ours.
+    Signaled,
+    TimedOut(Duration),
+    Cancelled,
+    /// The program could not be started.
+    NotStarted(String),
+    /// Started and left running (see [`launch`]).
+    Launched,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub outcome: Outcome,
+    /// stdout and stderr in arrival order, capped.
+    pub output: String,
+}
+
+impl Finished {
+    pub fn success(&self) -> bool {
+        self.outcome == Outcome::Exited(0)
+    }
+
+    /// The text for the model: output, then what went wrong if anything did.
+    pub fn into_text(self) -> (String, bool) {
+        let output = self.output.trim_end().to_string();
+        let note = match &self.outcome {
+            Outcome::Exited(0) => {
+                return (if output.is_empty() { "(no output)".to_string() } else { output }, false);
+            }
+            Outcome::Launched => {
+                let note = "launched (still running)";
+                return (if output.is_empty() { note.to_string() } else { format!("{output}\n[{note}]") }, false);
+            }
+            Outcome::Exited(code) => format!("[exit code {code}]"),
+            Outcome::Signaled => "[killed by a signal]".to_string(),
+            Outcome::TimedOut(limit) => {
+                format!("[stopped: still running after {} seconds. Start long jobs in the background or in a terminal window]", limit.as_secs())
+            }
+            Outcome::Cancelled => "[cancelled by the user]".to_string(),
+            Outcome::NotStarted(why) => why.clone(),
+        };
+        (if output.is_empty() { note } else { format!("{output}\n{note}") }, true)
+    }
+}
+
+async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut capture) = capture.lock() {
+                    capture.push(&buf[..n]);
+                }
+            }
+        }
+    }
+}
+
+/// Run `cmd` to the end, to `timeout`, or until `cancel`, whichever comes first. The
+/// child gets its own process group so stopping it also stops what it started.
+pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+            return Finished { outcome: Outcome::NotStarted(format!("could not start {program}: {e}")), output: String::new() };
+        }
+    };
+    let capture = Arc::new(Mutex::new(Capture::new(cap)));
+    let mut pumps = tokio::task::JoinSet::new();
+    if let Some(out) = child.stdout.take() {
+        pumps.spawn(pump(out, capture.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        pumps.spawn(pump(err, capture.clone()));
+    }
+    let pid = child.id();
+    let outcome = tokio::select! {
+        status = child.wait() => match status {
+            Ok(status) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
+            Err(e) => Outcome::NotStarted(format!("lost track of the process: {e}")),
+        },
+        _ = tokio::time::sleep(timeout) => Outcome::TimedOut(timeout),
+        _ = cancel.cancelled() => Outcome::Cancelled,
+    };
+    if matches!(outcome, Outcome::TimedOut(_) | Outcome::Cancelled) {
+        if let Some(pid) = pid {
+            // SAFETY: plain syscall on a process group we created (process_group(0) makes
+            // the child's pid the group id). Failure only means it is already gone.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.wait().await;
+    }
+    // A background grandchild can keep the pipes open; do not wait for it.
+    let drain = async { while pumps.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_millis(300), drain).await.is_err() {
+        pumps.abort_all();
+    }
+    let output = capture.lock().map(|c| c.render()).unwrap_or_default();
+    Finished { outcome, output }
+}
+
+/// Start `cmd` and leave it running: for programs that open a window and only return
+/// when it closes. Waits `grace` to catch an immediate failure; output written in that
+/// time is returned. `Ok(None)` exit code means it is still running.
+pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Output goes to an unlinked file, not a pipe: a pipe would break the program the
+    // moment nobody reads it any more.
+    let path = std::env::temp_dir().join(format!("omakai-launch-{}-{n}.log", std::process::id()));
+    let files = (|| -> std::io::Result<(std::fs::File, std::fs::File, std::fs::File)> {
+        let out = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let err = out.try_clone()?;
+        let read = std::fs::File::open(&path)?;
+        Ok((out, err, read))
+    })();
+    let _ = std::fs::remove_file(&path);
+    let mut log = None;
+    match files {
+        Ok((out, err, read)) => {
+            cmd.stdout(out).stderr(err);
+            log = Some(read);
+        }
+        Err(_) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    cmd.stdin(Stdio::null()).process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+            return Finished { outcome: Outcome::NotStarted(format!("could not start {program}: {e}")), output: String::new() };
+        }
+    };
+    let outcome = match tokio::time::timeout(grace, child.wait()).await {
+        Ok(Ok(status)) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
+        Ok(Err(e)) => Outcome::NotStarted(format!("lost track of the process: {e}")),
+        Err(_) => Outcome::Launched,
+    };
+    let mut capture = Capture::new(cap);
+    if let Some(mut log) = log {
+        use std::io::Read;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = log.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            capture.push(&buf[..n]);
+        }
+    }
+    Finished { outcome, output: capture.render() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_untouched() {
+        assert_eq!(cap_output("hello", 100), "hello");
+        assert_eq!(cap_output("", 100), "");
+    }
+
+    #[test]
+    fn long_text_keeps_head_and_tail_and_says_what_was_cut() {
+        let text: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let capped = cap_output(&text, 1000);
+        assert!(capped.len() <= 1000, "{}", capped.len());
+        assert!(capped.starts_with("line 0\nline 1\n"));
+        assert!(capped.ends_with("line 1999\n"));
+        let cut: usize = capped
+            .split("[... ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect("a cut marker with a byte count");
+        let kept: usize = capped.split("\n[... ").next().unwrap().len() + capped.split("...]\n").nth(1).unwrap().len();
+        // The head loses its trailing newline to the marker line.
+        assert!(cut + kept == text.len() || cut + kept + 1 == text.len(), "{cut} + {kept} vs {}", text.len());
+    }
+
+    #[test]
+    fn capture_in_small_pushes_equals_one_big_push() {
+        let text: Vec<u8> = (0..5000u32).flat_map(|i| i.to_string().into_bytes()).collect();
+        let mut a = Capture::new(700);
+        a.push(&text);
+        let mut b = Capture::new(700);
+        for chunk in text.chunks(7) {
+            b.push(chunk);
+        }
+        assert_eq!(a.render(), b.render());
+    }
+
+    #[test]
+    fn never_splits_a_character() {
+        let text = "é".repeat(4000);
+        let capped = cap_output(&text, 501);
+        assert!(!capped.contains('\u{FFFD}'));
+        assert!(capped.len() <= 501);
+    }
+
+    #[test]
+    fn hyprland_signature_comes_from_the_runtime_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env { bin_dirs: Some(vec![]), runtime_dir: Some(dir.path().to_path_buf()), launch_grace: None };
+        assert_eq!(env.hyprland_signature(), None);
+        let hypr = dir.path().join("hypr");
+        std::fs::create_dir_all(hypr.join("stale_111")).unwrap();
+        std::fs::create_dir_all(hypr.join("live_222")).unwrap();
+        std::fs::write(hypr.join("live_222").join(".socket.sock"), "").unwrap();
+        std::fs::write(hypr.join("a-file"), "").unwrap();
+        assert_eq!(env.hyprland_signature().as_deref(), Some("live_222"));
+    }
+}

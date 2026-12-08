@@ -1,0 +1,66 @@
+# Install and remove
+
+## What you need
+
+- An Omarchy desktop. Omakai's tools, widget and menu entries are built for it.
+- Rust and `git`, only when building from source.
+- A model source. Any one of:
+  - [CapyCTL](https://github.com/edurdias/capyctl) running with a recipe,
+  - Omarchy's local models (`omarchy models`),
+  - an OpenAI-compatible endpoint, local or remote.
+
+## Install
+
+```
+curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
+```
+
+This downloads the latest release, checks its checksum and runs its installer. When there is no release for your machine it clones the repository and builds it, which needs `git` and Rust. Options go after `bash -s --`, for example `... | bash -s -- --no-bind`. Set `OMAKAI_FROM_SOURCE=1` to build from source anyway, or `OMAKAI_VERSION=0.1.0` to pick a release.
+
+Or build it yourself:
+
+```
+git clone https://github.com/alvaroinckot/omakai
+cd omakai
+cargo build --release -p omakaid -p omakai-cli
+install/install.sh --from-dir .
+```
+
+Run it as your desktop user, not as root. Running it again is safe: each step first looks at what is already there.
+
+| Option | Effect |
+|---|---|
+| `--check` | Change nothing; list what is missing |
+| `--from-dir <path>` | Install a local build |
+| `--from-release <url>` | Install a release tarball |
+| `--bind "<keys>"` | Use other keys for the chat (default `SUPER + ALT + O`) |
+| `--no-bind` | Add no keybinding |
+| `--no-model` | Skip choosing a model at the end |
+
+## What it puts where
+
+| What | Where |
+|---|---|
+| `omakai`, `omakaid` | `~/.local/bin` |
+| Skills | `~/.local/share/omakai/share/skills` |
+| User service | `~/.config/systemd/user/omakai.service` |
+| Bar widget | `~/.config/omarchy/plugins/omakai.assistant` |
+| Menu entries | a marked block in `~/.config/omarchy/extensions/omarchy-menu.jsonc` |
+| Window rules and keybinding | a marked block in `~/.config/hypr/bindings.lua` |
+
+A file the installer edits only gains a marked block, and is copied to `<file>.bak` once before the first change.
+
+## Check
+
+```
+omakai doctor
+omakai status
+```
+
+## Remove
+
+```
+install/uninstall.sh
+```
+
+It removes what the installer wrote and puts originals back. Your settings, skills and triggers in `~/.config/omakai` stay.

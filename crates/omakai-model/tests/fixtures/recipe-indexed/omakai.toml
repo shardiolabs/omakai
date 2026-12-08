@@ -1,0 +1,11 @@
+description = "Tiny test model"
+context_tokens = 32768
+tokens_per_second = 41.5
+tool_call_score = "28/30"
+gpu_mib = 3100
+ram_mib = 2048
+download_mib = 2400
+
+[download]
+command = "touch model.gguf"
+check_path = "model.gguf"

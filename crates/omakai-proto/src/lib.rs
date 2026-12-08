@@ -1,0 +1,431 @@
+//! Wire protocol between `omakaid` and its clients (`omakai` CLI/TUI, the shell widget).
+//!
+//! Transport: a unix stream socket at [`paths::socket`], newline-delimited JSON.
+//! The client sends one [`Request`] per line. For each request the daemon sends zero or
+//! more [`Frame::Event`] lines and then exactly one [`Frame::Result`] or [`Frame::Error`]
+//! line, all carrying the request's `id`. Several requests may be in flight on one
+//! connection. This crate has no async or IO code so every client can depend on it.
+
+pub mod paths;
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
+/// Every method the daemon accepts. Serialized as `{"method": "...", "params": {...}}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum Call {
+    /// -> `Reply::Status`
+    Status,
+    /// Stream `Event::Status` on every change until the client disconnects. -> `Reply::Ok` at close.
+    Subscribe,
+    /// Run one user turn. Streams turn events. -> `Reply::Turn`
+    Prompt(PromptParams),
+    /// The user is about to ask (a popup opened, a chat got focus): have the local model
+    /// read everything up to their words now. Returns at once. -> `Reply::Ok`
+    Prime { session: Option<String> },
+    /// Turn asking for approval off (`on: true`: everything that would ask is allowed) or
+    /// back on. -> `Reply::Status`
+    Yolo { on: bool },
+    /// Answer a pending approval. -> `Reply::Ok`
+    Approve { approval_id: String, decision: Decision },
+    /// Stop the running turn of a session. -> `Reply::Ok`
+    Cancel { session: String },
+    /// -> `Reply::Sessions`
+    SessionsList { limit: u32 },
+    /// -> `Reply::Transcript`
+    SessionGet { session: String },
+    /// -> `Reply::Models`
+    ModelList,
+    /// Switch recipe. Streams `Event::Progress`. -> `Reply::Model`
+    ModelUse { name: String },
+    /// Stop the running recipe. -> `Reply::Ok`
+    ModelStop,
+    /// Choose whether the local model sleeps while unused. -> `Reply::Status`
+    ModelKeep { mode: KeepMode },
+    /// Add a recipe directory, file or git URL. -> `Reply::Models`
+    ModelAdd { source: String },
+    /// Remember an OpenAI-compatible endpoint as a model to switch to. -> `Reply::Models`
+    ModelEndpointAdd(EndpointParams),
+    /// Forget an endpoint added with `model_endpoint_add`. -> `Reply::Models`
+    ModelEndpointRemove { name: String },
+    /// -> `Reply::McpServers`
+    McpList,
+    /// -> `Reply::McpServers`
+    McpAdd(McpAddParams),
+    /// -> `Reply::McpServers`
+    McpRemove { name: String },
+    /// -> `Reply::McpServers`
+    McpSetEnabled { name: String, enabled: bool },
+    /// Run the OAuth login for a remote server. Streams `Event::AuthUrl`. -> `Reply::McpServers`
+    McpLogin { name: String },
+    /// -> `Reply::Skills`
+    SkillsList,
+    /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
+    Reload,
+    /// -> `Reply::Ok`
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PromptParams {
+    /// Continue this session; `None` starts a new one.
+    pub session: Option<String>,
+    pub text: String,
+    /// Working directory of the client, for the shell tool.
+    pub cwd: Option<String>,
+    /// Nobody is there to approve (a trigger): only these commands may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended: Option<Unattended>,
+}
+
+/// The rules of a turn that runs with nobody watching.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Unattended {
+    /// Commands that may run although they would normally ask, `*` standing for anything:
+    /// `gio trash *`. Everything else that would ask is refused; nothing is asked.
+    pub allow: Vec<String>,
+}
+
+impl Unattended {
+    /// Whether a call of `tool` whose approval would show `summary` (the command) is
+    /// covered by a pattern. `tool:<name>` covers every call of that tool: only for a
+    /// daemon that runs where the tool can do no harm (the benchmark's sandbox).
+    pub fn allows(&self, tool: &str, summary: &str) -> bool {
+        self.allow.iter().map(|p| p.trim()).any(|pattern| match pattern.strip_prefix("tool:") {
+            Some(name) => name == tool,
+            None => glob(pattern, summary.trim()),
+        })
+    }
+}
+
+/// `*` matches any run of characters that cannot start another command: a pattern like
+/// `gio trash *` must not also cover `gio trash x; rm -rf ~`. Everything else matches itself.
+fn glob(pattern: &str, text: &str) -> bool {
+    fn plain(wild: &str) -> bool {
+        !wild.contains([';', '&', '|', '`', '\n', '>', '<']) && !wild.contains("$(")
+    }
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, rest)) => {
+            let Some(after) = text.strip_prefix(head) else { return false };
+            // Try every length for this `*`, shortest first.
+            (0..=after.len()).filter(|at| after.is_char_boundary(*at)).any(|at| plain(&after[..at]) && glob(rest, &after[at..]))
+        }
+    }
+}
+
+/// An endpoint to add. The key is never sent: only where the daemon finds it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EndpointParams {
+    pub name: String,
+    pub base_url: String,
+    /// Sent as `model` in chat requests.
+    pub model: String,
+    /// Environment variable (of the daemon) holding the key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// File holding the key: the bare key, or JSON with an `api_key` field.
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    #[serde(default)]
+    pub context_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpAddParams {
+    pub name: String,
+    /// A URL (`https://...`) for a remote server, or a command line for a local one.
+    pub target: String,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    /// Allow this and identical later requests for the rest of the session.
+    AllowSession,
+    Deny,
+}
+
+/// One line from daemon to client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Frame {
+    Event { id: u64, event: Event },
+    Result { id: u64, result: Reply },
+    Error { id: u64, error: ErrorBody },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ErrorBody {
+    /// Stable machine code, e.g. `model_down`, `not_found`, `bad_request`, `internal`.
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// First event of a `prompt`: the session the turn runs in.
+    Session { session: String },
+    TextDelta { text: String },
+    ReasoningDelta { text: String },
+    ToolStarted { call_id: String, tool: String, summary: String },
+    ToolFinished { call_id: String, ok: bool, preview: String },
+    ApprovalRequested { approval: Approval },
+    ApprovalResolved { approval_id: String, decision: Decision },
+    /// One per model call inside the turn.
+    Metrics { metrics: TurnMetrics },
+    Progress { stage: String, message: String },
+    AuthUrl { url: String },
+    Status { status: Status },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reply {
+    Ok,
+    Status { status: Status },
+    Turn { session: String, text: String, stopped: StopReason },
+    Sessions { sessions: Vec<SessionInfo> },
+    Transcript { session: SessionInfo, entries: Vec<TranscriptEntry> },
+    Models { models: Vec<RecipeInfo> },
+    Model { model: ActiveModel },
+    McpServers { servers: Vec<McpServerInfo> },
+    Skills { skills: Vec<SkillInfo> },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Done,
+    Cancelled,
+    /// The per-turn step limit was reached.
+    StepLimit,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Idle,
+    Thinking,
+    WaitingApproval,
+    ModelDown,
+    /// The model was put to sleep to free its memory; it loads when a question is coming.
+    Asleep,
+    /// The model is being loaded.
+    Loading,
+}
+
+/// Whether the local model may be put to sleep while nobody uses it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepMode {
+    /// Sleep when idle, locked or when the GPU is wanted; load when a question is coming.
+    #[default]
+    Smart,
+    /// Never put to sleep.
+    AlwaysOn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Status {
+    pub protocol: u32,
+    pub version: String,
+    pub state: State,
+    pub model: Option<ActiveModel>,
+    pub pending_approvals: Vec<Approval>,
+    /// Sessions with a turn in progress.
+    pub busy_sessions: Vec<String>,
+    /// Approvals are off: everything that would ask is allowed.
+    #[serde(default)]
+    pub yolo: bool,
+    #[serde(default)]
+    pub keep: KeepMode,
+    /// The model that is asleep and loads on demand, when one is.
+    #[serde(default)]
+    pub asleep: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Approval {
+    pub id: String,
+    pub session: String,
+    pub tool: String,
+    /// One line a person can judge, e.g. `omarchy theme set nord`.
+    pub summary: String,
+    /// Why approval is needed.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnMetrics {
+    pub prompt_tokens: u32,
+    /// Prompt tokens served from the model's cache.
+    pub cached_tokens: u32,
+    pub completion_tokens: u32,
+    pub ttft_ms: Option<u32>,
+    pub total_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActiveModel {
+    pub recipe: String,
+    /// Name sent as `model` in chat requests.
+    pub model: String,
+    pub context_tokens: u32,
+    /// `local` or `cloud`.
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RecipeInfo {
+    pub name: String,
+    pub description: String,
+    pub context_tokens: Option<u32>,
+    pub tokens_per_second: Option<f32>,
+    /// e.g. `28/30`.
+    pub tool_call_score: Option<String>,
+    pub gpu_mib: Option<u32>,
+    pub ram_mib: Option<u32>,
+    pub download_mib: Option<u32>,
+    pub downloaded: bool,
+    pub active: bool,
+    /// `None` when the recipe fits this machine, else the reason it does not.
+    pub unfit_reason: Option<String>,
+    /// `shipped`, `community` or `user`.
+    pub source: String,
+    /// Who runs it: `capyctl`, `omarchy` (Omarchy's local models) or `endpoint`.
+    /// Empty in JSON written before providers existed.
+    #[serde(default)]
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub target: String,
+    /// `stdio` or `http`.
+    pub transport: String,
+    pub enabled: bool,
+    /// `connected`, `disabled`, `needs_login`, `error`.
+    pub state: String,
+    pub detail: Option<String>,
+    pub tools: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    /// Unix seconds.
+    pub updated_at: i64,
+    pub turns: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TranscriptEntry {
+    /// `user`, `assistant` or `tool`.
+    pub role: String,
+    pub text: String,
+    pub tool: Option<String>,
+}
+
+/// Encode one protocol line, including the trailing newline.
+pub fn encode<T: Serialize>(value: &T) -> String {
+    let mut line = serde_json::to_string(value).expect("protocol types always serialize");
+    line.push('\n');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_wire_shape() {
+        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), cwd: None, unattended: None }) };
+        let v: serde_json::Value = serde_json::from_str(&encode(&r)).unwrap();
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["method"], "prompt");
+        assert_eq!(v["params"]["text"], "hi");
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn recipe_info_without_a_provider_still_parses() {
+        let old = r#"{"name":"fast","description":"","context_tokens":null,"tokens_per_second":null,"tool_call_score":null,
+            "gpu_mib":null,"ram_mib":null,"download_mib":null,"downloaded":true,"active":false,"unfit_reason":null,"source":"user"}"#;
+        let r: RecipeInfo = serde_json::from_str(old).unwrap();
+        assert_eq!((r.name.as_str(), r.provider.as_str()), ("fast", ""));
+        let new = RecipeInfo { provider: "omarchy".into(), ..r };
+        assert_eq!(serde_json::to_value(&new).unwrap()["provider"], "omarchy");
+    }
+
+    #[test]
+    fn endpoint_calls_wire_shape() {
+        let r: Request = serde_json::from_str(
+            r#"{"id":2,"method":"model_endpoint_add","params":{"name":"desk","base_url":"http://127.0.0.1:8080/v1","model":"qwen"}}"#,
+        )
+        .unwrap();
+        let Call::ModelEndpointAdd(p) = &r.call else { panic!("{r:?}") };
+        assert_eq!((p.name.as_str(), p.api_key_env.as_deref(), p.context_tokens), ("desk", None, None));
+        let remove = Request { id: 3, call: Call::ModelEndpointRemove { name: "desk".into() } };
+        assert_eq!(serde_json::to_value(&remove).unwrap()["method"], "model_endpoint_remove");
+    }
+
+    #[test]
+    fn unit_method_needs_no_params() {
+        let r: Request = serde_json::from_str(r#"{"id":1,"method":"status"}"#).unwrap();
+        assert_eq!(r.call, Call::Status);
+    }
+
+    #[test]
+    fn frames_round_trip() {
+        for f in [
+            Frame::Event { id: 1, event: Event::TextDelta { text: "a".into() } },
+            Frame::Result { id: 1, result: Reply::Ok },
+            Frame::Error { id: 1, error: ErrorBody { code: "x".into(), message: "y".into() } },
+        ] {
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&f)).unwrap(), f);
+        }
+    }
+
+    #[test]
+    fn an_unattended_turn_allows_only_what_its_patterns_cover() {
+        let u = Unattended { allow: vec!["gio trash *".into(), "fd *".into(), "uptime".into()] };
+        assert!(u.allows("shell", "gio trash /tmp/a b"));
+        assert!(u.allows("shell", "fd -t f . ~/Downloads"));
+        assert!(u.allows("shell", "uptime"));
+        assert!(!u.allows("shell", "uptime -p"));
+        assert!(!u.allows("shell", "rm -rf ~"));
+        assert!(!u.allows("shell", "echo gio trash x"));
+        assert!(!u.allows("shell", "sudo gio trash x"));
+        assert!(!Unattended::default().allows("shell", "ls"));
+        // A pattern never reaches into a second command.
+        for sneaky in ["gio trash x; rm -rf ~", "gio trash x && rm -rf ~", "gio trash x | sh", "gio trash $(rm -rf ~)", "gio trash `rm -rf ~`", "gio trash x > ~/.bashrc", "gio trash x\nrm -rf ~"] {
+            assert!(!u.allows("shell", sneaky), "{sneaky}");
+        }
+        let whole_tool = Unattended { allow: vec!["tool:shell".into()] };
+        assert!(whole_tool.allows("shell", "anything; at all") && !whole_tool.allows("omarchy", "theme set nord"));
+        assert!(glob("a*c*e", "abcde") && !glob("a*c*e", "abcd") && glob("*", "anything") && glob("a*", "a") && !glob("*", "a;b"));
+    }
+}

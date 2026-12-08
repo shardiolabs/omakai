@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omakai.assistant",
+  "name": "Omakai",
+  "version": "0.1.0",
+  "author": "Omakai",
+  "license": "MIT",
+  "description": "Omakai assistant in the bar: state at a glance, ask without a terminal, answer approvals, switch model.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omakai",
+    "description": "Shows what the Omakai assistant is doing. Left click asks, right click switches model, middle click opens the chat.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

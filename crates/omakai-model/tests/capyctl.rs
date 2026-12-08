@@ -1,0 +1,181 @@
+mod common;
+
+use common::{FIXTURES, Stub, install_recipe};
+use omakai_core::config::CapyctlConfig;
+use omakai_model::capyctl::{Capyctl, read_api_key};
+use omakai_model::recipe::Recipe;
+use std::path::Path;
+
+fn capyctl(stub: &Stub) -> Capyctl {
+    Capyctl::new(&CapyctlConfig { binary: stub.binary(), ..Default::default() })
+}
+
+fn fast() -> Recipe {
+    Recipe::load(Path::new(&format!("{FIXTURES}/recipe-fast")), "shipped").unwrap()
+}
+
+#[tokio::test]
+async fn list_parses_the_real_output() {
+    let stub = Stub::new();
+    let list = capyctl(&stub).list().await.unwrap();
+    let got: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.observed_state.as_str(), d.ready_instances, d.context_tokens)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("inkling-2-mini-fast", "stopped", 0, Some(32768)),
+            ("inkling-2-mini-long", "stopped", 0, Some(81920)),
+            ("inkling-2-mini-max", "stopped", 0, Some(300032)),
+        ]
+    );
+    assert!(!list[0].is_up());
+    assert_eq!(stub.log(), vec!["list deployments --json"]);
+}
+
+#[tokio::test]
+async fn list_parses_capyctl_0_2_output_too() {
+    let stub = Stub::new();
+    stub.set_list(&std::fs::read_to_string(format!("{FIXTURES}/capyctl-0.2-list-deployments.json")).unwrap());
+    let list = capyctl(&stub).list().await.unwrap();
+    let got: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.observed_state.as_str(), d.ready_instances, d.context_tokens)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("inkling-2-mini-fast", "stopped", 0, Some(32768)),
+            ("inkling-2-mini-long", "stopped", 0, Some(81920)),
+            ("inkling-2-mini-max", "stopped", 0, Some(300032)),
+        ]
+    );
+    assert!(list.iter().all(|d| !d.is_up() && !d.is_ready()));
+}
+
+#[tokio::test]
+async fn stop_waits_until_the_deployment_is_seen_stopped() {
+    let stub = Stub::new();
+    stub.set_deployments(&[("m", "running", 1, 4096)]);
+    // CapyCTL accepts the stop at once; the model is still loaded for two more looks.
+    stub.flag("stop-polls-m", "2");
+    capyctl(&stub).stop("m").await.unwrap();
+    assert_eq!(stub.log(), vec!["stop deployment m", "list deployments --json", "list deployments --json", "list deployments --json"]);
+    assert!(!capyctl(&stub).list().await.unwrap()[0].is_up());
+}
+
+#[tokio::test]
+async fn stop_that_never_finishes_is_reported_not_called_done() {
+    let stub = Stub::new();
+    stub.set_deployments(&[("m", "running", 1, 4096)]);
+    stub.flag("stop-polls-m", "100000");
+    let c = Capyctl::new(&CapyctlConfig { binary: stub.binary(), stop_timeout_secs: 0, ..Default::default() });
+    let err = format!("{:#}", c.stop("m").await.unwrap_err());
+    assert!(err.contains("still `running`") && err.contains("stop_timeout_secs") && err.contains("do not shut CapyCTL down"), "{err}");
+}
+
+#[tokio::test]
+async fn server_config_is_passed_to_every_command() {
+    let stub = Stub::new();
+    let c = Capyctl::new(&CapyctlConfig { binary: stub.binary(), server_config: Some("/etc/capy/server.yaml".into()), ..Default::default() });
+    c.list().await.unwrap();
+    c.start("a").await.unwrap();
+    c.stop("a").await.unwrap();
+    assert_eq!(
+        stub.log(),
+        vec![
+            "list deployments --json --config /etc/capy/server.yaml",
+            "start deployment a --wait --config /etc/capy/server.yaml",
+            "stop deployment a --config /etc/capy/server.yaml",
+            // The stop is only done once the deployment is seen stopped (or gone).
+            "list deployments --json --config /etc/capy/server.yaml",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn runtime_retained_is_fixed_with_one_stop_and_restart() {
+    let stub = Stub::new();
+    stub.flag("retained-once-m", "");
+    capyctl(&stub).start("m").await.unwrap();
+    assert_eq!(stub.acts(), vec!["start deployment m --wait", "stop deployment m", "start deployment m --wait"]);
+}
+
+#[tokio::test]
+async fn start_exit_codes_are_explained() {
+    for (code, needle) in [("4", "no room"), ("13", "failed to launch"), ("10", "in time"), ("15", "capyctl start host")] {
+        let stub = Stub::new();
+        stub.flag("start-exit-m", code);
+        let err = format!("{:#}", capyctl(&stub).start("m").await.unwrap_err());
+        assert!(err.contains(needle), "exit {code}: {err}");
+        assert!(err.contains("start failed"), "keeps CapyCTL's own words: {err}");
+    }
+}
+
+#[tokio::test]
+async fn management_unavailable_names_the_fix() {
+    let stub = Stub::new();
+    stub.flag("unavailable", "");
+    let err = format!("{:#}", capyctl(&stub).list().await.unwrap_err());
+    assert!(err.contains("server role is not running"), "{err}");
+    assert!(err.contains("capyctl start server") && err.contains("capyctl start host"), "{err}");
+}
+
+#[tokio::test]
+async fn missing_binary_says_how_to_fix_it() {
+    let c = Capyctl::new(&CapyctlConfig { binary: "/nonexistent/capyctl".into(), ..Default::default() });
+    let err = format!("{:#}", c.list().await.unwrap_err());
+    assert!(err.contains("not found") && err.contains("[capyctl] binary"), "{err}");
+}
+
+#[tokio::test]
+async fn existing_deployment_is_not_created_again() {
+    let stub = Stub::new();
+    let c = capyctl(&stub);
+    let known = c.list().await.unwrap();
+    assert!(!c.ensure_deployed(&fast(), &known).await.unwrap());
+    assert_eq!(stub.log(), vec!["list deployments --json"]);
+}
+
+#[tokio::test]
+async fn missing_deployment_registers_engine_then_deploys() {
+    let stub = Stub::new();
+    let recipe = fast();
+    assert!(capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap());
+    assert_eq!(
+        stub.log(),
+        vec![
+            format!(
+                "engine add --custom /opt/llama.cpp/build/bin/llama-server --name llamacpp-inkling-fast --manifest {FIXTURES}/recipe-fast/manifest.yaml --yes"
+            ),
+            format!("deploy model --file {FIXTURES}/recipe-fast/deployment.yaml"),
+        ]
+    );
+
+    // An engine that is already registered does not stop the deploy.
+    let stub = Stub::new();
+    stub.flag("engine-exists", "");
+    assert!(capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap());
+    assert_eq!(stub.log().len(), 2);
+}
+
+#[tokio::test]
+async fn recipe_without_manifest_only_deploys() {
+    let stub = Stub::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let recipe = Recipe::load(&install_recipe("recipe-indexed", tmp.path()), "user").unwrap();
+    capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap();
+    assert_eq!(stub.log(), vec![format!("deploy model --file {}", recipe.deployment_file.display())]);
+}
+
+#[test]
+fn api_key_file_bare_or_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("key");
+    let config = CapyctlConfig { api_key_file: Some(path.clone()), ..Default::default() };
+
+    assert_eq!(read_api_key(&CapyctlConfig::default()).unwrap(), None);
+    std::fs::write(&path, "sk-bare\n").unwrap();
+    assert_eq!(read_api_key(&config).unwrap().as_deref(), Some("sk-bare"));
+    std::fs::write(&path, "{\"api_key\": \"sk-json\", \"other\": 1}\n").unwrap();
+    assert_eq!(read_api_key(&config).unwrap().as_deref(), Some("sk-json"));
+    std::fs::write(&path, "{\"key\": \"x\"}").unwrap();
+    assert!(read_api_key(&config).is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(format!("{:#}", read_api_key(&config).unwrap_err()).contains("api_key_file"));
+}

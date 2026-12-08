@@ -1,0 +1,17 @@
+{
+  // Omakai entries for the Omarchy menu.
+  //
+  // install.sh copies the entry lines below into
+  // ~/.config/omarchy/extensions/omarchy-menu.jsonc, between two marker
+  // comments, and leaves everything else in that file as it is. uninstall.sh
+  // removes that block again. To add them by hand, copy the entry lines.
+  //
+  // Chat and Model open in a terminal with an org.omakai.* app id, which the
+  // Hyprland rule in hypr-bindings.lua floats. The other two print a list, so
+  // they use Omarchy's presentation terminal, which waits for a key.
+  "omakai": {"icon":"󱙺","label":"Omakai"},
+  "omakai.chat": {"icon":"󰻞","label":"Chat","description":"Talk to the assistant","action":"omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai"},
+  "omakai.model": {"icon":"󰓡","label":"Model","description":"Switch the local model","action":"omarchy-launch-tui --app-id=org.omakai.model omakai model"},
+  "omakai.mcp": {"icon":"󰐱","label":"MCP servers","action":"omarchy-launch-floating-terminal-with-presentation 'omakai mcp list'"},
+  "omakai.skills": {"icon":"󱓷","label":"Skills","action":"omarchy-launch-floating-terminal-with-presentation 'omakai skill list'"},
+}

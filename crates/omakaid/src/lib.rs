@@ -1,0 +1,106 @@
+//! `omakaid`: the per-user Omakai daemon. It owns no behaviour of its own; it serves the
+//! protocol in `omakai-proto` over a unix socket and routes each call to the crate that does the work.
+
+mod hub;
+pub mod keeper;
+mod server;
+
+pub use hub::Hub;
+pub use server::{Daemon, Parts};
+
+use anyhow::{Context, Result};
+use omakai_core::{Config, ModelManager, SkillSource, paths};
+use std::sync::Arc;
+
+pub struct Built {
+    pub daemon: Arc<Daemon>,
+    pub mcp: Arc<omakai_mcp::McpHost>,
+    models: Arc<dyn ModelManager>,
+    config: Config,
+    agent: Arc<omakai_agent::Agent>,
+    keeper: Arc<keeper::Keeper>,
+}
+
+/// Wire every crate together from the directories in `paths`.
+pub async fn build(config: Config) -> Result<Built> {
+    for dir in [paths::config_dir(), paths::data_dir(), paths::state_dir()] {
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+
+    let hub = Hub::new(&config);
+    let models = omakai_model::manager(&config).await?;
+    let mcp = omakai_mcp::McpHost::start(&config).await?;
+    let skills: Arc<dyn SkillSource> = if config.skills.include_omarchy {
+        omakai_skills::Skills::discover()?
+    } else {
+        // The user's skills, `~/.agents/skills`, and the ones bundled with Omakai.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let mut dirs = vec![paths::config_dir().join("skills")];
+        dirs.extend(home.map(|h| h.join(".agents/skills")));
+        dirs.push(paths::system_share_dir().join("skills"));
+        omakai_skills::Skills::without_omarchy(dirs)?
+    };
+
+    let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
+    core_tools.push(omakai_skills::load_skill_tool(skills.clone()));
+
+    let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
+    let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
+        config: config.clone(),
+        store,
+        models: models.clone(),
+        core_tools,
+        deferred: vec![mcp.clone()],
+        skills: skills.clone(),
+        approver: hub.clone(),
+        hints: Some(hints),
+        context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+    }));
+
+    let keeper = {
+        let model_config = config.model.clone();
+        let config = config.clone();
+        let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
+        keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
+    };
+    let daemon =
+        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), skills, keeper: keeper.clone() });
+    Ok(Built { daemon, mcp, models, config, agent, keeper })
+}
+
+impl Built {
+    /// Take a model that is already serving as it is. Otherwise, with `model.autostart`:
+    /// load the last used (or default) recipe now in always-on mode, or leave it asleep
+    /// until it is first needed in smart mode. Then keep watch for the rest of the run.
+    pub fn autostart_model(&self) {
+        let recipe = if self.config.model.autostart { omakai_model::preferred_recipe(&self.config, &omakai_model::Dirs::from_env()) } else { None };
+        let models = self.models.clone();
+        let agent = self.agent.clone();
+        let keeper = self.keeper.clone();
+        tokio::spawn(async move {
+            // Starting a serving model again would only run the tool check, which makes
+            // the model forget what it has read.
+            let _ = models.client().await;
+            if models.active().await.is_some() {
+                keeper.started().await;
+                prime(agent, None, std::time::Duration::ZERO).await;
+            } else if let Some(recipe) = recipe {
+                keeper.sleep_until_needed(recipe);
+                if keeper.mode() == omakai_proto::KeepMode::AlwaysOn {
+                    match keeper.ensure_awake(false, None).await {
+                        Ok(_) => prime(agent, None, std::time::Duration::ZERO).await,
+                        Err(e) => tracing::warn!("could not start the model: {e:#}"),
+                    }
+                }
+            }
+            keeper.run().await;
+        });
+    }
+}
+
+/// Have the model read ahead for the next question; a failure only costs that question its speed.
+pub(crate) async fn prime(agent: Arc<omakai_agent::Agent>, session: Option<String>, wait: std::time::Duration) {
+    if let Err(e) = agent.prime(session.as_deref(), wait).await {
+        tracing::warn!("could not prime the model: {e:#}");
+    }
+}

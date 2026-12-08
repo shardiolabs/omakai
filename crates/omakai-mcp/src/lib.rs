@@ -1,0 +1,13 @@
+//! The MCP host: connects to the servers listed in `~/.config/omakai/mcp.toml` (local commands
+//! over stdio, remote servers over Streamable HTTP with OAuth 2.1) through the official `rmcp`
+//! SDK, and offers their tools to the agent as deferred tools named `<server>__<tool>`.
+
+mod config;
+mod host;
+mod oauth;
+mod tokens;
+mod tool;
+
+pub use config::{McpFile, ServerEntry, Target};
+pub use host::{HostOptions, McpHost};
+pub use tokens::{FileTokenStore, KeyringOrFile, MemoryTokenStore, SecretToolStore, TokenStore, default_token_store};

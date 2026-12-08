@@ -1,0 +1,772 @@
+//! Runs the real `omakai` binary against a fake daemon: a unix listener that answers each
+//! request with scripted frames.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+use omakai_proto::*;
+
+struct Fake {
+    dir: tempfile::TempDir,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Fake {
+    /// Start a daemon whose `handler` returns the frames to send for each request.
+    fn start(mut handler: impl FnMut(&Request) -> Vec<Frame> + Send + 'static) -> Fake {
+        Fake::start_routed(move |conn, request| handler(request).into_iter().map(|f| (conn, f)).collect())
+    }
+
+    /// Like `start`, but the handler sees which connection (0, 1, ...) sent the request and
+    /// says which connection each frame goes to.
+    fn start_routed(handler: impl FnMut(usize, &Request) -> Vec<(usize, Frame)> + Send + 'static) -> Fake {
+        let fake = Fake::down();
+        let listener = UnixListener::bind(fake.dir.path().join("run/omakaid.sock")).unwrap();
+        let requests = fake.requests.clone();
+        let handler = Arc::new(Mutex::new(handler));
+        let conns: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>> = Arc::default();
+        std::thread::spawn(move || {
+            for (conn, stream) in listener.incoming().enumerate() {
+                let Ok(stream) = stream else { break };
+                conns.lock().unwrap().push(stream.try_clone().unwrap());
+                let (requests, handler, conns) = (requests.clone(), handler.clone(), conns.clone());
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stream).lines() {
+                        let Ok(line) = line else { break };
+                        let request: Request = serde_json::from_str(&line).unwrap();
+                        let frames = (handler.lock().unwrap())(conn, &request);
+                        requests.lock().unwrap().push(request);
+                        for (to, frame) in frames {
+                            // A client that already left is not this test's concern.
+                            let _ = (&conns.lock().unwrap()[to]).write_all(encode(&frame).as_bytes());
+                        }
+                    }
+                });
+            }
+        });
+        fake
+    }
+
+    /// Directories only; nothing listens on the socket.
+    fn down() -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["run", "config", "bin"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        Fake { dir, requests: Arc::default() }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("config")
+    }
+
+    /// Put an executable shell script on the PATH the binary will see.
+    fn stub(&self, name: &str, body: &str) {
+        let path = self.dir.path().join("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+            .args(args)
+            .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("OMAKAI_CONFIG_DIR", self.config())
+            .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
+            .env("STUB_LOG", self.dir.path().join("log"))
+            .current_dir(self.dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        Run::from(out)
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.requests.lock().unwrap().iter().map(|r| r.call.clone()).collect()
+    }
+}
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl From<Output> for Run {
+    fn from(o: Output) -> Run {
+        Run {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8(o.stdout).unwrap(),
+            stderr: String::from_utf8(o.stderr).unwrap(),
+        }
+    }
+}
+
+fn ok(id: u64, result: Reply) -> Frame {
+    Frame::Result { id, result }
+}
+
+fn ev(id: u64, event: Event) -> Frame {
+    Frame::Event { id, event }
+}
+
+fn status(state: State) -> Status {
+    Status {
+        protocol: PROTOCOL_VERSION,
+        version: "0.1.0".into(),
+        state,
+        model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
+        pending_approvals: vec![],
+        busy_sessions: vec![],
+        keep: Default::default(),
+        yolo: false,
+        asleep: None,
+    }
+}
+
+fn recipes() -> Vec<RecipeInfo> {
+    vec![
+        RecipeInfo {
+            name: "fast".into(),
+            description: "Small and quick".into(),
+            context_tokens: Some(32768),
+            tokens_per_second: Some(45.0),
+            tool_call_score: Some("28/30".into()),
+            download_mib: Some(5200),
+            downloaded: true,
+            active: true,
+            source: "shipped".into(),
+            provider: "capyctl".into(),
+            ..Default::default()
+        },
+        RecipeInfo {
+            name: "max".into(),
+            description: "Long context".into(),
+            context_tokens: Some(300000),
+            unfit_reason: Some("needs 24 GB of GPU memory".into()),
+            source: "community".into(),
+            provider: "omarchy".into(),
+            ..Default::default()
+        },
+    ]
+}
+
+fn approval() -> Approval {
+    Approval {
+        id: "a1".into(),
+        session: "s1".into(),
+        tool: "omarchy".into(),
+        summary: "omarchy theme set nord".into(),
+        reason: "changes the desktop".into(),
+    }
+}
+
+fn lines<T: serde::de::DeserializeOwned>(stdout: &str) -> Vec<T> {
+    stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
+}
+
+const NOT_RUNNING: &str = "omakaid is not running. Start it with: omakai daemon start";
+
+// ---- connection ----
+
+#[test]
+fn missing_socket_says_how_to_start_the_daemon() {
+    let run = Fake::down().run(&["status"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr.trim(), NOT_RUNNING);
+    assert_eq!(run.stdout, "");
+}
+
+#[test]
+fn daemon_error_is_exit_1_with_its_message() {
+    let fake = Fake::start(|r| {
+        vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: "The database is locked.".into() } }]
+    });
+    let run = fake.run(&["sessions"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr.trim(), "The database is locked.");
+}
+
+#[test]
+fn usage_errors_are_exit_2() {
+    let fake = Fake::down();
+    assert_eq!(fake.run(&["model", "use"]).code, 2);
+    assert_eq!(fake.run(&["approve", "a1", "--deny", "--session"]).code, 2);
+    assert_eq!(fake.run(&["--no-such-flag"]).code, 2);
+    // The chat needs a terminal; the tests have none.
+    let run = fake.run(&[]);
+    assert_eq!(run.code, 2);
+    assert!(run.stderr.contains("needs a terminal"), "{}", run.stderr);
+}
+
+// ---- status and watch ----
+
+#[test]
+fn status_json_is_the_protocol_status() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
+    let run = fake.run(&["status", "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, encode(&status(State::Idle)));
+    assert_eq!(fake.calls(), [Call::Status]);
+}
+
+#[test]
+fn status_for_people_is_compact() {
+    let fake = Fake::start(|r| {
+        let mut s = status(State::WaitingApproval);
+        s.pending_approvals.push(approval());
+        vec![ok(r.id, Reply::Status { status: s })]
+    });
+    let run = fake.run(&["status"]);
+    assert_eq!(run.code, 0);
+    assert!(run.stdout.contains("waiting for approval"), "{}", run.stdout);
+    assert!(run.stdout.contains("fast"), "{}", run.stdout);
+    assert!(run.stdout.contains("32k"), "{}", run.stdout);
+    assert!(run.stdout.contains("a1"), "{}", run.stdout);
+    assert!(run.stdout.contains("omarchy theme set nord"), "{}", run.stdout);
+    assert!(run.stdout.lines().count() <= 4, "{}", run.stdout);
+}
+
+#[test]
+fn watch_json_prints_one_status_per_change() {
+    let fake = Fake::start(|r| {
+        vec![
+            ev(r.id, Event::Status { status: status(State::Idle) }),
+            ev(r.id, Event::Status { status: status(State::Thinking) }),
+            ok(r.id, Reply::Ok),
+        ]
+    });
+    let run = fake.run(&["watch", "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(lines::<Status>(&run.stdout), [status(State::Idle), status(State::Thinking)]);
+    assert_eq!(fake.calls(), [Call::Subscribe]);
+}
+
+#[test]
+fn watch_without_the_daemon_is_exit_1() {
+    let run = Fake::down().run(&["watch", "--json"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stdout, "");
+}
+
+// ---- model ----
+
+#[test]
+fn model_endpoint_add_and_remove_send_where_the_key_is_never_the_key() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
+    let run = fake.run(&["model", "endpoint", "add", "big", "https://api.example.invalid/v1", "--model", "big-1", "--key-env", "BIG_KEY", "--context", "128000"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Added big") && run.stdout.contains("omakai model use big"), "{}", run.stdout);
+    let run = fake.run(&["model", "endpoint", "add", "desk", "http://127.0.0.1:8080/v1", "--model", "qwen", "--key-file", "/etc/omakai-test/desk.key"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let run = fake.run(&["model", "endpoint", "remove", "big"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), "Removed big.");
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::ModelEndpointAdd(omakai_proto::EndpointParams {
+                name: "big".into(),
+                base_url: "https://api.example.invalid/v1".into(),
+                model: "big-1".into(),
+                api_key_env: Some("BIG_KEY".into()),
+                api_key_file: None,
+                context_tokens: Some(128000),
+            }),
+            Call::ModelEndpointAdd(omakai_proto::EndpointParams {
+                name: "desk".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                model: "qwen".into(),
+                api_key_env: None,
+                api_key_file: Some("/etc/omakai-test/desk.key".into()),
+                context_tokens: None,
+            }),
+            Call::ModelEndpointRemove { name: "big".into() },
+        ]
+    );
+    // The model id is required, and a key comes from one place.
+    assert_eq!(fake.run(&["model", "endpoint", "add", "x", "http://127.0.0.1:1/v1"]).code, 2);
+    assert_eq!(fake.run(&["model", "endpoint", "add", "x", "http://127.0.0.1:1/v1", "--model", "m", "--key-env", "A", "--key-file", "b"]).code, 2);
+}
+
+#[test]
+fn model_list_json_is_one_recipe_per_line() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
+    let run = fake.run(&["model", "list", "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(lines::<RecipeInfo>(&run.stdout), recipes());
+    assert_eq!(fake.calls(), [Call::ModelList]);
+}
+
+#[test]
+fn model_list_shows_markers_and_why_a_recipe_does_not_fit() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
+    let run = fake.run(&["model", "list"]);
+    assert_eq!(run.code, 0);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{}", run.stdout);
+    assert!(rows[0].starts_with("* fast"), "{}", rows[0]);
+    for part in ["capyctl", "32k", "45 t/s", "28/30", "downloaded", "Small and quick"] {
+        assert!(rows[0].contains(part), "missing {part}: {}", rows[0]);
+    }
+    assert!(rows[1].starts_with("  max"), "{}", rows[1]);
+    assert!(rows[1].contains("omarchy") && rows[1].contains("300k"), "{}", rows[1]);
+    assert!(rows[1].contains("needs 24 GB of GPU memory"), "{}", rows[1]);
+}
+
+#[test]
+fn model_without_a_terminal_lists_instead_of_opening_the_picker() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
+    let run = fake.run(&["model"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("fast"));
+}
+
+#[test]
+fn model_use_shows_progress_then_the_new_model() {
+    let fake = Fake::start(|r| {
+        vec![
+            ev(r.id, Event::Progress { stage: "stop".into(), message: "Stopping max".into() }),
+            ev(r.id, Event::Progress { stage: "start".into(), message: "Starting fast".into() }),
+            ok(
+                r.id,
+                Reply::Model { model: ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() } },
+            ),
+        ]
+    });
+    let run = fake.run(&["model", "use", "fast"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("Stopping max"), "{}", run.stderr);
+    assert!(run.stderr.contains("Starting fast"), "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), "Now using fast (32k context, local).");
+    assert_eq!(fake.calls(), [Call::ModelUse { name: "fast".into() }]);
+}
+
+#[test]
+fn model_use_failure_explains_and_exits_1() {
+    let fake = Fake::start(|r| {
+        vec![Frame::Error {
+            id: r.id,
+            error: ErrorBody { code: "model_down".into(), message: "fast failed its tool-call check; went back to max.".into() },
+        }]
+    });
+    let run = fake.run(&["model", "use", "fast"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("went back to max"), "{}", run.stderr);
+}
+
+#[test]
+fn model_stop_and_add_send_their_calls() {
+    let fake = Fake::start(|r| match r.call {
+        Call::ModelStop => vec![ok(r.id, Reply::Ok)],
+        _ => vec![ok(r.id, Reply::Models { models: recipes() })],
+    });
+    assert_eq!(fake.run(&["model", "stop"]).code, 0);
+    let run = fake.run(&["model", "add", "https://example.com/recipes.git"]);
+    assert_eq!(run.code, 0);
+    assert!(run.stdout.contains("fast"));
+    assert_eq!(fake.calls(), [Call::ModelStop, Call::ModelAdd { source: "https://example.com/recipes.git".into() }]);
+}
+
+// ---- mcp ----
+
+fn servers() -> Vec<McpServerInfo> {
+    vec![McpServerInfo {
+        name: "files".into(),
+        target: "npx -y files-server".into(),
+        transport: "stdio".into(),
+        enabled: true,
+        state: "error".into(),
+        detail: Some("npx was not found".into()),
+        tools: 0,
+    }]
+}
+
+#[test]
+fn mcp_add_sends_name_target_and_env() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    let run = fake.run(&["mcp", "add", "files", "npx -y files-server", "--env", "TOKEN=a=b", "--env", "ROOT=/tmp"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        fake.calls(),
+        [Call::McpAdd(McpAddParams {
+            name: "files".into(),
+            target: "npx -y files-server".into(),
+            env: vec![("TOKEN".into(), "a=b".into()), ("ROOT".into(), "/tmp".into())],
+        })]
+    );
+    assert!(run.stdout.contains("files"), "{}", run.stdout);
+    assert!(run.stdout.contains("npx was not found"), "{}", run.stdout);
+}
+
+#[test]
+fn mcp_add_joins_a_command_line_given_after_two_dashes() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    assert_eq!(fake.run(&["mcp", "add", "files", "--", "npx", "-y", "files-server"]).code, 0);
+    let Call::McpAdd(params) = &fake.calls()[0] else { panic!() };
+    assert_eq!(params.target, "npx -y files-server");
+    assert_eq!(fake.run(&["mcp", "add", "files", "x", "--env", "novalue"]).code, 2);
+}
+
+#[test]
+fn mcp_list_remove_enable_disable() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    let run = fake.run(&["mcp", "list", "--json"]);
+    assert_eq!(lines::<McpServerInfo>(&run.stdout), servers());
+    assert_eq!(fake.run(&["mcp"]).code, 0);
+    assert_eq!(fake.run(&["mcp", "remove", "files"]).code, 0);
+    assert_eq!(fake.run(&["mcp", "enable", "files"]).code, 0);
+    assert_eq!(fake.run(&["mcp", "disable", "files"]).code, 0);
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::McpList,
+            Call::McpList,
+            Call::McpRemove { name: "files".into() },
+            Call::McpSetEnabled { name: "files".into(), enabled: true },
+            Call::McpSetEnabled { name: "files".into(), enabled: false },
+        ]
+    );
+}
+
+#[test]
+fn mcp_login_prints_the_url_and_opens_the_browser() {
+    let fake = Fake::start(|r| {
+        vec![ev(r.id, Event::AuthUrl { url: "https://auth.example/authorize?x=1".into() }), ok(r.id, Reply::McpServers { servers: servers() })]
+    });
+    fake.stub("xdg-open", "echo \"xdg-open $@\" >> \"$STUB_LOG\"");
+    let run = fake.run(&["mcp", "login", "files"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("https://auth.example/authorize?x=1"), "{}", run.stdout);
+    // The browser is started and not waited for, so give the stub a moment.
+    for _ in 0..100 {
+        if !fake.log().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fake.log().trim(), "xdg-open https://auth.example/authorize?x=1");
+    assert_eq!(fake.calls(), [Call::McpLogin { name: "files".into() }]);
+}
+
+// ---- skills and sessions ----
+
+#[test]
+fn skill_and_session_lists_have_json() {
+    let skills = vec![SkillInfo { name: "omarchy-themes".into(), description: "Change the theme".into(), path: "/x/SKILL.md".into() }];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3 }];
+    let (sk, se) = (skills.clone(), sessions.clone());
+    let fake = Fake::start(move |r| match r.call {
+        Call::SkillsList => vec![ok(r.id, Reply::Skills { skills: sk.clone() })],
+        _ => vec![ok(r.id, Reply::Sessions { sessions: se.clone() })],
+    });
+    assert_eq!(lines::<SkillInfo>(&fake.run(&["skill", "list", "--json"]).stdout), skills);
+    assert_eq!(lines::<SessionInfo>(&fake.run(&["sessions", "--json"]).stdout), sessions);
+    let human = fake.run(&["skill"]);
+    assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("Change the theme"), "{}", human.stdout);
+    let human = fake.run(&["sessions"]);
+    assert!(human.stdout.contains("s1") && human.stdout.contains("Dark theme"), "{}", human.stdout);
+}
+
+#[test]
+fn skill_new_writes_a_template_and_reloads() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Ok)]);
+    let run = fake.run(&["skill", "new", "my-notes"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let path = fake.config().join("skills/my-notes/SKILL.md");
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(body.starts_with("---\nname: my-notes\ndescription: "), "{body}");
+    assert!(run.stdout.contains(path.to_str().unwrap()), "{}", run.stdout);
+    assert_eq!(fake.calls(), [Call::Reload]);
+
+    // Never overwrite.
+    std::fs::write(&path, "mine").unwrap();
+    let run = fake.run(&["skill", "new", "my-notes"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("already exists"), "{}", run.stderr);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+}
+
+#[test]
+fn skill_new_rejects_bad_names_and_works_without_the_daemon() {
+    let fake = Fake::down();
+    assert_eq!(fake.run(&["skill", "new", "../evil"]).code, 2);
+    assert_eq!(fake.run(&["skill", "new", "Has Space"]).code, 2);
+    assert!(!Path::new(&fake.config().join("skills")).exists());
+    let run = fake.run(&["skill", "new", "offline"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(fake.config().join("skills/offline/SKILL.md").exists());
+}
+
+// ---- approve ----
+
+#[test]
+fn approve_sends_the_decision() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Ok)]);
+    assert_eq!(fake.run(&["approve", "a1"]).code, 0);
+    assert_eq!(fake.run(&["approve", "a1", "--deny"]).code, 0);
+    assert_eq!(fake.run(&["approve", "a1", "--session"]).code, 0);
+    let decisions: Vec<Decision> = fake
+        .calls()
+        .into_iter()
+        .map(|c| match c {
+            Call::Approve { approval_id, decision } if approval_id == "a1" => decision,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(decisions, [Decision::Allow, Decision::Deny, Decision::AllowSession]);
+}
+
+// ---- one-shot ----
+
+fn turn(id: u64) -> Vec<Frame> {
+    vec![
+        ev(id, Event::Session { session: "s1".into() }),
+        ev(id, Event::ReasoningDelta { text: "hmm".into() }),
+        ev(id, Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme current".into() }),
+        ev(id, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "nord".into() }),
+        ev(id, Event::Metrics { metrics: TurnMetrics { prompt_tokens: 3200, cached_tokens: 3100, ..Default::default() } }),
+        ev(id, Event::TextDelta { text: "The theme ".into() }),
+        ev(id, Event::TextDelta { text: "is nord.".into() }),
+        ok(id, Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done }),
+    ]
+}
+
+#[test]
+fn one_shot_streams_text_to_stdout_and_tools_to_stderr() {
+    let fake = Fake::start(|r| turn(r.id));
+    let run = fake.run(&["what", "theme?"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "The theme is nord.\n");
+    assert!(run.stderr.contains("omarchy theme current"), "{}", run.stderr);
+    assert!(!run.stderr.contains("hmm"));
+    // The question, then word that the next one will be a new session.
+    let [Call::Prompt(p), Call::Prime { session: None }] = &fake.calls()[..] else { panic!("{:?}", fake.calls()) };
+    assert_eq!(p.text, "what theme?");
+    assert_eq!(p.session, None);
+    // cwd is the client's directory (compare canonical paths: macOS tempdirs are symlinked).
+    let cwd = std::fs::canonicalize(p.cwd.as_deref().unwrap()).unwrap();
+    assert_eq!(cwd, std::fs::canonicalize(fake.dir.path()).unwrap());
+}
+
+#[test]
+fn a_prompt_may_contain_command_names() {
+    let fake = Fake::start(|r| turn(r.id));
+    assert_eq!(fake.run(&["what", "is", "the", "status", "of", "my", "model"]).code, 0);
+    let [Call::Prompt(p), _] = &fake.calls()[..] else { panic!("{:?}", fake.calls()) };
+    assert_eq!(p.text, "what is the status of my model");
+}
+
+#[test]
+fn one_shot_continue_uses_the_last_session() {
+    let fake = Fake::start(|r| match r.call {
+        Call::SessionsList { limit: 1 } => {
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1 }] })]
+        }
+        _ => turn(r.id),
+    });
+    let run = fake.run(&["-c", "and now?"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let Call::Prompt(p) = &fake.calls()[1] else { panic!() };
+    assert_eq!(p.session.as_deref(), Some("s9"));
+}
+
+#[test]
+fn one_shot_turn_error_is_exit_1() {
+    let fake = Fake::start(|r| {
+        vec![
+            ev(r.id, Event::TextDelta { text: "partial".into() }),
+            Frame::Error { id: r.id, error: ErrorBody { code: "model_down".into(), message: "No model is running. Choose one with: omakai model".into() } },
+        ]
+    });
+    let run = fake.run(&["hi"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("No model is running. Choose one with: omakai model"), "{}", run.stderr);
+}
+
+#[test]
+fn one_shot_step_limit_is_exit_1_and_says_how_to_continue() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::StepLimit })]);
+    let run = fake.run(&["hi"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("omakai -c"), "{}", run.stderr);
+}
+
+#[test]
+fn one_shot_failed_tool_shows_its_first_line() {
+    let fake = Fake::start(|r| {
+        vec![
+            ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "ls /nope".into() }),
+            ev(r.id, Event::ToolFinished { call_id: "c1".into(), ok: false, preview: "ls: /nope: No such file\nexit 1".into() }),
+            ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Done }),
+        ]
+    });
+    let run = fake.run(&["hi"]);
+    assert_eq!(run.code, 0);
+    assert!(run.stderr.contains("ls: /nope: No such file"), "{}", run.stderr);
+    assert!(!run.stderr.contains("exit 1"), "{}", run.stderr);
+}
+
+/// A daemon that asks for approval during the prompt and finishes once it is answered.
+fn approval_daemon() -> Fake {
+    // (connection, request id) of the prompt; the approval may come from another client.
+    let mut prompt = (0, 0);
+    Fake::start_routed(move |conn, r| match &r.call {
+        Call::Prompt(_) => {
+            prompt = (conn, r.id);
+            vec![
+                (conn, ev(r.id, Event::Session { session: "s1".into() })),
+                (conn, ev(r.id, Event::ApprovalRequested { approval: approval() })),
+            ]
+        }
+        Call::Approve { approval_id, decision } => vec![
+            (conn, ok(r.id, Reply::Ok)),
+            (prompt.0, ev(prompt.1, Event::ApprovalResolved { approval_id: approval_id.clone(), decision: *decision })),
+            (prompt.0, ev(prompt.1, Event::TextDelta { text: "Done.".into() })),
+            (prompt.0, ok(prompt.1, Reply::Turn { session: "s1".into(), text: "Done.".into(), stopped: StopReason::Done })),
+        ],
+        _ => vec![(conn, ok(r.id, Reply::Ok))],
+    })
+}
+
+#[test]
+fn one_shot_without_a_terminal_denies_approvals_and_says_so() {
+    let fake = approval_daemon();
+    let run = fake.run(&["set the theme"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "Done.\n");
+    assert!(run.stderr.contains("Denied"), "{}", run.stderr);
+    assert!(run.stderr.contains("omarchy theme set nord"), "{}", run.stderr);
+    assert_eq!(fake.calls()[1], Call::Approve { approval_id: "a1".into(), decision: Decision::Deny });
+}
+
+// ---- ask --json ----
+
+#[test]
+fn ask_json_emits_every_event_then_the_reply() {
+    let fake = Fake::start(|r| turn(r.id));
+    let run = fake.run(&["ask", "--json", "what theme?"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let expected: String = turn(0)
+        .iter()
+        .map(|f| match f {
+            Frame::Event { event, .. } => encode(event),
+            Frame::Result { result, .. } => encode(result),
+            Frame::Error { .. } => unreachable!(),
+        })
+        .collect();
+    assert_eq!(run.stdout, expected);
+    assert_eq!(run.stderr, "");
+}
+
+#[test]
+fn ask_json_leaves_approvals_to_the_widget() {
+    // Nobody answers, so the daemon in this test resolves it when a second client approves.
+    let fake = approval_daemon();
+    let dir = fake.dir.path().to_path_buf();
+    let requests = fake.requests.clone();
+    let approver = std::thread::spawn(move || {
+        // Wait until the daemon has the prompt (a fixed sleep loses the race on a busy machine),
+        // then answer the way the widget would.
+        while !requests.lock().unwrap().iter().any(|r| matches!(r.call, Call::Prompt(_))) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Command::new(env!("CARGO_BIN_EXE_omakai"))
+            .args(["approve", "a1"])
+            .env("OMAKAI_RUNTIME_DIR", dir.join("run"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    });
+    let run = fake.run(&["ask", "--json", "--session", "s1", "set the theme"]);
+    assert_eq!(approver.join().unwrap().status.code(), Some(0));
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let events: Vec<serde_json::Value> = lines(&run.stdout);
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["session", "approval_requested", "approval_resolved", "text_delta", "turn"]);
+    assert_eq!(events[1]["approval"]["id"], "a1");
+    assert_eq!(events[2]["decision"], "allow");
+    let Call::Prompt(p) = &fake.calls()[0] else { panic!() };
+    assert_eq!(p.session.as_deref(), Some("s1"));
+}
+
+#[test]
+fn ask_json_reports_errors_as_a_json_line() {
+    let run = Fake::down().run(&["ask", "--json", "hi"]);
+    assert_eq!(run.code, 1);
+    let events: Vec<serde_json::Value> = lines(&run.stdout);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
+    assert_eq!(events[0]["code"], "daemon_down");
+    assert_eq!(events[0]["message"], NOT_RUNNING);
+
+    let fake = Fake::start(|r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "model_down".into(), message: "No model.".into() } }]);
+    let run = fake.run(&["ask", "--json", "hi"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stdout.trim(), r#"{"type":"error","code":"model_down","message":"No model."}"#);
+}
+
+// ---- daemon and doctor ----
+
+#[test]
+fn daemon_wraps_systemctl_user() {
+    let fake = Fake::down();
+    fake.stub("systemctl", "echo \"systemctl $@\" >> \"$STUB_LOG\"\n[ \"$2\" = stop ] && exit 5\nexit 0");
+    assert_eq!(fake.run(&["daemon", "start"]).code, 0);
+    assert_eq!(fake.run(&["daemon"]).code, 0);
+    assert_eq!(fake.run(&["daemon", "restart"]).code, 0);
+    assert_eq!(fake.run(&["daemon", "stop"]).code, 1);
+    assert_eq!(
+        fake.log().lines().collect::<Vec<_>>(),
+        [
+            "systemctl --user start omakai.service",
+            "systemctl --user status omakai.service",
+            "systemctl --user restart omakai.service",
+            "systemctl --user stop omakai.service",
+        ]
+    );
+}
+
+#[test]
+fn daemon_without_systemctl_says_what_to_do() {
+    let run = Fake::down().run(&["daemon", "start"]);
+    // /usr/bin may hold a real systemctl on Linux; only check the message when it is absent.
+    if !Path::new("/usr/bin/systemctl").exists() && !Path::new("/bin/systemctl").exists() {
+        assert_eq!(run.code, 1);
+        assert!(run.stderr.contains("systemctl"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn doctor_reports_each_check() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
+    fake.stub("capyctl", "exit 0");
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 4, "{}", run.stdout);
+    assert!(rows[0].starts_with("ok") && rows[0].contains("daemon"), "{}", rows[0]);
+    assert!(rows[1].starts_with("ok") && rows[1].contains("fast"), "{}", rows[1]);
+    assert!(rows[2].starts_with("ok") && rows[2].contains("capyctl"), "{}", rows[2]);
+    // "--" where Omarchy is not installed, "ok" on an Omarchy machine.
+    assert!((rows[3].starts_with("--") || rows[3].starts_with("ok")) && rows[3].contains("omarchy"), "{}", rows[3]);
+}
+
+#[test]
+fn doctor_without_the_daemon_is_exit_1() {
+    let run = Fake::down().run(&["doctor"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stdout.contains("omakai daemon start"), "{}", run.stdout);
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: Status { state: State::ModelDown, model: None, ..status(State::Idle) } })]);
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0);
+    assert!(run.stdout.lines().nth(1).unwrap().contains("omakai model"), "{}", run.stdout);
+}

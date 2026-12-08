@@ -1,0 +1,277 @@
+name: Release
+
+# On a v* tag: build the x86_64 Linux binaries on Arch, test them, make the
+# release tarball, build the omakai-bin package from it once as a smoke test,
+# publish a GitHub release with all of it, and update the AUR package.
+#
+# Run by hand (workflow_dispatch) on a branch it does everything except publish:
+# the tarball, package, PKGBUILD and .SRCINFO are only kept as workflow
+# artifacts. Run by hand with a v* tag chosen as the ref, it releases that tag
+# again. See install/RELEASING.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # The AUR package this publishes. Its git repository is ssh://aur@aur.archlinux.org/<name>.git
+  AUR_PACKAGE: omakai-bin
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release:
+    name: build, package and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Arch, so the binaries link the glibc of the systems they will run on.
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # git before checkout, so the checkout is a real clone.
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed rust cmake git jq openssh github-cli namcap
+          # makepkg refuses to run as root, and tests should not run as root either.
+          useradd --create-home builder
+
+      - uses: actions/checkout@v4
+
+      - name: Read the version and check the tag
+        id: version
+        run: |
+          version=$(awk -F'"' '
+            /^\[/ { inside = ($0 ~ /^\[workspace\.package\]/) }
+            inside && /^version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::could not read the version from Cargo.toml"; exit 1; }
+          publish=false
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version in Cargo.toml (expected v$version)"
+              exit 1
+            fi
+            publish=true
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "tarball=omakai-$version-x86_64-linux.tar.gz"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $version, publish: $publish"
+
+      - name: Cache cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/builder/.cargo/registry/index
+            /home/builder/.cargo/registry/cache
+            /home/builder/.cargo/git/db
+          key: release-arch-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-arch-cargo-
+
+      - name: Hand the checkout to the build user
+        run: |
+          mkdir -p /home/builder/.cargo
+          chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build the release binaries
+        run: runuser -u builder -- cargo build --release --locked -p omakaid -p omakai-cli
+
+      # No network, GPU, Omarchy or CapyCTL needed.
+      - name: Run the tests
+        run: runuser -u builder -- cargo test --workspace --locked
+
+      - name: Make the release tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          [ -f LICENSE ] || echo "::warning::there is no LICENSE file in the repository; the tarball and the package ship without one"
+          # Files in the tarball carry the time of the commit being released.
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          runuser -u builder -- env SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            install/make-release.sh --bin-dir target/release --out dist
+          test -f "dist/$TARBALL"
+          (cd dist && sha256sum -c "$TARBALL.sha256")
+          reported=$(./target/release/omakai --version)
+          case "$reported" in
+            *"$VERSION"*) echo "$reported" ;;
+            *) echo "::error::the built omakai reports '$reported', not version $VERSION"; exit 1 ;;
+          esac
+          tar -tzvf "dist/$TARBALL"
+
+      - name: Write PKGBUILD and .SRCINFO for this release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          # --repo: the tarball is downloaded from this repository's releases,
+          # whatever _repo says in the template.
+          runuser -u builder -- install/aur/update-pkgbuild.sh "$VERSION" "dist/$TARBALL.sha256" \
+            --repo "$GITHUB_REPOSITORY" --out dist/aur
+          test -s dist/aur/.SRCINFO
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/$TARBALL"
+          grep -qF "$url" dist/aur/.SRCINFO || { echo "::error::.SRCINFO does not download $url"; exit 1; }
+          if grep -E '^[[:space:]]*sha256sums' dist/aur/PKGBUILD dist/aur/.SRCINFO | grep -q SKIP; then
+            echo "::error::the generated PKGBUILD or .SRCINFO still has a SKIP checksum"
+            exit 1
+          fi
+          cat dist/aur/PKGBUILD dist/aur/.SRCINFO
+
+      # makepkg uses a source file that is already beside the PKGBUILD instead of
+      # downloading it, and still checks it against sha256sums. So this builds the
+      # package from the tarball made above, before anything is published.
+      - name: Build the package once (smoke test)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          runuser -u builder -- mkdir -p dist/pkg
+          runuser -u builder -- cp dist/aur/PKGBUILD "dist/$TARBALL" dist/pkg/
+          (cd dist/pkg && runuser -u builder -- env PKGEXT=.pkg.tar.zst makepkg --force --noconfirm)
+          package=$(ls dist/pkg/"$AUR_PACKAGE"-"$VERSION"-*-x86_64.pkg.tar.zst)
+          echo "built $package"
+
+          pacman -Qlp "$package" | awk '{ print $2 }' > dist/pkg/files.txt
+          for path in \
+            usr/bin/omakai \
+            usr/bin/omakaid \
+            usr/lib/systemd/user/omakai.service \
+            usr/share/omakai/skills/ \
+            usr/share/omakai/shell-plugin/manifest.json \
+            usr/share/omakai/install/install.sh \
+            usr/share/omakai/install/uninstall.sh \
+            usr/share/omakai/install/omakai.service \
+            usr/share/omakai/install/omarchy-menu.jsonc \
+            usr/share/omakai/install/hypr-bindings.lua
+          do
+            grep -qx "/\?$path" dist/pkg/files.txt || { echo "::error::$path is not in the package"; exit 1; }
+          done
+          if grep -q 'usr/share/omakai/install/\(aur\|make-release.sh\|RELEASING.md\)' dist/pkg/files.txt; then
+            echo "::error::release tooling ended up in the package"
+            exit 1
+          fi
+
+          # Install it and run what it installed.
+          pacman -U --noconfirm "$package"
+          /usr/bin/omakai --version
+          test -x /usr/share/omakai/install/install.sh
+          bash -n /usr/share/omakai/install/install.sh
+          timeout 60 systemd-analyze verify --user /usr/lib/systemd/user/omakai.service || echo "::warning::systemd-analyze could not verify the unit in this container"
+
+      - name: namcap
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Advice, not a gate: namcap's findings are printed and never fail the release.
+          namcap dist/aur/PKGBUILD || true
+          namcap dist/pkg/"$AUR_PACKAGE"-"$VERSION"-*-x86_64.pkg.tar.zst || true
+
+      - name: Collect the release files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          mkdir -p dist/upload
+          cp "dist/$TARBALL" "dist/$TARBALL.sha256" dist/upload/
+          cp dist/pkg/"$AUR_PACKAGE"-"$VERSION"-*-x86_64.pkg.tar.zst dist/upload/
+          cp dist/aur/PKGBUILD dist/aur/.SRCINFO dist/upload/
+          ls -la dist/upload
+
+      # Always kept, with or without a release or an AUR key.
+      - name: Keep the tarball, package, PKGBUILD and .SRCINFO as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omakai-${{ steps.version.outputs.version }}-release
+          path: dist/upload/
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Publish the GitHub release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          tag="v$VERSION"
+          files=("dist/upload/$TARBALL" "dist/upload/$TARBALL.sha256" dist/upload/"$AUR_PACKAGE"-"$VERSION"-*-x86_64.pkg.tar.zst)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # The workflow ran again for the same tag: replace the files.
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --verify-tag --title "Omakai $VERSION" --generate-notes
+          fi
+
+      # The PKGBUILD downloads the tarball from the release, so before the AUR
+      # is told about it, fetch it the way makepkg will and compare.
+      - name: Check the published tarball
+        id: published
+        if: steps.version.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL: ${{ steps.version.outputs.tarball }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/$TARBALL"
+          ok=false
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --retry 2 -o /tmp/published.tar.gz "$url" && cmp -s /tmp/published.tar.gz "dist/$TARBALL"; then
+              ok=true
+              break
+            fi
+            sleep 10
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          if [ "$ok" != true ]; then
+            echo "::warning::$url could not be downloaded without signing in (private repository or draft release?), so the AUR package was not updated"
+          fi
+
+      - name: Push PKGBUILD and .SRCINFO to the AUR
+        if: steps.version.outputs.publish == 'true' && steps.published.outputs.ok == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME || github.repository_owner }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL || format('{0}@users.noreply.github.com', github.repository_owner) }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::no AUR_SSH_PRIVATE_KEY secret, so the AUR was not updated. PKGBUILD and .SRCINFO are in this run's artifacts."
+            exit 0
+          fi
+
+          # ssh looks in the passwd home, not $HOME, so every path is spelled out.
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$keys/aur"
+          chmod 600 "$keys/aur"
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org > "$keys/known_hosts" 2>/dev/null
+          test -s "$keys/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $keys/aur -o IdentitiesOnly=yes -o UserKnownHostsFile=$keys/known_hosts -o StrictHostKeyChecking=yes"
+
+          # A package that does not exist yet clones as an empty repository; the
+          # first push creates it.
+          git clone "ssh://aur@aur.archlinux.org/$AUR_PACKAGE.git" "$keys/repo"
+          cp dist/aur/PKGBUILD dist/aur/.SRCINFO "$keys/repo/"
+          cd "$keys/repo"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "the AUR already has this PKGBUILD"
+            exit 0
+          fi
+          git -c user.name="$AUR_GIT_NAME" -c user.email="$AUR_GIT_EMAIL" commit -m "$AUR_PACKAGE $VERSION-1"
+          git push origin HEAD:master
+          echo "::notice::pushed $AUR_PACKAGE $VERSION-1 to the AUR"

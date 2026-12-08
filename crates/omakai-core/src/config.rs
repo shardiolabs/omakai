@@ -1,0 +1,332 @@
+//! `~/.config/omakai/config.toml`. Every field has a default, so an empty or missing file works.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub agent: AgentConfig,
+    pub model: ModelConfig,
+    pub capyctl: CapyctlConfig,
+    pub omarchy_models: OmarchyModelsConfig,
+    pub cloud: CloudConfig,
+    pub approvals: ApprovalConfig,
+    pub mcp: McpConfig,
+    pub skills: SkillsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Model calls allowed in one user turn before the turn stops.
+    pub max_steps: u32,
+    /// Budget for the fixed prompt (system prompt, tool definitions, skill index), in tokens.
+    pub fixed_prompt_tokens: u32,
+    /// Largest tool result passed to the model, in bytes.
+    pub tool_output_bytes: usize,
+    pub max_output_tokens: u32,
+    /// How hard a local model thinks before it answers, sent as `reasoning_effort` with
+    /// every call to it: `none`, `minimal`, `low`, `medium` or `high`. Less thinking means
+    /// the answer starts sooner; skills carry the knowledge instead. `""` sends nothing and
+    /// leaves the model at its own default. Never sent to a model that is not local.
+    pub reasoning_effort: Option<String>,
+    /// Have a local model read ahead (the fixed prompt, the conversation, the desktop
+    /// context) when it loads, when a client says a question is coming and after each
+    /// answer, so a question only waits for its own words to be read.
+    pub warm_up: bool,
+    /// Put the Omarchy commands that may fit a request after it, so the model need not
+    /// search for them. On the benchmark this took the pass rate from 73% to 81% and
+    /// nearly halved the time per task; the price is that an answer to a request that gets
+    /// them starts about a second later. On by default.
+    pub command_hints: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { max_steps: 12, fixed_prompt_tokens: 4000, tool_output_bytes: 8000, max_output_tokens: 2048, reasoning_effort: Some("minimal".into()), warm_up: true, command_hints: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    /// Kept so older config files load. It no longer selects one backend: CapyCTL recipes,
+    /// Omarchy's local models and every endpoint are all listed, and `omakai model use`
+    /// switches between them. `endpoint` or `cloud` here only makes the old
+    /// `[model.endpoint]` or `[cloud]` entry the model in use until another one is chosen.
+    pub provider: String,
+    /// Recipe started when none is recorded in model.toml.
+    pub default_recipe: Option<String>,
+    /// Start the last used (or default) recipe when the daemon starts.
+    pub autostart: bool,
+    /// The old single endpoint. Still read: it is listed as one more endpoint when it is
+    /// changed from the default or `provider = "endpoint"`. New ones go in `endpoints`.
+    pub endpoint: EndpointConfig,
+    /// `[[model.endpoints]]`: named OpenAI-compatible servers, on this machine or not.
+    /// None by default. `omakai model endpoint add` keeps its own in `endpoints.toml`.
+    pub endpoints: Vec<EndpointEntry>,
+    /// Extra recipe directories, searched after the user and shipped ones.
+    pub recipe_dirs: Vec<PathBuf>,
+    /// `smart`: a local model is put to sleep (its memory freed) while unused and loaded
+    /// again when a question is coming. `always_on`: it stays loaded. `omakai model keep`
+    /// changes it without editing this file.
+    pub keep: String,
+    /// Smart mode: sleep after this long without use, on mains power. 0: never for idleness.
+    pub sleep_after_secs: u64,
+    /// The same on battery.
+    pub sleep_after_secs_on_battery: u64,
+    /// Smart mode: sleep soon after the screen is locked.
+    pub sleep_when_locked: bool,
+    /// Smart mode: sleep when another program starts using the GPU while the model is idle.
+    pub yield_gpu: bool,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self { provider: "capyctl".into(), default_recipe: None, autostart: true, endpoint: EndpointConfig::default(), endpoints: vec![],
+            recipe_dirs: vec![],
+            keep: "smart".into(),
+            sleep_after_secs: 900,
+            sleep_after_secs_on_battery: 180,
+            sleep_when_locked: true,
+            yield_gpu: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EndpointConfig {
+    pub base_url: String,
+    pub model: String,
+    /// Name of the environment variable holding the key. Empty: no key.
+    pub api_key_env: String,
+    pub context_tokens: u32,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self { base_url: "http://127.0.0.1:8080/v1".into(), model: "default".into(), api_key_env: String::new(), context_tokens: 32768 }
+    }
+}
+
+/// One named OpenAI-compatible endpoint: a `[[model.endpoints]]` entry in config.toml or
+/// an `[[endpoints]]` entry in `endpoints.toml`. The key itself is never stored here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EndpointEntry {
+    pub name: String,
+    pub base_url: String,
+    /// Sent as `model` in chat requests.
+    pub model: String,
+    /// Name of the environment variable holding the key. Empty: none.
+    pub api_key_env: String,
+    /// File holding the key: the bare key, or JSON with an `api_key` field.
+    pub api_key_file: Option<PathBuf>,
+    pub context_tokens: u32,
+}
+
+impl Default for EndpointEntry {
+    fn default() -> Self {
+        Self { name: String::new(), base_url: String::new(), model: String::new(), api_key_env: String::new(), api_key_file: None, context_tokens: 32768 }
+    }
+}
+
+/// Omarchy's own local models (`omarchy models`, newer Omarchy). Listed next to the
+/// CapyCTL recipes when the command exists; a machine without it lists none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OmarchyModelsConfig {
+    pub enabled: bool,
+    pub binary: String,
+    /// Seconds to wait for a model to load.
+    pub start_timeout_secs: u64,
+    /// Seconds to wait for a model to be gone after asking it to stop.
+    pub stop_timeout_secs: u64,
+}
+
+impl Default for OmarchyModelsConfig {
+    fn default() -> Self {
+        Self { enabled: true, binary: "omarchy-models".into(), start_timeout_secs: 300, stop_timeout_secs: 60 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CapyctlConfig {
+    pub binary: String,
+    /// The CapyCTL server role document, passed as `--config`. `None`: let CapyCTL find the running role.
+    pub server_config: Option<PathBuf>,
+    /// OpenAI-compatible inference endpoint of the CapyCTL server.
+    pub base_url: String,
+    /// File holding the inference API key: either the bare key or JSON with an `api_key` field.
+    pub api_key_file: Option<PathBuf>,
+    /// Seconds to wait for a deployment to become ready.
+    pub start_timeout_secs: u64,
+    /// Seconds to wait, after CapyCTL accepts a stop, for the deployment to be seen stopped.
+    pub stop_timeout_secs: u64,
+}
+
+impl Default for CapyctlConfig {
+    fn default() -> Self {
+        Self {
+            binary: "capyctl".into(),
+            server_config: None,
+            base_url: "http://127.0.0.1:8443/v1".into(),
+            api_key_file: None,
+            start_timeout_secs: 300,
+            stop_timeout_secs: 60,
+        }
+    }
+}
+
+/// The old cloud section. Still read: with `enabled = true` it is listed as one more
+/// endpoint. Nothing is sent to it unless it is enabled and then chosen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CloudConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub context_tokens: u32,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self { enabled: false, base_url: String::new(), model: String::new(), api_key_env: String::new(), context_tokens: 128000 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalConfig {
+    /// Seconds an approval waits before it counts as denied.
+    pub timeout_secs: u64,
+    /// Also raise a desktop notification with Allow/Deny actions.
+    pub notify: bool,
+    /// Allow everything that would ask, without asking. What Omakai refuses outright is
+    /// still refused. `omakai yolo on|off` changes it without editing this file.
+    pub yolo: bool,
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        Self { timeout_secs: 120, notify: true, yolo: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Seconds one MCP tool call may take.
+    pub call_timeout_secs: u64,
+    /// Enable DPoP proof-of-possession where a server asks for it. Off: not part of the MCP spec yet.
+    pub dpop: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { call_timeout_secs: 60, dpop: false }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    /// Also load the skills Omarchy ships for coding agents. Off by default: they are long
+    /// and written for large models, and they crowd the index a small model has to read.
+    pub include_omarchy: bool,
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        omakai_proto::paths::config_dir().join("config.toml")
+    }
+
+    /// Load from the default path. A missing file gives the defaults.
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("invalid config {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::load_from(&dir.path().join("nope.toml")).unwrap();
+        assert_eq!(c, Config::default());
+        assert_eq!(c.model.provider, "capyctl");
+        assert!(!c.cloud.enabled);
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[agent]\nmax_steps = 3\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.agent.max_steps, 3);
+        assert_eq!(c.agent.tool_output_bytes, 8000);
+    }
+
+    #[test]
+    fn endpoints_are_named_entries_and_old_sections_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let text = r#"
+[model]
+provider = "endpoint"
+
+[model.endpoint]
+base_url = "http://127.0.0.1:9000/v1"
+model = "old"
+
+[[model.endpoints]]
+name = "desk"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+
+[[model.endpoints]]
+name = "big"
+base_url = "https://api.example.invalid/v1"
+model = "big-1"
+api_key_env = "BIG_KEY"
+context_tokens = 128000
+
+[cloud]
+enabled = true
+base_url = "https://cloud.example.invalid/v1"
+model = "c"
+"#;
+        std::fs::write(&p, text).unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.model.endpoint.model, "old");
+        assert_eq!(c.model.endpoints.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["desk", "big"]);
+        assert_eq!((c.model.endpoints[0].context_tokens, c.model.endpoints[1].context_tokens), (32768, 128000));
+        assert_eq!(c.model.endpoints[1].api_key_env, "BIG_KEY");
+        assert!(c.cloud.enabled);
+        assert!(Config::default().model.endpoints.is_empty(), "nothing external by default");
+    }
+
+    #[test]
+    fn unknown_key_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[agent]\nmax_stepz = 3\n").unwrap();
+        assert!(Config::load_from(&p).is_err());
+    }
+}

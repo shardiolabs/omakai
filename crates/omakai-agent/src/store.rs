@@ -1,0 +1,280 @@
+//! Sessions and their append-only history, in SQLite.
+//!
+//! A session stores the system prompt and tool specs it started with, so replaying it
+//! always sends the same bytes even after skills or tools change. Messages are never
+//! edited or deleted. Compaction only moves the session's cut point forward: messages
+//! before it stay in the transcript but are no longer sent to the model.
+
+use crate::prompt;
+use anyhow::{Context, Result, anyhow, bail};
+use omakai_core::proto::{SessionInfo, TranscriptEntry};
+use omakai_core::{Message, Role, ToolSpec};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS sessions(
+    id            TEXT PRIMARY KEY,
+    title         TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,   -- unix milliseconds
+    updated_at    INTEGER NOT NULL,   -- unix milliseconds
+    system_prompt TEXT NOT NULL,
+    tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
+    cut_seq       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    seq     INTEGER NOT NULL,
+    role    TEXT NOT NULL,
+    json    TEXT NOT NULL,
+    PRIMARY KEY(session, seq)
+) WITHOUT ROWID;
+";
+
+const TITLE_CHARS: usize = 60;
+const TRANSCRIPT_TOOL_CHARS: usize = 2000;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+/// A session as stored: everything needed to rebuild its request prefix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRecord {
+    pub id: String,
+    pub title: String,
+    /// The system prompt this session started with. Never changes.
+    pub system_prompt: String,
+    /// The tool specs this session started with, in order. Never change.
+    pub tools: Vec<ToolSpec>,
+    /// Messages with `seq < cut_seq` were dropped by compaction and are not sent to the model. 0: none.
+    pub cut_seq: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn new_id() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}{:03x}", now_ms(), n & 0xfff)
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn cut_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+impl Store {
+    /// Open or create the database at `path`, creating its directory when missing.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("cannot open the session database {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA).with_context(|| {
+            format!("cannot set up the session database {} (move it away to start fresh)", path.display())
+        })?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// Open the database at its standard place, `state_dir()/omakai.db`.
+    pub fn open_default() -> Result<Self> {
+        Self::open(&omakai_core::paths::state_dir().join("omakai.db"))
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Start a session with the prompt and tools it will keep for its whole life.
+    pub fn create_session(&self, system_prompt: &str, tools: &[ToolSpec]) -> Result<SessionRecord> {
+        let tools_json = serde_json::to_string(tools).context("cannot encode the tool specs")?;
+        let conn = self.conn();
+        let now = now_ms();
+        for _ in 0..8 {
+            let id = new_id();
+            let added = conn.execute(
+                "INSERT OR IGNORE INTO sessions(id, created_at, updated_at, system_prompt, tools) VALUES (?1, ?2, ?2, ?3, ?4)",
+                params![id, now, system_prompt, tools_json],
+            )?;
+            if added == 1 {
+                return Ok(SessionRecord {
+                    id,
+                    title: String::new(),
+                    system_prompt: system_prompt.to_string(),
+                    tools: tools.to_vec(),
+                    cut_seq: 0,
+                    created_at: now / 1000,
+                    updated_at: now / 1000,
+                });
+            }
+        }
+        bail!("cannot create a session: no free session id (try again)")
+    }
+
+    pub fn session(&self, id: &str) -> Result<Option<SessionRecord>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at FROM sessions WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, system_prompt, tools, cut_seq, created, updated)) = row else { return Ok(None) };
+        let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
+        Ok(Some(SessionRecord {
+            id: id.to_string(),
+            title,
+            system_prompt,
+            tools,
+            cut_seq,
+            created_at: created / 1000,
+            updated_at: updated / 1000,
+        }))
+    }
+
+    /// Append one message and return its sequence number (1 for the first).
+    /// The first user message also gives the session its title.
+    pub fn append(&self, session: &str, message: &Message) -> Result<i64> {
+        let json = serde_json::to_string(message).context("cannot encode a message")?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let title: Option<String> =
+            tx.query_row("SELECT title FROM sessions WHERE id = ?1", params![session], |r| r.get(0)).optional()?;
+        let Some(title) = title else { bail!("session {session} does not exist") };
+        let seq: i64 =
+            tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session = ?1", params![session], |r| {
+                r.get(0)
+            })?;
+        tx.execute(
+            "INSERT INTO messages(session, seq, role, json) VALUES (?1, ?2, ?3, ?4)",
+            params![session, seq, role_name(message.role), json],
+        )?;
+        if title.is_empty() && message.role == Role::User {
+            let text = prompt::strip_context(&message.content);
+            let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            tx.execute("UPDATE sessions SET title = ?2 WHERE id = ?1", params![session, cut_chars(first_line, TITLE_CHARS - 1)])?;
+        }
+        tx.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![session, now_ms()])?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Messages with `seq >= from_seq`, oldest first. Pass the session's `cut_seq` to get
+    /// what is replayed to the model, or 0 for everything.
+    pub fn messages(&self, session: &str, from_seq: i64) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT seq, json FROM messages WHERE session = ?1 AND seq >= ?2 ORDER BY seq")?;
+        let rows = stmt.query_map(params![session, from_seq], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, json) = row?;
+            let message =
+                serde_json::from_str(&json).with_context(|| format!("message {seq} of session {session} is unreadable"))?;
+            out.push((seq, message));
+        }
+        Ok(out)
+    }
+
+    /// Move the cut point forward (compaction). It never moves back.
+    pub fn set_cut(&self, session: &str, seq: i64) -> Result<()> {
+        let changed = self
+            .conn()
+            .execute("UPDATE sessions SET cut_seq = MAX(cut_seq, ?2) WHERE id = ?1", params![session, seq])?;
+        if changed == 0 {
+            bail!("session {session} does not exist");
+        }
+        Ok(())
+    }
+
+    /// Most recently used sessions first.
+    pub fn list(&self, limit: u32) -> Result<Vec<SessionInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.updated_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user')
+             FROM sessions s ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(SessionInfo { id: r.get(0)?, title: r.get(1)?, updated_at: r.get::<_, i64>(2)? / 1000, turns: r.get(3)? })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// The whole conversation for display, including turns dropped by compaction.
+    /// A tool call and its result are one `tool` entry: the arguments, then the result.
+    pub fn transcript(&self, session: &str) -> Result<(SessionInfo, Vec<TranscriptEntry>)> {
+        let record = self
+            .session(session)?
+            .ok_or_else(|| anyhow!("Session {session} was not found. List sessions with: omakai sessions"))?;
+        let mut entries = Vec::new();
+        let mut calls: HashMap<String, (String, String)> = HashMap::new();
+        let mut turns = 0;
+        for (_, m) in self.messages(session, 0)? {
+            match m.role {
+                Role::System => {}
+                Role::User => {
+                    turns += 1;
+                    entries.push(TranscriptEntry {
+                        role: "user".into(),
+                        text: prompt::strip_context(&m.content).to_string(),
+                        tool: None,
+                    });
+                }
+                Role::Assistant => {
+                    if !m.content.trim().is_empty() {
+                        entries.push(TranscriptEntry { role: "assistant".into(), text: m.content, tool: None });
+                    }
+                    for c in m.tool_calls {
+                        calls.insert(c.id, (c.name, c.arguments));
+                    }
+                }
+                Role::Tool => {
+                    let (name, arguments) = m.tool_call_id.and_then(|id| calls.remove(&id)).unwrap_or_default();
+                    entries.push(TranscriptEntry {
+                        role: "tool".into(),
+                        text: cut_chars(&format!("{arguments}\n{}", m.content), TRANSCRIPT_TOOL_CHARS),
+                        tool: Some(name).filter(|n| !n.is_empty()),
+                    });
+                }
+            }
+        }
+        let info = SessionInfo { id: record.id, title: record.title, updated_at: record.updated_at, turns };
+        Ok((info, entries))
+    }
+}
