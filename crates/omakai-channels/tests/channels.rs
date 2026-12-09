@@ -571,7 +571,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
             Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) },
         ]
     );
-    assert_eq!(std::fs::read_to_string(&cursor).unwrap().trim(), "103");
+    assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
 
     tg.send_approval("a1", "Allow?").await.unwrap();
     tg.send("All done.").await.unwrap();

@@ -7,7 +7,7 @@ use crate::{Channel, ChannelError, Inbound, store};
 use async_trait::async_trait;
 use omakai_proto::Decision;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -28,12 +28,25 @@ pub struct Telegram {
     primed: AtomicBool,
 }
 
+/// Where reading stopped, kept in the channel's `.cursor` file as JSON with the same
+/// `offset` key the WhatsApp cursor uses.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cursor {
+    offset: Option<i64>,
+}
+
+/// The saved offset. A cursor written before the file became JSON is a bare number.
+fn read_cursor(text: &str) -> Option<i64> {
+    match serde_json::from_str::<Cursor>(text) {
+        Ok(cursor) => cursor.offset,
+        Err(_) => text.trim().parse().ok(),
+    }
+}
+
 impl Telegram {
     pub fn new(token: String, chat_id: i64, base_url: &str, cursor_file: PathBuf) -> Self {
         let base = if base_url.trim().is_empty() { DEFAULT_BASE } else { base_url.trim() }.trim_end_matches('/').to_string();
-        let offset = std::fs::read_to_string(&cursor_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok());
+        let offset = std::fs::read_to_string(&cursor_file).ok().and_then(|text| read_cursor(&text));
         let primed = offset.is_some();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(LONG_POLL_SECS + 15))
@@ -58,7 +71,8 @@ impl Telegram {
         *guard = Some(next);
         drop(guard);
         if let Some(dir) = self.cursor_file.parent()
-            && let Err(e) = store::write_private_atomic(dir, &self.cursor_file, &format!("{next}\n"))
+            && let Ok(text) = serde_json::to_string(&Cursor { offset: Some(next) })
+            && let Err(e) = store::write_private_atomic(dir, &self.cursor_file, &text)
         {
             tracing::warn!("could not save telegram cursor {}: {e:#}", self.cursor_file.display());
         }
@@ -356,4 +370,17 @@ fn parse_approval_callback(data: &str) -> Option<(String, Decision)> {
 fn sanitize_err(err: &reqwest::Error, token: &str) -> String {
     let raw = err.to_string();
     if token.is_empty() { raw } else { raw.replace(token, "<redacted>") }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::read_cursor;
+
+    #[test]
+    fn a_cursor_is_read_as_json_or_as_the_bare_number_older_versions_wrote() {
+        assert_eq!(read_cursor(r#"{"offset":103}"#), Some(103));
+        assert_eq!(read_cursor("103\n"), Some(103), "written before the file became JSON");
+        assert_eq!(read_cursor(r#"{"offset":null}"#), None);
+        assert_eq!(read_cursor("not a cursor"), None, "unreadable means a fresh start");
+    }
 }
