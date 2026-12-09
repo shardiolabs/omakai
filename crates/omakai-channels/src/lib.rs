@@ -1,4 +1,4 @@
-//! Channels: ways to talk to Omakai from outside the desktop, such as a WhatsApp chat.
+//! Channels: ways to talk to Omakai from outside the desktop, such as a WhatsApp or Telegram chat.
 //! A channel only carries text in and out. A message becomes an ordinary turn in the
 //! daemon; an approval becomes a question in the chat that is answered with yes or no.
 

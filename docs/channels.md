@@ -10,36 +10,31 @@ Nothing on your computer has to be reachable from the internet. Omakai connects 
 - **It is a remote control.** Whoever holds your unlocked phone can ask your computer to do things. By default Omakai asks in the chat before anything changes the system, and waits for your yes.
 - **The computer must be on.** A sleeping or powered-off computer does not answer; messages sent meanwhile are answered when it is back.
 
-## Connect WhatsApp
+## Connect one
 
-WhatsApp is rolling the Agents feature out gradually, so you may not have it yet.
+Every channel is connected the same way: get a key from the chat service, give it to `omakai channel add`, then send a message.
 
-1. In WhatsApp: Settings, Agents, create an agent. Copy its API key (also in the agent's chat: Chat info, API key).
-2. On the computer:
+| | WhatsApp | Telegram |
+|---|---|---|
+| Where the key comes from | Settings, Agents, create an agent, copy its API key (also in the agent's chat: Chat info, API key) | Message `@BotFather`, run `/newbot`, copy the bot token |
+| Command | `omakai channel add whatsapp` | `omakai channel add telegram --chat-id <YOUR_USER_ID>` |
+| Who can write to it | Only you: WhatsApp lets nobody else write to your agent | Only the chat in `--chat-id`; anyone else is ignored |
+| Answering a question about a change | Type `yes`, `no` or `always` | Tap Allow, Always or Deny, or type the answer |
 
-   ```
-   omakai channel add whatsapp
-   ```
+The command asks for the key. It is not shown while you paste it, and is stored in `~/.config/omakai/channels/<name>.key`, readable only by you. The channel's settings go in `<name>.toml` beside it.
 
-   Paste the key when asked. It is not shown, and is stored in `~/.config/omakai/channels/whatsapp.key`, readable only by you.
-3. Send the agent a message.
+These work for every kind of channel:
 
-Only you can write to your agent, and it can only write back to you.
+```
+--name <name>      what to call it here (default: the service's name)
+--key-file <file>  read the key from a file instead of asking
+--read-only        answer questions only; refuse every change
+--yolo             make changes without asking in the chat
+```
 
-## Connect Telegram
+**WhatsApp** is rolling the Agents feature out gradually, so you may not have it yet.
 
-Telegram bots work immediately without waiting for a feature rollout, support inline **Allow / Always / Deny** buttons, and are locked strictly to your numeric `chat_id` (messages from anyone else are ignored).
-
-1. In Telegram, message `@BotFather`, run `/newbot`, and copy the bot token.
-2. Find your numeric Telegram user ID (for example via `@userinfobot` or by messaging your bot and checking `getUpdates`).
-3. On the computer:
-
-   ```
-   omakai channel add telegram --chat-id <YOUR_USER_ID>
-   ```
-
-   Pass `--read-only` to allow queries only and automatically deny every state-changing action from Telegram. Paste the bot token when asked; it is stored `0600` in `~/.config/omakai/channels/telegram.key`.
-4. Send your bot a message.
+**Telegram** bots can be written to by anyone who finds them, which is why `--chat-id` is required. It is your numeric Telegram user ID: ask `@userinfobot`, or message your bot and look at `getUpdates`.
 
 ## In the chat
 
@@ -66,18 +61,21 @@ omakai channel remove whatsapp      disconnect and delete the key
 
 Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
-If the list says `key rejected`, generate a new API key in WhatsApp (or rotate your Telegram bot token with `@BotFather`) and run `omakai channel add ...` again. `unreachable` means the network or the chat service (WhatsApp or Telegram) is down; Omakai keeps trying.
+If the list says `key rejected`, get a new key from the service (a new API key in WhatsApp, a new bot token from `@BotFather` in Telegram) and run the same `omakai channel add` command again. `unreachable` means the network or the chat service is down; Omakai keeps trying.
 
 ## The file
 
-`~/.config/omakai/channels/<name>.toml`:
+`~/.config/omakai/channels/<name>.toml`, the same for every kind:
 
 ```toml
-kind = "telegram"              # or "whatsapp"
+kind = "whatsapp"              # or "telegram"
 enabled = true
-approvals = "ask"              # "ask", "yolo", or "read_only"
-chat_id = 123456789            # required for telegram
+approvals = "ask"              # "ask", "yolo" or "read_only"
 new_session_after_hours = 4
+chat_id = 123456789            # telegram only, and required there
+base_url = ""                  # another address for the service; empty for its own
 ```
 
 After editing it by hand, run `omakai skill reload`, which re-reads channels too.
+
+What Omakai remembers about a channel's conversation (where reading stopped, the current session) is in `~/.local/state/omakai/channels/`. `omakai channel remove` deletes it with the file and the key.

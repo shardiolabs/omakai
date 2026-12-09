@@ -236,7 +236,7 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
     }
 }
 
-const NO_CHANNELS: &str = "No channels. Connect a WhatsApp chat with: omakai channel add whatsapp";
+const NO_CHANNELS: &str = "No channels. Connect one with: omakai channel add whatsapp, or: omakai channel add telegram --chat-id <ID>";
 
 fn say_channels(reply: Reply, json: bool) -> Result<()> {
     let Reply::Channels { channels } = reply else { return Err(unexpected(&reply)) };
@@ -293,17 +293,10 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
                 ..store::ChannelFile::default()
             };
             store::check_name(&name).and_then(|_| store::check(&file)).map_err(|e| Usage(format!("{e:#}")))?;
-            match kind.as_str() {
-                "telegram" => {
-                    say("Messages you send to this bot, and Omakai's answers, pass through Telegram's Bot API servers (not end-to-end encrypted).");
-                    say("Only your configured chat_id is accepted; messages from anyone else are ignored.");
-                    say("In Telegram: message @BotFather, run /newbot, and copy the bot token.");
-                }
-                _ => {
-                    say("Messages you send to this chat, and Omakai's answers, pass through WhatsApp's servers and are not end-to-end encrypted.");
-                    say("In WhatsApp: Settings, Agents, create an agent (or open its chat, Chat info, API key) and copy the key.");
-                }
-            }
+            let service = service(&kind);
+            say(&format!("Messages you send to this chat, and Omakai's answers, pass through {}'s servers and are not end-to-end encrypted.", service.name));
+            say(service.who_can_write);
+            say(service.get_key);
             say(if read_only {
                 "With --read-only, every state-changing action from this chat is denied automatically (queries only)."
             } else if yolo {
@@ -313,17 +306,19 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             });
             let key = match key_file {
                 Some(path) => std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,
-                None => ask_key("Paste the key or bot token and press Enter (it is not shown): ")?,
+                None => ask_key("Paste the key and press Enter (it is not shown): ")?,
             };
             store::save_key(&dir, &name, &key).map_err(|e| Usage(format!("{e:#} Nothing was saved.")))?;
             store::save(&dir, &name, &file)?;
             say(&format!("Saved. The key is in {}, readable only by you.", store::key_path(&dir, &name).display()));
         }
         Some(ChannelCmd::Remove { name }) => {
+            // Read before removing: what to do at the service depends on the kind.
+            let kind = store::load(&dir.join(format!("{name}.toml"))).map(|f| f.kind).unwrap_or_default();
             if !store::remove(&dir, &store::state_dir(), &name).map_err(|e| Usage(format!("{e:#}")))? {
                 return Err(Usage(format!("There is no channel `{name}`. See them with: omakai channel list")).into());
             }
-            say(&format!("Removed `{name}` and its key. To stop WhatsApp delivering to it, also remove the agent in WhatsApp."));
+            say(&format!("Removed `{name}` and its key. {}", service(&kind).after_remove));
         }
         Some(ChannelCmd::Enable { name }) => edit_channel(&dir, &name, |f| f.enabled = true)?,
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
@@ -341,6 +336,32 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
         say("Connected. Send a message to your bot or agent chat to start talking.");
     }
     say_channels(reply, false)
+}
+
+/// What differs between chat services in what the user is told. Everything else about
+/// adding, listing and removing a channel is the same for every kind.
+struct Service {
+    name: &'static str,
+    who_can_write: &'static str,
+    get_key: &'static str,
+    after_remove: &'static str,
+}
+
+fn service(kind: &str) -> Service {
+    match kind {
+        "telegram" => Service {
+            name: "Telegram",
+            who_can_write: "Only the chat in --chat-id can write to it; anyone else is ignored.",
+            get_key: "In Telegram: message @BotFather, run /newbot, and copy the bot token. That is the key.",
+            after_remove: "To stop the bot itself, delete it with @BotFather in Telegram.",
+        },
+        _ => Service {
+            name: "WhatsApp",
+            who_can_write: "Only you can write to your agent, and it can only write back to you.",
+            get_key: "In WhatsApp: Settings, Agents, create an agent (or open its chat, Chat info, API key) and copy the key.",
+            after_remove: "To stop the agent itself, remove it in WhatsApp.",
+        },
+    }
 }
 
 fn edit_channel(dir: &std::path::Path, name: &str, change: impl FnOnce(&mut omakai_channels::store::ChannelFile)) -> Result<()> {
