@@ -3,23 +3,32 @@ name: quick-reference
 description: The most common commands, always in view. Not loaded with load_skill: Omakai reads it at the start of every chat.
 ---
 
-Written `tool: argument`. Replace `<...>`. When a line here does the job, call it at once; no skill needed.
+Written `tool: argument`. Replace `<...>`. When a line here does the job, call it at once; no skill needed. A question is answered by looking: change nothing the user did not ask to change.
 
 Look and feel
 - `omarchy: theme current`
 - `omarchy: theme list`
 - `omarchy: theme set "<name>"`
 - `omarchy: theme bg next`
-- `omarchy: toggle nightlight`
+- `omarchy: theme bg current` (which wallpaper is showing)
+- `omarchy: toggle nightlight` (is it on: `omarchy: toggle nightlight --status`)
+- `omarchy: toggle bar` (hide or show the top bar)
+- `omarchy: toggle screensaver` (stop it coming on, or allow it again)
+- `omarchy: launch screensaver` (start it now)
+- `omarchy: plugin enable <id>` (a bar plugin such as weather; `omarchy: plugin list` shows them)
+- `omarchy: language list` (the languages the desktop can use)
 
 Software
 - `shell: pacman -Q <package>`
 - `omarchy: install app '<Name>' <package>`
+- `omarchy: install preinstalls` (put back the apps that came with the system)
 - `omarchy: update available`
 - `omarchy: default browser <name>`
+- `omarchy: dock pin <app>` (keep an app in the dock)
 
 Screen
 - `hyprctl: -j monitors`
+- `omarchy: hyprland monitor focused`
 - `omarchy: hyprland monitor scaling up`
 - `omarchy: hyprland monitor scaling down`
 - `omarchy: brightness display <number>%`
@@ -29,11 +38,19 @@ Screen
 Windows (the action is Lua in single quotes; no window given means the focused one)
 - `hyprctl: -j clients`
 - `hyprctl: -j activewindow`
-- `hyprctl: dispatch 'hl.dsp.focus({ workspace = "<number>" })'`
+- `hyprctl: -j activeworkspace`
+- `hyprctl: dispatch 'hl.dsp.focus({ workspace = "<number>" })'` (next is `"m+1"`, back one is `"m-1"`)
+- `hyprctl: dispatch 'hl.dsp.workspace.toggle_special("scratchpad")'` (show or hide the scratchpad)
+- `omarchy: hyprland focus app <name>` (jump to an app's window)
+- `omarchy: launch or focus <app>` (switch to an app, opening it when it is not open)
+- `omarchy: hyprland window transparency glassy`
+- `omarchy: hyprland workspace layout toggle <dwindle|floating|scrolling>`
 - `hyprctl: dispatch 'hl.dsp.window.close()'`
-- `hyprctl: dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen" })'`
+- `hyprctl: dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen" })'` (`"maximized"` keeps the top bar)
+- `hyprctl: dispatch 'hl.dsp.window.resize({ x = 100, y = 0, relative = true })'` (100 pixels wider; `y` is taller; no other form)
 - `hyprctl: dispatch 'hl.dsp.window.float({ action = "toggle" })'`
-- `hyprctl: dispatch 'hl.dsp.window.move({ workspace = "<number>" })'`
+- `hyprctl: dispatch 'hl.dsp.window.move({ workspace = "<number>" })'` (you go with it)
+- `hyprctl: dispatch 'hl.dsp.window.move({ workspace = "<number>", follow = false })'` (you stay here)
 
 Fixes
 - `omarchy: network status`
@@ -42,18 +59,34 @@ Fixes
 - `omarchy: restart bluetooth`
 - `omarchy: restart shell`
 - `omarchy: battery status`
+- `omarchy: hibernation available`
+- `omarchy: menu clipboard` (what was copied)
+- A frozen touchpad: tell the user to run `omarchy restart trackpad` in a terminal; it needs the password.
 
 Keys and files
 - `shell: omarchy menu keybindings --print | grep -i '<word>'`
 - `shell: fd -i '<part of name>' ~ | head -40`
 - `shell: rg -il '<words>' <folder> | head -40`
+- `shell: fd -i -e <extension> . <folder> | wc -l` (count files of a type, subfolders too)
+- `shell: fd -HI -t f '^\.' <folder>` (hidden files, subfolders too)
 - `shell: df -h ~`
 
 Omakai itself
 - `shell: omakai status`
 - `shell: omakai yolo on` (stop asking for approval; `off` asks again)
 - `shell: omakai model keep always` (keep the model loaded; `smart` lets it sleep)
-- `shell: omakai trigger list`
-- `shell: omakai skill list`
+- `shell: omakai trigger list` (one in full: `shell: omakai trigger show <name>`)
+- `shell: omakai skill list` (after a skill file changed: `shell: omakai skill reload`)
+- `shell: omakai sessions` (recent conversations)
+- `shell: omakai doctor` (check that Omakai's whole setup is healthy)
+- Unload the model: you cannot, it is writing this answer. Tell the user to type `omakai model stop`.
 
-Anything not here: search Omarchy's commands with `omarchy: help <word>` (for example `omarchy: help bluetooth`), or find the skill in the list and load it. To schedule something, load manage-triggers. To learn something new, load create-skill.
+Coding agents
+- `omarchy: agent prompt <prompt>` (start the coding agent with a prompt)
+- `omarchy: agent make <theme|plugin|app|game>` (have an agent build one)
+- `omarchy: agent account add <claude|codex|copilot|cursor>` (sign in to a subscription)
+- `omarchy: default agent <claude|codex>` (which agent is the default)
+
+A command that `omarchy help` shows as blocked: give the user the exact command to type.
+
+Anything not here: search Omarchy's commands with `omarchy: help <word>` (for example `omarchy: help bluetooth`), or find the skill in the list and load it. To remove software, load omarchy-packages. To add a model server, load omakai-self. To schedule something, load manage-triggers. To learn something new, load create-skill.

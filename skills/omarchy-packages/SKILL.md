@@ -1,6 +1,6 @@
 ---
 name: omarchy-packages
-description: Install, find or check software on Omarchy (Arch packages, AUR, web apps, browsers, editors, dev tools) and set default apps. Use for any install request.
+description: Install, remove, find or check software on Omarchy (Arch packages, AUR, web apps, browsers, editors, AI apps) and set default apps.
 ---
 
 # Omarchy packages and apps
@@ -91,7 +91,8 @@ Tell the user it is installed, or show the error.
 You cannot remove packages, update the system or change channels. The tool refuses. Give the user the exact command to run in a terminal:
 
 - Remove a package: `omarchy pkg remove` (a picker) or `omarchy pkg drop <package>`
-- Remove an Omarchy-installed app: find it with `omarchy: help remove <word>`, then give the user that command.
+- Remove an Omarchy-installed app: find it with `omarchy: help remove <word>`, then give the user that command. AI apps and their models have their own, for example `omarchy remove ai claude`.
+- Put back the apps that came with the system: `omarchy: install preinstalls` (this one you can run).
 - Update everything: `omarchy update`
 - Check for updates yourself: `omarchy: update available`
 

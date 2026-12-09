@@ -1,6 +1,6 @@
 ---
 name: omakai-self
-description: How Omakai (this assistant) works: switch the model, add MCP servers, make skills, approvals, status and config. Use for questions about Omakai itself.
+description: How Omakai (this assistant) works: switch the model, connect a model server (endpoint), add MCP servers, skills, approvals, status and config.
 ---
 
 # Omakai itself
@@ -19,6 +19,7 @@ shell: omakai model list
 shell: omakai mcp list
 shell: omakai skill list
 shell: omakai sessions
+shell: omakai trigger show <name>
 shell: omakai doctor
 ```
 
@@ -37,6 +38,13 @@ The model is local. A "recipe" describes one model setup: which model, context s
 - See the recipes and which is active: `shell: omakai model list`
 - The user switches with `omakai model use <recipe>`, or picks from a list with `omakai model`, or types `/model` in the chat.
 - Add a recipe from a file or URL: `omakai model add <file-or-url>`
+- Connect an OpenAI-compatible server (not MCP), here or elsewhere. The key stays in an environment variable or a file:
+
+```
+shell: omakai model endpoint add <name> <base-url> --model <model-id> --key-env <VARIABLE>
+```
+
+  With a key file: `--key-file <path>` instead of `--key-env`. Forget one: `shell: omakai model endpoint remove <name>`. The user then switches to it with `omakai model use <name>`.
 - After a switch the first answer is slow. The conversation continues.
 - A recipe marked as not fitting needs more memory than this machine has. Do not suggest it.
 

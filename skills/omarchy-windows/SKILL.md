@@ -42,7 +42,7 @@ Workspaces:
 | Go to workspace 3 | `hyprctl: dispatch 'hl.dsp.focus({ workspace = "3" })'` |
 | Next / previous workspace | `hyprctl: dispatch 'hl.dsp.focus({ workspace = "m+1" })'` (or `"m-1"`) |
 | Show or hide the scratchpad | `hyprctl: dispatch 'hl.dsp.workspace.toggle_special("scratchpad")'` |
-| Change the layout of this workspace | `omarchy: hyprland workspace layout toggle` |
+| Change the layout of this workspace | `omarchy: hyprland workspace layout toggle <dwindle|floating|scrolling>` |
 
 Focus:
 
@@ -67,6 +67,7 @@ Change the focused window:
 | Swap with the window on the left | `hyprctl: dispatch 'hl.dsp.window.swap({ direction = "l" })'` |
 | Wider by 100 pixels | `hyprctl: dispatch 'hl.dsp.window.resize({ x = 100, y = 0, relative = true })'` |
 | Taller by 100 pixels | `hyprctl: dispatch 'hl.dsp.window.resize({ x = 0, y = 100, relative = true })'` |
+| Narrower or shorter | the same with a negative number. Do not work out a new size yourself. |
 | Minimize to the dock | `omarchy: hyprland window minimize` |
 | Pop out (float and pin) | `omarchy: hyprland window pop` |
 | See-through on/off | `omarchy: hyprland window transparency toggle` |
