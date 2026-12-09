@@ -137,10 +137,98 @@ async fn risk_follows_the_read_only_hint() {
 
     let write = tool(&host, "test__write_note").await.risk(&json!({"text": "hi"}));
     assert_eq!(write.risk, Risk::Ask);
+    assert!(!write.always_ask);
     assert!(write.summary.contains("test") && write.summary.contains("write_note"), "{}", write.summary);
     assert!(write.summary.contains("hi"), "{}", write.summary);
     assert!(!write.summary.contains('\n'));
     assert!(write.reason.contains("test") && write.reason.contains("write_note"), "{}", write.reason);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_server_overrides_enforce_deny_and_always_ask() {
+    let toml = format!(
+        concat!(
+            "[servers.raw]\n",
+            "command = {bin:?}\n",
+            "always_ask = [\"echo\", \"write_note\"]\n",
+            "deny = [\"big\"]\n\n",
+            "[servers.prefixed]\n",
+            "command = {bin:?}\n",
+            "always_ask = [\"prefixed__echo\", \"other__big\"]\n",
+            "deny = [\"prefixed__big\", \"prefixed__write_note\"]\n\n",
+            "[servers.precedence]\n",
+            "command = {bin:?}\n",
+            "always_ask = [\"echo\", \"*\"]\n",
+            "deny = [\"echo\"]\n\n",
+            "[servers.wild_deny]\n",
+            "command = {bin:?}\n",
+            "always_ask = [\"echo\"]\n",
+            "deny = [\"*\"]\n\n",
+            "[servers.wild_ask]\n",
+            "command = {bin:?}\n",
+            "always_ask = [\"*\"]\n",
+        ),
+        bin = server_bin()
+    );
+    let fx = Fixture::new(&toml);
+    let host = fx.start(&Config::default()).await;
+
+    // Raw names: read-only `echo` becomes AskAlways, non-read-only `write_note` becomes AskAlways,
+    // read-only `big` is Denied.
+    let raw_echo = tool(&host, "raw__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(raw_echo.risk, Risk::Ask);
+    assert!(raw_echo.always_ask);
+    assert!(raw_echo.reason.contains("echo") && raw_echo.reason.contains("raw"), "{}", raw_echo.reason);
+
+    let raw_write = tool(&host, "raw__write_note").await.risk(&json!({"text": "hi"}));
+    assert_eq!(raw_write.risk, Risk::Ask);
+    assert!(raw_write.always_ask);
+
+    let raw_big = tool(&host, "raw__big").await.risk(&json!({"bytes": 4}));
+    assert_eq!(raw_big.risk, Risk::Deny);
+    assert!(raw_big.reason.contains("big") && raw_big.reason.contains("raw"), "{}", raw_big.reason);
+
+    // Prefixed names match only their own server; mismatched server prefix is ignored.
+    let pre_echo = tool(&host, "prefixed__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(pre_echo.risk, Risk::Ask);
+    assert!(pre_echo.always_ask);
+
+    let pre_big = tool(&host, "prefixed__big").await.risk(&json!({"bytes": 4}));
+    assert_eq!(pre_big.risk, Risk::Deny);
+
+    let pre_write = tool(&host, "prefixed__write_note").await.risk(&json!({"text": "hi"}));
+    assert_eq!(pre_write.risk, Risk::Deny);
+
+    // `deny` takes precedence over `always_ask` (both exact and wildcard).
+    let prec_echo = tool(&host, "precedence__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(prec_echo.risk, Risk::Deny);
+    let prec_big = tool(&host, "precedence__big").await.risk(&json!({"bytes": 4}));
+    assert_eq!(prec_big.risk, Risk::Ask);
+    assert!(prec_big.always_ask);
+
+    // Wildcard `deny = ["*"]` denies every tool on that server, even read-only and always_ask ones.
+    let wd_echo = tool(&host, "wild_deny__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(wd_echo.risk, Risk::Deny);
+    let wd_write = tool(&host, "wild_deny__write_note").await.risk(&json!({"text": "hi"}));
+    assert_eq!(wd_write.risk, Risk::Deny);
+
+    // Wildcard `always_ask = ["*"]` upgrades every tool on that server to AskAlways.
+    let wa_echo = tool(&host, "wild_ask__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(wa_echo.risk, Risk::Ask);
+    assert!(wa_echo.always_ask);
+    let wa_big = tool(&host, "wild_ask__big").await.risk(&json!({"bytes": 4}));
+    assert_eq!(wa_big.risk, Risk::Ask);
+    assert!(wa_big.always_ask);
+
+    // Editing overrides in mcp.toml and reloading applies the new policy.
+    std::fs::write(&fx.path, format!("[servers.wild_ask]\ncommand = {:?}\ndeny = [\"echo\"]\n", server_bin())).unwrap();
+    host.reload().await.unwrap();
+    let after_echo = tool(&host, "wild_ask__echo").await.risk(&json!({"text": "hi"}));
+    assert_eq!(after_echo.risk, Risk::Deny);
+    let after_big = tool(&host, "wild_ask__big").await.risk(&json!({"bytes": 4}));
+    assert_eq!(after_big.risk, Risk::ReadOnly);
+
     host.shutdown().await;
 }
 
