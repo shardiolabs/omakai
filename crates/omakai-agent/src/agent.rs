@@ -525,7 +525,7 @@ impl Agent {
         call: &ToolCall,
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
-        let decision = tool.risk(&args);
+        let decision = tool.risk_in_session(&args, turn.session);
         let started = Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone() };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);

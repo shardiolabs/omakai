@@ -960,6 +960,11 @@ impl App {
         Some((detail, keys))
     }
 
+    /// Whether the active inline approval requires one-time confirmation (e.g. `vault__exec`).
+    pub fn approval_always_ask(&self) -> bool {
+        self.approvals.front().is_some_and(|a| a.always_ask)
+    }
+
     /// The inline approval prompt, when one is waiting.
     pub fn approval_prompt(&self) -> Option<(String, String)> {
         let approval = self.approvals.front()?;

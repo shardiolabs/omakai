@@ -490,6 +490,15 @@ pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
     file
 }
 
+/// Resolved metadata, environment variable, secret value, and redaction list for `vault__exec`.
+#[derive(Clone)]
+pub struct ResolvedExecEnv {
+    pub meta: VaultEntry,
+    pub env_var: String,
+    pub injected: String,
+    pub redact: Vec<String>,
+}
+
 /// High-level vault combining non-secret metadata (`vault.toml`), private secret storage,
 /// and optional session-scoped in-memory ephemeral secrets (never written to disk).
 pub struct Vault {
@@ -652,6 +661,51 @@ impl Vault {
         out
     }
 
+    /// Look up metadata for `session`: checks this session's in-memory entry first,
+    /// then falls back to persistent `vault.toml`. Never reads another session's entry.
+    pub fn get_meta_in_session(&self, session: &str, name: &str) -> Result<Option<VaultEntry>> {
+        check_name(name)?;
+        if let Some((meta, _)) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_string(), name.to_string()))
+        {
+            return Ok(Some(meta.clone()));
+        }
+        self.get_meta(name)
+    }
+
+    /// Look up metadata without a session context. Succeeds only when persistent `vault.toml`
+    /// and all active session-only entries for `name` agree on `(kind, env_var, origin)`.
+    pub fn get_meta_unambiguous(&self, name: &str) -> Result<Option<VaultEntry>> {
+        check_name(name)?;
+        let mut candidates = Vec::new();
+        if let Some(meta) = self.get_meta(name)? {
+            candidates.push(meta);
+        }
+        {
+            let guard = self.ephemeral.lock().unwrap_or_else(|p| p.into_inner());
+            for ((_, entry_name), (meta, _)) in guard.iter() {
+                if entry_name == name {
+                    candidates.push(meta.clone());
+                }
+            }
+        }
+        let Some(first) = candidates.first().cloned() else {
+            return Ok(None);
+        };
+        let conflicts = candidates.iter().skip(1).any(|other| {
+            other.kind != first.kind || other.env_var != first.env_var || other.origin != first.origin
+        });
+        if conflicts {
+            bail!(
+                "vault entry `{name}` has conflicting definitions across sessions or vault.toml; run inside the target session or remove the duplicate entry"
+            );
+        }
+        Ok(Some(first))
+    }
+
     /// Look up metadata from persistent `vault.toml`, falling back to any in-memory session entry.
     pub fn get_meta_any(&self, name: &str) -> Result<Option<VaultEntry>> {
         if let Some(meta) = self.get_meta(name)? {
@@ -757,10 +811,9 @@ impl Vault {
         Ok((entry, code, remaining))
     }
 
-    /// Resolve `(env_var, value_to_inject, values_to_redact)` for `vault__exec`.
-    /// For `totp` entries, injects the live 6-digit TOTP code (not the raw base32 seed) and
-    /// redacts both the live code and the raw seed from command output.
-    pub async fn exec_env_in_session(&self, session: &str, name: &str) -> Result<(String, String, Vec<String>)> {
+    /// Resolve the exact entry metadata, environment variable, injected value, and redaction
+    /// list for `vault__exec` in `session`. Always refuses `VaultKind::Login` entries.
+    pub async fn resolve_exec_env_in_session(&self, session: &str, name: &str) -> Result<ResolvedExecEnv> {
         check_name(name)?;
         let (meta, raw_secret) = if let Some(pair) = self
             .ephemeral
@@ -781,15 +834,39 @@ impl Vault {
                 .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
             (entry, secret)
         };
-        let env_var = meta.env_var.ok_or_else(|| {
+        if meta.kind == VaultKind::Login {
+            let origin = meta.origin.as_deref().unwrap_or("a web origin");
+            bail!(
+                "vault entry `{name}` is a `login` entry bound to `{origin}` and cannot be injected into shell commands via `vault__exec`"
+            );
+        }
+        let env_var = meta.env_var.clone().ok_or_else(|| {
             anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
         })?;
         check_env_var(&env_var)?;
         if meta.kind == VaultKind::Totp {
             let (code, _) = crate::totp::totp_now(&raw_secret)?;
-            return Ok((env_var, code.clone(), vec![code, raw_secret]));
+            return Ok(ResolvedExecEnv {
+                meta,
+                env_var,
+                injected: code.clone(),
+                redact: vec![code, raw_secret],
+            });
         }
-        Ok((env_var, raw_secret.clone(), vec![raw_secret]))
+        Ok(ResolvedExecEnv {
+            meta,
+            env_var,
+            injected: raw_secret.clone(),
+            redact: vec![raw_secret],
+        })
+    }
+
+    /// Resolve `(env_var, value_to_inject, values_to_redact)` for `vault__exec`.
+    /// For `totp` entries, injects the live 6-digit TOTP code (not the raw base32 seed) and
+    /// redacts both the live code and the raw seed from command output.
+    pub async fn exec_env_in_session(&self, session: &str, name: &str) -> Result<(String, String, Vec<String>)> {
+        let resolved = self.resolve_exec_env_in_session(session, name).await?;
+        Ok((resolved.env_var, resolved.injected, resolved.redact))
     }
 }
 

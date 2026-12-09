@@ -48,13 +48,13 @@ include_omarchy = false        # also load the skills Omarchy ships for coding a
 call_timeout_secs = 60
 
 [vault]
-enabled = false                # expose deferred vault__list and vault__exec tools
+enabled = false                # expose deferred vault__list, vault__request, and vault__exec tools
 timeout_secs = 60
 output_bytes = 8000
 
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
-                               # (does not apply to `hyprctl` or `omarchy`)
+                               # (does not apply to `hyprctl`, `omarchy`, or `vault__exec`)
 # bwrap_binary = "/usr/bin/bwrap"  # unset by default (searches PATH); set an explicit path if needed
 rw_paths = []                  # extra existing absolute paths mounted read-write in the `shell` sandbox (`/` is refused)
 ro_paths = []                  # extra existing absolute paths mounted read-only in the `shell` sandbox

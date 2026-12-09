@@ -308,7 +308,7 @@ pub struct SandboxConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VaultConfig {
-    /// Expose deferred credential vault tools (`vault__list`, `vault__exec`). Off by default.
+    /// Expose deferred credential vault tools (`vault__list`, `vault__request`, `vault__exec`). Off by default.
     pub enabled: bool,
     /// Seconds one `vault__exec` command may run.
     pub timeout_secs: u64,

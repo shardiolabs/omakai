@@ -93,6 +93,10 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Classify one call before it runs. `args` is the parsed arguments object.
     fn risk(&self, args: &serde_json::Value) -> RiskDecision;
+    /// Classify one call for a specific session before it runs. Defaults to [`Tool::risk`].
+    fn risk_in_session(&self, args: &serde_json::Value, _session: &str) -> RiskDecision {
+        self.risk(args)
+    }
     /// Run the call. Never panics; failures are returned as `ToolOutput::error`.
     async fn call(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput;
     /// Override whether this tool's output should taint the session as having read untrusted

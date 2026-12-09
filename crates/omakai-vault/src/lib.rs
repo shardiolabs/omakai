@@ -15,8 +15,9 @@ pub mod totp;
 
 pub use redact::redact_secret;
 pub use store::{
-    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, SecurityKeychainStore, Vault,
-    VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, default_secret_store,
+    FileSecretStore, KeyringOrFile, MemorySecretStore, ResolvedExecEnv, SecretStore, SecretToolStore,
+    SecurityKeychainStore, Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name,
+    default_secret_store,
 };
 pub use totp::{generate_totp, totp_now, validate_totp_seed};
 
