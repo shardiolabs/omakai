@@ -1637,6 +1637,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "omakai-browser"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "getrandom 0.3.4",
+ "omakai-core",
+ "omakai-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "omakai-channels"
 version = "0.3.1"
 dependencies = [
@@ -1777,6 +1795,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "omakai-agent",
+ "omakai-browser",
  "omakai-channels",
  "omakai-core",
  "omakai-mcp",

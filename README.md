@@ -50,6 +50,7 @@ omakai doctor                     check the setup
 - [Triggers](docs/triggers.md): chores on a schedule
 - [Channels](docs/channels.md): reach it from WhatsApp or Telegram
 - [MCP servers](docs/mcp.md)
+- [Browser navigation](docs/browser.md): navigate pages, read snapshots, click and fill forms
 - [Configuration](docs/configuration.md): every setting and file
 - [Benchmark](docs/benchmark.md): pass rates and speed by model, and what the skills add
 

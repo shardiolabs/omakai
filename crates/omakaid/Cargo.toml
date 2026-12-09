@@ -8,6 +8,7 @@ license.workspace = true
 omakai-core.workspace = true
 omakai-proto.workspace = true
 omakai-model.workspace = true
+omakai-browser.workspace = true
 omakai-mcp.workspace = true
 omakai-skills.workspace = true
 omakai-omarchy.workspace = true

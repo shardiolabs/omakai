@@ -1,0 +1,795 @@
+//! Chrome DevTools Protocol client: target discovery, optional local browser launch,
+//! and per-command WebSocket RPC.
+
+use crate::ws::{WsStream, is_loopback_host};
+use anyhow::{Context, Result, anyhow, bail};
+use omakai_core::config::BrowserConfig;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+const LAUNCH_WAIT: Duration = Duration::from_secs(8);
+const BROWSER_CANDIDATES: &[&str] = &[
+    "chromium",
+    "google-chrome-stable",
+    "google-chrome",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "microsoft-edge",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct TargetInfo {
+    pub(crate) id: String,
+    #[serde(default, rename = "type")]
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) url: String,
+    #[serde(default, rename = "webSocketDebuggerUrl")]
+    pub(crate) ws_url: Option<String>,
+}
+
+/// Validate a URL that the model wants to open in the browser.
+/// Only `https://`, `http://`, and `about:blank` are allowed; `file://`, `javascript:`,
+/// `data:`, `chrome://`, embedded credentials (`user@host`), etc. are refused.
+pub fn validate_navigation_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("the URL is empty");
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).with_context(|| format!("`{trimmed}` is not a valid URL"))?;
+    match parsed.scheme() {
+        "https" | "http" => {
+            if parsed.host_str().is_none() {
+                bail!("`{trimmed}` has no host");
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                bail!("blocked: URLs with embedded credentials (user@host) are not allowed in browser navigation");
+            }
+            Ok(parsed.to_string())
+        }
+        scheme => bail!(
+            "blocked: `{scheme}://` URLs are not allowed in browser navigation. Only http://, https://, and about:blank are allowed"
+        ),
+    }
+}
+
+fn is_local_or_unspecified_host(host: &str) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+}
+
+/// Validate a navigation URL and also block navigating to the browser's own CDP endpoint port
+/// (including loopback and unspecified bind addresses like `0.0.0.0` and `[::]`).
+pub(crate) fn validate_navigation_url_for_cdp(raw: &str, cdp_url: &str) -> Result<String> {
+    let valid = validate_navigation_url(raw)?;
+    if valid == "about:blank" {
+        return Ok(valid);
+    }
+    if let (Ok(nav), Ok(cdp)) = (reqwest::Url::parse(&valid), reqwest::Url::parse(cdp_url.trim())) {
+        let cdp_port = cdp.port_or_known_default().unwrap_or(9222);
+        let nav_port = nav.port_or_known_default();
+        if nav_port == Some(cdp_port)
+            && let (Some(nav_host), Some(cdp_host)) = (nav.host_str(), cdp.host_str())
+            && ((is_local_or_unspecified_host(nav_host) && is_local_or_unspecified_host(cdp_host))
+                || nav_host.eq_ignore_ascii_case(cdp_host))
+        {
+            bail!("blocked: navigating to the browser's own DevTools endpoint on port {cdp_port} is not allowed");
+        }
+    }
+    Ok(valid)
+}
+
+/// Validate the configured CDP HTTP URL. Loopback-only unless `allow_remote` is true.
+pub(crate) fn validate_cdp_url(raw: &str, allow_remote: bool) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim()).with_context(|| format!("invalid [browser] cdp_url `{raw}`"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("[browser] cdp_url must use http:// or https://, got `{raw}`");
+    }
+    let host = parsed.host_str().ok_or_else(|| anyhow!("[browser] cdp_url `{raw}` has no host"))?;
+    if !allow_remote && !is_loopback_host(host) {
+        bail!(
+            "[browser] cdp_url `{raw}` points off this machine; set `allow_remote = true` under [browser] in config.toml if you really want a remote DevTools endpoint"
+        );
+    }
+    Ok(parsed)
+}
+
+/// Snapshot metadata cached per tab and element ref so approval summaries describe the exact
+/// control and click/type calls can verify the page did not move `data-omakai-ref` after snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRef {
+    pub(crate) tag: String,
+    pub(crate) kind: String,
+    pub(crate) label: String,
+    pub(crate) href: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSnapshot {
+    pub(crate) url: String,
+    pub(crate) refs: HashMap<u64, CachedRef>,
+}
+
+pub(crate) struct CdpClient {
+    config: BrowserConfig,
+    http: Result<reqwest::Client, String>,
+    profile_dir: PathBuf,
+    active_target: std::sync::Mutex<Option<String>>,
+    /// Snapshot cache keyed per tab id so inspecting another tab never clobbers the active tab.
+    snapshot_cache: std::sync::Mutex<HashMap<String, CachedSnapshot>>,
+    /// Managed browser child held in a synchronous mutex (never held across `.await`) so
+    /// synchronous `Tool::risk` calls can immediately poll `try_wait()` for process liveness.
+    managed_child: std::sync::Mutex<Option<tokio::process::Child>>,
+    launch_lock: Mutex<()>,
+    next_id: AtomicU64,
+}
+
+impl CdpClient {
+    pub(crate) fn new(config: BrowserConfig, profile_dir: PathBuf) -> Self {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(config.timeout_secs.clamp(5, 120)))
+            .build()
+            .map_err(|e| e.to_string());
+        Self {
+            config,
+            http,
+            profile_dir,
+            active_target: std::sync::Mutex::new(None),
+            snapshot_cache: std::sync::Mutex::new(HashMap::new()),
+            managed_child: std::sync::Mutex::new(None),
+            launch_lock: Mutex::new(()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn validate_nav_url(&self, raw: &str) -> Result<String> {
+        validate_navigation_url_for_cdp(raw, &self.config.cdp_url)
+    }
+
+    /// Check synchronously whether a browser process launched by Omakai is still alive.
+    pub(crate) fn is_managed_alive(&self) -> bool {
+        let Ok(mut guard) = self.managed_child.lock() else { return false };
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    /// True when attaching to an already-running browser that Omakai did not launch.
+    /// Read-only tools switch from `ReadOnly` to `Ask` in this mode so external logged-in
+    /// profiles are never read unasked (including from triggers and channels).
+    pub(crate) fn uses_external_browser(&self) -> bool {
+        self.config.attach_existing && !self.is_managed_alive()
+    }
+
+    pub(crate) fn cache_snapshot(&self, tab_id: &str, snap: CachedSnapshot) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            guard.insert(tab_id.to_string(), snap);
+        }
+    }
+
+    pub(crate) fn remove_tab_snapshot(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            guard.remove(tab_id);
+        }
+    }
+
+    /// Replace the cached URL for `tab_id` and drop any previously cached element refs.
+    /// If `url` is empty, the tab's cache entry is removed so follow-up calls fail closed.
+    pub(crate) fn replace_tab_url(&self, tab_id: &str, url: &str) {
+        let trimmed = url.trim();
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            if trimmed.is_empty() {
+                guard.remove(tab_id);
+            } else {
+                guard.insert(tab_id.to_string(), CachedSnapshot { url: trimmed.to_string(), refs: HashMap::new() });
+            }
+        }
+    }
+
+    pub(crate) fn clear_snapshots(&self) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    pub(crate) fn active_id_sync(&self) -> Option<String> {
+        self.active_target.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_active_id(&self, id: Option<String>) {
+        if let Ok(mut guard) = self.active_target.lock() {
+            *guard = id;
+        }
+    }
+
+    pub(crate) fn cached_ref_for_tab(&self, tab_id: &str, ref_id: u64) -> Option<(String, CachedRef)> {
+        let guard = self.snapshot_cache.lock().ok()?;
+        let snap = guard.get(tab_id)?;
+        let item = snap.refs.get(&ref_id)?.clone();
+        Some((snap.url.clone(), item))
+    }
+
+    pub(crate) fn cached_ref_for_active(&self, ref_id: u64) -> Option<(String, CachedRef)> {
+        let tab_id = self.active_id_sync()?;
+        self.cached_ref_for_tab(&tab_id, ref_id)
+    }
+
+    pub(crate) fn cached_url_for_tab(&self, tab_id: &str) -> Option<String> {
+        let guard = self.snapshot_cache.lock().ok()?;
+        guard.get(tab_id).map(|s| s.url.clone())
+    }
+
+    pub(crate) fn cached_url_for_active(&self) -> Option<String> {
+        let tab_id = self.active_id_sync()?;
+        self.cached_url_for_tab(&tab_id)
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        Duration::from_secs(self.config.timeout_secs.clamp(5, 120))
+    }
+
+    pub(crate) fn output_bytes(&self) -> usize {
+        self.config.output_bytes.max(1024)
+    }
+
+    fn http(&self) -> Result<&reqwest::Client> {
+        self.http.as_ref().map_err(|e| anyhow!("cannot set up browser HTTP client: {e}"))
+    }
+
+    fn base_url(&self) -> Result<String> {
+        let parsed = validate_cdp_url(&self.config.cdp_url, self.config.allow_remote)?;
+        Ok(parsed.as_str().trim_end_matches('/').to_string())
+    }
+
+    async fn is_cdp_reachable(&self, base: &str) -> bool {
+        let Ok(http) = self.http() else { return false };
+        let Ok(resp) = http.get(format!("{base}/json/version")).timeout(Duration::from_secs(2)).send().await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(v) = resp.json::<Value>().await else { return false };
+        v.get("Browser").is_some() || v.get("Protocol-Version").is_some() || v.get("webSocketDebuggerUrl").is_some()
+    }
+
+    async fn is_port_occupied(&self, host: &str, port: u16) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect((host, port))).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Ensure a CDP browser is reachable, launching a dedicated local Chromium if configured.
+    /// Never silently attaches to an unmanaged browser unless `attach_existing = true`.
+    pub(crate) async fn ensure_browser(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<String> {
+        let base = self.base_url()?;
+        let managed = self.is_managed_alive();
+        if self.is_cdp_reachable(&base).await {
+            if managed || self.config.attach_existing {
+                return Ok(base);
+            }
+            bail!(
+                "A browser with remote debugging is already listening at {base}, but Omakai did not launch it. Set `attach_existing = true` under [browser] in config.toml if you want Omakai to attach to an existing browser, or pick a different `cdp_url` port for Omakai's isolated profile."
+            );
+        }
+        if !allow_launch || !self.config.auto_launch {
+            bail!(
+                "No managed browser with remote debugging is listening at {base}. Enable `auto_launch = true` under [browser] in config.toml to let Omakai launch an isolated browser, or start Chromium with `--remote-debugging-port=9222` and set `attach_existing = true`."
+            );
+        }
+        let parsed = validate_cdp_url(&base, self.config.allow_remote)?;
+        let host = parsed.host_str().unwrap_or("");
+        if !is_loopback_host(host) {
+            bail!("Cannot auto-launch a browser for non-loopback cdp_url `{base}`.");
+        }
+        let port = parsed.port().unwrap_or(9222);
+
+        let _guard = self.launch_lock.lock().await;
+        let managed = self.is_managed_alive();
+        if self.is_cdp_reachable(&base).await {
+            if managed || self.config.attach_existing {
+                return Ok(base);
+            }
+            bail!(
+                "A browser with remote debugging is already listening at {base}, but Omakai did not launch it. Set `attach_existing = true` under [browser] in config.toml if you want Omakai to attach to an existing browser, or pick a different `cdp_url` port for Omakai's isolated profile."
+            );
+        }
+        // Fail fast if a non-CDP service is already listening on the configured port so we
+        // do not spawn orphan browser windows that can never bind the port.
+        if self.is_port_occupied("127.0.0.1", port).await {
+            bail!(
+                "Port {port} on 127.0.0.1 is already in use by another program that is not Chrome DevTools. Free port {port} or set a different `cdp_url` port under [browser] in config.toml."
+            );
+        }
+
+        let binary = find_browser_binary(&self.config.binary).ok_or_else(|| {
+            anyhow!(
+                "No Chromium-compatible browser was found on PATH (looked for {}). Install Chromium (`omarchy pkg add chromium`) or set `binary` under [browser] in config.toml.",
+                BROWSER_CANDIDATES.join(", ")
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.profile_dir);
+        }
+        #[cfg(not(unix))]
+        let _ = std::fs::create_dir_all(&self.profile_dir);
+
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg(format!("--user-data-dir={}", self.profile_dir.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-sync",
+            ]);
+        if self.config.headless {
+            cmd.args(["--headless=new", "--disable-gpu"]);
+        }
+        cmd.arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        // Reap any previously managed browser process that exited/crashed before relaunching.
+        self.shutdown().await;
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("could not launch browser `{}`", binary.display()))?;
+        if let Ok(mut slot) = self.managed_child.lock() {
+            *slot = Some(child);
+        }
+
+        let deadline = tokio::time::Instant::now() + LAUNCH_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                self.shutdown().await;
+                bail!("cancelled by the user while launching `{}`", binary.display());
+            }
+            if !self.is_managed_alive() {
+                bail!(
+                    "Browser `{}` exited before DevTools became ready on port {port}. Check that the binary works or pick another `cdp_url` port under [browser] in config.toml.",
+                    binary.display()
+                );
+            }
+            if self.is_cdp_reachable(&base).await {
+                self.clear_snapshots();
+                self.set_active_id(None);
+                tracing::info!(binary = %binary.display(), port, "launched managed CDP browser");
+                return Ok(base);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.shutdown().await;
+                    bail!("cancelled by the user while launching `{}`", binary.display());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+        self.shutdown().await;
+        bail!(
+            "Launched `{}` on port {port}, but DevTools did not respond within {} s; stopped the launched browser.",
+            binary.display(),
+            LAUNCH_WAIT.as_secs()
+        );
+    }
+
+    /// List open page targets.
+    pub(crate) async fn list_pages(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<Vec<TargetInfo>> {
+        let base = self.ensure_browser(allow_launch, cancel).await?;
+        let resp = self
+            .http()?
+            .get(format!("{base}/json/list"))
+            .send()
+            .await
+            .with_context(|| format!("cannot list browser tabs from {base}"))?;
+        if !resp.status().is_success() {
+            bail!("browser DevTools returned HTTP {} when listing tabs", resp.status().as_u16());
+        }
+        let targets: Vec<TargetInfo> = resp.json().await.with_context(|| {
+            format!(
+                "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
+            )
+        })?;
+        let pages: Vec<TargetInfo> = targets.into_iter().filter(|t| t.kind == "page").collect();
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            guard.retain(|id, _| pages.iter().any(|p| &p.id == id));
+            for p in &pages {
+                if p.url.trim().is_empty() {
+                    continue;
+                }
+                match guard.get_mut(&p.id) {
+                    Some(snap) => {
+                        if snap.url != p.url {
+                            snap.url = p.url.clone();
+                            snap.refs.clear();
+                        }
+                    }
+                    None => {
+                        guard.insert(p.id.clone(), CachedSnapshot { url: p.url.clone(), refs: HashMap::new() });
+                    }
+                }
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Look up one tab by id without activating or switching to it (strictly read-only).
+    pub(crate) async fn find_page(&self, tab_id: &str, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let pages = self.list_pages(false, cancel).await?;
+        pages
+            .into_iter()
+            .find(|p| p.id == tab_id)
+            .ok_or_else(|| anyhow!("no browser tab `{tab_id}` found. Run browser__tabs to list open tabs."))
+    }
+
+    /// Return the currently selected page target, or fall back to the first open page.
+    /// Creates `about:blank` only when `allow_launch` is true so read-only calls never open tabs.
+    pub(crate) async fn active_page(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let pages = self.list_pages(allow_launch, cancel).await?;
+        let wanted = self.active_id_sync();
+        if let Some(ref id) = wanted
+            && let Some(found) = pages.iter().find(|p| &p.id == id)
+        {
+            return Ok(found.clone());
+        }
+        if let Some(first) = pages.into_iter().next() {
+            self.set_active_id(Some(first.id.clone()));
+            return Ok(first);
+        }
+        if allow_launch {
+            self.new_tab("about:blank", cancel).await
+        } else {
+            bail!("No browser tabs are open. Call browser__navigate to open a page.")
+        }
+    }
+
+    /// Open a new tab pointing at `url` and make it the active target.
+    pub(crate) async fn new_tab(&self, url: &str, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let base = self.ensure_browser(true, cancel).await?;
+        let endpoint = format!("{base}/json/new?{}", percent_encode(url));
+        let http = self.http()?;
+        // Newer Chromium requires PUT on /json/new; older builds accept GET.
+        let resp = match http.put(&endpoint).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => http
+                .get(&endpoint)
+                .send()
+                .await
+                .with_context(|| format!("cannot open a new browser tab at {base}"))?,
+        };
+        if !resp.status().is_success() {
+            bail!("browser DevTools refused to open a new tab (HTTP {})", resp.status().as_u16());
+        }
+        let target: TargetInfo = resp.json().await.with_context(|| {
+            format!(
+                "browser DevTools at {base} returned unreadable response from /json/new. Check that a Chromium-family browser is listening at [browser] cdp_url."
+            )
+        })?;
+        self.replace_tab_url(&target.id, url);
+        self.set_active_id(Some(target.id.clone()));
+        Ok(target)
+    }
+
+    pub(crate) async fn activate_tab(&self, tab_id: &str, cancel: &CancellationToken) -> Result<()> {
+        let base = self.ensure_browser(false, cancel).await?;
+        let resp = self
+            .http()?
+            .get(format!("{base}/json/activate/{}", percent_encode(tab_id)))
+            .send()
+            .await
+            .context("cannot switch browser tab")?;
+        if !resp.status().is_success() {
+            bail!("no browser tab `{tab_id}` found (HTTP {})", resp.status().as_u16());
+        }
+        self.set_active_id(Some(tab_id.to_string()));
+        Ok(())
+    }
+
+    pub(crate) async fn close_tab(&self, tab_id: &str, cancel: &CancellationToken) -> Result<()> {
+        let base = self.ensure_browser(false, cancel).await?;
+        let resp = self
+            .http()?
+            .get(format!("{base}/json/close/{}", percent_encode(tab_id)))
+            .send()
+            .await
+            .context("cannot close browser tab")?;
+        if !resp.status().is_success() {
+            bail!("no browser tab `{tab_id}` found (HTTP {})", resp.status().as_u16());
+        }
+        self.remove_tab_snapshot(tab_id);
+        if self.active_id_sync().as_deref() == Some(tab_id) {
+            self.set_active_id(None);
+        }
+        Ok(())
+    }
+
+    /// Execute one CDP command on `target`'s WebSocket debugger URL and return its `result`.
+    pub(crate) async fn send_cdp(
+        &self,
+        target: &TargetInfo,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let ws_url = target
+            .ws_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("tab `{}` has no DevTools WebSocket URL (is DevTools already attached?)", target.id))?;
+        let timeout = self.timeout();
+        let fut = async {
+            let mut ws = WsStream::connect(ws_url, self.config.allow_remote).await?;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let req = json!({ "id": id, "method": method, "params": params });
+            ws.send_text(&req.to_string()).await?;
+            loop {
+                let raw = ws.recv_text().await?;
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("id").and_then(Value::as_u64) != Some(id) {
+                    continue; // ignore async CDP events
+                }
+                ws.close().await;
+                if let Some(err) = v.get("error") {
+                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown CDP error");
+                    bail!("browser command `{method}` failed: {msg}");
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("cancelled by the user"),
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => bail!("browser command `{method}` timed out after {} s", timeout.as_secs()),
+            }
+        }
+    }
+
+    /// Evaluate a JS expression in an isolated world on the active page and return its JSON value.
+    /// Fails closed if `Page.createIsolatedWorld` is rejected or returns no executionContextId so
+    /// page scripts never run in the page's untrusted main world. Page-controlled exception details
+    /// are never forwarded raw to the model.
+    pub(crate) async fn eval_json(
+        &self,
+        target: &TargetInfo,
+        expression: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let ws_url = target
+            .ws_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("tab `{}` has no DevTools WebSocket URL (is DevTools already attached?)", target.id))?;
+        let timeout = self.timeout();
+        let fut = async {
+            let mut ws = WsStream::connect(ws_url, self.config.allow_remote).await?;
+            let iso_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let iso_req = json!({
+                "id": iso_id,
+                "method": "Page.createIsolatedWorld",
+                "params": { "frameId": target.id, "worldName": "omakai" }
+            });
+            ws.send_text(&iso_req.to_string()).await?;
+            let context_id = loop {
+                let raw = ws.recv_text().await?;
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("id").and_then(Value::as_u64) != Some(iso_id) {
+                    continue;
+                }
+                if v.get("error").is_some() {
+                    break None;
+                }
+                break v.get("result").and_then(|r| r.get("executionContextId")).and_then(Value::as_i64);
+            };
+            let Some(cid) = context_id else {
+                ws.close().await;
+                bail!("browser refused to create an isolated script world for this tab");
+            };
+
+            let eval_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let params = json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": false,
+                "userGesture": true,
+                "contextId": cid,
+            });
+            let eval_req = json!({ "id": eval_id, "method": "Runtime.evaluate", "params": params });
+            ws.send_text(&eval_req.to_string()).await?;
+            let res = loop {
+                let raw = ws.recv_text().await?;
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("id").and_then(Value::as_u64) != Some(eval_id) {
+                    continue;
+                }
+                ws.close().await;
+                if let Some(err) = v.get("error") {
+                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown CDP error");
+                    bail!("browser command `Runtime.evaluate` failed: {msg}");
+                }
+                break v.get("result").cloned().unwrap_or(Value::Null);
+            };
+            if res.get("exceptionDetails").is_some() {
+                // Never forward page-chosen exception text unframed to the model.
+                bail!("page script threw an exception");
+            }
+            Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("cancelled by the user"),
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => bail!("browser command `Runtime.evaluate` timed out after {} s", timeout.as_secs()),
+            }
+        }
+    }
+
+    /// Read the tab's live `location.href` inside an isolated world so `call()` can verify
+    /// the page has not navigated or redirected since `risk()` formatted the approval summary.
+    pub(crate) async fn read_live_url(&self, target: &TargetInfo, cancel: &CancellationToken) -> Result<String> {
+        let v = self
+            .eval_json(target, "({ url: String(location.href || '') })", cancel)
+            .await?;
+        let url = v
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("could not determine the current page URL for tab `{}`", target.id))?;
+        Ok(url.to_string())
+    }
+
+    /// Refresh a tab's cached URL from the live page (clearing stale refs), or drop the cache
+    /// entry if the live URL cannot be read so subsequent calls never rely on a stale host.
+    pub(crate) async fn refresh_tab_url(&self, target: &TargetInfo, cancel: &CancellationToken) {
+        match self.read_live_url(target, cancel).await {
+            Ok(url) => self.replace_tab_url(&target.id, &url),
+            Err(_) => self.remove_tab_snapshot(&target.id),
+        }
+    }
+
+    /// Stop any Chromium process launched by Omakai itself. Never touches an external browser.
+    pub(crate) async fn shutdown(&self) {
+        let child = self.managed_child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+pub fn find_browser_binary(configured: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let p = PathBuf::from(configured);
+        if p.components().count() > 1 {
+            return p.is_file().then_some(p);
+        }
+        return find_on_path(configured);
+    }
+    BROWSER_CANDIDATES.iter().find_map(|name| find_on_path(name))
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| is_executable(p))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_url_allows_http_https_and_blank_only() {
+        assert_eq!(validate_navigation_url("https://example.com/a").unwrap(), "https://example.com/a");
+        assert_eq!(validate_navigation_url("  HTTPS://example.com/a  ").unwrap(), "https://example.com/a");
+        assert_eq!(validate_navigation_url("http://127.0.0.1:8080/test").unwrap(), "http://127.0.0.1:8080/test");
+        assert_eq!(validate_navigation_url("about:blank").unwrap(), "about:blank");
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "  javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "chrome://settings",
+            "chrome-extension://abc/x.html",
+            "view-source:https://example.com",
+            "blob:https://example.com/1",
+            "filesystem:https://example.com/temporary/a",
+            "ws://127.0.0.1:9222/devtools/browser",
+            "ftp://example.com",
+            "https://mybank.com@evil.com/",
+            "https://user:pass@example.com/login",
+        ] {
+            assert!(validate_navigation_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn navigation_url_blocks_cdp_port_on_loopback_and_unspecified() {
+        let cdp = "http://127.0.0.1:9222";
+        assert!(validate_navigation_url_for_cdp("http://127.0.0.1:9222/json/list", cdp).is_err());
+        assert!(validate_navigation_url_for_cdp("http://localhost:9222/", cdp).is_err());
+        assert!(validate_navigation_url_for_cdp("http://[::1]:9222/json", cdp).is_err());
+        assert!(validate_navigation_url_for_cdp("http://0.0.0.0:9222/json/list", cdp).is_err());
+        assert!(validate_navigation_url_for_cdp("http://[::]:9222/json", cdp).is_err());
+        assert!(validate_navigation_url_for_cdp("http://127.0.0.1:8080/app", cdp).is_ok());
+        assert!(validate_navigation_url_for_cdp("https://example.com:9222/", cdp).is_ok());
+    }
+
+    #[test]
+    fn cdp_url_stays_loopback_unless_opted_in() {
+        assert!(validate_cdp_url("http://127.0.0.1:9222", false).is_ok());
+        assert!(validate_cdp_url("http://localhost:9222", false).is_ok());
+        assert!(validate_cdp_url("http://[::1]:9222", false).is_ok());
+        assert!(validate_cdp_url("http://192.168.1.10:9222", false).is_err());
+        assert!(validate_cdp_url("http://192.168.1.10:9222", true).is_ok());
+    }
+}

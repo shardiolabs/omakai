@@ -6,7 +6,8 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 11] = [
+const EXPECTED: [&str; 12] = [
+    "browser-navigation",
     "create-skill",
     "find-files",
     "manage-triggers",
