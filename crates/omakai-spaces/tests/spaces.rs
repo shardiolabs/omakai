@@ -247,4 +247,16 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
 
     let bad_space = http_get(maddr, "/spaces/../outside.txt").await;
     assert!(bad_space.starts_with("HTTP/1.1 403 Forbidden"), "{bad_space}");
+
+    let diff_resp = http_get(maddr, "/api/diff/demo/data.json").await;
+    assert!(diff_resp.starts_with("HTTP/1.1 200 OK"), "{diff_resp}");
+
+    // Cross-origin POST to `/api/edit/...` is rejected (CSRF protection on loopback).
+    let mut stream = tokio::net::TcpStream::connect(maddr).await.unwrap();
+    let csrf_req = "POST /api/edit/demo/data.json HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    stream.write_all(csrf_req.as_bytes()).await.unwrap();
+    let mut csrf_buf = Vec::new();
+    stream.read_to_end(&mut csrf_buf).await.unwrap();
+    let csrf_resp = String::from_utf8_lossy(&csrf_buf);
+    assert!(csrf_resp.starts_with("HTTP/1.1 403 Forbidden"), "{csrf_resp}");
 }

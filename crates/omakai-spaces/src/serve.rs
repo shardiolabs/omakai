@@ -14,6 +14,7 @@
 //! - Rejects `..`, nested paths, dotfiles (`.meta`, `.history`), invalid space slugs, and
 //!   symlinks escaping that Space's `artifacts/` directory.
 
+use crate::open::open_editor;
 use crate::store::{Spaces, check_slug};
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
@@ -121,6 +122,7 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
     let head_only = match method {
         "GET" => false,
         "HEAD" => true,
+        "POST" => false,
         _ => {
             write_response(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false)
                 .await?;
@@ -135,9 +137,61 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
         return Ok(());
     }
 
+    if method == "POST" {
+        return handle_post(&mut stream, mode, &rel, &req).await;
+    }
+
     match mode {
         ServerRoot::SingleSpace(root) => serve_from_artifacts_dir(&mut stream, root, &rel, None, head_only).await,
         ServerRoot::AllSpaces(spaces_root) => serve_all_spaces(&mut stream, spaces_root, &rel, head_only).await,
+    }
+}
+
+/// Loopback-only `POST /api/edit/<space>/<file>` to launch an external editor for an artifact.
+async fn handle_post(stream: &mut TcpStream, mode: &ServerRoot, rel: &str, raw_req: &str) -> Result<()> {
+    // Reject cross-origin POSTs from unrelated websites (CSRF protection on loopback).
+    for line in raw_req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("origin")
+            && !v.trim().starts_with("http://127.0.0.1:")
+        {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
+        }
+    }
+    let ServerRoot::AllSpaces(spaces_root) = mode else {
+        return write_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false).await;
+    };
+    let Some(after) = rel.strip_prefix("api/edit/") else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+    };
+    let Some((space, file)) = after.split_once('/') else {
+        return write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad request", false).await;
+    };
+    if check_slug(space).is_err() || file.is_empty() || file.contains('/') || file.starts_with('.') {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
+    }
+    let artifacts_dir = spaces_root.join(space).join("artifacts");
+    let Ok(canonical_dir) = std::fs::canonicalize(&artifacts_dir) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+    };
+    let Ok(canonical_file) = std::fs::canonicalize(canonical_dir.join(file)) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+    };
+    if !canonical_dir.starts_with(spaces_root) || !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
+    }
+    match open_editor(&canonical_file.display().to_string()) {
+        Ok(via) => {
+            let body = serde_json::to_vec(&serde_json::json!({ "ok": true, "via": via }))?;
+            write_response(stream, "200 OK", "application/json; charset=utf-8", &body, false).await
+        }
+        Err(e) => {
+            let body = serde_json::to_vec(&serde_json::json!({ "ok": false, "error": format!("{e:#}") }))?;
+            write_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", &body, false).await
+        }
     }
 }
 
@@ -145,6 +199,19 @@ async fn serve_all_spaces(stream: &mut TcpStream, spaces_root: &Path, rel: &str,
     if rel.is_empty() || rel == "spaces" || rel == "spaces/" {
         let html = render_spaces_index(spaces_root);
         return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
+    }
+    if let Some(after) = rel.strip_prefix("api/diff/") {
+        let Some((space, file)) = after.split_once('/') else {
+            return write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad request", head_only).await;
+        };
+        if check_slug(space).is_err() || file.is_empty() || file.contains('/') || file.starts_with('.') {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+        }
+        let store = Spaces::new(spaces_root.to_path_buf());
+        match store.diff_artifact(space, file, None, None) {
+            Ok(diff) => return write_response(stream, "200 OK", "text/plain; charset=utf-8", diff.as_bytes(), head_only).await,
+            Err(_) => return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", head_only).await,
+        }
     }
     if let Some(after) = rel.strip_prefix("api/spaces/") {
         let space = after.trim_end_matches('/');
@@ -323,10 +390,14 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Minimal chromeless Space Artifact Panel shell served at `/view/<space>/<file>`.
-/// Renders HTML/SVG artifacts inside a full-bleed same-origin iframe (so sibling `fetch("./data.json")`
-/// works natively) and Markdown/JSON/code artifacts in a live-updating native reader, with clickable
-/// sibling artifact tabs and zero browser chrome.
+/// Unified right-side Preview Panel served at `/view/<space>/<file>`.
+///
+/// Handles every artifact type natively with a `Preview | Code | Diff` mode toggle and an `Edit`
+/// button for external editors — no browser navigation chrome:
+/// - HTML / SVG: live same-origin iframe (`fetch("./data.json")` works) + Code + Diff
+/// - Markdown (`.md`): rendered Markdown preview + Code + Diff
+/// - CSV (`.csv`): formatted interactive table preview + Code + Diff
+/// - JSON / code / text: syntax-highlighted JSON / code viewer + Diff + external Editor
 fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     let sp_esc = html_escape(space);
     let sp_json = serde_json::to_string(space).unwrap_or_else(|_| "\"\"".into());
@@ -347,13 +418,14 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
   }}
   .shell {{ display: flex; flex-direction: column; width: 100%; height: 100%; }}
   .topbar {{
-    height: 40px; flex-shrink: 0;
+    height: 42px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 0 14px;
+    padding: 0 12px;
     background: #1e1e2e; border-bottom: 1px solid #313244;
     font-size: 12px;
   }}
-  .left {{ display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: none; }}
+  .left {{ display: flex; align-items: center; gap: 7px; overflow-x: auto; scrollbar-width: none; min-width: 0; }}
+  .right {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
   .space-pill {{
     font-family: ui-monospace, monospace; font-weight: 700; color: #89dceb;
     background: rgba(137,220,235,0.1); border: 1px solid rgba(137,220,235,0.35);
@@ -363,7 +435,7 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
   .tab {{
     appearance: none; border: 1px solid #313244; background: #181825; color: #a6adc8;
     font-family: ui-monospace, monospace; font-size: 11.5px;
-    padding: 4px 10px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+    padding: 4px 9px; border-radius: 7px; cursor: pointer; white-space: nowrap;
     transition: border-color 120ms, color 120ms, background 120ms;
   }}
   .tab:hover {{ color: #cdd6f4; border-color: #585b70; }}
@@ -371,19 +443,46 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     color: #cdd6f4; border-color: #89dceb; background: #24273a; font-weight: 600;
   }}
   .tab .ver {{ color: #89b4fa; margin-left: 4px; font-size: 10.5px; }}
-  .status {{
-    font-family: ui-monospace, monospace; font-size: 11px; color: #a6e3a1;
-    white-space: nowrap; display: flex; align-items: center; gap: 6px;
+  .seg {{
+    display: inline-flex; border: 1px solid #313244; border-radius: 7px; overflow: hidden; background: #181825;
   }}
+  .seg button {{
+    appearance: none; border: 0; background: transparent; color: #a6adc8;
+    font-family: inherit; font-size: 11px; padding: 4px 8px; cursor: pointer;
+  }}
+  .seg button:hover {{ color: #cdd6f4; }}
+  .seg button.active {{ background: #313244; color: #cdd6f4; font-weight: 600; }}
+  .edit-btn {{
+    appearance: none; border: 1px solid #313244; background: #181825; color: #cdd6f4;
+    font-family: inherit; font-size: 11px; padding: 4px 9px; border-radius: 7px; cursor: pointer;
+  }}
+  .edit-btn:hover {{ border-color: #89b4fa; color: #89b4fa; }}
   .dot {{ width: 7px; height: 7px; border-radius: 50%; background: #a6e3a1; }}
   .stage {{ flex: 1; position: relative; width: 100%; overflow: hidden; background: #181825; }}
-  iframe {{ width: 100%; height: 100%; border: 0; display: block; background: #181825; }}
-  .reader {{
-    width: 100%; height: 100%; overflow: auto; padding: 20px 24px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px; line-height: 1.6; white-space: pre-wrap;
-    display: none;
+  iframe {{ width: 100%; height: 100%; border: 0; display: none; background: #181825; }}
+  .pane {{
+    width: 100%; height: 100%; overflow: auto; padding: 20px 24px; display: none;
   }}
+  .code-view {{
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  }}
+  .md h1 {{ font-size: 20px; color: #89dceb; margin: 0 0 12px; border-bottom: 1px solid #313244; padding-bottom: 6px; }}
+  .md h2 {{ font-size: 16px; color: #89b4fa; margin: 18px 0 8px; }}
+  .md h3 {{ font-size: 14px; color: #cba6f7; margin: 14px 0 6px; }}
+  .md p {{ margin: 0 0 10px; line-height: 1.6; }}
+  .md ul {{ margin: 0 0 12px; padding-left: 20px; }}
+  .md li {{ margin: 4px 0; line-height: 1.5; }}
+  .md code {{ background: #1e1e2e; border: 1px solid #313244; padding: 1px 5px; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px; }}
+  .md pre {{ background: #1e1e2e; border: 1px solid #313244; padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-family: ui-monospace, monospace; font-size: 12px; }}
+  .md .chk-done {{ color: #a6e3a1; }}
+  .csv-wrap {{ overflow: auto; border: 1px solid #313244; border-radius: 8px; }}
+  table.csv {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+  table.csv th {{ position: sticky; top: 0; background: #1e1e2e; color: #89dceb; text-align: left; padding: 8px 10px; border-bottom: 1px solid #313244; }}
+  table.csv td {{ padding: 7px 10px; border-bottom: 1px solid #24273a; }}
+  table.csv tr:nth-child(even) td {{ background: rgba(49,50,68,0.25); }}
+  .jk {{ color: #89b4fa; }} .js {{ color: #a6e3a1; }} .jn {{ color: #fab387; }} .jb {{ color: #cba6f7; }}
+  .d-add {{ color: #a6e3a1; display: block; }} .d-del {{ color: #f38ba8; display: block; }} .d-hdr {{ color: #7f849c; display: block; }}
 </style>
 </head>
 <body>
@@ -393,45 +492,143 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
       <span class="space-pill">◆ {sp_esc}</span>
       <div class="tabs" id="tabs"></div>
     </div>
-    <div class="status"><span class="dot"></span><span id="sync-lbl">live</span></div>
+    <div class="right">
+      <div class="seg" id="mode-seg">
+        <button data-mode="preview" class="active">Preview</button>
+        <button data-mode="code">Code</button>
+        <button data-mode="diff">Diff</button>
+      </div>
+      <button class="edit-btn" id="edit-btn" title="Open in external editor">Edit ↗</button>
+      <span class="dot" title="Live synced with Omakai"></span>
+    </div>
   </div>
   <div class="stage">
     <iframe id="frame" title="Omakai Artifact"></iframe>
-    <pre class="reader" id="reader"></pre>
+    <div class="pane" id="rich"></div>
+    <div class="pane" id="codepane"><pre class="code-view" id="codeview"></pre></div>
   </div>
 </div>
 <script>
   const SPACE = {sp_json};
   let activeFile = {file_json};
+  let viewMode = 'preview'; // 'preview' | 'code' | 'diff'
   let artifacts = [];
   let loadedSig = "";
 
   function fileOf(a) {{ return `${{a.name}}.${{a.format}}`; }}
+  function esc(s) {{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }}
+
+  function renderMarkdown(md) {{
+    const lines = md.replace(/\r/g,'').split('\n');
+    let html = '', inList = false, inCode = false, codeBuf = [];
+    const closeList = () => {{ if (inList) {{ html += '</ul>'; inList = false; }} }};
+    const inline = s => esc(s).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+    for (const line of lines) {{
+      if (line.startsWith('```')) {{
+        closeList();
+        if (inCode) {{ html += `<pre>${{esc(codeBuf.join('\n'))}}</pre>`; codeBuf = []; inCode = false; }}
+        else {{ inCode = true; }}
+        continue;
+      }}
+      if (inCode) {{ codeBuf.push(line); continue; }}
+      if (line.startsWith('### ')) {{ closeList(); html += `<h3>${{inline(line.slice(4))}}</h3>`; }}
+      else if (line.startsWith('## ')) {{ closeList(); html += `<h2>${{inline(line.slice(3))}}</h2>`; }}
+      else if (line.startsWith('# ')) {{ closeList(); html += `<h1>${{inline(line.slice(2))}}</h1>`; }}
+      else if (/^\s*[-*]\s+\[[xX ]\]\s+/.test(line)) {{
+        if (!inList) {{ html += '<ul>'; inList = true; }}
+        const done = /^\s*[-*]\s+\[[xX]\]/.test(line);
+        const body = line.replace(/^\s*[-*]\s+\[[xX ]\]\s+/, '');
+        html += `<li class="${{done ? 'chk-done' : ''}}">${{done ? '☑ ' : '☐ '}}${{inline(body)}}</li>`;
+      }} else if (/^\s*[-*]\s+/.test(line)) {{
+        if (!inList) {{ html += '<ul>'; inList = true; }}
+        html += `<li>${{inline(line.replace(/^\s*[-*]\s+/, ''))}}</li>`;
+      }} else if (line.trim() === '') {{ closeList(); }}
+      else {{ closeList(); html += `<p>${{inline(line)}}</p>`; }}
+    }}
+    closeList();
+    return `<div class="md">${{html}}</div>`;
+  }}
+
+  function renderCsv(text) {{
+    const rows = text.trim().split(/\r?\n/).map(r => r.split(','));
+    if (!rows.length) return '<p>Empty CSV</p>';
+    const head = rows[0].map(c => `<th>${{esc(c.trim())}}</th>`).join('');
+    const body = rows.slice(1).map(r => `<tr>${{r.map(c => `<td>${{esc(c.trim())}}</td>`).join('')}}</tr>`).join('');
+    return `<div class="csv-wrap"><table class="csv"><thead><tr>${{head}}</tr></thead><tbody>${{body}}</tbody></table></div>`;
+  }}
+
+  function highlightJson(text) {{
+    try {{ text = JSON.stringify(JSON.parse(text), null, 2); }} catch (_) {{}}
+    return esc(text).replace(/("(\\u[a-zA-Z0-9]{{4}}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g, m => {{
+      if (/^"/.test(m)) return /:$/.test(m) ? `<span class="jk">${{m}}</span>` : `<span class="js">${{m}}</span>`;
+      if (/true|false|null/.test(m)) return `<span class="jb">${{m}}</span>`;
+      return `<span class="jn">${{m}}</span>`;
+    }});
+  }}
+
+  function renderDiff(text) {{
+    return text.split('\n').map(l => {{
+      if (l.startsWith('+ ')) return `<span class="d-add">${{esc(l)}}</span>`;
+      if (l.startsWith('- ')) return `<span class="d-del">${{esc(l)}}</span>`;
+      if (l.startsWith('---') || l.startsWith('+++')) return `<span class="d-hdr">${{esc(l)}}</span>`;
+      return `<span>${{esc(l)}}\n</span>`;
+    }}).join('');
+  }}
+
+  function showOnly(which) {{
+    document.getElementById('frame').style.display = which === 'frame' ? 'block' : 'none';
+    document.getElementById('rich').style.display = which === 'rich' ? 'block' : 'none';
+    document.getElementById('codepane').style.display = which === 'code' ? 'block' : 'none';
+  }}
 
   function selectFile(fname, force) {{
     activeFile = fname;
     renderTabs();
+    document.querySelectorAll('#mode-seg button').forEach(b => b.classList.toggle('active', b.dataset.mode === viewMode));
     const art = artifacts.find(a => fileOf(a) === fname);
-    const sig = art ? `${{fname}}@${{art.version}}:${{art.updated_at}}:${{art.bytes}}` : fname;
+    const sig = `${{viewMode}}:${{fname}}@${{art ? `${{art.version}}:${{art.updated_at}}:${{art.bytes}}` : ''}}`;
     if (!force && sig === loadedSig) return;
     loadedSig = sig;
-    const isHtml = fname.endsWith('.html') || fname.endsWith('.svg');
-    const frame = document.getElementById('frame');
-    const reader = document.getElementById('reader');
     const rawUrl = `/spaces/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`;
-    if (isHtml) {{
-      reader.style.display = 'none';
-      frame.style.display = 'block';
-      frame.src = rawUrl;
-    }} else {{
-      frame.style.display = 'none';
-      reader.style.display = 'block';
+    if (viewMode === 'diff') {{
+      showOnly('code');
+      fetch(`/api/diff/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`, {{ cache: 'no-store' }})
+        .then(r => r.text())
+        .then(txt => {{ document.getElementById('codeview').innerHTML = renderDiff(txt); }});
+      return;
+    }}
+    if (viewMode === 'code') {{
+      showOnly('code');
       fetch(rawUrl, {{ cache: 'no-store' }})
         .then(r => r.text())
-        .then(txt => {{ reader.textContent = txt; }});
+        .then(txt => {{
+          const el = document.getElementById('codeview');
+          if (fname.endsWith('.json')) el.innerHTML = highlightJson(txt);
+          else el.textContent = txt;
+        }});
+      return;
     }}
-    if (art) {{
-      document.getElementById('sync-lbl').textContent = `v${{art.version}} · live`;
+    // Preview mode: HTML/SVG in live iframe, Markdown rendered, CSV as table, JSON highlighted.
+    if (fname.endsWith('.html') || fname.endsWith('.svg')) {{
+      showOnly('frame');
+      document.getElementById('frame').src = rawUrl;
+    }} else if (fname.endsWith('.md')) {{
+      showOnly('rich');
+      fetch(rawUrl, {{ cache: 'no-store' }}).then(r => r.text()).then(txt => {{
+        document.getElementById('rich').innerHTML = renderMarkdown(txt);
+      }});
+    }} else if (fname.endsWith('.csv')) {{
+      showOnly('rich');
+      fetch(rawUrl, {{ cache: 'no-store' }}).then(r => r.text()).then(txt => {{
+        document.getElementById('rich').innerHTML = renderCsv(txt);
+      }});
+    }} else {{
+      showOnly('code');
+      fetch(rawUrl, {{ cache: 'no-store' }}).then(r => r.text()).then(txt => {{
+        const el = document.getElementById('codeview');
+        if (fname.endsWith('.json')) el.innerHTML = highlightJson(txt);
+        else el.textContent = txt;
+      }});
     }}
   }}
 
@@ -446,6 +643,14 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
       btn.addEventListener('click', () => selectFile(btn.dataset.f, true));
     }});
   }}
+
+  document.querySelectorAll('#mode-seg button').forEach(btn => {{
+    btn.addEventListener('click', () => {{ viewMode = btn.dataset.mode; if (activeFile) selectFile(activeFile, true); }});
+  }});
+  document.getElementById('edit-btn').addEventListener('click', () => {{
+    if (!activeFile) return;
+    fetch(`/api/edit/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`, {{ method: 'POST' }});
+  }});
 
   async function poll() {{
     try {{

@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Kind, Overlay, SessionList};
 use super::picker::Picker;
-use super::spaces::{ArtifactDrawer, ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
+use super::spaces::{ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
 use crate::render;
 
 fn dim() -> Style {
@@ -102,8 +102,8 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), header_rule);
 
-    let (chat_area, drawer_area) = if app.drawer.is_some() && transcript.width >= 60 {
-        let [left, right] = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(transcript);
+    let (chat_area, sidebar_area) = if app.sidebar_open && transcript.width >= 60 {
+        let [left, right] = Layout::horizontal([Constraint::Min(32), Constraint::Length(28)]).areas(transcript);
         (left, Some(right))
     } else {
         (transcript, None)
@@ -117,8 +117,8 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     let lines: Vec<Line> = rows.into_iter().map(|r| Line::styled(r.text, row_style(r.kind))).collect();
     frame.render_widget(Paragraph::new(lines), Rect { y: chat_area.y + top, height: chat_area.height - top, ..chat_area });
 
-    if let (Some(drawer), Some(area)) = (&app.drawer, drawer_area) {
-        artifact_drawer(frame, area, drawer, &app.sidebar_artifacts);
+    if let Some(area) = sidebar_area {
+        space_sidebar(frame, area, app);
     }
 
     if let Some((_, keys)) = approval {
@@ -231,85 +231,31 @@ fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
     frame.render_widget(Paragraph::new(Line::styled("↑↓ move · Enter open · Esc close", dim())), footer);
 }
 
-fn artifact_drawer(frame: &mut Frame, area: Rect, drawer: &ArtifactDrawer, siblings: &[omakai_proto::ArtifactInfo]) {
-    let mode = if drawer.diff_mode { "diff" } else { "preview" };
-    let versions = if drawer.versions.len() > 1 {
-        format!("v{}/v{}", drawer.info.version, drawer.versions.last().copied().unwrap_or(drawer.info.version))
-    } else {
-        format!("v{}", drawer.info.version)
+fn space_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+    let title = match &app.space {
+        Some(sp) => format!(" ◆ {sp} "),
+        None => " Artifacts ".into(),
     };
-    let title = format!(" ◆ {} · {}.{} ({versions} · {mode}) ", drawer.info.space, drawer.info.name, drawer.info.format);
     let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
-    if inner.height < 3 || inner.width < 4 {
+    if inner.height < 2 || inner.width < 4 {
         return;
     }
-    let has_strip = siblings.len() > 1 && inner.height >= 5;
-    let [strip_area, strip_rule, body, foot] = Layout::vertical([
-        Constraint::Length(if has_strip { 1 } else { 0 }),
-        Constraint::Length(if has_strip { 1 } else { 0 }),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-
-    if has_strip {
-        let spans: Vec<Span> = siblings
-            .iter()
-            .enumerate()
-            .flat_map(|(idx, a)| {
-                let active = a.name == drawer.info.name && a.space == drawer.info.space;
-                let label = if active {
-                    format!("[{}.{} v{}]", a.name, a.format, a.version)
-                } else {
-                    format!("{}.{} v{}", a.name, a.format, a.version)
-                };
-                let style = if active {
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-                } else {
-                    dim()
-                };
-                let mut out = Vec::new();
-                if idx > 0 {
-                    out.push(Span::styled("  ", dim()));
-                }
-                out.push(Span::styled(label, style));
-                out
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(Line::from(spans)), strip_area);
-        frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), strip_rule);
-    }
-
-    let w = usize::from(body.width);
-    let max_lines = usize::from(body.height);
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in drawer.display_text().lines().skip(drawer.scroll).take(max_lines) {
-        let style = if drawer.diff_mode {
-            if raw.starts_with("+ ") {
-                Style::new().fg(Color::Green)
-            } else if raw.starts_with("- ") {
-                Style::new().fg(Color::Red)
-            } else if raw.starts_with("---") || raw.starts_with("+++") {
-                dim()
-            } else {
-                Style::new()
-            }
-        } else if raw.starts_with('#') {
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new()
-        };
-        lines.push(Line::styled(render::truncate(raw, w), style));
-    }
-    frame.render_widget(Paragraph::new(lines), body);
-    let hint = if siblings.len() > 1 {
-        "Alt+↑↓ file · Alt+←→ ver · Alt+D diff · Ctrl+O open · Ctrl+A hide"
+    let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    if app.sidebar_artifacts.is_empty() {
+        frame.render_widget(Paragraph::new(Line::styled("No artifacts yet.", dim())), body);
     } else {
-        "Alt+←→ ver · Alt+D diff · Ctrl+O open · Ctrl+A hide"
-    };
+        let rows: Vec<String> = app
+            .sidebar_artifacts
+            .iter()
+            .map(|a| format!("{}.{} (v{})", a.name, a.format, a.version))
+            .collect();
+        let lines = list_lines(rows, app.sidebar_selected, |_| false, body);
+        frame.render_widget(Paragraph::new(lines), body);
+    }
+    let hint = "Alt+↑↓ · Ctrl+O preview";
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(hint, usize::from(foot.width)), dim())), foot);
 }
 

@@ -1,8 +1,8 @@
-//! Pure state reducers for `/space`, `/artifacts`, and the collapsible Artifact Drawer in the TUI.
+//! Pure state reducers for `/spaces` and `/artifacts` overlays in the TUI.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{ArtifactInfo, SpaceInfo};
-use omakai_spaces::{Spaces, check_slug};
+use omakai_spaces::check_slug;
 
 // ---------------------------------------------------------------------------
 // `/space` overlay
@@ -315,66 +315,7 @@ impl ArtifactOverlay {
         if self.artifacts.is_empty() {
             "No artifacts yet · Esc close".into()
         } else {
-            "↑↓ move · Enter preview pane · [o]pen in browser/app · [d]elete · Esc close".into()
+            "↑↓ move · Enter open in Preview Panel · [d]elete · Esc close".into()
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Collapsible right-hand Artifact Drawer
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArtifactDrawer {
-    pub info: ArtifactInfo,
-    pub content: String,
-    pub versions: Vec<u32>,
-    pub diff_mode: bool,
-    pub diff_text: String,
-    pub scroll: usize,
-}
-
-impl ArtifactDrawer {
-    pub fn load(store: &Spaces, space: &str, name: &str, version: Option<u32>) -> anyhow::Result<Self> {
-        let art = store.read_artifact(space, name, version)?;
-        let diff_text = store.diff_artifact(space, &art.info.name, None, Some(art.info.version)).unwrap_or_default();
-        Ok(Self {
-            info: art.info,
-            content: art.content,
-            versions: art.versions,
-            diff_mode: false,
-            diff_text,
-            scroll: 0,
-        })
-    }
-
-    pub fn step_version(&mut self, store: &Spaces, delta: isize) {
-        if self.versions.len() <= 1 {
-            return;
-        }
-        let cur_idx = self.versions.iter().position(|&v| v == self.info.version).unwrap_or(self.versions.len() - 1);
-        let next_idx = if delta < 0 {
-            cur_idx.saturating_sub(delta.unsigned_abs())
-        } else {
-            (cur_idx + delta as usize).min(self.versions.len() - 1)
-        };
-        if next_idx == cur_idx {
-            return;
-        }
-        let target_ver = self.versions[next_idx];
-        if let Ok(loaded) = Self::load(store, &self.info.space, &self.info.name, Some(target_ver)) {
-            let diff_mode = self.diff_mode;
-            *self = loaded;
-            self.diff_mode = diff_mode;
-        }
-    }
-
-    pub fn toggle_diff(&mut self) {
-        self.diff_mode = !self.diff_mode;
-        self.scroll = 0;
-    }
-
-    pub fn display_text(&self) -> &str {
-        if self.diff_mode { &self.diff_text } else { &self.content }
     }
 }

@@ -4,19 +4,20 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
 
 - **Space** = the project container (`~/.local/share/omakai/spaces/<slug>/`), holding `space.toml`, optional pinned instructions (`INSTRUCTIONS.md`), and all artifacts for that topic.
 - **Artifact** = a living, versioned file inside a Space (`artifacts/<name>.<ext>`), such as a Markdown itinerary, CSV table, JSON dataset, SVG diagram, or interactive HTML dashboard. Every update snapshots the previous version under `artifacts/.history/`.
-- **Integrated chromeless Artifact Panel (zero CLI commands):** `omakaid` automatically serves every Space on loopback (`127.0.0.1`, `Cache-Control: no-store`) with a clean chromeless viewer at `/view/<space>/<file>` (sibling files live at `/spaces/<space>/<file>` so `fetch('./data.json')` works natively). Pressing **`Ctrl+O`** in chat, clicking an artifact in the bar widget, or letting the model call `artifact__open` opens the panel in a chromeless window (`omarchy-launch-webapp`, Chromium `--app=`, or chromeless Firefox—no tabs, no URL bar, no browser navigation) right beside your chat.
+- **Unified right-side Preview Panel (zero CLI commands, zero browser chrome):** `omakaid` automatically serves every Space on loopback (`127.0.0.1`, `Cache-Control: no-store`) with a unified chromeless Preview Panel at `/view/<space>/<file>` (and sibling files at `/spaces/<space>/<file>` so `fetch('./data.json')` works natively). It renders:
+  - **HTML / SVG** interactively (same-origin iframe + `Code` + `Diff`),
+  - **Markdown** in rendered `Preview` or `Code` + `Diff` mode,
+  - **CSV** as a formatted table + `Code` + `Diff`,
+  - **JSON / code / text** syntax-highlighted + `Diff`, with a one-click **`Edit ↗`** button to open the file in your external editor (`omarchy-launch-editor`, `$VISUAL`, or system default).
 - **Prompt-cache & safety friendly:** Space tools (`space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`) stay deferred behind `find_tools` / `call_tool`, leaving the fixed 6-tool prompt untouched. Active Space context goes into the new turn's `<context>` block, and `artifact__write` / `artifact__open` ask for approval (`Ask`).
 
 ## In the TUI chat (`omakai`)
 
-- `/spaces` (or `/space`) opens the Space switcher (`Enter` switches and opens the Space & Artifact Sidebar beside your chat, `n` creates a new Space with instructions, `c` clears, `d` deletes).
+- `/spaces` (or `/space`) opens the Space switcher (`Enter` switches Space cleanly without crowding chat, `n` creates a new Space with instructions, `c` clears, `d` deletes).
 - `/space <name>` switches directly to `<name>`; `/space off` detaches.
-- `/artifacts` browses artifacts in the active Space (`Enter` focuses it in the sidebar, `o` opens the chromeless Artifact Panel, `d` deletes).
-- **Space & Artifact Sidebar** (auto-opens when you enter a Space with artifacts or write one; **`Ctrl+A`** toggles hide/show):
-  - **`Alt+↑` / `Alt+↓`** (or `Ctrl+]`) switch between sibling artifacts (`dashboard.html`, `budget.json`, `itinerary.md`) right inside the sidebar.
-  - **`Alt+←` / `Alt+→`** step through saved revisions (`v1`, `v2`, `v3`, …).
-  - **`Alt+D`** toggles between **Preview** and unified **Diff** view.
-  - **`Ctrl+O`** opens the chromeless right-split **Artifact Panel** (stays live even after closing chat, and auto-updates as you keep chatting).
+- `/artifacts` browses artifacts in the active Space (`Enter` or `o` opens it in the right-side Preview Panel, `d` deletes).
+- **`Ctrl+O`** opens the active/latest artifact in the chromeless right-side **Preview Panel** (`omarchy-launch-webapp`, Chromium `--app=`, or chromeless Firefox — no tabs, no URL bar, no browser navigation; stays live even after closing chat).
+- **`Ctrl+A`** toggles an optional slim Space & Artifact list sidebar (`Alt+↑` / `Alt+↓` or `Ctrl+]` select an item, `Ctrl+O` opens it in the right-side Preview Panel).
 
 ## From the command line
 

@@ -74,6 +74,28 @@ pub fn open_default(target: &str) -> Result<&'static str> {
     Ok(opener)
 }
 
+/// Open a local artifact file in an external editor (`omarchy-launch-editor`, graphical `$VISUAL`,
+/// or platform default opener).
+pub fn open_editor(path: &str) -> Result<&'static str> {
+    if let Some(bin) = find_in_path("omarchy-launch-editor") {
+        spawn_detached(&bin, &[path])?;
+        return Ok("omarchy-launch-editor");
+    }
+    for env_key in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            // Only spawn GUI/standalone editors directly; terminal editors need a TTY launcher.
+            if matches!(trimmed, "code" | "cursor" | "zed" | "subl" | "kate" | "gedit" | "gnome-text-editor")
+                && let Some(bin) = find_in_path(trimmed)
+            {
+                spawn_detached(&bin, &[path])?;
+                return Ok("editor");
+            }
+        }
+    }
+    open_default(path)
+}
+
 fn spawn_detached(bin: &Path, args: &[&str]) -> Result<()> {
     Command::new(bin)
         .args(args)
