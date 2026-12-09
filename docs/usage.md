@@ -13,6 +13,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | Command | Does |
 |---|---|
 | `/model` | pick another model (`/model use <name>`, `/model stop`) |
+| `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/new` | start a new session |
 | `/sessions` | open an earlier session (chat only) |
 | `/status` | what is running |

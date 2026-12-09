@@ -10,10 +10,11 @@ use omakai_proto::{
 };
 
 use super::picker::{Outcome, Picker};
+use super::vault::{AddForm, VaultOutcome, VaultOverlay, detect_pasted_secret};
 use crate::client::LOST;
 use crate::render;
 
-const HELP: &str = "/help  /model  /new  /sessions  /quit";
+const HELP: &str = "/help  /model  /vault  /new  /sessions  /quit";
 
 /// Every slash command: `(name, what it does, how it runs)`. `Native` ones are handled by
 /// the chat itself; the rest are the `omakai` command of the same name, run as it is with
@@ -29,6 +30,7 @@ enum Runs {
 const COMMANDS: &[(&str, &str, Runs)] = &[
     ("help", "this list", Runs::Native),
     ("model", "pick a model; or: /model list, /model use <name>, /model stop", Runs::Native),
+    ("vault", "open credential vault; or: /vault add [name], list, check, remove", Runs::Native),
     ("new", "start a new session", Runs::Native),
     ("sessions", "open an earlier session", Runs::Native),
     ("quit", "leave the chat", Runs::Native),
@@ -84,12 +86,30 @@ pub struct SessionList {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum VaultAction {
+    Open { add_name: Option<String> },
+    Refresh,
+    Save { name: String, entry: omakai_vault::VaultEntry, secret: String },
+    Remove { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VaultEvent {
+    Loaded { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool, add_name: Option<String> },
+    Refreshed { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    Saved { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    Removed { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    Error(String),
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Overlay {
     #[default]
     None,
     Models(Picker),
     Sessions(SessionList),
+    Vault(VaultOverlay),
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +133,8 @@ pub struct App {
     pub skills: Option<usize>,
     /// MCP servers: `(connected, configured)`.
     pub mcp: Option<(usize, usize)>,
+    /// Vault summary for the header: `(entry_count, tools_enabled)`.
+    pub vault_status: Option<(usize, bool)>,
     cwd: Option<String>,
     next_id: u64,
     /// Request id of the running turn.
@@ -124,6 +146,8 @@ pub struct App {
     continue_last: bool,
     /// `omakai` commands asked for with a slash command, for the terminal loop to run.
     pub to_run: Vec<Vec<String>>,
+    /// Local vault operations run inside the CLI process (secrets never cross the socket).
+    pub vault_actions: Vec<VaultAction>,
     /// `--resume`: the session to open at the start.
     pub resume: Option<String>,
     /// The daemon closed the connection; the next request tries to connect again.
@@ -159,6 +183,54 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    pub fn set_vault_status(&mut self, count: usize, enabled: bool) {
+        self.vault_status = Some((count, enabled));
+    }
+
+    pub fn on_vault_event(&mut self, event: VaultEvent) {
+        match event {
+            VaultEvent::Loaded { entries, enabled, add_name } => {
+                self.set_vault_status(entries.len(), enabled);
+                self.overlay = Overlay::Vault(match add_name {
+                    Some(name) => VaultOverlay::open_add(entries, enabled, AddForm::with_name(name)),
+                    None => VaultOverlay::new(entries, enabled),
+                });
+            }
+            VaultEvent::Refreshed { entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.set_entries(entries);
+                }
+            }
+            VaultEvent::Saved { name, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.on_saved(&name, entries);
+                } else {
+                    self.notice(format!("Stored `{name}` in the vault."));
+                }
+            }
+            VaultEvent::Removed { name, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.on_removed(&name, entries);
+                } else {
+                    self.notice(format!("Removed `{name}` from the vault."));
+                }
+            }
+            VaultEvent::Error(msg) => {
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.on_error(msg);
+                } else {
+                    self.entries.push(Entry::Error(msg));
+                }
+            }
+        }
     }
 
     fn request(&mut self, call: Call) -> Request {
@@ -211,6 +283,26 @@ impl App {
                 }
                 return vec![];
             }
+            Overlay::Vault(vault) => {
+                match vault.on_key(key) {
+                    VaultOutcome::Stay => {}
+                    VaultOutcome::Close => self.overlay = Overlay::None,
+                    VaultOutcome::Save { name, entry, secret } => {
+                        self.vault_actions.push(VaultAction::Save { name, entry, secret });
+                    }
+                    VaultOutcome::Remove { name } => {
+                        self.vault_actions.push(VaultAction::Remove { name });
+                    }
+                    VaultOutcome::UseInChat { reference } => {
+                        self.overlay = Overlay::None;
+                        if !self.input.is_empty() && !self.input.ends_with(' ') {
+                            self.input.push(' ');
+                        }
+                        self.input.push_str(&reference);
+                    }
+                }
+                return vec![];
+            }
             Overlay::None => {}
         }
         // Only with an empty input, and not in the instant it appears: a letter typed ahead
@@ -219,7 +311,7 @@ impl App {
         if let Some(approval) = self.approvals.front().filter(|_| self.input.is_empty() && settled) {
             let decision = match key.code {
                 KeyCode::Char('y' | 'Y') => Some(Decision::Allow),
-                KeyCode::Char('s' | 'S') => Some(Decision::AllowSession),
+                KeyCode::Char('s' | 'S') if !approval.always_ask => Some(Decision::AllowSession),
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -251,8 +343,21 @@ impl App {
     }
 
     /// Pasted text goes in as typed; line breaks become spaces so a paste never submits.
+    /// High-confidence standalone secrets pasted into the chat input are intercepted into
+    /// the masked Vault overlay instead of leaking into the prompt or SQLite transcript.
     pub fn on_paste(&mut self, text: &str) {
+        if let Overlay::Vault(vault) = &mut self.overlay {
+            vault.on_paste(text);
+            return;
+        }
         if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() {
+            if let Some((suggested_name, suggested_env)) = detect_pasted_secret(text) {
+                let enabled = self.vault_status.map(|(_, on)| on).unwrap_or(false);
+                let form = AddForm::with_intercepted_secret(text.trim().to_string(), suggested_name, suggested_env);
+                self.overlay = Overlay::Vault(VaultOverlay::open_add(vec![], enabled, form));
+                self.vault_actions.push(VaultAction::Refresh);
+                return;
+            }
             self.input.extend(text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
         }
     }
@@ -341,6 +446,18 @@ impl App {
             // `/model` alone opens the picker; with words after it, it is the command.
             ("model" | "models", _) if !args.is_empty() => {
                 self.run_cli(command, cli(&["model"]));
+                return vec![];
+            }
+            // `/vault` and `/vault add [name]` open the native masked overlay; other subcommands run the CLI.
+            ("vault", _) => {
+                match args.first().map(String::as_str) {
+                    None => self.vault_actions.push(VaultAction::Open { add_name: None }),
+                    Some("add") => {
+                        let add_name = args.get(1).cloned().unwrap_or_default();
+                        self.vault_actions.push(VaultAction::Open { add_name: Some(add_name) });
+                    }
+                    Some(_) => self.run_cli(command, cli(&["vault"])),
+                }
                 return vec![];
             }
             (_, Some(Runs::Cli)) => {
@@ -649,6 +766,11 @@ impl App {
             Some((_, 0)) | None => {}
             Some((connected, total)) => second.push(format!("MCP {connected}/{total} connected")),
         }
+        match self.vault_status {
+            Some((0, _)) | None => {}
+            Some((count, true)) => second.push(format!("vault {count}")),
+            Some((count, false)) => second.push(format!("vault {count} (off)")),
+        }
         second.push(match &self.session {
             Some(id) => format!("session {id}"),
             None => "new session".to_string(),
@@ -696,12 +818,20 @@ impl App {
             0 => String::new(),
             n => format!("  (+{n} more)"),
         };
+        let choices = if approval.always_ask { "[y]es (once)  [n]o" } else { "[y]es  [s]ession  [n]o" };
         let keys = if self.input.is_empty() {
-            format!("[y]es  [s]ession  [n]o{more}")
+            format!("{choices}{more}")
         } else {
-            format!("Clear what you typed (Ctrl+U), then: [y]es  [s]ession  [n]o{more}")
+            format!("Clear what you typed (Ctrl+U), then: {choices}{more}")
         };
-        Some((format!("Allow {}?  {}", approval.summary, approval.reason), keys))
+        let tag = if approval.tool == "vault__exec" {
+            "[VAULT · always asks] "
+        } else if approval.always_ask {
+            "[always asks] "
+        } else {
+            ""
+        };
+        Some((format!("{tag}Allow {}?  {}", approval.summary, approval.reason), keys))
     }
 }
 
@@ -1177,5 +1307,85 @@ mod tests {
         let first = app.on_reconnect();
         assert_eq!(first.iter().map(|r| r.call.clone()).collect::<Vec<_>>(), [Call::Status, Call::Subscribe]);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("again")));
+    }
+
+    #[test]
+    fn always_ask_approval_hides_and_ignores_session_allow() {
+        let (mut app, id) = running();
+        let vault_approval = Approval {
+            id: "v1".into(),
+            session: "s1".into(),
+            tool: "vault__exec".into(),
+            summary: "vault exec [github -> $GITHUB_TOKEN] curl ...".into(),
+            reason: "injects secret".into(),
+            always_ask: true,
+        };
+        event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });
+        let (question, keys) = app.approval_prompt().unwrap();
+        assert!(question.starts_with("[VAULT · always asks] Allow vault exec"));
+        assert_eq!(keys, "[y]es (once)  [n]o");
+        // Pressing `s` must be ignored for always_ask approvals.
+        assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
+        assert_eq!(app.approvals.len(), 1);
+        let sent = app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "v1".into(), decision: Decision::Allow });
+    }
+
+    #[test]
+    fn slash_vault_opens_overlay_inserts_safe_reference_and_runs_subcommands() {
+        let mut app = App::new(false, None);
+        assert!(type_text(&mut app, "/vault").is_empty());
+        assert_eq!(app.vault_actions, [VaultAction::Open { add_name: None }]);
+        app.vault_actions.clear();
+
+        let entry = omakai_vault::VaultEntry {
+            kind: omakai_vault::VaultKind::Token,
+            origin: Some("https://api.github.com".into()),
+            username: None,
+            env_var: Some("GITHUB_TOKEN".into()),
+            description: String::new(),
+        };
+        app.on_vault_event(VaultEvent::Loaded {
+            entries: vec![("github".into(), entry)],
+            enabled: true,
+            add_name: None,
+        });
+        assert!(matches!(app.overlay, Overlay::Vault(_)));
+        assert!(app.header()[1].contains("vault 1"));
+
+        // Pressing Enter inserts a non-secret reference into the chat input and closes the overlay.
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.input, "Use vault entry `github` ($GITHUB_TOKEN) ");
+
+        // `/vault add mykey` opens directly into the Add form.
+        app.input.clear();
+        assert!(type_text(&mut app, "/vault add mykey").is_empty());
+        assert_eq!(app.vault_actions, [VaultAction::Open { add_name: Some("mykey".into()) }]);
+
+        // `/vault check ...` runs via CLI.
+        assert!(type_text(&mut app, "/vault check github --origin https://api.github.com").is_empty());
+        assert_eq!(
+            app.to_run.last().unwrap(),
+            &vec!["vault", "check", "github", "--origin", "https://api.github.com"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pasting_a_secret_into_chat_intercepts_into_masked_vault_overlay() {
+        let mut app = App::new(false, None);
+        app.set_vault_status(0, true);
+        let secret = "ghp_1234567890abcdef1234567890";
+        app.on_paste(secret);
+        assert!(app.input.is_empty(), "secret must never land in the chat input box");
+        assert_eq!(app.vault_actions, [VaultAction::Refresh]);
+        let Overlay::Vault(ref overlay) = app.overlay else { panic!("expected vault overlay") };
+        let super::super::vault::VaultMode::Add(ref form) = overlay.mode else { panic!("expected add form") };
+        assert_eq!(form.name, "github");
+        assert_eq!(form.env_var, "GITHUB_TOKEN");
+        assert_eq!(form.value(super::super::vault::AddField::Secret), "•".repeat(secret.len()));
     }
 }

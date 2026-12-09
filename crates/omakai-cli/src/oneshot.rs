@@ -33,12 +33,16 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             frame = client.next_frame() => frame?,
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line) {
+                    match parse_answer(&line, approval.always_ask) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
                         }
                         None => {
-                            eprint!("Please answer y, s or n: ");
+                            if approval.always_ask {
+                                eprint!("Please answer y or n (this action always asks): ");
+                            } else {
+                                eprint!("Please answer y, s or n: ");
+                            }
                             waiting = Some(approval);
                         }
                     }
@@ -70,7 +74,11 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
+                        if approval.always_ask {
+                            eprint!("Allow {}? ({})  [y]es (once) / [n]o: ", approval.summary, approval.reason);
+                        } else {
+                            eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
+                        }
                         answers.get_or_insert_with(stdin_lines);
                         waiting = Some(approval);
                     }
@@ -135,10 +143,10 @@ fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
-fn parse_answer(line: &str) -> Option<Decision> {
+fn parse_answer(line: &str, always_ask: bool) -> Option<Decision> {
     match line.trim().to_lowercase().as_str() {
         "y" | "yes" => Some(Decision::Allow),
-        "s" | "session" => Some(Decision::AllowSession),
+        "s" | "session" if !always_ask => Some(Decision::AllowSession),
         // Just pressing Enter is the safe answer.
         "n" | "no" | "" => Some(Decision::Deny),
         _ => None,
@@ -226,11 +234,14 @@ mod tests {
 
     #[test]
     fn answers() {
-        assert_eq!(parse_answer("y\n"), Some(Decision::Allow));
-        assert_eq!(parse_answer(" YES "), Some(Decision::Allow));
-        assert_eq!(parse_answer("s"), Some(Decision::AllowSession));
-        assert_eq!(parse_answer("n"), Some(Decision::Deny));
-        assert_eq!(parse_answer(""), Some(Decision::Deny));
-        assert_eq!(parse_answer("maybe"), None);
+        assert_eq!(parse_answer("y\n", false), Some(Decision::Allow));
+        assert_eq!(parse_answer(" YES ", false), Some(Decision::Allow));
+        assert_eq!(parse_answer("s", false), Some(Decision::AllowSession));
+        assert_eq!(parse_answer("s", true), None);
+        assert_eq!(parse_answer("session", true), None);
+        assert_eq!(parse_answer("y", true), Some(Decision::Allow));
+        assert_eq!(parse_answer("n", false), Some(Decision::Deny));
+        assert_eq!(parse_answer("", false), Some(Decision::Deny));
+        assert_eq!(parse_answer("maybe", false), None);
     }
 }

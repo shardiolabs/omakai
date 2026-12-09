@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Kind, Overlay, SessionList};
 use super::picker::Picker;
+use super::vault::{self, AddField, VaultMode, VaultOverlay};
 use crate::render;
 
 fn dim() -> Style {
@@ -140,6 +141,17 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             let inner = popup(frame, transcript, " Sessions ", list.sessions.len() + 2);
             sessions(frame, inner, list);
         }
+        Overlay::Vault(v) => {
+            let (title, rows) = match &v.mode {
+                VaultMode::List { .. } => {
+                    let title = if v.enabled { " Vault " } else { " Vault (tools off) " };
+                    (title, v.entries.len().max(1) + 2)
+                }
+                VaultMode::Add(_) => (" Vault · Add Entry ", AddField::ALL.len() + 2),
+            };
+            let inner = popup(frame, transcript, title, rows);
+            vault_popup(frame, inner, v);
+        }
     }
 }
 
@@ -196,6 +208,82 @@ fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
     let lines = list_lines(render::session_rows(&list.sessions, now), list.selected, |_| false, rows);
     frame.render_widget(Paragraph::new(lines), rows);
     frame.render_widget(Paragraph::new(Line::styled("↑↓ move · Enter open · Esc close", dim())), footer);
+}
+
+fn vault_popup(frame: &mut Frame, area: Rect, overlay: &VaultOverlay) {
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    match &overlay.mode {
+        VaultMode::List { confirm_delete } => {
+            if overlay.entries.is_empty() {
+                let msg = Line::styled("No vault entries yet. Press [a] to add a credential.", dim());
+                frame.render_widget(Paragraph::new(msg), body);
+            } else {
+                let lines = list_lines(vault::entry_rows(&overlay.entries), overlay.selected, |_| false, body);
+                frame.render_widget(Paragraph::new(lines), body);
+            }
+            let style = if overlay.error.is_some() {
+                Style::new().fg(Color::Red)
+            } else if *confirm_delete {
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            } else if overlay.message.is_some() {
+                Style::new().fg(Color::Green)
+            } else {
+                dim()
+            };
+            frame.render_widget(Paragraph::new(Line::styled(render::truncate(&overlay.footer(), usize::from(footer.width)), style)), footer);
+        }
+        VaultMode::Add(form) => {
+            let mut lines = Vec::with_capacity(AddField::ALL.len());
+            let mut cursor: Option<(u16, u16)> = None;
+            let width = usize::from(body.width);
+            for (i, field) in AddField::ALL.iter().copied().enumerate() {
+                let active = form.focus == field;
+                let marker = if active { "› " } else { "  " };
+                let label = format!("{marker}{:<9} ", field.label());
+                let label_w = label.width();
+                let val = form.value(field);
+                let room = width.saturating_sub(label_w + 1);
+                let line = if val.is_empty() {
+                    let ph = render::truncate(field.placeholder(form.kind), room);
+                    if active && field != AddField::Kind && i < usize::from(body.height) {
+                        cursor = Some((body.x + u16::try_from(label_w).unwrap_or(0), body.y + u16::try_from(i).unwrap_or(0)));
+                    }
+                    Line::from(vec![
+                        Span::styled(label, if active { Style::new().add_modifier(Modifier::BOLD) } else { dim() }),
+                        Span::styled(ph, dim()),
+                    ])
+                } else {
+                    let mut shown = val.as_str();
+                    while shown.width() > room {
+                        let mut chars = shown.chars();
+                        chars.next();
+                        shown = chars.as_str();
+                    }
+                    if active && field != AddField::Kind && i < usize::from(body.height) {
+                        let x = body.x + u16::try_from(label_w + shown.width()).unwrap_or(0);
+                        cursor = Some((x.min(body.x + body.width.saturating_sub(1)), body.y + u16::try_from(i).unwrap_or(0)));
+                    }
+                    Line::from(vec![
+                        Span::styled(label, if active { Style::new().add_modifier(Modifier::BOLD) } else { dim() }),
+                        Span::styled(shown.to_string(), if active { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
+                    ])
+                };
+                lines.push(line);
+            }
+            frame.render_widget(Paragraph::new(lines), body);
+            if let Some(pos) = cursor {
+                frame.set_cursor_position(pos);
+            }
+            let style = if form.error.is_some() {
+                Style::new().fg(Color::Red)
+            } else if form.hint.is_some() {
+                Style::new().fg(Color::Yellow)
+            } else {
+                dim()
+            };
+            frame.render_widget(Paragraph::new(Line::styled(render::truncate(&overlay.footer(), usize::from(footer.width)), style)), footer);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,5 +376,23 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("› ") && l.contains("r1")), "{lines:?}");
         app.overlay = Overlay::Sessions(SessionList::default());
         screen(&mut app, 30, 5);
+    }
+
+    #[test]
+    fn vault_overlay_masks_secrets_and_renders_cleanly_at_any_size() {
+        let mut app = App::new(false, None);
+        let secret = "ghp_NeverEchoedInTui1234567890";
+        app.on_paste(secret);
+        for (w, h) in [(90, 24), (40, 12), (20, 6), (4, 3)] {
+            let lines = screen(&mut app, w, h);
+            assert_eq!(lines.len(), usize::from(h));
+            let joined = lines.join("\n");
+            assert!(!joined.contains(secret), "secret must never appear unmasked on screen");
+        }
+        let lines = screen(&mut app, 90, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Vault · Add Entry"), "{joined}");
+        assert!(joined.contains("••••••"), "{joined}");
+        assert!(!joined.contains("ghp_"), "{joined}");
     }
 }

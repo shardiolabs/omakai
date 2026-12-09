@@ -10,6 +10,17 @@ Omakai includes an optional local credential vault so API tokens, keys, and web 
 
 ## Managing entries
 
+### In the TUI chat (`/vault`)
+
+Inside `omakai`, you can manage and use credentials without leaving the chat or exposing secrets in the transcript:
+
+- **`/vault`** opens the interactive Vault overlay: browse entries (`↑`/`↓`), press **`Enter`** (or `u`) to insert a safe non-secret reference (like `` Use vault entry `github` ($GITHUB_TOKEN) ``) into your prompt, press **`a`** to add an entry with a masked (`••••••`) secret input, or press **`d`** to remove one.
+- **`/vault add [name]`** opens the masked Add form directly.
+- **Secret-paste guard:** if you accidentally paste a standalone API key or private key (such as `ghp_...`, `sk-ant-...`, `sk-proj-...`, `AKIA...`, or a PEM private key) into the chat box, the TUI intercepts it into the masked Vault overlay instead of placing it in the chat input.
+- **Vault approvals:** `vault__exec` approvals are tagged `[VAULT · always asks]` and only offer `[y]es (once)` / `[n]o` (never `[s]ession`).
+
+### From the command line
+
 Secrets are read from a hidden terminal prompt or stdin—never from command-line flags.
 
 ```

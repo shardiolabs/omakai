@@ -9,6 +9,7 @@ name = "omakai"
 path = "src/main.rs"
 
 [dependencies]
+omakai-core.workspace = true
 omakai-proto.workspace = true
 omakai-channels.workspace = true
 omakai-vault.workspace = true
