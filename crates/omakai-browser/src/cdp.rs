@@ -193,31 +193,22 @@ impl CdpClient {
         }
     }
 
-    pub(crate) fn invalidate_tab_snapshot(&self, tab_id: &str) {
-        if let Ok(mut guard) = self.snapshot_cache.lock() {
-            // Clear stale element refs while keeping the tab's last known URL so follow-up
-            // selector approvals stay scoped to a specific page.
-            if let Some(snap) = guard.get_mut(tab_id) {
-                snap.refs.clear();
-            }
-        }
-    }
-
     pub(crate) fn remove_tab_snapshot(&self, tab_id: &str) {
         if let Ok(mut guard) = self.snapshot_cache.lock() {
             guard.remove(tab_id);
         }
     }
 
-    pub(crate) fn set_tab_url(&self, tab_id: &str, url: &str) {
-        if url.trim().is_empty() {
-            return;
-        }
+    /// Replace the cached URL for `tab_id` and drop any previously cached element refs.
+    /// If `url` is empty, the tab's cache entry is removed so follow-up calls fail closed.
+    pub(crate) fn replace_tab_url(&self, tab_id: &str, url: &str) {
+        let trimmed = url.trim();
         if let Ok(mut guard) = self.snapshot_cache.lock() {
-            let entry = guard
-                .entry(tab_id.to_string())
-                .or_insert_with(|| CachedSnapshot { url: String::new(), refs: HashMap::new() });
-            entry.url = url.to_string();
+            if trimmed.is_empty() {
+                guard.remove(tab_id);
+            } else {
+                guard.insert(tab_id.to_string(), CachedSnapshot { url: trimmed.to_string(), refs: HashMap::new() });
+            }
         }
     }
 
@@ -435,13 +426,23 @@ impl CdpClient {
             )
         })?;
         let pages: Vec<TargetInfo> = targets.into_iter().filter(|t| t.kind == "page").collect();
-        for p in &pages {
-            if !p.url.trim().is_empty()
-                && let Ok(mut guard) = self.snapshot_cache.lock()
-            {
-                guard
-                    .entry(p.id.clone())
-                    .or_insert_with(|| CachedSnapshot { url: p.url.clone(), refs: HashMap::new() });
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            guard.retain(|id, _| pages.iter().any(|p| &p.id == id));
+            for p in &pages {
+                if p.url.trim().is_empty() {
+                    continue;
+                }
+                match guard.get_mut(&p.id) {
+                    Some(snap) => {
+                        if snap.url != p.url {
+                            snap.url = p.url.clone();
+                            snap.refs.clear();
+                        }
+                    }
+                    None => {
+                        guard.insert(p.id.clone(), CachedSnapshot { url: p.url.clone(), refs: HashMap::new() });
+                    }
+                }
             }
         }
         Ok(pages)
@@ -454,15 +455,6 @@ impl CdpClient {
             .into_iter()
             .find(|p| p.id == tab_id)
             .ok_or_else(|| anyhow!("no browser tab `{tab_id}` found. Run browser__tabs to list open tabs."))
-    }
-
-    /// Return the currently selected active page without falling back to another tab.
-    /// Used by interactive tools so `call()` always targets the exact tab `risk()` inspected.
-    pub(crate) async fn active_page_strict(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
-        let Some(wanted) = self.active_id_sync() else {
-            bail!("No active browser tab is selected. Call browser__snapshot or browser__navigate first.");
-        };
-        self.find_page(&wanted, cancel).await
     }
 
     /// Return the currently selected page target, or fall back to the first open page.
@@ -508,8 +500,7 @@ impl CdpClient {
                 "browser DevTools at {base} returned unreadable response from /json/new. Check that a Chromium-family browser is listening at [browser] cdp_url."
             )
         })?;
-        self.invalidate_tab_snapshot(&target.id);
-        self.set_tab_url(&target.id, url);
+        self.replace_tab_url(&target.id, url);
         self.set_active_id(Some(target.id.clone()));
         Ok(target)
     }
@@ -665,6 +656,30 @@ impl CdpClient {
                 Ok(inner) => inner,
                 Err(_) => bail!("browser command `Runtime.evaluate` timed out after {} s", timeout.as_secs()),
             }
+        }
+    }
+
+    /// Read the tab's live `location.href` inside an isolated world so `call()` can verify
+    /// the page has not navigated or redirected since `risk()` formatted the approval summary.
+    pub(crate) async fn read_live_url(&self, target: &TargetInfo, cancel: &CancellationToken) -> Result<String> {
+        let v = self
+            .eval_json(target, "({ url: String(location.href || '') })", cancel)
+            .await?;
+        let url = v
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("could not determine the current page URL for tab `{}`", target.id))?;
+        Ok(url.to_string())
+    }
+
+    /// Refresh a tab's cached URL from the live page (clearing stale refs), or drop the cache
+    /// entry if the live URL cannot be read so subsequent calls never rely on a stale host.
+    pub(crate) async fn refresh_tab_url(&self, target: &TargetInfo, cancel: &CancellationToken) {
+        match self.read_live_url(target, cancel).await {
+            Ok(url) => self.replace_tab_url(&target.id, &url),
+            Err(_) => self.remove_tab_snapshot(&target.id),
         }
     }
 

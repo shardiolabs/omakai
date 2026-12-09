@@ -102,16 +102,32 @@ pub(crate) struct ExpectedRef<'a> {
     pub(crate) href: &'a str,
 }
 
-fn verify_ref_js(expected: Option<ExpectedRef<'_>>) -> String {
-    let Some(exp) = expected else {
-        return String::new();
-    };
-    let url_json = serde_json::to_string(exp.url).unwrap_or_else(|_| "\"\"".into());
-    let tag_json = serde_json::to_string(exp.tag).unwrap_or_else(|_| "\"\"".into());
-    let label_json = serde_json::to_string(exp.label).unwrap_or_else(|_| "\"\"".into());
-    let href_json = serde_json::to_string(exp.href).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        r#"
+/// Target check embedded atomically in `click_js` / `type_js`: either a full cached `ref`
+/// fingerprint or the exact page URL approved for a selector call.
+pub(crate) enum ExpectedTarget<'a> {
+    Ref(ExpectedRef<'a>),
+    Url(&'a str),
+}
+
+fn verify_target_js(expected: Option<ExpectedTarget<'_>>) -> String {
+    match expected {
+        None => String::new(),
+        Some(ExpectedTarget::Url(url)) => {
+            let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  if (String(location.href || "") !== {url_json}) {{
+    return {{ ok: false, error: "Page URL changed since approval. Run browser__snapshot again before acting." }};
+  }}"#
+            )
+        }
+        Some(ExpectedTarget::Ref(exp)) => {
+            let url_json = serde_json::to_string(exp.url).unwrap_or_else(|_| "\"\"".into());
+            let tag_json = serde_json::to_string(exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let label_json = serde_json::to_string(exp.label).unwrap_or_else(|_| "\"\"".into());
+            let href_json = serde_json::to_string(exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
   const clean = s => String(s || "").replace(/\s+/g, " ").trim();
   const curUrl = String(location.href || "");
   const curTag = el.tagName.toLowerCase();
@@ -145,14 +161,16 @@ fn verify_ref_js(expected: Option<ExpectedRef<'_>>) -> String {
   if (curUrl !== {url_json} || curTag !== {tag_json} || curLabel !== {label_json} || curHref !== {href_json}) {{
     return {{ ok: false, error: "Element ref changed since the last snapshot (page navigated or DOM moved the ref). Run browser__snapshot again before acting." }};
   }}"#
-    )
+            )
+        }
+    }
 }
 
-/// Resolve an element by numeric `ref` or CSS selector, verify it matches the cached snapshot
-/// when `expected` is provided, scroll into view, and click it.
-pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Option<ExpectedRef<'_>>) -> String {
+/// Resolve an element by numeric `ref` or CSS selector, verify it matches the approved
+/// snapshot ref or page URL when `expected` is provided, scroll into view, and click it.
+pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Option<ExpectedTarget<'_>>) -> String {
     let target = target_expr(ref_id, selector);
-    let verify = verify_ref_js(expected);
+    let verify = verify_target_js(expected);
     format!(
         r#"(() => {{
   const el = {target};
@@ -183,13 +201,13 @@ pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Op
 pub(crate) fn type_js(
     ref_id: Option<u64>,
     selector: Option<&str>,
-    expected: Option<ExpectedRef<'_>>,
+    expected: Option<ExpectedTarget<'_>>,
     text: &str,
     clear: bool,
     submit: bool,
 ) -> String {
     let target = target_expr(ref_id, selector);
-    let verify = verify_ref_js(expected);
+    let verify = verify_target_js(expected);
     let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(() => {{
@@ -270,20 +288,24 @@ mod tests {
         let click = click_js(
             Some(1),
             None,
-            Some(ExpectedRef {
+            Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://example.com/",
                 tag: "button",
                 label: "Pay \"now\"",
                 href: "",
-            }),
+            })),
         );
         assert!(!click.contains("el.value"), "click_js must never read el.value");
         assert!(click.contains(r#""Pay \"now\"""#));
         assert!(click.contains("curUrl !== "));
 
-        let typed = type_js(None, Some("input[name=\"q\"]"), None, "a\"b\\c\nd", true, true);
+        let sel_click = click_js(None, Some("#pay"), Some(ExpectedTarget::Url("https://example.com/a")));
+        assert!(sel_click.contains(r#"String(location.href || "") !== "https://example.com/a""#));
+
+        let typed = type_js(None, Some("input[name=\"q\"]"), Some(ExpectedTarget::Url("https://example.com/")), "a\"b\\c\nd", true, true);
         assert!(typed.contains(r#"document.querySelector("input[name=\"q\"]")"#));
         assert!(typed.contains(r#""a\"b\\c\nd""#));
+        assert!(typed.contains(r#"String(location.href || "") !== "https://example.com/""#));
     }
 
     fn probe_js_engine() -> Option<&'static str> {
@@ -308,23 +330,24 @@ mod tests {
         let click_ok_js = click_js(
             Some(1),
             None,
-            Some(ExpectedRef {
+            Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://shop.example/checkout",
                 tag: "a",
                 label: "Docs",
                 href: "https://docs.example/guide",
-            }),
+            })),
         );
-        let click_pwd_js = click_js(None, Some("#pwd-mixed"), None);
+        let click_pwd_js = click_js(None, Some("#pwd-mixed"), Some(ExpectedTarget::Url("https://shop.example/checkout")));
+        let click_sel_js = click_js(None, Some("#pay"), Some(ExpectedTarget::Url("https://shop.example/checkout")));
         let type_hostile_js = type_js(
             Some(4),
             None,
-            Some(ExpectedRef {
+            Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://shop.example/checkout",
                 tag: "input",
                 label: "Search",
                 href: "",
-            }),
+            })),
             "hello \"world\" '</script>\n\\end",
             true,
             false,
@@ -414,13 +437,16 @@ elements[4].setAttribute("data-omakai-ref", "1");
 out.clickHijacked = {click_ok_js};
 out.payClickedAfterHijack = elements[4].clicked;
 
-// Restore ref #1 onto Docs link, then change location.href -> must also refuse!
+// Restore ref #1 onto Docs link, then change location.href -> both ref and selector clicks must refuse!
 elements[4].removeAttribute("data-omakai-ref");
 elements[0].setAttribute("data-omakai-ref", "1");
 elements[0].clicked = false;
+elements[4].clicked = false;
 globalThis.location.href = "https://evil.example/phish";
 out.clickAfterNav = {click_ok_js};
 out.linkClickedAfterNav = elements[0].clicked;
+out.selectorClickAfterNav = {click_sel_js};
+out.payClickedAfterNav = elements[4].clicked;
 
 // Restore URL and test hostile quoting/escaping in type_js on ref #4 (Search).
 globalThis.location.href = "https://shop.example/checkout";
@@ -433,6 +459,7 @@ printFn(JSON.stringify(out));
             snap_js = SNAPSHOT_JS,
             click_pwd_js = click_pwd_js,
             click_ok_js = click_ok_js,
+            click_sel_js = click_sel_js,
             type_hostile_js = type_hostile_js,
         );
 
@@ -483,6 +510,8 @@ printFn(JSON.stringify(out));
 
         assert_eq!(res["clickAfterNav"]["ok"], false);
         assert_eq!(res["linkClickedAfterNav"], false);
+        assert_eq!(res["selectorClickAfterNav"]["ok"], false);
+        assert_eq!(res["payClickedAfterNav"], false);
 
         assert_eq!(res["typeHostile"]["ok"], true);
         assert_eq!(res["searchValue"], "hello \"world\" '</script>\n\\end");

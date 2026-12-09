@@ -30,6 +30,7 @@ struct MockState {
     reject_isolated_world: bool,
     snapshot_text: Option<String>,
     snapshot_refs: Option<Vec<Value>>,
+    click_nav_url: Option<String>,
     refs_truncated: bool,
     text_truncated: bool,
 }
@@ -70,6 +71,7 @@ impl MockCdp {
             reject_isolated_world: false,
             snapshot_text: None,
             snapshot_refs: None,
+            click_nav_url: None,
             refs_truncated: false,
             text_truncated: false,
         }));
@@ -190,7 +192,22 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                         { "id": 12, "url": "https://next.example/" }
                     ]
                 }),
-                "Page.navigateToHistoryEntry" => json!({}),
+                "Page.navigateToHistoryEntry" => {
+                    let entry_id = params.get("entryId").and_then(Value::as_i64);
+                    let next_url = match entry_id {
+                        Some(10) => Some("https://prev.example/"),
+                        Some(11) => Some("https://now.example/"),
+                        Some(12) => Some("https://next.example/"),
+                        _ => None,
+                    };
+                    if let Some(url) = next_url {
+                        let mut st = state.lock().unwrap();
+                        if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.url = url.to_string();
+                        }
+                    }
+                    json!({})
+                }
                 "Input.dispatchKeyEvent" => json!({}),
                 "Runtime.evaluate" => {
                     let expr = params["expression"].as_str().unwrap_or("");
@@ -203,7 +220,7 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                             }
                         })
                     } else {
-                        let st = state.lock().unwrap();
+                        let mut st = state.lock().unwrap();
                         let tab = st.tabs.iter().find(|t| t.id == tab_id).cloned().unwrap_or(MockTab {
                             id: tab_id.clone(),
                             title: "Blank".into(),
@@ -235,6 +252,11 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                 }
                             })
                         } else if expr.contains("el.click()") {
+                            if let Some(next_url) = st.click_nav_url.take()
+                                && let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id)
+                            {
+                                t.url = next_url;
+                            }
                             json!({ "result": { "value": { "ok": true, "tag": "a", "label": "Docs", "url": tab.url } } })
                         } else if expr.contains("isContentEditable") {
                             json!({ "result": { "value": { "ok": true, "tag": "input", "url": tab.url } } })
@@ -1007,19 +1029,116 @@ async fn uncached_refs_press_history_and_long_hosts_enforce_page_scoped_approval
 
     let click_dec = click.risk(&json!({ "ref": 3 }));
     assert_eq!(click_dec.risk, Risk::Ask);
+    assert!(click_dec.always_ask, "click must always ask so session allow cannot match ref across sites");
     assert!(click_dec.summary.contains(".evil.example/login"), "approval must not cut inside host: {}", click_dec.summary);
     // Uncached ref #99 is still Denied.
     assert_eq!(click.risk(&json!({ "ref": 99 })).risk, Risk::Deny);
 
+    let type_dec = ty.risk(&json!({ "ref": 3, "text": "hello" }));
+    assert_eq!(type_dec.risk, Risk::Ask);
+    assert!(type_dec.always_ask, "type must always ask so session allow cannot match ref across sites");
+
     let press_dec = press.risk(&json!({ "key": "Enter" }));
     assert_eq!(press_dec.risk, Risk::Ask);
+    assert!(press_dec.always_ask, "press must always ask so session allow cannot match key across sites");
     assert!(press_dec.summary.contains("browser press Enter on start.example"), "{}", press_dec.summary);
     let scroll_dec = press.risk(&json!({ "scroll": "down" }));
     assert_eq!(scroll_dec.risk, Risk::Ask);
+    assert!(scroll_dec.always_ask);
     assert!(scroll_dec.summary.contains("browser scroll down on start.example"), "{}", scroll_dec.summary);
     let back_dec = history.risk(&json!({ "action": "back" }));
     assert_eq!(back_dec.risk, Risk::Ask);
+    assert!(back_dec.always_ask, "history must always ask so session allow cannot match action across sites");
     assert!(back_dec.summary.contains("browser back on start.example"), "{}", back_dec.summary);
+    // `tab_id` is rejected for active-tab history actions so summary and execution never disagree.
+    assert_eq!(history.risk(&json!({ "action": "back", "tab_id": "TAB-1" })).risk, Risk::Deny);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn stale_host_and_redirects_are_refused_in_call_and_refreshed_by_tabs_and_click() {
+    let mock = MockCdp::start().await;
+    mock.state.lock().unwrap().tabs[0].url = "http://127.0.0.1:8080/a.html".into();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+    let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
+
+    let tabs = find_tool(&host, "browser__tabs").await;
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let click = find_tool(&host, "browser__click").await;
+    let ty = find_tool(&host, "browser__type").await;
+    let press = find_tool(&host, "browser__press").await;
+    let history = find_tool(&host, "browser__history").await;
+
+    // 1. Snapshot on a.html, then click a link that navigates to localhost:8080/b.html.
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().click_nav_url = Some("http://localhost:8080/b.html".into());
+    let clicked = click.call(json!({ "ref": 1 }), &ctx()).await;
+    assert!(!clicked.is_error, "{}", clicked.content);
+
+    // After click, the cached URL was refreshed to localhost:8080/b.html (not stale 127.0.0.1:8080).
+    let press_after_click = press.risk(&json!({ "key": "Enter" }));
+    assert_eq!(press_after_click.risk, Risk::Ask);
+    assert!(press_after_click.always_ask);
+    assert!(press_after_click.summary.contains("on localhost:8080"), "{}", press_after_click.summary);
+    let sel_after_click = click.risk(&json!({ "selector": "#s" }));
+    assert!(sel_after_click.summary.contains("http://localhost:8080/b.html"), "{}", sel_after_click.summary);
+
+    // 2. Page silently redirects itself to another host AFTER risk() was approved:
+    //    `browser__press` must refuse without dispatching Input.dispatchKeyEvent!
+    mock.state.lock().unwrap().tabs[0].url = "https://evil.example/confirm".into();
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let press_err = press.call(json!({ "key": "Enter" }), &ctx()).await;
+    assert!(press_err.is_error && press_err.content.contains("host changed"), "{}", press_err.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, _)| m == "Input.dispatchKeyEvent"),
+        "must not dispatch key after host redirect"
+    );
+    // Cache was updated to the live host so the next risk() names evil.example.
+    assert!(press.risk(&json!({ "key": "Enter" })).summary.contains("on evil.example"));
+
+    // 3. Same silent redirect before selector `browser__click`, selector `browser__type`, and `browser__history reload`.
+    mock.state.lock().unwrap().tabs[0].url = "https://other.example/pay".into();
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let sel_click_err = click.call(json!({ "selector": "#s" }), &ctx()).await;
+    assert!(sel_click_err.is_error && sel_click_err.content.contains("URL changed"), "{}", sel_click_err.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("el.click()"))),
+        "must not click after URL changed"
+    );
+
+    mock.state.lock().unwrap().tabs[0].url = "https://third.example/form".into();
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let sel_type_err = ty.call(json!({ "selector": "#q", "text": "x" }), &ctx()).await;
+    assert!(sel_type_err.is_error && sel_type_err.content.contains("URL changed"), "{}", sel_type_err.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("isContentEditable"))),
+        "must not type after URL changed"
+    );
+
+    mock.state.lock().unwrap().tabs[0].url = "https://fourth.example/page".into();
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let reload_err = history.call(json!({ "action": "reload" }), &ctx()).await;
+    assert!(reload_err.is_error && reload_err.content.contains("host changed"), "{}", reload_err.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, _)| m == "Page.reload"),
+        "must not reload after host changed"
+    );
+
+    // 4. `browser__tabs` overwrites cached URL and clears stale refs when the page navigated externally.
+    let snap2 = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap2.is_error, "{}", snap2.content);
+    assert_eq!(click.risk(&json!({ "ref": 1 })).risk, Risk::Ask);
+    mock.state.lock().unwrap().tabs[0].url = "https://fifth.example/fresh".into();
+    let tabs_out = tabs.call(json!({}), &ctx()).await;
+    assert!(!tabs_out.is_error, "{}", tabs_out.content);
+    assert_eq!(click.risk(&json!({ "ref": 1 })).risk, Risk::Deny, "stale refs must be cleared when tabs sees a new URL");
+    assert!(press.risk(&json!({ "key": "Enter" })).summary.contains("on fifth.example"));
 
     mock.stop().await;
 }

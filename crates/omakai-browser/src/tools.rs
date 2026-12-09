@@ -2,7 +2,7 @@
 //! and `call_tool` so the fixed 6-tool prompt stays unchanged.
 
 use crate::cdp::{CachedRef, CachedSnapshot, CdpClient};
-use crate::scripts::{self, ExpectedRef};
+use crate::scripts::{self, ExpectedRef, ExpectedTarget};
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
@@ -346,8 +346,7 @@ impl Tool for NavigateTool {
                     if let Some(err) = v.get("errorText").and_then(Value::as_str) {
                         return ToolOutput::error(format!("navigation failed: {err}"));
                     }
-                    self.cdp.invalidate_tab_snapshot(&page.id);
-                    self.cdp.set_tab_url(&page.id, &url);
+                    self.cdp.remove_tab_snapshot(&page.id);
                     page
                 }
                 Err(e) => return ToolOutput::error(format!("{e:#}")),
@@ -357,13 +356,19 @@ impl Tool for NavigateTool {
         match self.cdp.eval_json(&page, "({ title: document.title || '', url: location.href || '' })", &ctx.cancel).await {
             Ok(v) => {
                 let title = sanitize_inline(v.get("title").and_then(Value::as_str).unwrap_or(""), 120);
-                let now_url = sanitize_inline(v.get("url").and_then(Value::as_str).unwrap_or(&url), 200);
-                self.cdp.set_tab_url(&page.id, &now_url);
+                let raw_now_url = v
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&url);
+                self.cdp.replace_tab_url(&page.id, raw_now_url);
+                let now_url = sanitize_inline(raw_now_url, 200);
                 let inner = format!("Opened {now_url}\nTitle: {title}\nCall browser__snapshot to inspect the page.");
                 ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
             }
             Err(_) => {
-                self.cdp.set_tab_url(&page.id, &url);
+                self.cdp.remove_tab_snapshot(&page.id);
                 ToolOutput::ok(format!("Opened {url}\nCall browser__snapshot to inspect the page."))
             }
         }
@@ -416,7 +421,8 @@ impl Tool for ClickTool {
             );
         }
         let target = describe_target(&self.cdp, args);
-        RiskDecision::ask(format!("browser click {target}"), "it clicks an element on the current web page")
+        // Never allow session-wide approval or yolo: bare ref/selector args are not bound to one site.
+        RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page")
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -425,13 +431,14 @@ impl Tool for ClickTool {
         if ref_id.is_none() && selector.is_none() {
             return ToolOutput::error("Provide either `ref` (from browser__snapshot) or `selector`.");
         }
-        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
-            Ok(page) => page,
-            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        let active_id = match require_active_id(&self.cdp) {
+            Ok(id) => id,
+            Err(err) => return err,
         };
-        let cached = if let Some(n) = ref_id {
-            match self.cdp.cached_ref_for_tab(&page.id, n) {
-                Some(entry) => Some(entry),
+        // Capture what `risk()` showed BEFORE `find_page` -> `list_pages` refreshes cached tab URLs.
+        let (expected_url, cached_ref) = if let Some(n) = ref_id {
+            match self.cdp.cached_ref_for_tab(&active_id, n) {
+                Some((url, item)) => (url, Some(item)),
                 None => {
                     return ToolOutput::error(format!(
                         "Element ref #{n} is not in the latest snapshot for the active tab. Run browser__snapshot first."
@@ -439,20 +446,38 @@ impl Tool for ClickTool {
                 }
             }
         } else {
-            None
+            match self.cdp.cached_url_for_tab(&active_id).filter(|u| !u.is_empty()) {
+                Some(url) => (url, None),
+                None => {
+                    return ToolOutput::error(
+                        "No active page URL is known yet. Call browser__snapshot or browser__navigate first.",
+                    );
+                }
+            }
         };
-        let expected = cached.as_ref().map(|(url, r)| ExpectedRef {
-            url,
-            tag: &r.tag,
-            label: &r.label,
-            href: &r.href,
-        });
-        let js = scripts::click_js(ref_id, selector, expected);
+        let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
+            Ok(page) => page,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
+        if let Err(err) = verify_live_url(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+            return ToolOutput::error(err);
+        }
+        let expected = match cached_ref.as_ref() {
+            Some(r) => ExpectedTarget::Ref(ExpectedRef {
+                url: &expected_url,
+                tag: &r.tag,
+                label: &r.label,
+                href: &r.href,
+            }),
+            None => ExpectedTarget::Url(&expected_url),
+        };
+        let js = scripts::click_js(ref_id, selector, Some(expected));
         match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-                self.cdp.invalidate_tab_snapshot(&page.id);
+                self.cdp.remove_tab_snapshot(&page.id);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
                 let tag = v.get("tag").and_then(Value::as_str).unwrap_or("element");
                 let label = sanitize_inline(v.get("label").and_then(Value::as_str).unwrap_or(""), 100);
                 let inner = format!("Clicked {tag} \"{label}\". Call browser__snapshot to see the updated page.");
@@ -518,7 +543,7 @@ impl Tool for TypeTool {
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
         // Place `[submit]` before the typed text so long text cannot push it out of sight.
         let submit_tag = if submit { "[submit] " } else { "" };
-        RiskDecision::ask(
+        RiskDecision::ask_always(
             format!("browser type {submit_tag}{target} \"{text}\""),
             if submit { "it enters text and submits a form on the web page" } else { "it enters text into a web page" },
         )
@@ -535,13 +560,13 @@ impl Tool for TypeTool {
         }
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
-            Ok(page) => page,
-            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        let active_id = match require_active_id(&self.cdp) {
+            Ok(id) => id,
+            Err(err) => return err,
         };
-        let cached = if let Some(n) = ref_id {
-            match self.cdp.cached_ref_for_tab(&page.id, n) {
-                Some(entry) => Some(entry),
+        let (expected_url, cached_ref) = if let Some(n) = ref_id {
+            match self.cdp.cached_ref_for_tab(&active_id, n) {
+                Some((url, item)) => (url, Some(item)),
                 None => {
                     return ToolOutput::error(format!(
                         "Input ref #{n} is not in the latest snapshot for the active tab. Run browser__snapshot first."
@@ -549,21 +574,39 @@ impl Tool for TypeTool {
                 }
             }
         } else {
-            None
+            match self.cdp.cached_url_for_tab(&active_id).filter(|u| !u.is_empty()) {
+                Some(url) => (url, None),
+                None => {
+                    return ToolOutput::error(
+                        "No active page URL is known yet. Call browser__snapshot or browser__navigate first.",
+                    );
+                }
+            }
         };
-        let expected = cached.as_ref().map(|(url, r)| ExpectedRef {
-            url,
-            tag: &r.tag,
-            label: &r.label,
-            href: &r.href,
-        });
-        let js = scripts::type_js(ref_id, selector, expected, text, clear, submit);
+        let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
+            Ok(page) => page,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
+        if let Err(err) = verify_live_url(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+            return ToolOutput::error(err);
+        }
+        let expected = match cached_ref.as_ref() {
+            Some(r) => ExpectedTarget::Ref(ExpectedRef {
+                url: &expected_url,
+                tag: &r.tag,
+                label: &r.label,
+                href: &r.href,
+            }),
+            None => ExpectedTarget::Url(&expected_url),
+        };
+        let js = scripts::type_js(ref_id, selector, Some(expected), text, clear, submit);
         match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                 if submit {
-                    self.cdp.invalidate_tab_snapshot(&page.id);
+                    self.cdp.remove_tab_snapshot(&page.id);
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                    self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
                 }
                 ToolOutput::ok(if submit {
                     "Typed text and submitted. Call browser__snapshot to see the result."
@@ -620,14 +663,26 @@ impl Tool for PressTool {
         } else {
             "it sends a key press to the current web page"
         };
-        RiskDecision::ask(format!("{label} on {host}"), reason)
+        RiskDecision::ask_always(format!("{label} on {host}"), reason)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
+        let active_id = match require_active_id(&self.cdp) {
+            Ok(id) => id,
+            Err(err) => return err,
+        };
+        let Some(expected_url) = self.cdp.cached_url_for_tab(&active_id).filter(|u| !u.is_empty()) else {
+            return ToolOutput::error(
+                "No active page URL is known yet. Call browser__snapshot or browser__navigate first.",
+            );
+        };
+        let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
+        if let Err(err) = verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+            return ToolOutput::error(err);
+        }
         if let Some(dir) = args.get("scroll").and_then(Value::as_str) {
             let js = scripts::scroll_js(dir);
             return match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
@@ -653,6 +708,9 @@ impl Tool for PressTool {
                 return ToolOutput::error(format!("{e:#}"));
             }
         }
+        // A key press such as Enter may submit or navigate, so drop stale refs and refresh the live URL.
+        self.cdp.remove_tab_snapshot(&page.id);
+        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
         ToolOutput::ok(format!("Pressed {key}."))
     }
 }
@@ -685,6 +743,12 @@ impl Tool for HistoryTool {
     fn risk(&self, args: &Value) -> RiskDecision {
         let action = sanitize_inline(args.get("action").and_then(Value::as_str).unwrap_or("?"), 20);
         let tab_id = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if tab_id.is_some() && !matches!(action.as_str(), "switch" | "close") {
+            return RiskDecision::deny(
+                format!("browser {action}"),
+                "`tab_id` is only supported for `switch` and `close`; switch to the tab first.",
+            );
+        }
         let tab_suffix = tab_id.map(|t| format!(" {}", sanitize_inline(t, 32))).unwrap_or_default();
         let url = match (action.as_str(), tab_id) {
             ("switch" | "close", Some(id)) => self.cdp.cached_url_for_tab(id),
@@ -698,53 +762,113 @@ impl Tool for HistoryTool {
             );
         };
         let host = page_host_for_approval(&url);
-        RiskDecision::ask(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs")
+        RiskDecision::ask_always(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs")
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        let explicit_tab = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty());
         match action {
             "switch" => {
-                let Some(tab_id) = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                let Some(tab_id) = explicit_tab else {
                     return ToolOutput::error("`switch` requires `tab_id` from browser__tabs.");
                 };
+                let Some(expected_url) = self.cdp.cached_url_for_tab(tab_id).filter(|u| !u.is_empty()) else {
+                    return ToolOutput::error(
+                        "The target tab's page URL is not known yet. Call browser__tabs or browser__snapshot first.",
+                    );
+                };
+                let page = match self.cdp.find_page(tab_id, &ctx.cancel).await {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutput::error(format!("{e:#}")),
+                };
+                let live_url = match verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+                    Ok(url) => url,
+                    Err(err) => return ToolOutput::error(err),
+                };
                 match self.cdp.activate_tab(tab_id, &ctx.cancel).await {
-                    Ok(()) => ToolOutput::ok(format!("Switched to tab {tab_id}.")),
+                    Ok(()) => {
+                        self.cdp.replace_tab_url(tab_id, &live_url);
+                        ToolOutput::ok(format!("Switched to tab {tab_id}."))
+                    }
                     Err(e) => ToolOutput::error(format!("{e:#}")),
                 }
             }
             "close" => {
-                let tab_id = match args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let tab_id = match explicit_tab {
                     Some(id) => id.to_string(),
-                    None => match self.cdp.active_page_strict(&ctx.cancel).await {
-                        Ok(p) => p.id,
-                        Err(e) => return ToolOutput::error(format!("{e:#}")),
+                    None => match require_active_id(&self.cdp) {
+                        Ok(id) => id,
+                        Err(err) => return err,
                     },
                 };
+                let Some(expected_url) = self.cdp.cached_url_for_tab(&tab_id).filter(|u| !u.is_empty()) else {
+                    return ToolOutput::error(
+                        "The target tab's page URL is not known yet. Call browser__tabs or browser__snapshot first.",
+                    );
+                };
+                let page = match self.cdp.find_page(&tab_id, &ctx.cancel).await {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutput::error(format!("{e:#}")),
+                };
+                if let Err(err) = verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+                    return ToolOutput::error(err);
+                }
                 match self.cdp.close_tab(&tab_id, &ctx.cancel).await {
                     Ok(()) => ToolOutput::ok(format!("Closed tab {tab_id}.")),
                     Err(e) => ToolOutput::error(format!("{e:#}")),
                 }
             }
             "reload" => {
-                let page = match self.cdp.active_page_strict(&ctx.cancel).await {
+                if explicit_tab.is_some() {
+                    return ToolOutput::error("`tab_id` is only supported for `switch` and `close`; switch to the tab first.");
+                }
+                let active_id = match require_active_id(&self.cdp) {
+                    Ok(id) => id,
+                    Err(err) => return err,
+                };
+                let Some(expected_url) = self.cdp.cached_url_for_tab(&active_id).filter(|u| !u.is_empty()) else {
+                    return ToolOutput::error(
+                        "No active page URL is known yet. Call browser__snapshot or browser__navigate first.",
+                    );
+                };
+                let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
                     Ok(p) => p,
                     Err(e) => return ToolOutput::error(format!("{e:#}")),
                 };
+                if let Err(err) = verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+                    return ToolOutput::error(err);
+                }
                 match self.cdp.send_cdp(&page, "Page.reload", json!({}), &ctx.cancel).await {
                     Ok(_) => {
-                        self.cdp.invalidate_tab_snapshot(&page.id);
+                        self.cdp.remove_tab_snapshot(&page.id);
                         wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
                         ToolOutput::ok("Reloaded the current tab.")
                     }
                     Err(e) => ToolOutput::error(format!("{e:#}")),
                 }
             }
             "back" | "forward" => {
-                let page = match self.cdp.active_page_strict(&ctx.cancel).await {
+                if explicit_tab.is_some() {
+                    return ToolOutput::error("`tab_id` is only supported for `switch` and `close`; switch to the tab first.");
+                }
+                let active_id = match require_active_id(&self.cdp) {
+                    Ok(id) => id,
+                    Err(err) => return err,
+                };
+                let Some(expected_url) = self.cdp.cached_url_for_tab(&active_id).filter(|u| !u.is_empty()) else {
+                    return ToolOutput::error(
+                        "No active page URL is known yet. Call browser__snapshot or browser__navigate first.",
+                    );
+                };
+                let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
                     Ok(p) => p,
                     Err(e) => return ToolOutput::error(format!("{e:#}")),
                 };
+                if let Err(err) = verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+                    return ToolOutput::error(err);
+                }
                 let hist = match self.cdp.send_cdp(&page, "Page.getNavigationHistory", json!({}), &ctx.cancel).await {
                     Ok(v) => v,
                     Err(e) => return ToolOutput::error(format!("{e:#}")),
@@ -761,9 +885,9 @@ impl Tool for HistoryTool {
                 match self.cdp.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), &ctx.cancel).await {
                     Ok(_) => {
                         let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
-                        self.cdp.invalidate_tab_snapshot(&page.id);
-                        self.cdp.set_tab_url(&page.id, url);
+                        self.cdp.remove_tab_snapshot(&page.id);
                         wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
                         let inner = format!("Went {action} to {}.", sanitize_inline(url, 160));
                         ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
                     }
@@ -773,6 +897,54 @@ impl Tool for HistoryTool {
             other => ToolOutput::error(format!("Unknown action `{other}`. Use back, forward, reload, switch, or close.")),
         }
     }
+}
+
+fn require_active_id(cdp: &CdpClient) -> Result<String, ToolOutput> {
+    cdp.active_id_sync().ok_or_else(|| {
+        ToolOutput::error("No active browser tab is selected. Call browser__snapshot or browser__navigate first.")
+    })
+}
+
+async fn verify_live_url(
+    cdp: &CdpClient,
+    page: &crate::cdp::TargetInfo,
+    expected_url: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let live_url = cdp.read_live_url(page, cancel).await.map_err(|e| format!("{e:#}"))?;
+    if live_url != expected_url {
+        cdp.replace_tab_url(&page.id, &live_url);
+        return Err("Page URL changed since approval. Run browser__snapshot again before acting.".into());
+    }
+    Ok(())
+}
+
+async fn verify_live_origin(
+    cdp: &CdpClient,
+    page: &crate::cdp::TargetInfo,
+    expected_url: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, String> {
+    let live_url = cdp.read_live_url(page, cancel).await.map_err(|e| format!("{e:#}"))?;
+    if page_origin_key(&live_url) != page_origin_key(expected_url) {
+        cdp.replace_tab_url(&page.id, &live_url);
+        return Err("Page host changed since approval. Run browser__snapshot again before acting.".into());
+    }
+    Ok(live_url)
+}
+
+fn page_origin_key(url: &str) -> (String, String) {
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let host_port = match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.to_string(),
+            };
+            return (parsed.scheme().to_ascii_lowercase(), host_port.to_ascii_lowercase());
+        }
+        return (parsed.scheme().to_ascii_lowercase(), parsed.as_str().to_string());
+    }
+    (String::new(), url.trim().to_string())
 }
 
 async fn wait_for_ready(cdp: &CdpClient, page: &crate::cdp::TargetInfo, cancel: &tokio_util::sync::CancellationToken) {
