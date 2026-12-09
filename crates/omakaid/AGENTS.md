@@ -1,0 +1,12 @@
+# omakaid
+
+The daemon: wiring (`src/lib.rs`, `src/main.rs`), the socket server (`src/server.rs`), the status hub and approvals (`src/hub.rs`) and the model keeper that sleeps and wakes the model (`src/keeper.rs`).
+
+- One daemon per user, on a unix socket in the runtime directory. It must start and answer `status` with no model, no Omarchy and no network; a missing piece becomes a state the clients show, not a failure to start.
+- The server decides what a client may ask for. Fields that lower a safeguard (`asking`) are set here from where the request came from, never taken from the request.
+- An approval nobody answers is denied when it times out. Yolo is remembered across restarts in the state directory; an approval marked `always_ask` asks even with yolo on.
+- A new `State` changes what `hub.rs` reports and must be shown by the CLI, the chat and the bar widget in the same change.
+- The keeper frees the model's memory when it is idle and loads it again when asked. A session marked busy is always released when its turn ends, including on an error and on a dropped client.
+- Log what happened and what was decided, never message text, keys or tokens.
+
+Test: `cargo test -p omakaid`. `tests/e2e.rs` runs a real daemon against fakes in a temporary directory, using the `OMAKAI_*_DIR` overrides.

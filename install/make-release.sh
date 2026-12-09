@@ -193,8 +193,9 @@ for required in skills shell-plugin/manifest.json install/install.sh install/uni
   [[ -e $dest/$required ]] || die "$required is missing from the checkout; the release would not install"
 done
 
-# Editor and Finder droppings, and anything that is not a plain file or directory.
-find "$dest" \( -name '.DS_Store' -o -name '*~' -o -name '.*.swp' \) -type f -exec rm -f -- {} +
+# Editor and Finder droppings, notes for coding agents (nothing a user's machine
+# needs), and anything that is not a plain file or directory.
+find "$dest" \( -name '.DS_Store' -o -name '*~' -o -name '.*.swp' -o -name 'AGENTS.md' \) -type f -exec rm -f -- {} +
 odd=$(find "$dest" ! -type f ! -type d | head -n 5)
 [[ -z $odd ]] || die "only plain files and directories can be packaged; found: $odd"
 

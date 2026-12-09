@@ -25,6 +25,8 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `shell-plugin/` | The bar widget (Quickshell QML). |
 | `install/` | Installer, uninstaller, service unit, menu and Hyprland snippets, packaging. |
 
+Each crate, and `skills/`, `bench/`, `install/`, `recipes/` and `docs/`, has its own `AGENTS.md`. Read it before changing that module: it holds the invariants and past mistakes that are specific to it. The widget's notes are below, because everything in `shell-plugin/` is installed into the bar.
+
 ## Build and test
 
 ```
@@ -55,7 +57,26 @@ Tests must pass on Linux and macOS and must not need Omarchy, a GPU, a model or 
 
 `bench/run.py` runs graded tasks (`bench/tasks.json`) against a sandboxed daemon on a machine with Omarchy and a running model. A change to a skill, the instructions, a tool description or command search is kept only when it passes at least as many tasks and is not slower. Compare on the same tasks: `bench/run.py --sample 140 --label before`, then `--label after`, then `--compare`.
 
+A comparison is only valid on the same tasks, with the same model and the same grading rules; a result measured under older rules is run again, not set beside a new one. When a task fails, read what the model did: fix the task if the answer was right, fix the skill if it was wrong. See `bench/AGENTS.md`.
+
+## The bar widget
+
+`shell-plugin/BarWidget.qml` has no logic of its own: it runs the `omakai` CLI (`watch --json`, `ask --json`, `approve`, `model list --json`, `model use`, `trigger list --json`) and shows the result. The comment at the top of the file lists the commands; keep it true.
+
+- It matches daemon states by their text (`waiting_approval`, `thinking`, `loading`, `asleep`, `model_down`). A new `State` needs its icon, tooltip and colour there in the same change, and an unknown state must still show something sensible.
+- The daemon or the CLI may be missing or may start later. Each such case is a state the widget shows with what to run, not an error or an empty bar.
+- An approval must not be missed: it takes the urgent colour and can be answered from the popup.
+- Use the shell's own colours so the widget follows the user's theme. `version` in `manifest.json` follows the workspace version.
+- After an edit, restart the shell (`omarchy restart shell`) and look at the widget on a real bar in each state before calling the change done.
+
 ## Conventions
+
+- What a user reads (output, errors, docs, the widget) is brief and plain, with no emojis.
+- A feature is not done until `docs/` and, for a headline feature, the README describe it. Docs change in the same pull request as the behaviour.
+- One concern per pull request, small enough to review in one sitting. Split a large feature into steps that each build and pass the tests.
+- Secrets (channel keys, API keys, tokens) live in private files under the config or state directory. They never appear in the repository, a fixture, a log or an error message.
+- Releases are cut only from `main`, once CI is green; see `install/RELEASING.md`.
+- Omakai is MIT licensed.
 
 - Rust 2024, one crate per concern, no `unwrap` outside tests.
 - Comments explain why, not what.

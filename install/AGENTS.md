@@ -1,0 +1,15 @@
+# install
+
+The installer (`install.sh`), the one-line installer (`get.sh`), the uninstaller, the service unit, the menu and keybinding snippets, release packaging (`make-release.sh`, `aur/`) and `RELEASING.md`.
+
+- The installer runs as the desktop user, never with sudo, and can be run again safely: each step first looks at what is already there. `--check` changes nothing at all.
+- It edits files the user owns (keybindings, the menu). Add only marked lines, leave an entry the user wrote alone, and have `uninstall.sh` remove exactly what was added. Every new thing the installer puts down needs its removal in the same change.
+- `get.sh` is piped into a shell. Everything runs from `main` at the end so a download cut short runs nothing; a release is checked against its checksum before it is unpacked; only HTTPS is used. Keep all three.
+- The bar keeps old widget code until the shell restarts. The installer restarts it only when the widget files changed.
+- `skills/`, `recipes/` and `shell-plugin/` are shipped as whole trees by `make-release.sh` and the installer. A new top-level tree the daemon needs must be added to both and to the AUR package.
+- Releases are cut only from `main`, after CI is green, by pushing a `v<version>` tag; `RELEASING.md` has the steps. The version is set in `Cargo.toml` and in `shell-plugin/manifest.json` together.
+- Scripts hold no machine paths, user names or addresses. Messages follow the same rule as the CLI: what happened, what to do next, the command to run.
+
+Check: `bash -n install/install.sh install/get.sh install/uninstall.sh install/make-release.sh`, and `install/install.sh --check` on a desktop.
+
+When an option or a step changes, update `docs/install.md` and the install line in the README.
