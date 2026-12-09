@@ -587,3 +587,377 @@ async fn sessions_and_transcript() {
     }
     assert!(h.agent.transcript("missing").is_err());
 }
+
+#[tokio::test]
+async fn allow_session_keys_on_full_arguments_not_summary() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct SameSummaryTool;
+
+    #[async_trait]
+    impl Tool for SameSummaryTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "trunc".into(),
+                description: "Returns identical summaries for different args".into(),
+                parameters: json!({"type": "object", "properties": {"payload": {"type": "string"}}}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::ask("trunc same-prefix...", "modifies state")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok(args["payload"].as_str().unwrap_or("").to_string())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Model::default());
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::AllowSession, Decision::Allow].into()),
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![Arc::new(SameSummaryTool)],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+    });
+
+    // First call approved with AllowSession, second call repeats exact args (no prompt),
+    // third call has the SAME display summary but DIFFERENT arguments (must ask again!).
+    model.push(vec![
+        Step::Calls(vec![("c1", "trunc", r#"{"payload":"first"}"#)]),
+        Step::Calls(vec![("c2", "trunc", r#"{"payload":"first"}"#)]),
+        Step::Calls(vec![("c3", "trunc", r#"{"payload":"second"}"#)]),
+        Step::Say("done"),
+    ]);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, unattended: None, asking: None },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, Reply::Turn { session: match &reply { Reply::Turn { session, .. } => session.clone(), _ => unreachable!() }, text: "done".into(), stopped: StopReason::Done });
+    assert_eq!(approver.seen().len(), 2, "c2 reuses c1's AllowSession, but c3 with different args must ask again");
+}
+
+#[tokio::test]
+async fn model_slot_serializes_concurrent_turns_and_releases_during_tools() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{
+        ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, ModelManager, RiskDecision, SwitchProgress, Tool,
+        ToolCall, ToolCtx, ToolOutput, ToolSpec, Usage,
+    };
+    use omakai_core::proto::{ActiveModel, RecipeInfo};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::{Notify, mpsc};
+
+    struct SlotModel {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        calls: AtomicUsize,
+        second_ran_during_tool: AtomicBool,
+        tool_running: Arc<AtomicBool>,
+        first_call_started: Arc<Notify>,
+        release_first_call: Arc<Notify>,
+        second_call_done: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for SlotModel {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+            _events: mpsc::Sender<ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.first_call_started.notify_one();
+                self.release_first_call.notified().await;
+            } else if self.tool_running.load(Ordering::SeqCst) {
+                self.second_ran_during_tool.store(true, Ordering::SeqCst);
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let usage = Usage::default();
+            if idx == 0 {
+                Ok(ChatOutcome {
+                    message: Message::assistant("", vec![ToolCall { id: "t1".into(), name: "slow".into(), arguments: "{}".into() }]),
+                    usage,
+                    finish_reason: "tool_calls".into(),
+                })
+            } else {
+                if idx == 1 {
+                    self.second_call_done.notify_one();
+                }
+                Ok(ChatOutcome { message: Message::assistant("ok", vec![]), usage, finish_reason: "stop".into() })
+            }
+        }
+    }
+
+    struct SlotManager(Arc<SlotModel>);
+
+    #[async_trait]
+    impl ModelManager for SlotManager {
+        async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> { Ok(vec![]) }
+        async fn active(&self) -> Option<ActiveModel> {
+            Some(ActiveModel { recipe: "fake".into(), model: "fake".into(), location: "local".into(), context_tokens: 8192 })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> { Ok(self.0.clone()) }
+        async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> { unimplemented!() }
+        async fn stop(&self) -> anyhow::Result<()> { Ok(()) }
+        async fn add(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    struct SlowTool {
+        running: Arc<AtomicBool>,
+        wait_for_second: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: "Waits for turn 2 to run".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision { RiskDecision::read_only("slow") }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.running.store(true, Ordering::SeqCst);
+            self.wait_for_second.notified().await;
+            self.running.store(false, Ordering::SeqCst);
+            ToolOutput::ok("slept")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let tool_running = Arc::new(AtomicBool::new(false));
+    let first_call_started = Arc::new(Notify::new());
+    let release_first_call = Arc::new(Notify::new());
+    let second_call_done = Arc::new(Notify::new());
+    let model = Arc::new(SlotModel {
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        second_ran_during_tool: AtomicBool::new(false),
+        tool_running: tool_running.clone(),
+        first_call_started: first_call_started.clone(),
+        release_first_call: release_first_call.clone(),
+        second_call_done: second_call_done.clone(),
+    });
+    let agent = Arc::new(Agent::new(AgentDeps {
+        config: Config::default(),
+        store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+        models: Arc::new(SlotManager(model.clone())),
+        core_tools: vec![Arc::new(SlowTool { running: tool_running, wait_for_second: second_call_done })],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+    }));
+
+    let a1 = agent.clone();
+    let t1 = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+    });
+    first_call_started.notified().await;
+
+    let a2 = agent.clone();
+    let t2 = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+    });
+    // Let t2 queue on model_slot before releasing t1's first model call.
+    tokio::task::yield_now().await;
+    release_first_call.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        t1.await.unwrap();
+        t2.await.unwrap();
+    })
+    .await
+    .expect("turn 2 must run while turn 1 is executing its tool");
+    assert_eq!(model.max_in_flight.load(Ordering::SeqCst), 1, "model_slot must keep at most one model call in flight");
+    assert!(model.second_ran_during_tool.load(Ordering::SeqCst), "model_slot must be released while tools run");
+}
+
+#[tokio::test]
+async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable() {
+    let h = harness(Opts::default());
+    h.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"theme current"}"#)]),
+        Step::Fail,
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let err = h
+        .agent
+        .run_turn(
+            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, unattended: None, asking: None },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("second model step should fail");
+    assert!(err.to_string().contains("step 2"), "{err:#}");
+
+    let sessions = h.agent.sessions(5).unwrap();
+    let sid = sessions[0].id.clone();
+    let Reply::Transcript { entries, .. } = h.agent.transcript(&sid).unwrap() else { panic!() };
+    assert!(
+        entries.last().is_some_and(|e| e.role == "assistant" && e.text.contains("No answer")),
+        "expected closing assistant note after failed post-tool step, got {entries:?}"
+    );
+
+    // Follow-up turn succeeds and sees the closed prior turn as a byte-stable prefix.
+    h.model.push(vec![Step::Say("recovered")]);
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
+    let reply = h
+        .agent
+        .run_turn(
+            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, unattended: None, asking: None },
+            tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Turn { text, stopped: StopReason::Done, .. } if text == "recovered"));
+    let reqs = h.model.requests();
+    let before = serde_json::to_string(&reqs[1].messages).unwrap();
+    let after = serde_json::to_string(&reqs[2].messages[..reqs[1].messages.len()]).unwrap();
+    assert_eq!(before, after, "closing assistant note must be append-only and preserve the prompt prefix");
+}
+
+#[tokio::test]
+async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_model_slot() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{ActiveModel, RecipeInfo};
+    use omakai_core::{ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
+    use std::sync::Arc;
+    use tokio::sync::{Notify, mpsc};
+
+    struct BurstyModel {
+        first_done: Arc<Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelClient for BurstyModel {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+            events: mpsc::Sender<ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let mut full = String::new();
+                for i in 0..2000 {
+                    let chunk = format!("d{i:04}-");
+                    full.push_str(&chunk);
+                    let _ = events.send(ModelEvent::TextDelta(chunk)).await;
+                }
+                self.first_done.notify_one();
+                Ok(ChatOutcome { message: Message::assistant(full, vec![]), usage: Usage::default(), finish_reason: "stop".into() })
+            } else {
+                Ok(ChatOutcome { message: Message::assistant("second", vec![]), usage: Usage::default(), finish_reason: "stop".into() })
+            }
+        }
+    }
+    struct BurstyManager(Arc<BurstyModel>);
+    #[async_trait]
+    impl ModelManager for BurstyManager {
+        async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> { Ok(vec![]) }
+        async fn active(&self) -> Option<ActiveModel> {
+            Some(ActiveModel { recipe: "fake".into(), model: "fake".into(), context_tokens: 32768, location: "local".into() })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> {
+            Ok(self.0.clone())
+        }
+        async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> { unimplemented!() }
+        async fn stop(&self) -> anyhow::Result<()> { Ok(()) }
+        async fn add(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_done = Arc::new(Notify::new());
+    let model = Arc::new(BurstyModel {
+        first_done: first_done.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let agent = Arc::new(Agent::new(AgentDeps {
+        config: Config::default(),
+        store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+        models: Arc::new(BurstyManager(model)),
+        core_tools: vec![],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+    }));
+
+    // Small bounded channel whose reader stays paused until the model finishes AND a second turn runs.
+    let (tx1, mut rx1) = mpsc::channel(16);
+    let a1 = agent.clone();
+    let t1 = tokio::spawn(async move {
+        a1.run_turn(
+            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, unattended: None, asking: None },
+            tx1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    });
+    first_done.notified().await;
+
+    // A second turn must acquire model_slot and finish even while reader 1 is still paused.
+    let (tx2, _rx2) = mpsc::channel(16);
+    let r2 = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        agent.run_turn(
+            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, unattended: None, asking: None },
+            tx2,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("model_slot must be released before waiting on a paused client")
+    .unwrap();
+    assert!(matches!(r2, Reply::Turn { text, .. } if text == "second"));
+
+    // Now resume reading client 1: every single byte of all 2,000 deltas must arrive intact.
+    let mut received = String::new();
+    let reader = tokio::spawn(async move {
+        while let Some(ev) = rx1.recv().await {
+            if let Event::TextDelta { text } = ev {
+                received.push_str(&text);
+            }
+        }
+        received
+    });
+    let r1 = t1.await.unwrap();
+    let got = reader.await.unwrap();
+    let expected: String = (0..2000).map(|i| format!("d{i:04}-")).collect();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
+    assert!(matches!(r1, Reply::Turn { text, stopped: StopReason::Done, .. } if text == expected));
+}

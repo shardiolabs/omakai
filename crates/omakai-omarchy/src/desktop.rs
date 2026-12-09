@@ -14,7 +14,7 @@ async fn query(env: &Env, program: &str, args: &[&str]) -> Option<String> {
     let binary = env.find(program)?;
     let mut cmd = env.command(&binary);
     cmd.args(args);
-    let finished = run::run(cmd, QUERY_TIMEOUT, 16_000, &CancellationToken::new()).await;
+    let finished = run::run_stdout(cmd, QUERY_TIMEOUT, 16_000, &CancellationToken::new()).await;
     finished.success().then(|| finished.output.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -144,15 +144,18 @@ pub(crate) async fn notify_approval_in(
     let dir = runtime_dir.join("approvals");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let safe_id: String =
-        approval.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
-    if safe_id.is_empty() {
+    let cleaned: String = approval.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if cleaned.is_empty() {
         return None;
     }
+    let tag = short_hash(&approval.id);
+    // Keep a deterministic hash suffix so approvals in the same session never collide on
+    // file path or notification headline, even when the session id is long.
+    let safe_id = if cleaned.len() > 54 { format!("{}-{tag}", &cleaned[..54]) } else { cleaned.clone() };
     let answer = dir.join(&safe_id);
-    let _ = std::fs::remove_file(&answer);
+    let _ = tokio::fs::remove_file(&answer).await;
 
-    let short_id: String = safe_id.chars().take(8).collect();
+    let short_id = if cleaned.len() <= 8 { cleaned } else { tag };
     let headline = format!("Omakai: allow {}? ({short_id})", one_line(&approval.tool, 40));
     let mut body = one_line(&approval.summary, 300);
     if !approval.reason.is_empty() {
@@ -185,7 +188,7 @@ pub(crate) async fn notify_approval_in(
 
     let deadline = tokio::time::Instant::now() + wait;
     let decision = loop {
-        if let Ok(text) = std::fs::read_to_string(&answer) {
+        if let Ok(text) = tokio::fs::read_to_string(&answer).await {
             match text.trim() {
                 "allow" => break Some(Decision::Allow),
                 "allow_session" => break Some(Decision::AllowSession),
@@ -208,6 +211,16 @@ pub(crate) async fn notify_approval_in(
 
 pub(crate) async fn notify_approval_default(approval: &Approval) -> Option<Decision> {
     notify_approval_in(&Env::default(), &omakai_proto::paths::runtime_dir(), approval, NOTIFY_WAIT).await
+}
+
+/// Deterministic 8-hex-digit tag (FNV-1a 32-bit) for distinguishing approvals in a session.
+fn short_hash(text: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 pub(crate) async fn open_work_window_in(env: &Env, task: &str, command: &str) -> Result<()> {

@@ -328,9 +328,51 @@ async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) 
     }
 }
 
+/// Ensures the spawned child's process group is killed even if the caller drops
+/// `run()` mid-flight (e.g., inside an outer `tokio::select!` on cancellation).
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: plain syscall on a process group we created (process_group(0) makes
+            // the child's pid the group id). Failure only means it is already gone.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 /// Run `cmd` to the end, to `timeout`, or until `cancel`, whichever comes first. The
 /// child gets its own process group so stopping it also stops what it started.
-pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+pub async fn run(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, true).await
+}
+
+/// Like [`run`], but captures only stdout on success (stderr is kept only when the
+/// process fails) so stderr warnings cannot corrupt machine-parsed JSON output.
+pub async fn run_stdout(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, false).await
+}
+
+async fn run_inner(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    cancel: &CancellationToken,
+    merge_stderr: bool,
+) -> Finished {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -339,29 +381,29 @@ pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &Cance
             return Finished { outcome: Outcome::NotStarted(format!("could not start {program}: {e}")), output: String::new() };
         }
     };
-    let capture = Arc::new(Mutex::new(Capture::new(cap)));
+    let stdout_cap = Arc::new(Mutex::new(Capture::new(cap)));
+    let stderr_cap = if merge_stderr { stdout_cap.clone() } else { Arc::new(Mutex::new(Capture::new(cap))) };
     let mut pumps = tokio::task::JoinSet::new();
     if let Some(out) = child.stdout.take() {
-        pumps.spawn(pump(out, capture.clone()));
+        pumps.spawn(pump(out, stdout_cap.clone()));
     }
     if let Some(err) = child.stderr.take() {
-        pumps.spawn(pump(err, capture.clone()));
+        pumps.spawn(pump(err, stderr_cap.clone()));
     }
-    let pid = child.id();
+    let mut pg_guard = ProcessGroupGuard { pid: child.id() };
     let outcome = tokio::select! {
-        status = child.wait() => match status {
-            Ok(status) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
-            Err(e) => Outcome::NotStarted(format!("lost track of the process: {e}")),
-        },
+        status = child.wait() => {
+            pg_guard.disarm();
+            match status {
+                Ok(status) => status.code().map(Outcome::Exited).unwrap_or(Outcome::Signaled),
+                Err(e) => Outcome::NotStarted(format!("lost track of the process: {e}")),
+            }
+        }
         _ = tokio::time::sleep(timeout) => Outcome::TimedOut(timeout),
         _ = cancel.cancelled() => Outcome::Cancelled,
     };
     if matches!(outcome, Outcome::TimedOut(_) | Outcome::Cancelled) {
-        if let Some(pid) = pid {
-            // SAFETY: plain syscall on a process group we created (process_group(0) makes
-            // the child's pid the group id). Failure only means it is already gone.
-            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-        }
+        pg_guard.kill_now();
         let _ = child.wait().await;
     }
     // A background grandchild can keep the pipes open; do not wait for it.
@@ -369,7 +411,16 @@ pub async fn run(mut cmd: Command, timeout: Duration, cap: usize, cancel: &Cance
     if tokio::time::timeout(Duration::from_millis(300), drain).await.is_err() {
         pumps.abort_all();
     }
-    let output = capture.lock().map(|c| c.render()).unwrap_or_default();
+    let mut output = stdout_cap.lock().map(|c| c.render()).unwrap_or_default();
+    if !merge_stderr && !matches!(outcome, Outcome::Exited(0)) {
+        let err = stderr_cap.lock().map(|c| c.render()).unwrap_or_default();
+        if !err.is_empty() {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&err);
+        }
+    }
     Finished { outcome, output }
 }
 
@@ -412,18 +463,35 @@ pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
         Ok(Err(e)) => Outcome::NotStarted(format!("lost track of the process: {e}")),
         Err(_) => Outcome::Launched,
     };
-    let mut capture = Capture::new(cap);
-    if let Some(mut log) = log {
-        use std::io::Read;
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = log.read(&mut buf) {
-            if n == 0 {
-                break;
+    let output = if let Some(mut log) = log {
+        // Bound the snapshot read and run it on a blocking thread so a chatty launched
+        // process can neither hang `launch()` nor block a Tokio worker.
+        let read_limit = cap.saturating_mul(4).clamp(64 * 1024, 2 * 1024 * 1024);
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut capture = Capture::new(cap);
+            let snapshot_len = log.metadata().map(|m| m.len() as usize).unwrap_or(read_limit).min(read_limit);
+            let _ = log.seek(SeekFrom::Start(0));
+            let mut remaining = snapshot_len;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                match log.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        capture.push(&buf[..n]);
+                        remaining -= n;
+                    }
+                }
             }
-            capture.push(&buf[..n]);
-        }
-    }
-    Finished { outcome, output: capture.render() }
+            capture.render()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Finished { outcome, output }
 }
 
 #[cfg(test)]
@@ -485,5 +553,59 @@ mod tests {
         std::fs::write(hypr.join("live_222").join(".socket.sock"), "").unwrap();
         std::fs::write(hypr.join("a-file"), "").unwrap();
         assert_eq!(env.hyprland_signature().as_deref(), Some("live_222"));
+    }
+
+    #[tokio::test]
+    async fn run_stdout_omits_stderr_on_success_and_keeps_it_on_failure() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf '{\"ok\":true}'; printf 'noisy warning' >&2"]);
+        let ok = run_stdout(ok_cmd, Duration::from_secs(5), 4096, &CancellationToken::new()).await;
+        assert!(ok.success());
+        assert_eq!(ok.output, "{\"ok\":true}");
+
+        let mut err_cmd = Command::new("sh");
+        err_cmd.args(["-c", "printf 'out'; printf 'boom' >&2; exit 2"]);
+        let err = run_stdout(err_cmd, Duration::from_secs(5), 4096, &CancellationToken::new()).await;
+        assert!(!err.success());
+        assert!(err.output.contains("out") && err.output.contains("boom"), "output was: {}", err.output);
+    }
+
+    #[tokio::test]
+    async fn dropping_run_future_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("sleep 30 & echo $! > {}; wait", pid_file.display())]);
+        let cancel = CancellationToken::new();
+        {
+            let fut = run(cmd, Duration::from_secs(30), 4096, &cancel);
+            tokio::pin!(fut);
+            // Poll `fut` until the shell has written its grandchild pid, then drop `fut`.
+            let wait_pid = async {
+                loop {
+                    if std::fs::read_to_string(&pid_file).ok().is_some_and(|s| !s.trim().is_empty()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut fut => panic!("run() exited unexpectedly before grandchild pid was written"),
+                _ = tokio::time::timeout(Duration::from_secs(5), wait_pid) => {}
+            }
+        }
+        let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
+        let pid: libc::pid_t = pid_text.trim().parse().expect("valid pid");
+        // Give the kernel a short moment to reap the SIGKILLed process group.
+        let mut dead = false;
+        for _ in 0..20 {
+            // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "grandchild pid {pid} survived dropping run()");
     }
 }

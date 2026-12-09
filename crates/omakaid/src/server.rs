@@ -5,9 +5,9 @@ use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchPr
 use omakai_mcp::McpHost;
 use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, SkillInfo};
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
@@ -27,32 +27,39 @@ pub struct Daemon {
     /// Cancel tokens of running turns, by session.
     turns: Mutex<HashMap<String, CancellationToken>>,
     shutdown: Notify,
+    shutdown_token: CancellationToken,
     /// Set once, right after the daemon exists: the channels call back into it.
     channels: std::sync::OnceLock<Arc<omakai_channels::Manager>>,
 }
 
 /// The daemon as a channel sees it: a message is a turn like any other client's.
-struct ChannelHost(Arc<Daemon>);
+/// Holds a `Weak` reference so `Daemon -> Manager -> ChannelHost` does not form a leak cycle.
+struct ChannelHost(Weak<Daemon>);
 
 #[async_trait::async_trait]
 impl omakai_channels::Host for ChannelHost {
     async fn prompt(&self, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+        let Some(daemon) = self.0.upgrade() else {
+            return Err("Omakai is shutting down. Check `omakai daemon status` or restart with `omakai daemon restart`.".into());
+        };
         let (out, mut frames) = mpsc::channel::<Frame>(256);
         let forward = tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
-                if let Frame::Event { event, .. } = frame {
-                    let _ = events.send(event).await;
+                if let Frame::Event { event, .. } = frame
+                    && events.send(event).await.is_err()
+                {
+                    break;
                 }
             }
         });
-        let result = self.0.prompt(0, params, &out, cancel).await;
+        let result = daemon.prompt(0, params, &out, cancel).await;
         drop(out);
         let _ = forward.await;
         result.map_err(|f| f.message)
     }
 
     fn answer(&self, approval_id: &str, decision: omakai_proto::Decision) -> bool {
-        self.0.parts.hub.resolve(approval_id, decision)
+        self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 }
 
@@ -76,9 +83,19 @@ impl From<anyhow::Error> for Failure {
 
 impl Daemon {
     pub fn new(parts: Parts) -> Arc<Self> {
-        let daemon = Arc::new(Self { parts, turns: Mutex::new(HashMap::new()), shutdown: Notify::new(), channels: std::sync::OnceLock::new() });
-        let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(daemon.clone()))));
+        let daemon = Arc::new(Self {
+            parts,
+            turns: Mutex::new(HashMap::new()),
+            shutdown: Notify::new(),
+            shutdown_token: CancellationToken::new(),
+            channels: std::sync::OnceLock::new(),
+        });
+        let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(Arc::downgrade(&daemon)))));
         daemon
+    }
+
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.clone()
     }
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
@@ -90,7 +107,7 @@ impl Daemon {
 
     /// Listen on `socket` until `Shutdown` is called or SIGTERM/SIGINT arrives.
     pub async fn serve(self: &Arc<Self>, socket: &Path) -> Result<()> {
-        let listener = bind(socket).await?;
+        let (listener, _lock) = bind(socket).await?;
         tracing::info!(socket = %socket.display(), "omakaid listening");
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
@@ -105,12 +122,15 @@ impl Daemon {
                 _ = tokio::signal::ctrl_c() => break,
             }
         }
+        self.shutdown_token.cancel();
         for token in self.turns.lock().unwrap_or_else(|p| p.into_inner()).values() {
             token.cancel();
         }
         if let Some(channels) = self.channels.get() {
             channels.stop();
         }
+        // Brief grace so a `Call::Shutdown` reply flushes to its client before exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = std::fs::remove_file(socket);
         tracing::info!("omakaid stopped");
         Ok(())
@@ -127,8 +147,8 @@ impl Daemon {
             }
         });
 
-        // Turns started on this connection stop when it closes: nobody is left to read them.
-        let closed = CancellationToken::new();
+        // Turns started on this connection stop when it closes or the daemon shuts down.
+        let closed = self.shutdown_token.child_token();
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim().is_empty() {
@@ -199,10 +219,10 @@ impl Daemon {
 
             Call::Prime { session } => {
                 // A question is coming: load a sleeping model now, then read ahead.
-                let (keeper, agent) = (p.keeper.clone(), p.agent.clone());
+                let (keeper, hub, agent) = (p.keeper.clone(), p.hub.clone(), p.agent.clone());
                 tokio::spawn(async move {
                     match keeper.ensure_awake(false, None).await {
-                        Ok(true) => crate::prime(agent, session, std::time::Duration::ZERO).await,
+                        Ok(true) => crate::prime(agent, hub, session, std::time::Duration::ZERO).await,
                         Ok(false) => {}
                         Err(e) => tracing::warn!("could not load the model ahead of a question: {e:#}"),
                     }
@@ -235,13 +255,12 @@ impl Daemon {
                         }
                     })
                 };
-                let result = p.models.use_recipe(&name, tx).await;
+                let result = p.keeper.use_recipe(&name, tx).await;
                 let _ = forward.await;
                 p.hub.touch();
                 if result.is_ok() {
-                    p.keeper.started().await;
                     // In the background: a question asked meanwhile waits behind it and then finds the prompt read.
-                    tokio::spawn(crate::prime(p.agent.clone(), None, std::time::Duration::ZERO));
+                    tokio::spawn(crate::prime(p.agent.clone(), p.hub.clone(), None, std::time::Duration::ZERO));
                 }
                 Ok(Reply::Model { model: result.map_err(|e| Failure::new("model_switch_failed", format!("{e:#}")))? })
             }
@@ -254,8 +273,7 @@ impl Daemon {
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
             }
             Call::ModelStop => {
-                p.models.stop().await?;
-                p.keeper.stopped();
+                p.keeper.stop().await?;
                 p.hub.touch();
                 Ok(Reply::Ok)
             }
@@ -344,6 +362,7 @@ impl Daemon {
         closed: CancellationToken,
     ) -> Result<Reply, Failure> {
         let p = &self.parts;
+        let _work = p.hub.track_work();
         {
             // Asleep, or stopped: a question is reason enough to load it, and the client sees
             // the steps. Always asked, also with a model running: one that is being put to
@@ -364,6 +383,9 @@ impl Daemon {
                 Ok(false) => return Err(Failure::new("model_down", "No model is running. Start one with: omakai model")),
                 Err(e) => return Err(Failure::new("model_down", format!("The model could not be loaded: {e:#}"))),
             }
+        }
+        if closed.is_cancelled() {
+            return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
         if let Some(session) = &params.session {
@@ -401,9 +423,15 @@ impl Daemon {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
             p.hub.end(session);
             p.keeper.touch();
-            // A follow-up is the likeliest next question: read ahead for it, unless the
-            // client says otherwise in the next moment (a one-shot asks for a new session).
-            tokio::spawn(crate::prime(p.agent.clone(), Some(session.clone()), std::time::Duration::from_millis(400)));
+            // A follow-up is the likeliest next question: read ahead only after a clean turn.
+            if matches!(&result, Ok(Ok(Reply::Turn { stopped: omakai_proto::StopReason::Done, .. }))) {
+                tokio::spawn(crate::prime(
+                    p.agent.clone(),
+                    p.hub.clone(),
+                    Some(session.clone()),
+                    std::time::Duration::from_millis(400),
+                ));
+            }
         }
         match result {
             Ok(Ok(reply)) => Ok(reply),
@@ -413,18 +441,40 @@ impl Daemon {
     }
 }
 
-/// Bind the socket: private directory, private socket, and take over a stale file left by a crash.
-async fn bind(socket: &Path) -> Result<UnixListener> {
+/// Bind the socket under an exclusive lockfile: private directory, private socket, and
+/// take over a stale file left by a crash without racing another daemon.
+async fn bind(socket: &Path) -> Result<(UnixListener, std::fs::File)> {
     let dir = socket.parent().context("socket path has no parent directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let lock_path = dir.join("omakaid.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open {}", lock_path.display()))?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("omakaid is already running on {}. Run `omakai status` or `omakai daemon restart`.", socket.display());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("cannot lock {}", lock_path.display()));
+        }
+    }
     if socket.exists() {
         if UnixStream::connect(socket).await.is_ok() {
-            anyhow::bail!("omakaid is already running on {}", socket.display());
+            anyhow::bail!("omakaid is already running on {}. Run `omakai status` or `omakai daemon restart`.", socket.display());
         }
         std::fs::remove_file(socket).with_context(|| format!("cannot remove stale socket {}", socket.display()))?;
     }
     let listener = UnixListener::bind(socket).with_context(|| format!("cannot bind {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    Ok((listener, lock_file))
 }
