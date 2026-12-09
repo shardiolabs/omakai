@@ -328,7 +328,8 @@ fn hyprctl_dispatch_risk(words: &[String]) -> Verdict {
     let continues_lua = after_ident.starts_with(['.', '(', '[', '{', ':', '=', '"', '\'']);
     let head = first.split_whitespace().next().unwrap_or(first);
     let head_lower = head.to_ascii_lowercase();
-    let looks_like_lua = head.contains(['(', '.', '{', '"', '\'', '[', '=', ';'])
+    let looks_like_lua = first.contains(['(', '.', '{', '"', '\''])
+        || head.contains(['[', '=', ';'])
         || continues_lua
         || matches!(
             head_lower.as_str(),
@@ -340,6 +341,7 @@ fn hyprctl_dispatch_risk(words: &[String]) -> Verdict {
                 | "while"
                 | "repeat"
                 | "if"
+                | "goto"
                 | "load"
                 | "loadstring"
                 | "dofile"
@@ -832,6 +834,12 @@ mod tests {
             r#"dispatch 'print (io.popen("id"))'"#,
             r#"dispatch 'package .loadlib("/tmp/a.so", "f") ()'"#,
             "dispatch 'debug .sethook()'",
+            // Comment-, comma-, and goto-led quoted Lua expressions (at least as strict as main).
+            "dispatch 'hl --[[x]] .dsp.exit()'",
+            "dispatch 'hl --[[x]].dsp.exit()'",
+            r#"dispatch 'a, b = os.remove("/tmp/x"), 1'"#,
+            "dispatch 'x, y = 1, hl.dsp.exit()'",
+            r#"dispatch 'goto a ::a:: os.remove("/tmp/x")'"#,
         ] {
             assert_eq!(hypr(q), Risk::Deny, "{q}");
         }
