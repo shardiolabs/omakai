@@ -39,6 +39,7 @@ api_key_file = "/path/to/key"
 timeout_secs = 120             # an unanswered request counts as a no
 notify = true                  # also ask through a desktop notification
 yolo = false                   # allow everything that would ask
+ask_after_untrusted = true     # keep asking after reading MCP tool output/metadata, even with yolo on
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents

@@ -42,6 +42,8 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
 
+After an MCP tool (or a `find_tools` search that returns MCP tool metadata) has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
+
 Commands that need `sudo` open in a terminal window, where you type the password yourself.
 
 A request that comes in over a channel is asked about in that chat: reply `yes` or `no` there.
@@ -54,7 +56,7 @@ omakai yolo off    # ask again
 omakai yolo        # show which
 ```
 
-The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. The setting survives restarts.
+The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
 Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel yolo <name> on` (skip asking), `off` (ask again), or `read-only` (refuse all changes).
 

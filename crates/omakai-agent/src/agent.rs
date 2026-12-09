@@ -17,7 +17,7 @@ use omakai_core::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -85,6 +85,14 @@ struct Turn<'a> {
     /// Set when nobody is there to approve: what may run anyway.
     unattended: Option<&'a omakai_core::proto::Unattended>,
     asking: Option<omakai_core::proto::Asking>,
+    /// True once this session has read untrusted external content.
+    tainted: AtomicBool,
+}
+
+impl Turn<'_> {
+    fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::SeqCst)
+    }
 }
 
 impl Agent {
@@ -92,7 +100,16 @@ impl Agent {
         let core: Vec<(String, Arc<dyn Tool>)> = deps.core_tools.iter().map(|t| (t.spec().name, t.clone())).collect();
         let mut specs: Vec<ToolSpec> = deps.core_tools.iter().map(|t| t.spec()).collect();
         specs.extend(prompt::meta_tool_specs());
-        Self { deps, core, specs, allowed: Mutex::default(), next_approval: AtomicU64::new(1), turns: Default::default(), model_slot: Default::default(), prime_calls: AtomicU64::new(0) }
+        Self {
+            deps,
+            core,
+            specs,
+            allowed: Mutex::default(),
+            next_approval: AtomicU64::new(1),
+            turns: Default::default(),
+            model_slot: Default::default(),
+            prime_calls: AtomicU64::new(0),
+        }
     }
 
     pub fn sessions(&self, limit: u32) -> Result<Vec<SessionInfo>> {
@@ -165,6 +182,7 @@ impl Agent {
             cancel: &cancel,
             unattended: params.unattended.as_ref(),
             asking: params.asking,
+            tainted: AtomicBool::new(session.tainted),
         };
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
@@ -439,9 +457,13 @@ impl Agent {
                 let summary = format!("find_tools {query}");
                 self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary }).await;
                 let tools = self.deferred_tools().await;
-                let mut found = meta::find_tools(&tools, &query);
                 // The model asks here for anything it cannot find, Omarchy's commands included.
                 let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
+                let (mut found, returned_untrusted) = meta::find_tools(&tools, &query, !commands.is_empty());
+                if returned_untrusted {
+                    // External MCP tool names, descriptions and argument schemas are untrusted text.
+                    self.mark_tainted(turn);
+                }
                 if !commands.is_empty() {
                     let lead = "Omarchy commands that may fit (run one with the omarchy tool; `command` is the line up to the colon):";
                     found = ToolOutput::ok(format!("{lead}\n{commands}\n\n{}", found.content));
@@ -457,26 +479,30 @@ impl Agent {
                     Err(why) => return fail(name, format!("\"arguments\" for {name} is {why}. Send a JSON object that matches the tool's schema.")),
                 };
                 // A core tool named here works too; small models mix the two up.
-                let tool = match self.core_tool(name) {
-                    Some(tool) => Some(tool),
-                    None => self.deferred_tool(name).await,
+                let (tool, is_deferred) = match self.core_tool(name) {
+                    Some(tool) => (Some(tool), false),
+                    None => (self.deferred_tool(name).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, inner, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, inner, call, turn).await,
                     None => {
                         let tools = self.deferred_tools().await;
-                        fail(name, meta::unknown_tool(&tools, name))
+                        let (msg, returned_untrusted) = meta::unknown_tool(&tools, name);
+                        if returned_untrusted {
+                            self.mark_tainted(turn);
+                        }
+                        fail(name, msg)
                     }
                 }
             }
             name => {
                 // A deferred tool called directly (without call_tool) is also accepted.
-                let tool = match self.core_tool(name) {
-                    Some(tool) => Some(tool),
-                    None => self.deferred_tool(name).await,
+                let (tool, is_deferred) = match self.core_tool(name) {
+                    Some(tool) => (Some(tool), false),
+                    None => (self.deferred_tool(name).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, args, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, args, call, turn).await,
                     None => fail(
                         name,
                         format!(
@@ -489,11 +515,12 @@ impl Agent {
         }
     }
 
-    /// Apply the tool's risk decision, then run it.
+    /// Apply the tool's risk decision (plus untrusted-turn taint policy), then run it.
     async fn guarded(
         &self,
         name: &str,
         tool: Arc<dyn Tool>,
+        is_deferred: bool,
         args: Value,
         call: &ToolCall,
         turn: &Turn<'_>,
@@ -516,7 +543,17 @@ impl Agent {
                 // display summaries so arguments past a truncation boundary cannot bypass approval.
                 let full_args = serde_json::to_string(&args).unwrap_or_else(|_| decision.summary.clone());
                 let key = (name.to_string(), full_args);
+                let tainted = self.deps.config.approvals.ask_after_untrusted && turn.is_tainted();
+                let force_ask = decision.always_ask || tainted;
                 if let Some(unattended) = turn.unattended {
+                    // `always_ask` tools can never run unattended — even in a pretend run.
+                    if decision.always_ask {
+                        tracing::info!(tool = name, summary = %decision.summary, "refused: always_ask tool cannot run unattended");
+                        return done(ToolOutput::error(format!(
+                            "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
+                            decision.summary
+                        )));
+                    }
                     // Nobody to ask, and "allow everything" is a choice made for attended use.
                     if !unattended.allows(name, &decision.summary) && unattended.pretend {
                         // The benchmark: not run, but the request goes on to its next step.
@@ -539,37 +576,54 @@ impl Agent {
                         "Not run: `{}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries.",
                         decision.summary
                     )));
-                } else if match turn.asking {
-                    // A channel decides for itself: yolo is a choice made at the desktop.
-                    Some(omakai_core::proto::Asking::Always) | Some(omakai_core::proto::Asking::ReadOnly) => false,
-                    Some(omakai_core::proto::Asking::Never) => true,
-                    None => self.deps.approver.allows_everything(),
-                } {
-                    tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
-                } else if !self.is_allowed(turn.session, &key) {
-                    let approval = Approval {
-                        id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
-                        session: turn.session.to_string(),
-                        tool: name.to_string(),
-                        summary: decision.summary.clone(),
-                        reason: decision.reason.clone(),
-                        always_ask: turn.asking == Some(omakai_core::proto::Asking::Always),
-                    };
-                    self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
-                    let approval_id = approval.id.clone();
-                    let answer = tokio::select! {
-                        answer = self.deps.approver.request(approval) => answer,
-                        _ = turn.cancel.cancelled() => Decision::Deny,
-                    };
-                    self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
-                    match answer {
-                        Decision::Allow => {}
-                        Decision::AllowSession => self.remember(turn.session, key),
-                        Decision::Deny => {
-                            return done(ToolOutput::error(format!(
-                                "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
-                                decision.summary
-                            )));
+                } else {
+                    let yolo_allowed = !force_ask
+                        && match turn.asking {
+                            // A channel decides for itself: yolo is a choice made at the desktop.
+                            Some(omakai_core::proto::Asking::Always) | Some(omakai_core::proto::Asking::ReadOnly) => false,
+                            Some(omakai_core::proto::Asking::Never) => true,
+                            None => self.deps.approver.allows_everything(),
+                        };
+                    let session_allowed = !force_ask && self.is_allowed(turn.session, &key);
+                    if yolo_allowed {
+                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                    } else if !session_allowed {
+                        let reason = if tainted && !decision.always_ask {
+                            format!(
+                                "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
+                                decision.reason
+                            )
+                        } else {
+                            decision.reason.clone()
+                        };
+                        let approval = Approval {
+                            id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
+                            session: turn.session.to_string(),
+                            tool: name.to_string(),
+                            summary: decision.summary.clone(),
+                            reason,
+                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Always),
+                        };
+                        self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
+                        let approval_id = approval.id.clone();
+                        let answer = tokio::select! {
+                            answer = self.deps.approver.request(approval) => answer,
+                            _ = turn.cancel.cancelled() => Decision::Deny,
+                        };
+                        self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
+                        match answer {
+                            Decision::Allow => {}
+                            Decision::AllowSession => {
+                                if !force_ask {
+                                    self.remember(turn.session, key);
+                                }
+                            }
+                            Decision::Deny => {
+                                return done(ToolOutput::error(format!(
+                                    "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
+                                    decision.summary
+                                )));
+                            }
                         }
                     }
                 }
@@ -581,6 +635,10 @@ impl Agent {
             output = tool.call(args, &ctx) => output,
             _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),
         };
+        let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
+        if produced_untrusted {
+            self.mark_tainted(turn);
+        }
         done(output)
     }
 
@@ -615,6 +673,14 @@ impl Agent {
             allowed.remove(&evict);
         }
         allowed.entry(session.to_string()).or_default().insert(key);
+    }
+
+    fn mark_tainted(&self, turn: &Turn<'_>) {
+        if !turn.tainted.swap(true, Ordering::SeqCst)
+            && let Err(e) = self.deps.store.mark_tainted(turn.session)
+        {
+            tracing::warn!(session = turn.session, "cannot persist session taint flag: {e:#}");
+        }
     }
 
     async fn emit(&self, turn: &Turn<'_>, event: Event) {
@@ -731,7 +797,7 @@ fn cap(output: ToolOutput, max_bytes: usize) -> ToolOutput {
         tail += 1;
     }
     let content = format!("{}\n[... {} bytes cut ...]\n{}", &text[..head], tail - head, &text[tail..]);
-    ToolOutput { content, is_error: output.is_error }
+    ToolOutput { content, is_error: output.is_error, untrusted: output.untrusted }
 }
 
 fn preview(text: &str) -> String {

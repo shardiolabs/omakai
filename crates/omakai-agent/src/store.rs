@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS sessions(
     updated_at    INTEGER NOT NULL,   -- unix milliseconds
     system_prompt TEXT NOT NULL,
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
-    cut_seq       INTEGER NOT NULL DEFAULT 0
+    cut_seq       INTEGER NOT NULL DEFAULT 0,
+    tainted       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages(
@@ -57,6 +58,8 @@ pub struct SessionRecord {
     pub tools: Vec<ToolSpec>,
     /// Messages with `seq < cut_seq` were dropped by compaction and are not sent to the model. 0: none.
     pub cut_seq: i64,
+    /// True once the session has read untrusted external content (MCP output or metadata).
+    pub tainted: bool,
     /// Unix seconds.
     pub created_at: i64,
     /// Unix seconds.
@@ -117,6 +120,14 @@ impl Store {
         conn.execute_batch(SCHEMA).with_context(|| {
             format!("cannot set up the session database {} (move it away to start fresh)", path.display())
         })?;
+        let has_tainted = conn
+            .prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "tainted");
+        if !has_tainted {
+            conn.execute("ALTER TABLE sessions ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -147,6 +158,7 @@ impl Store {
                     system_prompt: system_prompt.to_string(),
                     tools: tools.to_vec(),
                     cut_seq: 0,
+                    tainted: false,
                     created_at: now / 1000,
                     updated_at: now / 1000,
                 });
@@ -159,7 +171,7 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at FROM sessions WHERE id = ?1",
+                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -169,11 +181,12 @@ impl Store {
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)? != 0,
                     ))
                 },
             )
             .optional()?;
-        let Some((title, system_prompt, tools, cut_seq, created, updated)) = row else { return Ok(None) };
+        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted)) = row else { return Ok(None) };
         let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
         Ok(Some(SessionRecord {
             id: id.to_string(),
@@ -181,9 +194,16 @@ impl Store {
             system_prompt,
             tools,
             cut_seq,
+            tainted,
             created_at: created / 1000,
             updated_at: updated / 1000,
         }))
+    }
+
+    /// Permanently mark a session as having received untrusted external content.
+    pub fn mark_tainted(&self, session: &str) -> Result<()> {
+        self.conn().execute("UPDATE sessions SET tainted = 1 WHERE id = ?1", params![session])?;
+        Ok(())
     }
 
     /// Append one message and return its sequence number (1 for the first).

@@ -63,7 +63,7 @@ omakai channel yolo telegram read-only   allow queries only; deny all changes au
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you turn yolo on for that channel.
+Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you turn yolo on for that channel. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, generate a new API key in WhatsApp (or rotate your Telegram bot token with `@BotFather`) and run `omakai channel add ...` again. `unreachable` means the network or the chat service (WhatsApp or Telegram) is down; Omakai keeps trying.
 
