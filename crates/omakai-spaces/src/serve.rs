@@ -14,19 +14,64 @@
 //! - Rejects `..`, nested paths, dotfiles (`.meta`, `.history`), invalid space slugs, and
 //!   symlinks escaping that Space's `artifacts/` directory.
 
-use crate::open::open_editor;
+use crate::open::{close_preview_window, open_editor};
 use crate::store::{Spaces, check_slug};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+const PANEL_HEARTBEAT_TTL: Duration = Duration::from_secs(3);
+
+/// How a caller wants to interact with the live right-side Preview Panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelMode {
+    /// Collapse the panel if it is currently open; otherwise open it.
+    Toggle,
+    /// Navigate the panel in place if it is already open; otherwise open it.
+    Focus,
+}
+
+/// Outcome returned by `POST /api/panel/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum PanelAction {
+    Open { url: String },
+    Navigated { url: String },
+    Closed,
+    None,
+}
+
+#[derive(Default)]
+struct PanelState {
+    active_id: u64,
+    space: String,
+    file: String,
+    nav_seq: u64,
+    should_close: bool,
+    last_seen: Option<Instant>,
+}
+
+impl PanelState {
+    fn is_alive(&self) -> bool {
+        !self.should_close && self.last_seen.is_some_and(|t| t.elapsed() < PANEL_HEARTBEAT_TTL)
+    }
+}
+
 #[derive(Clone)]
 enum ServerRoot {
     SingleSpace(PathBuf),
-    AllSpaces(PathBuf),
+    AllSpaces {
+        root: PathBuf,
+        base_url: String,
+        panel: Arc<Mutex<PanelState>>,
+    },
 }
 
 /// A running loopback HTTP server for Space artifacts.
@@ -41,7 +86,7 @@ impl ArtifactServer {
     pub async fn start(artifacts_dir: PathBuf, port: u16) -> Result<Self> {
         let root = std::fs::canonicalize(&artifacts_dir)
             .with_context(|| format!("cannot resolve artifacts directory {}", artifacts_dir.display()))?;
-        Self::spawn(ServerRoot::SingleSpace(root), port).await
+        Self::spawn_single(root, port).await
     }
 
     /// Serve every Space under `spaces_root` at `http://127.0.0.1:<port>/spaces/<space>/<filename>`.
@@ -51,14 +96,27 @@ impl ArtifactServer {
             .with_context(|| format!("cannot create spaces directory {}", spaces_root.display()))?;
         let root = std::fs::canonicalize(&spaces_root)
             .with_context(|| format!("cannot resolve spaces directory {}", spaces_root.display()))?;
-        Self::spawn(ServerRoot::AllSpaces(root), port).await
-    }
-
-    async fn spawn(mode: ServerRoot, port: u16) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .with_context(|| format!("cannot bind artifact server on 127.0.0.1:{port}"))?;
         let addr = listener.local_addr()?;
+        let mode = ServerRoot::AllSpaces {
+            root,
+            base_url: format!("http://{addr}"),
+            panel: Arc::new(Mutex::new(PanelState::default())),
+        };
+        Ok(Self::accept_loop(listener, addr, mode))
+    }
+
+    async fn spawn_single(root: PathBuf, port: u16) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("cannot bind artifact server on 127.0.0.1:{port}"))?;
+        let addr = listener.local_addr()?;
+        Ok(Self::accept_loop(listener, addr, ServerRoot::SingleSpace(root)))
+    }
+
+    fn accept_loop(listener: TcpListener, addr: SocketAddr, mode: ServerRoot) -> Self {
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { break };
@@ -68,7 +126,7 @@ impl ArtifactServer {
                 });
             }
         });
-        Ok(Self { addr, task })
+        Self { addr, task }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -101,17 +159,112 @@ impl Drop for ArtifactServer {
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+/// Ask the running daemon's loopback artifact server to toggle, collapse, or focus the
+/// right-side Preview Panel without spawning duplicate windows.
+pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode: PanelMode) -> Result<PanelAction> {
+    let host_port = base_url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("invalid loopback artifact URL `{base_url}`"))?
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let addr: SocketAddr = host_port
+        .parse()
+        .with_context(|| format!("invalid loopback address `{host_port}`"))?;
+    if !addr.ip().is_loopback() {
+        return Err(anyhow!("refusing to send panel control to non-loopback address {addr}"));
+    }
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "space": space,
+        "file": file,
+        "mode": mode,
+    }))?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
         .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(0);
-    if n == 0 {
+        .context("timed out connecting to artifact panel server")?
+        .context("cannot connect to artifact panel server")?;
+    let req = format!(
+        "POST /api/panel/toggle HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp)).await;
+    let text = String::from_utf8_lossy(&resp);
+    let (_, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response from artifact panel server"))?;
+    let action: PanelAction = serde_json::from_str(body.trim())
+        .with_context(|| format!("unexpected panel response: {}", body.trim()))?;
+    Ok(action)
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+    const MAX_REQ_BYTES: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut expected_total: Option<usize> = None;
+
+    while buf.len() < MAX_REQ_BYTES {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut chunk)).await else { break };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none()
+            && let Some(hdr_end) = find_header_end(&buf)
+        {
+            let content_len = parse_content_length(&buf[..hdr_end]);
+            expected_total = Some((hdr_end + content_len).min(MAX_REQ_BYTES));
+        }
+        if let Some(total) = expected_total
+            && buf.len() >= total
+        {
+            break;
+        }
+    }
+    buf
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn parse_content_length(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<()> {
+    let buf = read_http_request(&mut stream).await;
+    if buf.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&buf);
     let Some(first_line) = req.lines().next() else {
         write_response(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad request", false).await?;
         return Ok(());
@@ -130,7 +283,11 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
         }
     };
 
-    let path_only = raw_target.split(['?', '#']).next().unwrap_or("/");
+    let without_frag = raw_target.split('#').next().unwrap_or("/");
+    let (path_only, query) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (without_frag, ""),
+    };
     let rel = percent_decode(path_only.trim_start_matches('/'));
     if rel.contains('\\') || rel.contains('\0') {
         write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await?;
@@ -138,17 +295,45 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
     }
 
     if method == "POST" {
-        return handle_post(&mut stream, mode, &rel, &req).await;
+        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        return handle_post(&mut stream, mode, &rel, query, &req, body).await;
     }
 
     match mode {
         ServerRoot::SingleSpace(root) => serve_from_artifacts_dir(&mut stream, root, &rel, None, head_only).await,
-        ServerRoot::AllSpaces(spaces_root) => serve_all_spaces(&mut stream, spaces_root, &rel, head_only).await,
+        ServerRoot::AllSpaces { root, panel, .. } => {
+            serve_all_spaces(&mut stream, root, panel, &rel, query, head_only).await
+        }
     }
 }
 
-/// Loopback-only `POST /api/edit/<space>/<file>` to launch an external editor for an artifact.
-async fn handle_post(stream: &mut TcpStream, mode: &ServerRoot, rel: &str, raw_req: &str) -> Result<()> {
+#[derive(Deserialize)]
+struct PanelToggleBody {
+    #[serde(default)]
+    space: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default = "default_toggle_mode")]
+    mode: PanelMode,
+}
+
+fn default_toggle_mode() -> PanelMode {
+    PanelMode::Toggle
+}
+
+/// Loopback-only POST endpoints:
+/// - `POST /api/edit/<space>/<file>`: open an artifact in an external editor.
+/// - `POST /api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
+/// - `POST /api/panel/close`: collapse the Preview Panel (used by the panel's `×` / `Esc` / `Ctrl+W`).
+/// - `POST /api/panel/closed`: clear live heartbeat on window unload so the next `Ctrl+O` reopens immediately.
+async fn handle_post(
+    stream: &mut TcpStream,
+    mode: &ServerRoot,
+    rel: &str,
+    query: &str,
+    raw_req: &str,
+    body: &str,
+) -> Result<()> {
     // Reject cross-origin POSTs from unrelated websites (CSRF protection on loopback).
     for line in raw_req.lines().skip(1) {
         if line.is_empty() {
@@ -161,9 +346,97 @@ async fn handle_post(stream: &mut TcpStream, mode: &ServerRoot, rel: &str, raw_r
             return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
         }
     }
-    let ServerRoot::AllSpaces(spaces_root) = mode else {
+    let ServerRoot::AllSpaces { root: spaces_root, base_url, panel } = mode else {
         return write_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false).await;
     };
+
+    if rel == "api/panel/toggle" {
+        let req_body: PanelToggleBody = if body.trim().is_empty() {
+            PanelToggleBody {
+                space: query_param(query, "space").unwrap_or_default(),
+                file: query_param(query, "file").unwrap_or_default(),
+                mode: match query_param(query, "mode").as_deref() {
+                    Some("focus") => PanelMode::Focus,
+                    _ => PanelMode::Toggle,
+                },
+            }
+        } else {
+            match serde_json::from_str(body.trim()) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad json", false)
+                        .await;
+                }
+            }
+        };
+        if !req_body.space.is_empty() && check_slug(&req_body.space).is_err() {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
+        }
+        if !req_body.file.is_empty() && (req_body.file.contains('/') || req_body.file.starts_with('.')) {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
+        }
+
+        let mut trigger_wm_close = false;
+        let action = {
+            let mut st = panel.lock().unwrap_or_else(|e| e.into_inner());
+            if st.is_alive() {
+                match req_body.mode {
+                    PanelMode::Toggle => {
+                        st.should_close = true;
+                        st.last_seen = None;
+                        trigger_wm_close = true;
+                        PanelAction::Closed
+                    }
+                    PanelMode::Focus => {
+                        if req_body.space.is_empty() || req_body.file.is_empty() {
+                            PanelAction::None
+                        } else {
+                            st.space = req_body.space.clone();
+                            st.file = req_body.file.clone();
+                            st.nav_seq = st.nav_seq.wrapping_add(1);
+                            let url = format!("{base_url}/view/{}/{}", req_body.space, req_body.file);
+                            PanelAction::Navigated { url }
+                        }
+                    }
+                }
+            } else if req_body.space.is_empty() || req_body.file.is_empty() {
+                PanelAction::None
+            } else {
+                st.should_close = false;
+                st.space = req_body.space.clone();
+                st.file = req_body.file.clone();
+                let url = format!("{base_url}/view/{}/{}", req_body.space, req_body.file);
+                PanelAction::Open { url }
+            }
+        };
+        if trigger_wm_close {
+            drop(tokio::task::spawn_blocking(close_preview_window));
+        }
+        let resp = serde_json::to_vec(&action)?;
+        return write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await;
+    }
+
+    if rel == "api/panel/close" {
+        {
+            let mut st = panel.lock().unwrap_or_else(|e| e.into_inner());
+            st.should_close = true;
+            st.last_seen = None;
+        }
+        drop(tokio::task::spawn_blocking(close_preview_window));
+        return write_response(stream, "200 OK", "application/json; charset=utf-8", b"{\"ok\":true}", false).await;
+    }
+
+    if rel == "api/panel/closed" {
+        let req_id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok());
+        {
+            let mut st = panel.lock().unwrap_or_else(|e| e.into_inner());
+            if req_id.is_none() || req_id == Some(st.active_id) {
+                st.last_seen = None;
+            }
+        }
+        return write_response(stream, "200 OK", "application/json; charset=utf-8", b"{\"ok\":true}", false).await;
+    }
+
     let Some(after) = rel.strip_prefix("api/edit/") else {
         return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
     };
@@ -195,10 +468,40 @@ async fn handle_post(stream: &mut TcpStream, mode: &ServerRoot, rel: &str, raw_r
     }
 }
 
-async fn serve_all_spaces(stream: &mut TcpStream, spaces_root: &Path, rel: &str, head_only: bool) -> Result<()> {
+async fn serve_all_spaces(
+    stream: &mut TcpStream,
+    spaces_root: &Path,
+    panel: &Arc<Mutex<PanelState>>,
+    rel: &str,
+    query: &str,
+    head_only: bool,
+) -> Result<()> {
     if rel.is_empty() || rel == "spaces" || rel == "spaces/" {
         let html = render_spaces_index(spaces_root);
         return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
+    }
+    if rel == "api/panel/state" {
+        let id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let payload = {
+            let mut st = panel.lock().unwrap_or_else(|e| e.into_inner());
+            if id > 0 && st.active_id == 0 {
+                st.active_id = id;
+                st.should_close = false;
+            }
+            let stale_window = id > 0 && st.active_id > 0 && id != st.active_id;
+            let should_close = stale_window || st.should_close;
+            if !should_close && (id == 0 || id == st.active_id) {
+                st.last_seen = Some(Instant::now());
+            }
+            serde_json::json!({
+                "should_close": should_close,
+                "space": st.space,
+                "file": st.file,
+                "nav_seq": st.nav_seq,
+            })
+        };
+        let body = serde_json::to_vec(&payload)?;
+        return write_response(stream, "200 OK", "application/json; charset=utf-8", &body, head_only).await;
     }
     if let Some(after) = rel.strip_prefix("api/diff/") {
         let Some((space, file)) = after.split_once('/') else {
@@ -240,7 +543,18 @@ async fn serve_all_spaces(stream: &mut TcpStream, spaces_root: &Path, rel: &str,
         if !file_rel.is_empty() && (file_rel.contains('/') || file_rel.starts_with('.')) {
             return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
         }
-        let html = render_viewer_shell(space, file_rel);
+        let panel_id = if head_only {
+            0
+        } else {
+            let mut st = panel.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_id = st.active_id.wrapping_add(1).max(1);
+            st.should_close = false;
+            st.space = space.to_string();
+            st.file = file_rel.to_string();
+            st.last_seen = Some(Instant::now());
+            st.active_id
+        };
+        let html = render_viewer_shell(space, file_rel, panel_id);
         return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
     }
     let Some(after) = rel.strip_prefix("spaces/") else {
@@ -398,7 +712,7 @@ fn html_escape(s: &str) -> String {
 /// - Markdown (`.md`): rendered Markdown preview + Code + Diff
 /// - CSV (`.csv`): formatted interactive table preview + Code + Diff
 /// - JSON / code / text: syntax-highlighted JSON / code viewer + Diff + external Editor
-fn render_viewer_shell(space: &str, initial_file: &str) -> String {
+fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String {
     let sp_esc = html_escape(space);
     let sp_json = serde_json::to_string(space).unwrap_or_else(|_| "\"\"".into());
     let file_json = serde_json::to_string(initial_file).unwrap_or_else(|_| "\"\"".into());
@@ -457,6 +771,13 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     font-family: inherit; font-size: 11px; padding: 4px 9px; border-radius: 7px; cursor: pointer;
   }}
   .edit-btn:hover {{ border-color: #89b4fa; color: #89b4fa; }}
+  .close-btn {{
+    appearance: none; border: 1px solid #313244; background: #181825; color: #a6adc8;
+    font-family: inherit; font-size: 14px; line-height: 1;
+    width: 24px; height: 24px; border-radius: 7px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }}
+  .close-btn:hover {{ border-color: #f38ba8; color: #f38ba8; background: rgba(243,139,168,0.1); }}
   .dot {{ width: 7px; height: 7px; border-radius: 50%; background: #a6e3a1; }}
   .stage {{ flex: 1; position: relative; width: 100%; overflow: hidden; background: #181825; }}
   iframe {{ width: 100%; height: 100%; border: 0; display: none; background: #181825; }}
@@ -489,7 +810,7 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
 <div class="shell">
   <div class="topbar">
     <div class="left">
-      <span class="space-pill">◆ {sp_esc}</span>
+      <span class="space-pill" id="space-pill">◆ {sp_esc}</span>
       <div class="tabs" id="tabs"></div>
     </div>
     <div class="right">
@@ -500,6 +821,7 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
       </div>
       <button class="edit-btn" id="edit-btn" title="Open in external editor">Edit ↗</button>
       <span class="dot" title="Live synced with Omakai"></span>
+      <button class="close-btn" id="collapse-btn" title="Collapse panel (Esc / Ctrl+W · Ctrl+O in chat)">×</button>
     </div>
   </div>
   <div class="stage">
@@ -509,14 +831,26 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
   </div>
 </div>
 <script>
-  const SPACE = {sp_json};
+  const PANEL_ID = {panel_id};
+  let SPACE = {sp_json};
   let activeFile = {file_json};
   let viewMode = 'preview'; // 'preview' | 'code' | 'diff'
   let artifacts = [];
   let loadedSig = "";
+  let lastNavSeq = null;
+  let closing = false;
 
   function fileOf(a) {{ return `${{a.name}}.${{a.format}}`; }}
   function esc(s) {{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }}
+
+  function collapsePanel(notifyServer) {{
+    if (closing) return;
+    closing = true;
+    if (notifyServer) {{
+      try {{ fetch('/api/panel/close', {{ method: 'POST', keepalive: true }}); }} catch (_) {{}}
+    }}
+    try {{ window.close(); }} catch (_) {{}}
+  }}
 
   function renderMarkdown(md) {{
     const lines = md.replace(/\r/g,'').split('\n');
@@ -586,7 +920,7 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     renderTabs();
     document.querySelectorAll('#mode-seg button').forEach(b => b.classList.toggle('active', b.dataset.mode === viewMode));
     const art = artifacts.find(a => fileOf(a) === fname);
-    const sig = `${{viewMode}}:${{fname}}@${{art ? `${{art.version}}:${{art.updated_at}}:${{art.bytes}}` : ''}}`;
+    const sig = `${{SPACE}}:${{viewMode}}:${{fname}}@${{art ? `${{art.version}}:${{art.updated_at}}:${{art.bytes}}` : ''}}`;
     if (!force && sig === loadedSig) return;
     loadedSig = sig;
     const rawUrl = `/spaces/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`;
@@ -644,6 +978,25 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     }});
   }}
 
+  function handleShortcut(e) {{
+    if (e.defaultPrevented) return;
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w')) {{
+      e.preventDefault();
+      collapsePanel(true);
+    }}
+  }}
+  window.addEventListener('keydown', handleShortcut);
+  document.getElementById('frame').addEventListener('load', () => {{
+    try {{
+      document.getElementById('frame').contentWindow.addEventListener('keydown', handleShortcut);
+    }} catch (_) {{}}
+  }});
+  window.addEventListener('beforeunload', () => {{
+    try {{ navigator.sendBeacon(`/api/panel/closed?id=${{PANEL_ID}}`); }} catch (_) {{}}
+  }});
+
   document.querySelectorAll('#mode-seg button').forEach(btn => {{
     btn.addEventListener('click', () => {{ viewMode = btn.dataset.mode; if (activeFile) selectFile(activeFile, true); }});
   }});
@@ -651,8 +1004,41 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
     if (!activeFile) return;
     fetch(`/api/edit/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`, {{ method: 'POST' }});
   }});
+  document.getElementById('collapse-btn').addEventListener('click', () => collapsePanel(true));
+
+  async function syncPanel() {{
+    if (closing) return;
+    try {{
+      const res = await fetch(`/api/panel/state?id=${{PANEL_ID}}`, {{ cache: 'no-store' }});
+      if (!res.ok) return;
+      const st = await res.json();
+      if (st.should_close) {{
+        collapsePanel(false);
+        return;
+      }}
+      if (lastNavSeq === null) {{
+        lastNavSeq = st.nav_seq;
+      }} else if (st.nav_seq !== lastNavSeq) {{
+        lastNavSeq = st.nav_seq;
+        if (st.space && st.space !== SPACE) {{
+          SPACE = st.space;
+          document.getElementById('space-pill').textContent = `◆ ${{SPACE}}`;
+          document.title = `Omakai · ${{SPACE}}`;
+        }}
+        if (st.file) {{
+          activeFile = st.file;
+          loadedSig = "";
+        }}
+        try {{
+          history.replaceState(null, '', `/view/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`);
+        }} catch (_) {{}}
+        poll();
+      }}
+    }} catch (_) {{}}
+  }}
 
   async function poll() {{
+    if (closing) return;
     try {{
       const res = await fetch(`/api/spaces/${{encodeURIComponent(SPACE)}}`, {{ cache: 'no-store' }});
       if (!res.ok) return;
@@ -666,7 +1052,9 @@ fn render_viewer_shell(space: &str, initial_file: &str) -> String {
       if (activeFile) selectFile(activeFile, false);
     }} catch (_) {{}}
   }}
+  syncPanel();
   poll();
+  setInterval(syncPanel, 450);
   setInterval(poll, 750);
 </script>
 </body>

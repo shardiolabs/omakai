@@ -1,6 +1,8 @@
 use omakai_core::{CancellationToken, Risk, ToolCtx, ToolProvider};
 use omakai_proto::Event;
-use omakai_spaces::{ArtifactServer, Spaces, SpacesHost, check_slug, normalize_format};
+use omakai_spaces::{
+    ArtifactServer, PanelAction, PanelMode, Spaces, SpacesHost, check_slug, normalize_format, request_panel_action,
+};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -236,6 +238,8 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
     assert!(view.starts_with("HTTP/1.1 200 OK"), "{view}");
     assert!(view.contains("◆ demo"), "{view}");
     assert!(view.contains("/api/spaces/"), "{view}");
+    assert!(view.contains("collapse-btn"), "{view}");
+    assert!(view.contains("/api/panel/state"), "{view}");
 
     let api = http_get(maddr, "/api/spaces/demo").await;
     assert!(api.starts_with("HTTP/1.1 200 OK"), "{api}");
@@ -251,12 +255,88 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
     let diff_resp = http_get(maddr, "/api/diff/demo/data.json").await;
     assert!(diff_resp.starts_with("HTTP/1.1 200 OK"), "{diff_resp}");
 
-    // Cross-origin POST to `/api/edit/...` is rejected (CSRF protection on loopback).
-    let mut stream = tokio::net::TcpStream::connect(maddr).await.unwrap();
-    let csrf_req = "POST /api/edit/demo/data.json HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    stream.write_all(csrf_req.as_bytes()).await.unwrap();
-    let mut csrf_buf = Vec::new();
-    stream.read_to_end(&mut csrf_buf).await.unwrap();
-    let csrf_resp = String::from_utf8_lossy(&csrf_buf);
-    assert!(csrf_resp.starts_with("HTTP/1.1 403 Forbidden"), "{csrf_resp}");
+    // Cross-origin POSTs to `/api/edit/...` and `/api/panel/toggle` are rejected (CSRF protection).
+    for path in ["/api/edit/demo/data.json", "/api/panel/toggle"] {
+        let mut stream = tokio::net::TcpStream::connect(maddr).await.unwrap();
+        let csrf_req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(csrf_req.as_bytes()).await.unwrap();
+        let mut csrf_buf = Vec::new();
+        stream.read_to_end(&mut csrf_buf).await.unwrap();
+        let csrf_resp = String::from_utf8_lossy(&csrf_buf);
+        assert!(csrf_resp.starts_with("HTTP/1.1 403 Forbidden"), "{path} -> {csrf_resp}");
+    }
+}
+
+async fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn json_body(http_resp: &str) -> serde_json::Value {
+    let (_, body) = http_resp.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body.trim()).unwrap()
+}
+
+#[tokio::test]
+async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Spaces::new(dir.path().to_path_buf());
+    store.write_artifact("demo", "dashboard", "html", Some("Dash"), "<h1>Hi</h1>", None).unwrap();
+    store.write_artifact("demo", "data", "json", Some("Data"), "{\"a\":1}", None).unwrap();
+
+    let server = ArtifactServer::start_spaces(dir.path().to_path_buf(), 0).await.unwrap();
+    let addr = server.addr();
+    let base = server.base_url();
+
+    // 1. Cold start: Toggle asks caller to open a new Preview Panel window.
+    let first = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
+    assert_eq!(first, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+
+    // 2. Opening `/view/...` registers panel #1 and marks it live.
+    let page1 = http_get(addr, "/view/demo/dashboard.html").await;
+    assert!(page1.contains("const PANEL_ID = 1;"), "{page1}");
+    let st1 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    assert_eq!(st1["should_close"], false);
+    let seq0 = st1["nav_seq"].as_u64().unwrap();
+
+    // 3. Focus switches the open panel in place without spawning a duplicate window.
+    let nav = request_panel_action(&base, "demo", "data.json", PanelMode::Focus).await.unwrap();
+    assert_eq!(nav, PanelAction::Navigated { url: format!("{base}/view/demo/data.json") });
+    let st2 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    assert_eq!(st2["should_close"], false);
+    assert_eq!(st2["file"], "data.json");
+    assert!(st2["nav_seq"].as_u64().unwrap() > seq0);
+
+    // 4. Toggle while live collapses the panel and signals `should_close: true` to panel #1.
+    let closed = request_panel_action(&base, "demo", "data.json", PanelMode::Toggle).await.unwrap();
+    assert_eq!(closed, PanelAction::Closed);
+    let st3 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    assert_eq!(st3["should_close"], true);
+
+    // 5. Next Toggle immediately reopens; loading `/view/...` registers panel #2 and forces stale panel #1 to close.
+    let reopen = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
+    assert_eq!(reopen, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+    let page2 = http_get(addr, "/view/demo/dashboard.html").await;
+    assert!(page2.contains("const PANEL_ID = 2;"), "{page2}");
+    assert_eq!(json_body(&http_get(addr, "/api/panel/state?id=2").await)["should_close"], false);
+    assert_eq!(json_body(&http_get(addr, "/api/panel/state?id=1").await)["should_close"], true);
+
+    // 6. Panel unload (`POST /api/panel/closed?id=2`) clears live state so Toggle reopens right away.
+    let unload = http_post(addr, "/api/panel/closed?id=2", "").await;
+    assert!(unload.starts_with("HTTP/1.1 200 OK"), "{unload}");
+    let after_unload = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
+    assert_eq!(after_unload, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+
+    // 7. Toggle with empty target when no panel is open returns None cleanly.
+    let none = request_panel_action(&base, "", "", PanelMode::Toggle).await.unwrap();
+    assert_eq!(none, PanelAction::None);
 }

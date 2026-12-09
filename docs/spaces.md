@@ -15,9 +15,9 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
 
 - `/spaces` (or `/space`) opens the Space switcher (`Enter` switches Space cleanly without crowding chat, `n` creates a new Space with instructions, `c` clears, `d` deletes).
 - `/space <name>` switches directly to `<name>`; `/space off` detaches.
-- `/artifacts` browses artifacts in the active Space (`Enter` or `o` opens it in the right-side Preview Panel, `d` deletes).
-- **`Ctrl+O`** opens the active/latest artifact in the chromeless right-side **Preview Panel** (`omarchy-launch-webapp`, Chromium `--app=`, or chromeless Firefox — no tabs, no URL bar, no browser navigation; stays live even after closing chat).
-- **`Ctrl+A`** toggles an optional slim Space & Artifact list sidebar (`Alt+↑` / `Alt+↓` or `Ctrl+]` select an item, `Ctrl+O` opens it in the right-side Preview Panel).
+- `/artifacts` browses artifacts in the active Space (`Enter` or `o` opens it in the right-side Preview Panel, or switches the open panel in place without duplicating windows; `d` deletes).
+- **`Ctrl+O`** toggles the chromeless right-side **Preview Panel** open or collapsed (`omarchy-launch-webapp`, Chromium `--app=`, or chromeless Firefox — no tabs, no URL bar, no browser navigation). You can also collapse the panel from inside it with the **`×`** button, `Esc`, or `Ctrl+W`.
+- **`Ctrl+A`** toggles an optional slim Space & Artifact list sidebar (`Alt+↑` / `Alt+↓` or `Ctrl+]` select an item, `Ctrl+O` toggles the right-side Preview Panel).
 
 ## From the command line
 

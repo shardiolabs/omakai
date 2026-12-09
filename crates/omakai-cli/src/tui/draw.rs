@@ -255,7 +255,7 @@ fn space_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         let lines = list_lines(rows, app.sidebar_selected, |_| false, body);
         frame.render_widget(Paragraph::new(lines), body);
     }
-    let hint = "Alt+↑↓ · Ctrl+O preview";
+    let hint = "Alt+↑↓ · Ctrl+O toggle";
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(hint, usize::from(foot.width)), dim())), foot);
 }
 

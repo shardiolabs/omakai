@@ -101,6 +101,14 @@ pub enum Overlay {
     Artifacts(ArtifactOverlay),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRequest {
+    pub space: String,
+    pub name: String,
+    /// `true` for `Ctrl+O` toggle (collapse if already open); `false` for explicit artifact selection (focus in place).
+    pub toggle: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct App {
     pub session: Option<String>,
@@ -145,8 +153,8 @@ pub struct App {
     last_artifact: Option<(String, String)>,
     /// Built-in loopback base URL reported by `omakaid` (`Status.artifacts_url`).
     pub artifacts_url: Option<String>,
-    /// Artifacts queued to open in the right-side Preview Panel.
-    pub to_open_artifact: Vec<(String, String)>,
+    /// Preview Panel requests queued for the terminal loop (`Ctrl+O` toggle or `/artifacts` open).
+    pub to_open_artifact: Vec<PanelRequest>,
     /// Override spaces root in unit tests.
     spaces_root: Option<std::path::PathBuf>,
     /// `--resume`: the session to open at the start.
@@ -310,7 +318,7 @@ impl App {
                     ArtifactOutcome::Close => self.overlay = Overlay::None,
                     ArtifactOutcome::Preview { space, name } | ArtifactOutcome::OpenExternal { space, name } => {
                         self.last_artifact = Some((space.clone(), name.clone()));
-                        self.to_open_artifact.push((space, name));
+                        self.to_open_artifact.push(PanelRequest { space, name, toggle: false });
                         self.overlay = Overlay::None;
                     }
                     ArtifactOutcome::Delete { space, name } => {
@@ -354,12 +362,27 @@ impl App {
                     && let Some(art) = self.sidebar_artifacts.get(self.sidebar_selected)
                 {
                     self.last_artifact = Some((art.space.clone(), art.name.clone()));
-                    self.to_open_artifact.push((art.space.clone(), art.name.clone()));
+                    self.to_open_artifact.push(PanelRequest {
+                        space: art.space.clone(),
+                        name: art.name.clone(),
+                        toggle: true,
+                    });
                 } else if let Some((ref sp, ref name)) = self.last_artifact {
-                    self.to_open_artifact.push((sp.clone(), name.clone()));
+                    self.to_open_artifact.push(PanelRequest {
+                        space: sp.clone(),
+                        name: name.clone(),
+                        toggle: true,
+                    });
                 } else if let Some(first) = self.sidebar_artifacts.first() {
                     self.last_artifact = Some((first.space.clone(), first.name.clone()));
-                    self.to_open_artifact.push((first.space.clone(), first.name.clone()));
+                    self.to_open_artifact.push(PanelRequest {
+                        space: first.space.clone(),
+                        name: first.name.clone(),
+                        toggle: true,
+                    });
+                } else {
+                    // Still allow Ctrl+O to collapse an already-open Preview Panel even when no artifact is selected.
+                    self.to_open_artifact.push(PanelRequest { space: String::new(), name: String::new(), toggle: true });
                 }
             }
             KeyCode::Char(']') if ctrl => self.cycle_sidebar_artifact(1),
@@ -843,7 +866,7 @@ impl App {
                 }
                 Entry::Artifact(art) => {
                     let line = format!(
-                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+O preview · /artifacts]",
+                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+O toggle preview · /artifacts]",
                         art.space, art.name, art.format, art.version, art.title
                     );
                     push(Kind::Artifact, render::truncate(&line, width));
@@ -1478,9 +1501,21 @@ mod tests {
         assert!(matches!(app.entries.last(), Some(Entry::Artifact(a)) if a.name == "itinerary" && a.version == 2));
         assert!(!app.sidebar_open);
 
-        // Ctrl+O opens the artifact in the right-side Preview Panel; Ctrl+A toggles the slim sidebar list.
+        // Ctrl+O toggles the artifact in the right-side Preview Panel; `/artifacts` Enter focuses in place; Ctrl+A toggles the slim sidebar list.
         app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        assert_eq!(app.to_open_artifact, vec![("japan-trip".to_string(), "itinerary".to_string())]);
+        assert_eq!(
+            app.to_open_artifact,
+            vec![PanelRequest { space: "japan-trip".to_string(), name: "itinerary".to_string(), toggle: true }]
+        );
+        app.to_open_artifact.clear();
+
+        assert!(type_text(&mut app, "/artifacts").is_empty());
+        assert!(matches!(app.overlay, Overlay::Artifacts(_)));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(
+            app.to_open_artifact,
+            vec![PanelRequest { space: "japan-trip".to_string(), name: "itinerary".to_string(), toggle: false }]
+        );
 
         app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert!(app.sidebar_open);

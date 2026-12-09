@@ -2,6 +2,7 @@
 //! `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`.
 
 use crate::open::{open_default, open_webapp};
+use crate::serve::{PanelAction, PanelMode, request_panel_action};
 use crate::store::{DEFAULT_SPACE, Spaces, check_slug, normalize_format};
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -479,9 +480,18 @@ impl Tool for ArtifactOpenTool {
             Ok(None) => return ToolOutput::error(format!("No artifact `{name}` in space `{space}`.")),
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
+        let filename = format!("{}.{}", info.name, info.format);
         let launched = if let Some(ref base) = self.base_url {
-            let url = format!("{}/view/{}/{}.{}", base.trim_end_matches('/'), info.space, info.name, info.format);
-            open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+            match request_panel_action(base, &info.space, &filename, PanelMode::Focus).await {
+                Ok(PanelAction::Navigated { url }) => Ok(format!("Switched preview panel to {url}")),
+                Ok(PanelAction::Open { url }) => {
+                    open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+                }
+                _ => {
+                    let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
+                    open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+                }
+            }
         } else {
             open_default(&info.path).map(|via| format!("Opened {} ({via})", info.path))
         };

@@ -17,8 +17,8 @@ pub mod serve;
 pub mod store;
 mod tools;
 
-pub use open::{open_default, open_editor, open_webapp};
-pub use serve::ArtifactServer;
+pub use open::{close_preview_window, open_default, open_editor, open_webapp};
+pub use serve::{ArtifactServer, PanelAction, PanelMode, request_panel_action};
 pub use store::{
     ArtifactContent, ArtifactWriteResult, DEFAULT_SPACE, SpaceDetail, Spaces, check_slug, normalize_format,
 };

@@ -96,6 +96,26 @@ pub fn open_editor(path: &str) -> Result<&'static str> {
     open_default(path)
 }
 
+/// Best-effort close of an open Omakai Preview Panel window on Hyprland.
+///
+/// Works alongside script-driven `window.close()` so collapsing via `Ctrl+O` or the `×` button
+/// succeeds even when a browser restricts `window.close()` for top-level windows.
+pub fn close_preview_window() -> bool {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none_or(|v| v.is_empty()) {
+        return false;
+    }
+    let Some(bin) = find_in_path("hyprctl") else {
+        return false;
+    };
+    Command::new(bin)
+        .args(["dispatch", "closewindow", "title:^Omakai · "])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn spawn_detached(bin: &Path, args: &[&str]) -> Result<()> {
     Command::new(bin)
         .args(args)
@@ -120,6 +140,7 @@ pub fn ensure_chromeless_firefox_profile() -> Result<PathBuf> {
     std::fs::create_dir_all(&chrome_dir)
         .with_context(|| format!("cannot create viewer profile {}", chrome_dir.display()))?;
     let user_js = base.join("user.js");
+    const CLOSE_PREF: &str = "user_pref(\"dom.allow_scripts_to_close_windows\", true);\n";
     if !user_js.exists() {
         std::fs::write(
             &user_js,
@@ -131,9 +152,19 @@ pub fn ensure_chromeless_firefox_profile() -> Result<PathBuf> {
                 "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n",
                 "user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);\n",
                 "user_pref(\"browser.tabs.warnOnClose\", false);\n",
+                "user_pref(\"dom.allow_scripts_to_close_windows\", true);\n",
                 "user_pref(\"ui.systemUsesDarkTheme\", 1);\n",
             ),
         )?;
+    } else if let Ok(existing) = std::fs::read_to_string(&user_js)
+        && !existing.contains("dom.allow_scripts_to_close_windows")
+    {
+        let mut updated = existing;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(CLOSE_PREF);
+        let _ = std::fs::write(&user_js, updated);
     }
     let css = chrome_dir.join("userChrome.css");
     if !css.exists() {
