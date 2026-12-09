@@ -1,0 +1,54 @@
+//! Local origin-bound credential vault for Omakai.
+//!
+//! Secrets live outside the LLM context, prompts, tool outputs, and SQLite transcripts.
+//! Metadata (`vault.toml`) binds entries to exact web origins or environment variable names;
+//! secret values live in the system keyring (`secret-tool` on Linux) with an atomic `0600`
+//! file fallback under `state_dir()/vault-secrets/`.
+//!
+//! Implements [`omakai_core::ToolProvider`] so vault tools (`vault__*`) stay deferred behind
+//! `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
+
+pub mod redact;
+pub mod store;
+mod tools;
+
+pub use redact::redact_secret;
+pub use store::{
+    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, Vault, VaultEntry, VaultKind,
+    canonicalize_origin, check_env_var, check_name, default_secret_store,
+};
+
+use async_trait::async_trait;
+use omakai_core::{Config, Tool, ToolProvider};
+use std::sync::Arc;
+
+pub struct VaultHost {
+    enabled: bool,
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+impl VaultHost {
+    pub fn new(config: &Config) -> Arc<Self> {
+        let vault = Arc::new(Vault::default_paths());
+        Self::with_vault(config, vault)
+    }
+
+    pub fn with_vault(config: &Config, vault: Arc<Vault>) -> Arc<Self> {
+        let tools = if config.vault.enabled {
+            tools::all_tools(vault, config.vault.clone())
+        } else {
+            vec![]
+        };
+        Arc::new(Self { enabled: config.vault.enabled, tools })
+    }
+}
+
+#[async_trait]
+impl ToolProvider for VaultHost {
+    async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        if !self.enabled {
+            return vec![];
+        }
+        self.tools.clone()
+    }
+}

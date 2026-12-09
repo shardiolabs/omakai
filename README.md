@@ -38,6 +38,7 @@ omakai yolo on|off                stop or resume asking for approval
 omakai skill list                 what it knows how to do
 omakai trigger list               what it does on a schedule
 omakai channel                    chats that reach it (WhatsApp, Telegram)
+omakai vault                      local credential vault (metadata and secrets)
 omakai doctor                     check the setup
 ```
 
@@ -51,6 +52,7 @@ omakai doctor                     check the setup
 - [Channels](docs/channels.md): reach it from WhatsApp or Telegram
 - [MCP servers](docs/mcp.md)
 - [Browser navigation](docs/browser.md): navigate pages, read snapshots, click and fill forms
+- [Credential vault](docs/vault.md): origin-bound secrets outside the model context
 - [Configuration](docs/configuration.md): every setting and file
 - [Benchmark](docs/benchmark.md): pass rates and speed by model, and what the skills add
 

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 omakai-proto.workspace = true
 omakai-channels.workspace = true
+omakai-vault.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

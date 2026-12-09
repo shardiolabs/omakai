@@ -1,0 +1,557 @@
+//! Origin-bound vault metadata (`vault.toml`) and private secret storage (`secret-tool`
+//! keyring on Linux with an atomic `0600` file fallback).
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
+
+const SERVICE: &str = "omakai-vault";
+
+/// Blocked environment variable names/prefixes that can alter dynamic linking, shell startup,
+/// proxy routing, or Omakai's own paths.
+const BLOCKED_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "RUSTC_WRAPPER",
+    "RUSTFLAGS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+const BLOCKED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "XDG_", "OMAKAI_", "BASH_FUNC_"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultKind {
+    Login,
+    ApiKey,
+    Token,
+}
+
+impl VaultKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::ApiKey => "api_key",
+            Self::Token => "token",
+        }
+    }
+}
+
+/// Non-secret metadata stored in `vault.toml`. Secret values are never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultEntry {
+    pub kind: VaultKind,
+    /// Exact canonical origin (`scheme://host[:port]`) this credential is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Optional non-secret username or account identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional environment variable name used by `vault__exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VaultFile {
+    entries: BTreeMap<String, VaultEntry>,
+}
+
+/// Validate a vault entry name (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 48
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+    if !ok {
+        bail!("`{name}` is not a valid vault entry name. Use lowercase letters, digits, hyphens, or underscores (e.g. `github`).");
+    }
+    Ok(())
+}
+
+/// Canonicalize a URL to its strict origin (`scheme://host[:port]`).
+/// Requires `https://` (or loopback `http://`), refuses embedded credentials (`user@host`),
+/// and rejects non-origin components when `strict_origin` is true.
+pub fn canonicalize_origin(raw: &str, strict_origin: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("origin is empty");
+    }
+    let parsed = reqwest::Url::parse(trimmed).with_context(|| format!("`{trimmed}` is not a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("origin must not contain embedded credentials (user@host)");
+    }
+    let host = parsed.host_str().ok_or_else(|| anyhow!("`{trimmed}` has no host"))?;
+    let is_loopback = is_loopback_host(host);
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        scheme => bail!("origin must use https:// (or http:// on loopback), not `{scheme}://`"),
+    }
+    if strict_origin && ((parsed.path() != "/" && !parsed.path().is_empty()) || parsed.query().is_some() || parsed.fragment().is_some()) {
+        bail!("origin must be scheme + host (+ optional port) only, without a path or query: `{trimmed}`");
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let origin = match parsed.port() {
+        Some(p) if p != default_port => format!("{}://{host_lower}:{p}", parsed.scheme()),
+        _ => format!("{}://{host_lower}", parsed.scheme()),
+    };
+    Ok(origin)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") || bare.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => false,
+    }
+}
+
+/// Validate a POSIX environment variable name and reject dangerous loader/shell/proxy vars.
+pub fn check_env_var(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !valid {
+        bail!("`{name}` is not a valid environment variable name (use uppercase letters, digits, and underscores, e.g. `GITHUB_TOKEN`).");
+    }
+    if BLOCKED_ENV_EXACT.contains(&name) || BLOCKED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        bail!("refusing to bind a vault secret to protected environment variable `{name}`.");
+    }
+    Ok(())
+}
+
+/// Key/value secret backend (system keyring or private `0600` files).
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    async fn load(&self, key: &str) -> Result<Option<String>>;
+    async fn save(&self, key: &str, value: &str) -> Result<()>;
+    async fn clear(&self, key: &str) -> Result<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct MemorySecretStore {
+    values: Mutex<HashMap<String, String>>,
+}
+
+impl MemorySecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl SecretStore for MemorySecretStore {
+    async fn load(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.values.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned())
+    }
+    async fn save(&self, key: &str, value: &str) -> Result<()> {
+        self.values.lock().unwrap_or_else(|p| p.into_inner()).insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+    async fn clear(&self, key: &str) -> Result<()> {
+        self.values.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+        Ok(())
+    }
+}
+
+/// One `0600` file per entry inside a `0700` directory, written atomically.
+#[derive(Debug, Clone)]
+pub struct FileSecretStore {
+    dir: PathBuf,
+}
+
+impl FileSecretStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path(&self, key: &str) -> Result<PathBuf> {
+        check_name(key)?;
+        Ok(self.dir.join(format!("{key}.secret")))
+    }
+}
+
+#[async_trait]
+impl SecretStore for FileSecretStore {
+    async fn load(&self, key: &str) -> Result<Option<String>> {
+        let path = self.path(key)?;
+        match tokio::fs::read_to_string(&path).await {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read vault secret {}", path.display())),
+        }
+    }
+    async fn save(&self, key: &str, value: &str) -> Result<()> {
+        let (dir, path, value) = (self.dir.clone(), self.path(key)?, value.to_string());
+        tokio::task::spawn_blocking(move || write_private_atomic(&dir, &path, &value))
+            .await
+            .context("vault secret write task failed")?
+    }
+    async fn clear(&self, key: &str) -> Result<()> {
+        let path = self.path(key)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("cannot remove vault secret {}", path.display())),
+        }
+    }
+}
+
+/// Linux Secret Service keyring via `secret-tool`.
+#[derive(Debug, Clone)]
+pub struct SecretToolStore {
+    binary: PathBuf,
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+impl SecretToolStore {
+    pub fn find() -> Option<Self> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("secret-tool"))
+            .find(|p| is_executable(p))
+            .map(Self::with_binary)
+    }
+
+    pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
+        Self { binary: binary.into() }
+    }
+
+    fn command(&self, action: &str, key: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command.arg(action);
+        if action == "store" {
+            command.arg(format!("--label=Omakai vault: {key}"));
+        }
+        command.args(["--", "service", SERVICE, "entry", key]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command
+    }
+
+    async fn run(&self, action: &str, key: &str, input: Option<&str>) -> Result<std::process::Output> {
+        let mut child = self
+            .command(action, key)
+            .spawn()
+            .with_context(|| format!("cannot run {}", self.binary.display()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Some(input) = input {
+                stdin.write_all(input.as_bytes()).await.context("cannot send secret to secret-tool")?;
+            }
+            drop(stdin);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output()).await {
+            Ok(out) => out.context("secret-tool did not finish"),
+            Err(_) => bail!("the keyring did not answer within 20 s (is it locked?)"),
+        }
+    }
+}
+
+#[async_trait]
+impl SecretStore for SecretToolStore {
+    async fn load(&self, key: &str) -> Result<Option<String>> {
+        check_name(key)?;
+        let out = self.run("lookup", key, None).await?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() && !text.is_empty() {
+            return Ok(Some(text));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.trim().is_empty() {
+            return Ok(None);
+        }
+        bail!("the keyring could not be read: {}", stderr.trim())
+    }
+    async fn save(&self, key: &str, value: &str) -> Result<()> {
+        check_name(key)?;
+        let out = self.run("store", key, Some(value)).await?;
+        if !out.status.success() {
+            bail!("the keyring refused to store the secret: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+    async fn clear(&self, key: &str) -> Result<()> {
+        check_name(key)?;
+        let out = self.run("clear", key, None).await?;
+        if !out.status.success() {
+            bail!("the keyring could not clear the secret: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+}
+
+pub struct KeyringOrFile {
+    keyring: Arc<dyn SecretStore>,
+    file: Arc<dyn SecretStore>,
+}
+
+impl KeyringOrFile {
+    pub fn new(keyring: Arc<dyn SecretStore>, file: Arc<dyn SecretStore>) -> Self {
+        Self { keyring, file }
+    }
+}
+
+#[async_trait]
+impl SecretStore for KeyringOrFile {
+    async fn load(&self, key: &str) -> Result<Option<String>> {
+        match self.keyring.load(key).await {
+            Ok(Some(v)) => return Ok(Some(v)),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("keyring unavailable, reading private vault file instead: {e:#}"),
+        }
+        self.file.load(key).await
+    }
+    async fn save(&self, key: &str, value: &str) -> Result<()> {
+        match self.keyring.save(key, value).await {
+            Ok(()) => {
+                let _ = self.file.clear(key).await;
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!("keyring unavailable, storing vault secret in a private 0600 file instead: {e:#}");
+                self.file.save(key, value).await
+            }
+        }
+    }
+    async fn clear(&self, key: &str) -> Result<()> {
+        if let Err(e) = self.keyring.clear(key).await {
+            tracing::debug!("keyring unavailable while clearing vault secret: {e:#}");
+        }
+        self.file.clear(key).await
+    }
+}
+
+pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
+    let file: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(dir));
+    if cfg!(target_os = "linux")
+        && let Some(keyring) = SecretToolStore::find()
+    {
+        return Arc::new(KeyringOrFile::new(Arc::new(keyring), file));
+    }
+    file
+}
+
+/// High-level vault combining non-secret metadata (`vault.toml`) and private secret storage.
+pub struct Vault {
+    meta_path: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl Vault {
+    pub fn default_paths() -> Self {
+        let meta_path = omakai_proto::paths::config_dir().join("vault.toml");
+        let secrets = default_secret_store(omakai_proto::paths::state_dir().join("vault-secrets"));
+        Self::new(meta_path, secrets)
+    }
+
+    pub fn new(meta_path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        Self { meta_path, secrets }
+    }
+
+    fn read_file(&self) -> Result<VaultFile> {
+        match std::fs::read_to_string(&self.meta_path) {
+            Ok(text) => toml::from_str(&text).with_context(|| {
+                format!(
+                    "{} could not be parsed; fix or move it before modifying the vault",
+                    self.meta_path.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VaultFile::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", self.meta_path.display())),
+        }
+    }
+
+    fn write_file(&self, file: &VaultFile) -> Result<()> {
+        let dir = self.meta_path.parent().unwrap_or_else(|| Path::new("."));
+        let body = toml::to_string_pretty(file).context("cannot serialize vault.toml")?;
+        let text = format!("# Written by Omakai: vault metadata only. Secret values are stored separately.\n{body}");
+        write_private_atomic(dir, &self.meta_path, &text)
+    }
+
+    /// Add or update a vault entry and store its secret value outside `vault.toml`.
+    pub async fn add(&self, name: &str, mut entry: VaultEntry, secret: &str) -> Result<()> {
+        check_name(name)?;
+        if secret.is_empty() {
+            bail!("secret value is empty; nothing was stored");
+        }
+        if let Some(raw_origin) = entry.origin.take() {
+            entry.origin = Some(canonicalize_origin(&raw_origin, true)?);
+        }
+        if entry.kind == VaultKind::Login && entry.origin.is_none() {
+            bail!("a `login` vault entry requires `--origin https://<host>` so it can never be filled on another site");
+        }
+        if let Some(ref var) = entry.env_var {
+            check_env_var(var)?;
+        }
+        let mut file = self.read_file()?;
+        self.secrets.save(name, secret).await?;
+        file.entries.insert(name.to_string(), entry);
+        self.write_file(&file)
+    }
+
+    /// List all vault entries (metadata only; never reads or returns secret values).
+    pub fn list(&self) -> Result<Vec<(String, VaultEntry)>> {
+        let file = self.read_file()?;
+        Ok(file.entries.into_iter().collect())
+    }
+
+    pub fn get_meta(&self, name: &str) -> Result<Option<VaultEntry>> {
+        check_name(name)?;
+        let file = self.read_file()?;
+        Ok(file.entries.get(name).cloned())
+    }
+
+    /// Remove an entry's metadata and clear its stored secret. Returns `true` if it existed.
+    pub async fn remove(&self, name: &str) -> Result<bool> {
+        check_name(name)?;
+        let mut file = self.read_file()?;
+        let existed = file.entries.remove(name).is_some();
+        self.secrets.clear(name).await?;
+        if existed {
+            self.write_file(&file)?;
+        }
+        Ok(existed)
+    }
+
+    /// Verify whether `name` is bound to the exact origin of `target_url` (without loading the secret).
+    pub fn check_origin(&self, name: &str, target_url: &str) -> Result<bool> {
+        let entry = self
+            .get_meta(name)?
+            .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
+        let Some(bound) = entry.origin.as_deref() else {
+            return Ok(false);
+        };
+        let target_origin = canonicalize_origin(target_url, false)?;
+        Ok(bound == target_origin)
+    }
+
+    /// Retrieve a secret ONLY when the entry's bound origin matches `target_url`'s exact origin
+    /// (`scheme://host[:port]`). Intended for out-of-band autofill (e.g., browser CDP) where
+    /// the model never sees the returned value.
+    pub async fn secret_for_origin(&self, name: &str, target_url: &str) -> Result<(VaultEntry, String)> {
+        let entry = self
+            .get_meta(name)?
+            .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
+        let bound = entry.origin.as_deref().ok_or_else(|| {
+            anyhow!("vault entry `{name}` has no bound origin; re-add it with `--origin https://<host>`")
+        })?;
+        let target_origin = canonicalize_origin(target_url, false)?;
+        if bound != target_origin {
+            bail!(
+                "refused: vault entry `{name}` is bound to `{bound}`, not `{target_origin}`"
+            );
+        }
+        let secret = self
+            .secrets
+            .load(name)
+            .await?
+            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+        Ok((entry, secret))
+    }
+
+    /// Retrieve `(env_var, secret)` for an entry that has an `env_var` configured.
+    pub async fn secret_for_env(&self, name: &str) -> Result<(String, String)> {
+        let entry = self
+            .get_meta(name)?
+            .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
+        let env_var = entry.env_var.ok_or_else(|| {
+            anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
+        })?;
+        check_env_var(&env_var)?;
+        let secret = self
+            .secrets
+            .load(name)
+            .await?
+            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+        Ok((env_var, secret))
+    }
+}
+
+fn write_private_atomic(dir: &Path, path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("vault");
+    let tmp = dir.join(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", path.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(())
+}

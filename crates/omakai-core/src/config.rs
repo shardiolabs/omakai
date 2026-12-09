@@ -17,6 +17,7 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
+    pub vault: VaultConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,6 +303,23 @@ pub struct SandboxConfig {
     pub unshare_net: bool,
     /// Override path to the `bwrap` binary (defaults to searching `PATH`).
     pub bwrap_binary: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Expose deferred credential vault tools (`vault__list`, `vault__exec`). Off by default.
+    pub enabled: bool,
+    /// Seconds one `vault__exec` command may run.
+    pub timeout_secs: u64,
+    /// Largest `vault__exec` output passed to the model, in bytes (after redaction).
+    pub output_bytes: usize,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self { enabled: false, timeout_secs: 60, output_bytes: 8000 }
+    }
 }
 
 impl Config {

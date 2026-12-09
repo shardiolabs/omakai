@@ -47,6 +47,11 @@ include_omarchy = false        # also load the skills Omarchy ships for coding a
 [mcp]
 call_timeout_secs = 60
 
+[vault]
+enabled = false                # expose deferred vault__list and vault__exec tools
+timeout_secs = 60
+output_bytes = 8000
+
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
                                # (does not apply to `hyprctl` or `omarchy`)
@@ -81,6 +86,7 @@ When `[sandbox] shell = true` is set on Linux, `shell` commands run inside `bwra
 | Your skills | `~/.config/omakai/skills/` |
 | Your triggers | `~/.config/omakai/triggers/` |
 | Your channels and their keys | `~/.config/omakai/channels/` |
+| Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
 | Sessions and state | `~/.local/state/omakai/` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |
 | Logs | `journalctl --user -u omakai` |

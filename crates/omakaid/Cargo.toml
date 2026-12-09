@@ -14,6 +14,7 @@ omakai-skills.workspace = true
 omakai-omarchy.workspace = true
 omakai-agent.workspace = true
 omakai-channels.workspace = true
+omakai-vault.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
