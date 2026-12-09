@@ -409,6 +409,14 @@ def main():
             for number, (rep, task) in enumerate(todo, 1):
                 seed(work, task)
                 out = run_task(work, bindir, task, args.limit)
+                for _ in range(9):
+                    # The model server takes one request at a time and may still be finishing one that timed out.
+                    if "HTTP 429" not in out["error"]:
+                        break
+                    time.sleep(20)
+                    out = run_task(work, bindir, task, args.limit)
+                if out["error"].startswith("omakaid is not running"):
+                    sys.exit(f"the benchmark daemon stopped during {task['id']}; see {work}/daemon.log. Finished tasks are kept: run again with --resume")
                 why = grade(task, out, truths[task["id"]])
                 row = {"label": label, "model": endpoint["model"], "id": task["id"], "group": task["group"], "rep": rep, "passed": why is None, "why": why or "", **out}
                 rows.append(row)
