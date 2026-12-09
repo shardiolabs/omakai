@@ -36,6 +36,41 @@ deny = ["delete_file"]
 
 `deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai daemon restart` to apply the change.
 
+## Resources and prompts
+
+Some servers offer more than tools: resources (files, notes or records to read) and prompts (ready-made instructions). For a server that says it has them, Omakai adds up to four tools, found and run like the server's own:
+
+| Tool | What it does |
+|---|---|
+| `<name>__list_resources` | Lists the server's resources and resource templates |
+| `<name>__read_resource` | Reads one resource by its URI |
+| `<name>__list_prompts` | Lists the server's prompts and their arguments |
+| `<name>__get_prompt` | Fetches one prompt by name |
+
+The two list tools run without asking, like a tool the server marks read-only. Reading a resource or fetching a prompt asks for approval, because the model chooses the address or the arguments that are sent to the server. `always_ask` and `deny` apply to them too, under the names `list_resources`, `read_resource`, `list_prompts` and `get_prompt`. What they return is treated like any other MCP output: it is cut to the usual size, binary content is left out, and it counts as data from outside (see above).
+
+A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting.
+
+## When a server stops
+
+If a server that was connected stops or loses its connection, Omakai connects it again in the background. Your requests do not wait for that: the tools of the other servers stay available, and the stopped server's tools come back once it is connected. A local server is started again with the same command and the same sandbox.
+
+It waits 1 second before the first try and twice as long before each next one (1, 2, 4, 8, 16 seconds). After 5 failed tries in a row it gives up and the server stays in `error`. `omakai mcp list` says where it stands:
+
+```
+docs  error  http  0 tools  https://example.com/mcp (the server stopped. Reconnecting in the background. To restart it now: omakai mcp enable docs)
+```
+
+To connect it again yourself, at any time and after it gave up:
+
+```
+omakai mcp enable docs
+```
+
+A server that never connected, was disabled, or needs a login is not retried.
+
+A call that was in progress when the connection dropped is repeated only when that is safe: when the tool only reads and is not in `always_ask`, or when the call had not been sent yet. A tool that can change something is never run a second time. Omakai then reports that the call lost its connection and may have run already; check what it changed before asking for it again.
+
 ## Sandboxing local servers
 
 On Linux, local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` so they cannot escalate privileges via setuid or file-capability binaries (which also means helpers such as rootless `podman run` cannot elevate privileges).

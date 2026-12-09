@@ -1,11 +1,28 @@
 //! A tiny MCP server over stdio, used only by this crate's tests.
+//! Pass `--extended` to expose resources, resource templates, prompts, dynamic `tools/list_changed`,
+//! and tools that exit before answering. Calls that matter are appended to the file named by
+//! `OMAKAI_CALL_LOG`, so a test can count how often a tool really ran. While the file named by
+//! `OMAKAI_TEST_DOWN_FILE` exists the server does not start: it hangs if the file says `hang`,
+//! and exits with an error otherwise.
 
 use rmcp::{
-    ServiceExt,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
-    schemars, tool, tool_router,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+        GetPromptResponse, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_router,
 };
+use serde_json::json;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct Text {
@@ -78,9 +95,194 @@ impl TestServer {
     }
 }
 
+#[derive(Clone, Default)]
+struct ExtendedServer {
+    dynamic_enabled: Arc<AtomicBool>,
+}
+
+fn empty_schema() -> Arc<rmcp::model::JsonObject> {
+    let serde_json::Value::Object(map) = json!({ "type": "object", "properties": {} }) else {
+        unreachable!()
+    };
+    Arc::new(map)
+}
+
+fn record_call(label: &str) -> usize {
+    let Ok(path) = std::env::var("OMAKAI_CALL_LOG") else {
+        return 1;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{label}");
+        let _ = file.flush();
+    }
+    std::fs::read_to_string(&path)
+        .map(|text| text.lines().filter(|l| *l == label).count())
+        .unwrap_or(1)
+}
+
+impl ServerHandler for ExtendedServer {
+    fn get_info(&self) -> ServerConfig {
+        let caps = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .enable_resources()
+            .enable_prompts()
+            .build();
+        ServerConfig::new(caps)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let mut tools = vec![
+            Tool::new("echo", "Echo back fixed text", empty_schema())
+                .with_annotations(ToolAnnotations::new().read_only(true)),
+            Tool::new("enable_dynamic", "Enable dynamic_ping and emit tools/list_changed", empty_schema())
+                .with_annotations(ToolAnnotations::new().read_only(true)),
+            Tool::new("mutate", "Change something and say how often that has happened", empty_schema()),
+            Tool::new("mutate_and_drop", "Mutate state then crash before replying", empty_schema()),
+            Tool::new("crash", "Answer, then exit the server process", empty_schema()),
+            Tool::new("read_and_drop_once", "Read-only tool that crashes on first call, succeeds on retry", empty_schema())
+                .with_annotations(ToolAnnotations::new().read_only(true)),
+        ];
+        if self.dynamic_enabled.load(Ordering::SeqCst) {
+            tools.push(
+                Tool::new("dynamic_ping", "Dynamically added tool", empty_schema())
+                    .with_annotations(ToolAnnotations::new().read_only(true)),
+            );
+        }
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let result = match request.name.as_ref() {
+            "echo" => CallToolResult::success(vec![ContentBlock::text("ok")]),
+            "enable_dynamic" => {
+                self.dynamic_enabled.store(true, Ordering::SeqCst);
+                let _ = context.peer.notify_tool_list_changed().await;
+                CallToolResult::success(vec![ContentBlock::text("enabled")])
+            }
+            "mutate" => CallToolResult::success(vec![ContentBlock::text(format!("mutated-{}", record_call("mutate")))]),
+            "crash" => {
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    std::process::exit(1);
+                });
+                CallToolResult::success(vec![ContentBlock::text("bye")])
+            }
+            "mutate_and_drop" => {
+                let _ = record_call("mutate");
+                std::process::exit(1);
+            }
+            "read_and_drop_once" => {
+                let n = record_call("read");
+                if n == 1 {
+                    std::process::exit(1);
+                }
+                CallToolResult::success(vec![ContentBlock::text(format!("read-ok-{n}"))])
+            }
+            "dynamic_ping" if self.dynamic_enabled.load(Ordering::SeqCst) => {
+                CallToolResult::success(vec![ContentBlock::text("dynamic pong")])
+            }
+            other => CallToolResult::error(vec![ContentBlock::text(format!("unknown tool {other}"))]),
+        };
+        Ok(CallToolResponse::Complete(result))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new("memo://welcome", "welcome")
+                .with_description("Welcome note")
+                .with_mime_type("text/plain"),
+            Resource::new("memo://big", "big").with_description("Large text"),
+            Resource::new("memo://bin", "binary").with_mime_type("application/octet-stream"),
+        ]))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult::with_all_items(vec![
+            ResourceTemplate::new("memo://note/{id}", "note").with_description("Read a note by id"),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let contents = match request.uri.as_str() {
+            "memo://welcome" => vec![ResourceContents::text("hello from resource", "memo://welcome")],
+            "memo://big" => vec![ResourceContents::text("z".repeat(4000), "memo://big")],
+            "memo://bin" => vec![ResourceContents::blob("QUJD", "memo://bin")],
+            other => {
+                return Err(McpError::resource_not_found(format!("unknown resource {other}"), None));
+            }
+        };
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(contents)))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+            "greet",
+            Some("Greet a person"),
+            Some(vec![PromptArgument::new("who").with_required(true)]),
+        )]))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        if request.name != "greet" {
+            return Err(McpError::invalid_params(format!("unknown prompt {}", request.name), None));
+        }
+        let who = request
+            .arguments
+            .as_ref()
+            .and_then(|m| m.get("who"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("world");
+        let res = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, format!("Say hello to {who}"))])
+            .with_description("Greeting prompt");
+        Ok(GetPromptResponse::Complete(res))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let service = TestServer.serve(rmcp::transport::stdio()).await?;
-    service.waiting().await?;
+    record_call("start");
+    if let Some(mode) = std::env::var_os("OMAKAI_TEST_DOWN_FILE").and_then(|path| std::fs::read_to_string(path).ok()) {
+        if mode.trim() == "hang" {
+            std::future::pending::<()>().await;
+        }
+        eprintln!("still down");
+        std::process::exit(4);
+    }
+    if std::env::args().any(|a| a == "--extended") {
+        let service = ExtendedServer::default().serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+    } else {
+        let service = TestServer.serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+    }
     Ok(())
 }

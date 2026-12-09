@@ -9,18 +9,21 @@ use async_trait::async_trait;
 use omakai_core::{Config, Tool, ToolProvider};
 use omakai_proto::{McpAddParams, McpServerInfo};
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
-use rmcp::service::RunningService;
+use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{RoleClient, ServiceExt};
-use std::collections::BTreeMap;
+use rmcp::{ClientHandler, Peer, RoleClient, ServiceError, ServiceExt};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 /// How long a server gets to start and answer the MCP handshake. Generous, because
 /// `npx`/`uvx` servers download themselves on first run.
@@ -28,7 +31,33 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How much of a failing local server's stderr is shown in `detail`.
 const STDERR_TAIL: usize = 1500;
 
-type Client = RunningService<RoleClient, ClientConfig>;
+type Client = RunningService<RoleClient, McpClientHandler>;
+
+/// Handles MCP server-initiated notifications (`tools/list_changed`) for one connection.
+#[derive(Clone)]
+struct McpClientHandler {
+    info: ClientConfig,
+    server: String,
+    tools_changed: mpsc::UnboundedSender<String>,
+}
+
+impl ClientHandler for McpClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        self.info.clone()
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        let _ = self.tools_changed.send(self.server.clone());
+    }
+}
+
+/// Result of attempting a direct reconnect for an in-flight or stale tool call.
+pub(crate) enum ReconnectOutcome {
+    Peer(Peer<RoleClient>, u64),
+    Cancelled,
+    TimedOut,
+    Unavailable,
+}
 
 /// Where the host keeps its files. `McpHost::start` uses the standard places; tests pass their own.
 #[derive(Clone)]
@@ -39,6 +68,28 @@ pub struct HostOptions {
     pub tokens: Arc<dyn TokenStore>,
     /// How long `login` waits for the browser to come back.
     pub login_timeout: Duration,
+    /// How a server that dropped is connected again.
+    pub reconnect: ReconnectPolicy,
+}
+
+/// How a server that was connected and then dropped is connected again, in the background.
+/// Tests pass short waits; the daemon uses the default.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconnectPolicy {
+    /// Wait before the first attempt. Each failed attempt doubles it (1 s, 2 s, 4 s, 8 s, 16 s).
+    pub base_delay: Duration,
+    /// Failed attempts in a row after which the server is left in `error` until it is enabled
+    /// by hand. 0 turns automatic reconnection off.
+    pub max_attempts: u32,
+    /// Handshake budget of one attempt. Shorter than a first connection, which may have to
+    /// download the server: a reconnect that hangs should fail and back off.
+    pub connect_timeout: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self { base_delay: Duration::from_secs(1), max_attempts: 5, connect_timeout: Duration::from_secs(15) }
+    }
 }
 
 impl HostOptions {
@@ -48,6 +99,7 @@ impl HostOptions {
             config_path: omakai_proto::paths::config_dir().join("mcp.toml"),
             tokens: default_token_store(omakai_proto::paths::state_dir().join("mcp-tokens")),
             login_timeout: oauth::LOGIN_TIMEOUT,
+            reconnect: ReconnectPolicy::default(),
         }
     }
 }
@@ -79,11 +131,27 @@ struct Slot {
     challenge: Option<String>,
     tools: Vec<Arc<McpTool>>,
     client: Option<Client>,
+    generation: u64,
+    /// True once this slot (or its predecessor for the same config) has connected,
+    /// so transient drops can trigger background auto-reconnect.
+    had_connection: bool,
+    /// Failed automatic reconnect attempts since the last successful connection or manual reset.
+    reconnect_attempts: u32,
 }
 
 impl Slot {
-    fn idle(entry: ServerEntry, state: State, detail: Option<String>) -> Self {
-        Self { entry, state, detail, challenge: None, tools: vec![], client: None }
+    fn idle(entry: ServerEntry, state: State, detail: Option<String>, generation: u64) -> Self {
+        Self {
+            entry,
+            state,
+            detail,
+            challenge: None,
+            tools: vec![],
+            client: None,
+            generation,
+            had_connection: false,
+            reconnect_attempts: 0,
+        }
     }
 
     fn alive(&self) -> bool {
@@ -91,10 +159,46 @@ impl Slot {
             && self.client.as_ref().is_some_and(|c| !c.is_closed() && !c.peer().is_transport_closed())
     }
 
+    fn can_auto_reconnect(&self, max_attempts: u32) -> bool {
+        if !self.entry.enabled || !self.had_connection || self.alive() {
+            return false;
+        }
+        if matches!(self.state, State::NeedsLogin | State::Disabled) {
+            return false;
+        }
+        self.reconnect_attempts < max_attempts
+    }
+
     async fn close(mut self) {
         if let Some(client) = self.client.take() {
-            // Closing also ends a local server's process. Do not let a stuck server hold us up.
-            let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+            close_client(client).await;
+        }
+    }
+}
+
+async fn close_client(client: Client) {
+    // Closing also ends a local server's process. Do not let a stuck server hold us up.
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+}
+
+struct ReconnectTask {
+    id: u64,
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+/// Removes a completed background reconnect task entry when its future exits for any reason.
+struct ReconnectTaskGuard {
+    tasks: Arc<StdMutex<HashMap<String, ReconnectTask>>>,
+    name: String,
+    id: u64,
+}
+
+impl Drop for ReconnectTaskGuard {
+    fn drop(&mut self) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        if tasks.get(&self.name).is_some_and(|t| t.id == self.id) {
+            tasks.remove(&self.name);
         }
     }
 }
@@ -108,6 +212,29 @@ pub struct McpHost {
     /// One change (add, remove, enable, reload, the end of a login) at a time.
     changes: Mutex<()>,
     servers: RwLock<BTreeMap<String, Slot>>,
+    self_weak: OnceLock<Weak<Self>>,
+    tools_changed_tx: mpsc::UnboundedSender<String>,
+    tools_changed_task: OnceLock<AbortHandle>,
+    /// Servers whose tool list is being read again, and whether another change came in meanwhile.
+    refreshing: StdMutex<HashMap<String, bool>>,
+    next_gen: AtomicU64,
+    next_task_id: AtomicU64,
+    reconnect_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    reconnect_tasks: Arc<StdMutex<HashMap<String, ReconnectTask>>>,
+}
+
+impl Drop for McpHost {
+    fn drop(&mut self) {
+        if let Some(handle) = self.tools_changed_task.get() {
+            handle.abort();
+        }
+        let tasks: Vec<ReconnectTask> =
+            self.reconnect_tasks.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, t)| t).collect();
+        for task in tasks {
+            task.cancel.cancel();
+            task.handle.abort();
+        }
+    }
 }
 
 impl McpHost {
@@ -123,6 +250,7 @@ impl McpHost {
         if config.mcp.dpop {
             tracing::debug!("mcp.dpop is set, but DPoP is not part of MCP yet and is not implemented; ignoring it");
         }
+        let (tools_changed_tx, mut tools_changed_rx) = mpsc::unbounded_channel::<String>();
         let host = Arc::new(Self {
             options,
             call_timeout: Duration::from_secs(config.mcp.call_timeout_secs.max(1)),
@@ -130,21 +258,83 @@ impl McpHost {
             bwrap_binary: config.sandbox.bwrap_binary.clone(),
             changes: Mutex::new(()),
             servers: RwLock::new(BTreeMap::new()),
+            self_weak: OnceLock::new(),
+            tools_changed_tx,
+            tools_changed_task: OnceLock::new(),
+            refreshing: StdMutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+            next_task_id: AtomicU64::new(1),
+            reconnect_locks: StdMutex::new(HashMap::new()),
+            reconnect_tasks: Arc::new(StdMutex::new(HashMap::new())),
         });
+        let _ = host.self_weak.set(Arc::downgrade(&host));
+
+        // Refresh a server's tools whenever it sends `notifications/tools/list_changed`.
+        let weak = Arc::downgrade(&host);
+        let listener = tokio::spawn(async move {
+            while let Some(server) = tools_changed_rx.recv().await {
+                let Some(host) = weak.upgrade() else { break };
+                // One refresh per server at a time: a server that sends the notification over and
+                // over gets one more listing after the current one, not one per notification.
+                {
+                    let mut refreshing = host.refreshing.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(again) = refreshing.get_mut(&server) {
+                        *again = true;
+                        continue;
+                    }
+                    refreshing.insert(server.clone(), false);
+                }
+                // Each server in its own task, so a slow one never delays another.
+                tokio::spawn(async move {
+                    loop {
+                        host.refresh_tools(&server).await;
+                        let mut refreshing = host.refreshing.lock().unwrap_or_else(|p| p.into_inner());
+                        match refreshing.get_mut(&server) {
+                            Some(again) if *again => *again = false,
+                            _ => {
+                                refreshing.remove(&server);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let _ = host.tools_changed_task.set(listener.abort_handle());
+
         host.reload().await?;
         Ok(host)
     }
 
-    /// Every server in `mcp.toml`, by name.
+    fn reconnect_settings(&self) -> ReconnectPolicy {
+        self.options.reconnect
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.next_gen.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn reconnect_lock(&self, name: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.reconnect_locks.lock().unwrap_or_else(|p| p.into_inner());
+        locks.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    /// Every server in `mcp.toml`, by name. A server found stopped is reported as `error` and,
+    /// like in `tools`, its reconnection is started in the background; this never waits for it.
     pub async fn list(&self) -> Vec<McpServerInfo> {
+        let max_attempts = self.reconnect_settings().max_attempts;
+        let mut dropped = Vec::new();
         let servers = self.servers.read().await;
-        servers
+        let infos = servers
             .iter()
             .map(|(name, slot)| {
                 let stopped = slot.state == State::Connected && !slot.alive();
                 let (state, detail, tools) = if stopped {
-                    let detail = format!("the server stopped. Restart it with: omakai mcp enable {name}");
-                    (State::Error, Some(detail), 0)
+                    let retrying = slot.can_auto_reconnect(max_attempts);
+                    if retrying {
+                        dropped.push((name.clone(), slot.generation));
+                    }
+                    (State::Error, Some(dropped_detail(name, retrying)), 0)
                 } else {
                     (slot.state, slot.detail.clone(), slot.tools.len() as u32)
                 };
@@ -158,7 +348,12 @@ impl McpHost {
                     tools,
                 }
             })
-            .collect()
+            .collect();
+        drop(servers);
+        for (name, generation) in dropped {
+            self.schedule_reconnect(&name, generation);
+        }
+        infos
     }
 
     /// Add a server to `mcp.toml` and connect it. `http(s)://...` is a remote server, anything
@@ -191,8 +386,10 @@ impl McpHost {
         file.save(&self.options.config_path)?;
         // A stale login under this name must not be reused for a new server.
         self.options.tokens.clear(&name).await.ok();
-        let slot = self.connect(&name, entry).await;
-        self.replace(name, Some(slot)).await;
+        self.cancel_reconnect(&name).await;
+        let slot = self.connect(&name, entry, CONNECT_TIMEOUT).await;
+        self.replace(name.clone(), Some(slot)).await;
+        self.cancel_reconnect(&name).await;
         Ok(())
     }
 
@@ -205,6 +402,8 @@ impl McpHost {
         }
         file.save(&self.options.config_path)?;
         self.replace(name.to_string(), None).await;
+        self.cancel_reconnect(name).await;
+        self.reconnect_locks.lock().unwrap_or_else(|p| p.into_inner()).remove(name);
         if let Err(e) = self.options.tokens.clear(name).await {
             tracing::warn!("could not forget the login of `{name}`: {e:#}");
         }
@@ -212,7 +411,7 @@ impl McpHost {
     }
 
     /// Enable (and connect) or disable (and stop) a server, and record it in `mcp.toml`.
-    /// Enabling a server that is already running restarts it.
+    /// Enabling a server that is already running restarts it and resets any reconnect cap.
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         let _changing = self.changes.lock().await;
         let mut file = McpFile::load(&self.options.config_path)?;
@@ -222,8 +421,11 @@ impl McpHost {
         entry.enabled = enabled;
         let entry = entry.clone();
         file.save(&self.options.config_path)?;
-        let slot = self.connect(name, entry).await;
+        self.cancel_reconnect(name).await;
+        let slot = self.connect(name, entry, CONNECT_TIMEOUT).await;
         self.replace(name.to_string(), Some(slot)).await;
+        // Cancel again in case a concurrent `tools()` scheduled one before `replace` swapped the slot.
+        self.cancel_reconnect(name).await;
         Ok(())
     }
 
@@ -264,7 +466,8 @@ impl McpHost {
             let _ = self.options.tokens.clear(name).await;
             bail!("`{name}` changed in mcp.toml during the login. Run `omakai mcp login {name}` again.");
         }
-        let slot = self.connect(name, entry).await;
+        self.cancel_reconnect(name).await;
+        let slot = self.connect(name, entry, CONNECT_TIMEOUT).await;
         let outcome = match slot.state {
             State::Connected => Ok(()),
             _ => Err(anyhow!(
@@ -273,16 +476,19 @@ impl McpHost {
             )),
         };
         self.replace(name.to_string(), Some(slot)).await;
+        self.cancel_reconnect(name).await;
         outcome
     }
 
     /// Re-read `mcp.toml`. Servers whose entry did not change and that are still running keep
-    /// their connection; the rest are (re)connected, all at once.
+    /// their connection; the rest are (re)connected, all at once, resetting any reconnect cap.
     pub async fn reload(&self) -> Result<()> {
         let _changing = self.changes.lock().await;
         let file = McpFile::load(&self.options.config_path)?;
 
         let mut stale = Vec::new();
+        let mut removed_names = Vec::new();
+        let mut cancel_names = Vec::new();
         let mut wanted = Vec::new();
         {
             let mut servers = self.servers.write().await;
@@ -293,13 +499,27 @@ impl McpHost {
                     _ => false,
                 };
                 if !keep && let Some(slot) = servers.remove(&name) {
+                    if !file.servers.contains_key(&name) {
+                        removed_names.push(name.clone());
+                    }
+                    cancel_names.push(name);
                     stale.push(slot);
                 }
             }
             for (name, entry) in &file.servers {
                 if !servers.contains_key(name) {
+                    cancel_names.push(name.clone());
                     wanted.push((name.clone(), entry.clone()));
                 }
+            }
+        }
+        for name in &cancel_names {
+            self.cancel_reconnect(name).await;
+        }
+        {
+            let mut locks = self.reconnect_locks.lock().unwrap_or_else(|p| p.into_inner());
+            for name in removed_names {
+                locks.remove(&name);
             }
         }
         for slot in stale {
@@ -308,9 +528,10 @@ impl McpHost {
 
         let mut connecting = tokio::task::JoinSet::new();
         for (name, entry) in wanted {
-            let connector = self.connector();
+            let connector = self.connector(CONNECT_TIMEOUT);
+            let generation = self.next_generation();
             connecting.spawn(async move {
-                let slot = connector.connect(&name, entry).await;
+                let slot = connector.connect(&name, entry, generation).await;
                 (name, slot)
             });
         }
@@ -328,15 +549,322 @@ impl McpHost {
         Ok(())
     }
 
-    /// Stop every server. The host can be started again with `reload`.
+    /// Stop every server and cancel any in-flight background reconnects.
+    /// The host can be started again with `reload`.
     pub async fn shutdown(&self) {
         let _changing = self.changes.lock().await;
         let slots: Vec<(String, Slot)> = std::mem::take(&mut *self.servers.write().await).into_iter().collect();
+        self.cancel_all_reconnects().await;
         let mut closing = tokio::task::JoinSet::new();
         for (_, slot) in slots {
             closing.spawn(slot.close());
         }
         while closing.join_next().await.is_some() {}
+    }
+
+    /// Re-list tools for `name` after a `notifications/tools/list_changed` event.
+    async fn refresh_tools(&self, name: &str) {
+        let (peer, generation, overrides) = {
+            let servers = self.servers.read().await;
+            let Some(slot) = servers.get(name) else { return };
+            if !slot.alive() {
+                return;
+            }
+            let Some(client) = &slot.client else { return };
+            let overrides = ToolOverrides { always_ask: slot.entry.always_ask.clone(), deny: slot.entry.deny.clone() };
+            (client.peer().clone(), slot.generation, overrides)
+        };
+        let host = self.self_weak.get().cloned().unwrap_or_default();
+        let timeout = self.reconnect_settings().connect_timeout;
+        let listed =
+            collect_tools(name, &peer, &overrides, generation, host, self.call_timeout, self.output_bytes, timeout).await;
+        let tools = match listed {
+            Ok(tools) => tools,
+            Err(why) => {
+                tracing::warn!(server = name, "failed to refresh MCP tools after list_changed: {why}");
+                return;
+            }
+        };
+        let mut servers = self.servers.write().await;
+        if let Some(slot) = servers.get_mut(name)
+            && slot.generation == generation
+            && slot.alive()
+        {
+            tracing::info!(server = name, tools = tools.len(), "refreshed MCP server tools");
+            slot.tools = tools;
+        }
+    }
+
+    /// Current live peer for `name`, if connected and alive.
+    pub(crate) async fn live_peer(&self, name: &str) -> Option<(Peer<RoleClient>, u64)> {
+        let servers = self.servers.read().await;
+        let slot = servers.get(name)?;
+        if !slot.alive() {
+            return None;
+        }
+        slot.client.as_ref().map(|c| (c.peer().clone(), slot.generation))
+    }
+
+    /// Record a mid-call transport drop and kick off a non-blocking background reconnect.
+    /// Never awaits the reconnect or blocks the caller.
+    pub(crate) async fn notify_transport_error(&self, name: &str, failed_gen: u64) {
+        let mut old_client = None;
+        let mut should_schedule = None;
+        {
+            let mut servers = self.servers.write().await;
+            let max_attempts = self.reconnect_settings().max_attempts;
+            if let Some(slot) = servers.get_mut(name)
+                && slot.generation == failed_gen
+                && slot.entry.enabled
+                && slot.had_connection
+            {
+                old_client = slot.client.take();
+                slot.state = State::Error;
+                slot.tools.clear();
+                let retrying = slot.can_auto_reconnect(max_attempts);
+                slot.detail = Some(dropped_detail(name, retrying));
+                if retrying {
+                    should_schedule = Some(slot.generation);
+                }
+            }
+        }
+        if let Some(client) = old_client {
+            tokio::spawn(async move {
+                close_client(client).await;
+            });
+        }
+        if let Some(generation) = should_schedule {
+            self.schedule_reconnect(name, generation);
+        }
+    }
+
+    /// Attempt one serialized reconnect for a tool call that is safe to retry (either read-only
+    /// or whose transport was already closed before sending the request). Bounded by `timeout`,
+    /// `cancel`, and the per-drop retry cap.
+    pub(crate) async fn reconnect_for_call(
+        &self,
+        name: &str,
+        tool_gen: u64,
+        force_drop: bool,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> ReconnectOutcome {
+        let deadline = Instant::now() + timeout;
+        let settings = self.reconnect_settings();
+
+        // Fast path: already reconnected to a newer generation, or not eligible for reconnect.
+        {
+            let servers = self.servers.read().await;
+            let Some(slot) = servers.get(name) else {
+                return ReconnectOutcome::Unavailable;
+            };
+            if slot.alive()
+                && (slot.generation > tool_gen || !force_drop)
+                && let Some(client) = &slot.client
+            {
+                return ReconnectOutcome::Peer(client.peer().clone(), slot.generation);
+            }
+            if !slot.entry.enabled
+                || !slot.had_connection
+                || matches!(slot.state, State::NeedsLogin | State::Disabled)
+                || slot.reconnect_attempts >= settings.max_attempts
+            {
+                return ReconnectOutcome::Unavailable;
+            }
+        }
+
+        let lock = self.reconnect_lock(name);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ReconnectOutcome::TimedOut;
+        }
+        let guard = tokio::select! {
+            _ = cancel.cancelled() => return ReconnectOutcome::Cancelled,
+            _ = tokio::time::sleep(remaining) => return ReconnectOutcome::TimedOut,
+            guard = lock.lock() => guard,
+        };
+
+        let (entry, expected_gen, detached) = {
+            let mut servers = self.servers.write().await;
+            let Some(slot) = servers.get_mut(name) else {
+                return ReconnectOutcome::Unavailable;
+            };
+            if slot.alive()
+                && (slot.generation > tool_gen || !force_drop)
+                && let Some(client) = &slot.client
+            {
+                return ReconnectOutcome::Peer(client.peer().clone(), slot.generation);
+            }
+            let detached = if force_drop && slot.generation == tool_gen && slot.alive() {
+                slot.state = State::Error;
+                slot.tools.clear();
+                slot.client.take()
+            } else {
+                None
+            };
+            if !slot.can_auto_reconnect(settings.max_attempts) {
+                return ReconnectOutcome::Unavailable;
+            }
+            (slot.entry.clone(), slot.generation, detached)
+        };
+        if let Some(client) = detached {
+            tokio::spawn(async move {
+                close_client(client).await;
+            });
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(guard);
+            self.schedule_reconnect(name, expected_gen);
+            return ReconnectOutcome::TimedOut;
+        }
+        let connect_budget = remaining.min(settings.connect_timeout);
+        let new_slot = tokio::select! {
+            _ = cancel.cancelled() => return ReconnectOutcome::Cancelled,
+            _ = tokio::time::sleep(remaining) => {
+                drop(guard);
+                self.schedule_reconnect(name, expected_gen);
+                return ReconnectOutcome::TimedOut;
+            }
+            slot = self.connect(name, entry, connect_budget) => slot,
+        };
+
+        let outcome = self.apply_reconnect_result(name, expected_gen, new_slot, settings.max_attempts).await;
+        drop(guard);
+
+        match outcome {
+            ApplyOutcome::Connected(peer, generation) => {
+                self.cancel_reconnect(name).await;
+                ReconnectOutcome::Peer(peer, generation)
+            }
+            ApplyOutcome::RetryLater => {
+                self.schedule_reconnect(name, expected_gen);
+                ReconnectOutcome::Unavailable
+            }
+            ApplyOutcome::Stopped => ReconnectOutcome::Unavailable,
+        }
+    }
+
+    /// Schedule a non-blocking background reconnect loop with exponential backoff for `name`.
+    /// Does nothing if a reconnect task for `name` is already running.
+    fn schedule_reconnect(&self, name: &str, expected_gen: u64) {
+        let Some(weak) = self.self_weak.get().cloned() else { return };
+        let mut tasks = self.reconnect_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        if tasks.get(name).is_some_and(|t| !t.handle.is_finished()) {
+            return;
+        }
+        let id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let name_owned = name.to_string();
+        let tasks_ref = self.reconnect_tasks.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = ReconnectTaskGuard { tasks: tasks_ref, name: name_owned.clone(), id };
+            run_background_reconnect(weak, name_owned, expected_gen, cancel_task).await;
+        });
+        tasks.insert(name.to_string(), ReconnectTask { id, cancel, handle });
+    }
+
+    async fn cancel_reconnect(&self, name: &str) {
+        let task = self.reconnect_tasks.lock().unwrap_or_else(|p| p.into_inner()).remove(name);
+        if let Some(task) = task {
+            task.cancel.cancel();
+            let abort = task.handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), task.handle).await.is_err() {
+                abort.abort();
+            }
+        }
+    }
+
+    async fn cancel_all_reconnects(&self) {
+        let tasks: Vec<ReconnectTask> =
+            self.reconnect_tasks.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, t)| t).collect();
+        let mut finishing = tokio::task::JoinSet::new();
+        for task in tasks {
+            task.cancel.cancel();
+            let abort = task.handle.abort_handle();
+            finishing.spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(5), task.handle).await.is_err() {
+                    abort.abort();
+                }
+            });
+        }
+        while finishing.join_next().await.is_some() {}
+    }
+
+    /// Apply the outcome of one reconnect attempt to `name`, guarding against stale generations
+    /// so a removed, disabled, or already-reconnected server is never overwritten.
+    async fn apply_reconnect_result(
+        &self,
+        name: &str,
+        expected_gen: u64,
+        mut new_slot: Slot,
+        max_attempts: u32,
+    ) -> ApplyOutcome {
+        let (outcome, to_close_slot, to_close_client) = {
+            let mut servers = self.servers.write().await;
+            let Some(slot) = servers.get_mut(name) else {
+                return {
+                    drop(servers);
+                    new_slot.close().await;
+                    ApplyOutcome::Stopped
+                };
+            };
+            if slot.generation != expected_gen || !slot.entry.enabled || slot.alive() {
+                (ApplyOutcome::Stopped, Some(new_slot), None)
+            } else if new_slot.alive() {
+                new_slot.had_connection = true;
+                new_slot.reconnect_attempts = 0;
+                let peer_info = new_slot.client.as_ref().map(|c| (c.peer().clone(), new_slot.generation));
+                let old = servers.insert(name.to_string(), new_slot);
+                let outcome = match peer_info {
+                    Some((peer, generation)) => ApplyOutcome::Connected(peer, generation),
+                    None => ApplyOutcome::Stopped,
+                };
+                (outcome, old, None)
+            } else if new_slot.state == State::NeedsLogin {
+                let old_client = slot.client.take();
+                slot.state = State::NeedsLogin;
+                slot.detail = new_slot.detail.take();
+                slot.challenge = new_slot.challenge.take();
+                slot.tools.clear();
+                slot.had_connection = false;
+                (ApplyOutcome::Stopped, Some(new_slot), old_client)
+            } else {
+                let old_client = slot.client.take();
+                let attempts = slot.reconnect_attempts.saturating_add(1);
+                slot.reconnect_attempts = attempts;
+                slot.state = State::Error;
+                slot.tools.clear();
+                let why = new_slot.detail.take().unwrap_or_else(|| "the connection failed".to_string());
+                let why = why.trim_end().trim_end_matches('.');
+                let capped = attempts >= max_attempts;
+                slot.detail = Some(if capped {
+                    format!(
+                        "the server dropped and could not be reconnected in {attempts} tries: {why}. Reconnecting was given up. Restart it with: omakai mcp enable {name}"
+                    )
+                } else {
+                    format!(
+                        "the server dropped and reconnecting failed ({attempts} of {max_attempts} tries): {why}. Still trying in the background. To restart it now: omakai mcp enable {name}"
+                    )
+                });
+                let outcome = if capped {
+                    tracing::warn!(server = name, attempts, "MCP automatic reconnect reached retry cap");
+                    ApplyOutcome::Stopped
+                } else {
+                    ApplyOutcome::RetryLater
+                };
+                (outcome, Some(new_slot), old_client)
+            }
+        };
+        if let Some(slot) = to_close_slot {
+            slot.close().await;
+        }
+        if let Some(client) = to_close_client {
+            close_client(client).await;
+        }
+        outcome
     }
 
     fn unknown(&self, name: &str, file: &McpFile) -> anyhow::Error {
@@ -348,17 +876,21 @@ impl McpHost {
         ServerCredentials { store: self.options.tokens.clone(), key: name.to_string(), url: url.to_string() }
     }
 
-    fn connector(&self) -> Connector {
+    fn connector(&self, connect_timeout: Duration) -> Connector {
         Connector {
             tokens: self.options.tokens.clone(),
             call_timeout: self.call_timeout,
+            connect_timeout,
             output_bytes: self.output_bytes,
             bwrap_binary: self.bwrap_binary.clone(),
+            host: self.self_weak.get().cloned().unwrap_or_default(),
+            tools_changed: self.tools_changed_tx.clone(),
         }
     }
 
-    async fn connect(&self, name: &str, entry: ServerEntry) -> Slot {
-        self.connector().connect(name, entry).await
+    async fn connect(&self, name: &str, entry: ServerEntry, timeout: Duration) -> Slot {
+        let generation = self.next_generation();
+        self.connector(timeout).connect(name, entry, generation).await
     }
 
     /// Swap one server's slot and close the old connection.
@@ -376,6 +908,99 @@ impl McpHost {
     }
 }
 
+enum ApplyOutcome {
+    Connected(Peer<RoleClient>, u64),
+    RetryLater,
+    Stopped,
+}
+
+/// What `list` says about a server whose connection was lost.
+fn dropped_detail(name: &str, retrying: bool) -> String {
+    if retrying {
+        format!("the server stopped. Reconnecting in the background. To restart it now: omakai mcp enable {name}")
+    } else {
+        format!("the server stopped. Restart it with: omakai mcp enable {name}")
+    }
+}
+
+fn backoff_delay(base: Duration, attempt: u32) -> Duration {
+    let factor = 1u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
+    base.saturating_mul(factor)
+}
+
+async fn run_background_reconnect(
+    weak: Weak<McpHost>,
+    name: String,
+    expected_gen: u64,
+    cancel: CancellationToken,
+) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(host) = weak.upgrade() else { return };
+        let settings = host.reconnect_settings();
+        let attempt = {
+            let servers = host.servers.read().await;
+            let Some(slot) = servers.get(&name) else { return };
+            if slot.generation != expected_gen || !slot.can_auto_reconnect(settings.max_attempts) {
+                return;
+            }
+            slot.reconnect_attempts
+        };
+
+        let delay = backoff_delay(settings.base_delay, attempt);
+        tracing::info!(
+            server = %name,
+            attempt = attempt + 1,
+            max_attempts = settings.max_attempts,
+            delay_ms = delay.as_millis() as u64,
+            "scheduling background MCP reconnect"
+        );
+        drop(host);
+
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(host) = weak.upgrade() else { return };
+        let settings = host.reconnect_settings();
+        let lock = host.reconnect_lock(&name);
+        let _guard = tokio::select! {
+            _ = cancel.cancelled() => return,
+            guard = lock.lock() => guard,
+        };
+
+        let entry = {
+            let servers = host.servers.read().await;
+            let Some(slot) = servers.get(&name) else { return };
+            if slot.generation != expected_gen || !slot.can_auto_reconnect(settings.max_attempts) {
+                return;
+            }
+            slot.entry.clone()
+        };
+
+        let new_slot = tokio::select! {
+            _ = cancel.cancelled() => return,
+            slot = host.connect(&name, entry, settings.connect_timeout) => slot,
+        };
+
+        if cancel.is_cancelled() {
+            new_slot.close().await;
+            return;
+        }
+
+        match host.apply_reconnect_result(&name, expected_gen, new_slot, settings.max_attempts).await {
+            ApplyOutcome::Connected(_, _) | ApplyOutcome::Stopped => return,
+            ApplyOutcome::RetryLater => continue,
+        }
+    }
+}
+
 fn known_servers(known: &[&str]) -> String {
     if known.is_empty() {
         "No servers are set up yet; add one with: omakai mcp add <name> <command-or-url>".to_string()
@@ -386,11 +1011,26 @@ fn known_servers(known: &[&str]) -> String {
 
 #[async_trait]
 impl ToolProvider for McpHost {
-    /// The tools of every connected server, named `<server>__<tool>` and sorted by name.
+    /// The tools of every server that is alive right now, named `<server>__<tool>` and sorted by
+    /// name. Never waits for a server that dropped: its reconnection is started in the
+    /// background (see `ReconnectPolicy`) and its tools are back once that succeeded.
     async fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let servers = self.servers.read().await;
-        let mut tools: Vec<Arc<McpTool>> =
-            servers.values().filter(|slot| slot.alive()).flat_map(|slot| slot.tools.iter().cloned()).collect();
+        let mut to_reconnect = Vec::new();
+        let mut tools: Vec<Arc<McpTool>> = Vec::new();
+        {
+            let servers = self.servers.read().await;
+            let max_attempts = self.reconnect_settings().max_attempts;
+            for (name, slot) in servers.iter() {
+                if slot.alive() {
+                    tools.extend(slot.tools.iter().cloned());
+                } else if slot.can_auto_reconnect(max_attempts) {
+                    to_reconnect.push((name.clone(), slot.generation));
+                }
+            }
+        }
+        for (name, generation) in to_reconnect {
+            self.schedule_reconnect(&name, generation);
+        }
         tools.sort_by(|a, b| a.name().cmp(b.name()));
         tools.into_iter().map(|tool| tool as Arc<dyn Tool>).collect()
     }
@@ -400,8 +1040,11 @@ impl ToolProvider for McpHost {
 struct Connector {
     tokens: Arc<dyn TokenStore>,
     call_timeout: Duration,
+    connect_timeout: Duration,
     output_bytes: usize,
     bwrap_binary: Option<PathBuf>,
+    host: Weak<McpHost>,
+    tools_changed: mpsc::UnboundedSender<String>,
 }
 
 enum ConnectError {
@@ -413,69 +1056,186 @@ fn client_config() -> ClientConfig {
     ClientConfig::new(ClientCapabilities::default(), Implementation::new("omakai", env!("CARGO_PKG_VERSION")))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn collect_tools(
+    name: &str,
+    peer: &Peer<RoleClient>,
+    overrides: &ToolOverrides,
+    generation: u64,
+    host: Weak<McpHost>,
+    call_timeout: Duration,
+    output_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<Vec<Arc<McpTool>>, String> {
+    let peer_info = peer.peer_info();
+    let caps = peer_info.as_ref().map(|info| &info.capabilities);
+    let has_resources_cap = caps.is_some_and(|c| c.resources.is_some());
+    let has_prompts_cap = caps.is_some_and(|c| c.prompts.is_some());
+    let advertises_tools = caps.is_none_or(|c| c.tools.is_some() || (!has_resources_cap && !has_prompts_cap));
+
+    let listed = match tokio::time::timeout(timeout, peer.list_all_tools()).await {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(ServiceError::McpError(e)))
+            if !advertises_tools && e.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
+        {
+            Vec::new()
+        }
+        Ok(Err(e)) => return Err(format!("connected, but listing its tools failed: {e}")),
+        Err(_) => return Err(format!("connected, but it did not list its tools within {} s", timeout.as_secs())),
+    };
+
+    let mut tools: Vec<Arc<McpTool>> = Vec::with_capacity(listed.len() + 4);
+    let mut seen = BTreeSet::new();
+    for tool in listed {
+        if seen.insert(tool.name.to_string()) {
+            tools.push(Arc::new(McpTool::new(
+                name,
+                tool,
+                peer.clone(),
+                overrides.clone(),
+                generation,
+                host.clone(),
+                call_timeout,
+                output_bytes,
+            )));
+        }
+    }
+
+    if has_resources_cap {
+        if seen.insert("list_resources".to_string()) {
+            tools.push(Arc::new(McpTool::list_resources(
+                name,
+                peer.clone(),
+                overrides.clone(),
+                generation,
+                host.clone(),
+                call_timeout,
+                output_bytes,
+            )));
+        }
+        if seen.insert("read_resource".to_string()) {
+            tools.push(Arc::new(McpTool::read_resource(
+                name,
+                peer.clone(),
+                overrides.clone(),
+                generation,
+                host.clone(),
+                call_timeout,
+                output_bytes,
+            )));
+        }
+    }
+
+    if has_prompts_cap {
+        if seen.insert("list_prompts".to_string()) {
+            tools.push(Arc::new(McpTool::list_prompts(
+                name,
+                peer.clone(),
+                overrides.clone(),
+                generation,
+                host.clone(),
+                call_timeout,
+                output_bytes,
+            )));
+        }
+        if seen.insert("get_prompt".to_string()) {
+            tools.push(Arc::new(McpTool::get_prompt(
+                name,
+                peer.clone(),
+                overrides.clone(),
+                generation,
+                host,
+                call_timeout,
+                output_bytes,
+            )));
+        }
+    }
+
+    tools.sort_by(|a, b| a.name().cmp(b.name()));
+    Ok(tools)
+}
+
 impl Connector {
+    fn handler(&self, name: &str) -> McpClientHandler {
+        McpClientHandler {
+            info: client_config(),
+            server: name.to_string(),
+            tools_changed: self.tools_changed.clone(),
+        }
+    }
+
     /// Never fails: a server that cannot be used becomes a slot that says why.
-    async fn connect(&self, name: &str, entry: ServerEntry) -> Slot {
+    async fn connect(&self, name: &str, entry: ServerEntry, generation: u64) -> Slot {
         if !entry.enabled {
-            return Slot::idle(entry, State::Disabled, None);
+            return Slot::idle(entry, State::Disabled, None, generation);
         }
         let target = match entry.target() {
             Ok(target) => target,
-            Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}"))),
+            Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}")), generation),
         };
         let connected = match &target {
             Target::Stdio { command, args, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } => {
-                self.connect_stdio(command, args, env, *sandbox, sandbox_rw, sandbox_ro, *sandbox_no_net).await
+                self.connect_stdio(name, command, args, env, *sandbox, sandbox_rw, sandbox_ro, *sandbox_no_net).await
             }
             Target::Http { url, .. } => self.connect_http(name, url).await,
         };
         let client = match connected {
             Ok(client) => client,
             Err(ConnectError::NeedsLogin { challenge }) => {
-                let mut slot = Slot::idle(entry, State::NeedsLogin, Some(format!("log in with: omakai mcp login {name}")));
+                let mut slot = Slot::idle(
+                    entry,
+                    State::NeedsLogin,
+                    Some(format!("log in with: omakai mcp login {name}")),
+                    generation,
+                );
                 slot.challenge = challenge;
                 return slot;
             }
             Err(ConnectError::Failed(why)) => {
                 tracing::warn!(server = name, "MCP server unavailable: {why}");
-                return Slot::idle(entry, State::Error, Some(why));
-            }
-        };
-        let listed = match tokio::time::timeout(CONNECT_TIMEOUT, client.peer().list_all_tools()).await {
-            Ok(Ok(listed)) => listed,
-            Ok(Err(e)) => {
-                let slot = Slot { client: Some(client), ..Slot::idle(entry, State::Error, Some(format!("connected, but listing its tools failed: {e}"))) };
-                return detach(slot).await;
-            }
-            Err(_) => {
-                let why = format!("connected, but it did not list its tools within {} s", CONNECT_TIMEOUT.as_secs());
-                let slot = Slot { client: Some(client), ..Slot::idle(entry, State::Error, Some(why)) };
-                return detach(slot).await;
+                return Slot::idle(entry, State::Error, Some(why), generation);
             }
         };
         let overrides = ToolOverrides { always_ask: entry.always_ask.clone(), deny: entry.deny.clone() };
-        let mut tools: Vec<Arc<McpTool>> = Vec::with_capacity(listed.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for tool in listed {
-            if seen.insert(tool.name.to_string()) {
-                tools.push(Arc::new(McpTool::new(
-                    name,
-                    tool,
-                    client.peer().clone(),
-                    overrides.clone(),
-                    self.call_timeout,
-                    self.output_bytes,
-                )));
+        let tools = match collect_tools(
+            name,
+            client.peer(),
+            &overrides,
+            generation,
+            self.host.clone(),
+            self.call_timeout,
+            self.output_bytes,
+            self.connect_timeout,
+        )
+        .await
+        {
+            Ok(tools) => tools,
+            Err(why) => {
+                let slot = Slot {
+                    client: Some(client),
+                    ..Slot::idle(entry, State::Error, Some(why), generation)
+                };
+                return detach(slot).await;
             }
-        }
-        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        };
         tracing::info!(server = name, tools = tools.len(), "MCP server connected");
-        Slot { entry, state: State::Connected, detail: None, challenge: None, tools, client: Some(client) }
+        Slot {
+            entry,
+            state: State::Connected,
+            detail: None,
+            challenge: None,
+            tools,
+            client: Some(client),
+            generation,
+            had_connection: true,
+            reconnect_attempts: 0,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn connect_stdio(
         &self,
+        name: &str,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
@@ -567,7 +1327,7 @@ impl Connector {
             let text = String::from_utf8_lossy(&bytes).trim().to_string();
             if text.is_empty() { String::new() } else { format!(" It printed: {text}") }
         };
-        let outcome = match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
+        let outcome = match tokio::time::timeout(self.connect_timeout, self.handler(name).serve(transport)).await {
             Ok(Ok(client)) => Ok(client),
             Ok(Err(e)) => {
                 // Give the stderr reader a moment to catch the last words.
@@ -579,7 +1339,7 @@ impl Connector {
             }
             Err(_) => Err(ConnectError::Failed(format!(
                 "`{command}` did not finish the MCP handshake within {} s.{}",
-                CONNECT_TIMEOUT.as_secs(),
+                self.connect_timeout.as_secs(),
                 said(&tail)
             ))),
         };
@@ -594,20 +1354,28 @@ impl Connector {
             .map_err(|e| ConnectError::Failed(format!("cannot prepare a connection to {url}: {e}")))?;
         // With a stored login this looks up the authorization server (needed to refresh the
         // token). Without one it does nothing, and the request goes out without a token.
-        match tokio::time::timeout(CONNECT_TIMEOUT, manager.initialize_from_store()).await {
+        match tokio::time::timeout(self.connect_timeout, manager.initialize_from_store()).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(ConnectError::Failed(format!("cannot use the stored login for {url}: {e}"))),
-            Err(_) => return Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
+            Err(_) => {
+                return Err(ConnectError::Failed(format!(
+                    "{url} did not answer within {} s",
+                    self.connect_timeout.as_secs()
+                )));
+            }
         }
         let http = AuthClient::new(reqwest::Client::default(), manager);
         let transport = StreamableHttpClientTransport::with_client(http, StreamableHttpClientTransportConfig::with_uri(url));
-        match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
+        match tokio::time::timeout(self.connect_timeout, self.handler(name).serve(transport)).await {
             Ok(Ok(client)) => Ok(client),
             Ok(Err(e)) if e.is_authorization_required() => {
                 Err(ConnectError::NeedsLogin { challenge: e.auth_challenge().map(str::to_string) })
             }
             Ok(Err(e)) => Err(ConnectError::Failed(format!("cannot connect to {url}: {}", error_chain(&e)))),
-            Err(_) => Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
+            Err(_) => Err(ConnectError::Failed(format!(
+                "{url} did not answer within {} s",
+                self.connect_timeout.as_secs()
+            ))),
         }
     }
 }
@@ -615,7 +1383,7 @@ impl Connector {
 /// Close the connection of a slot that ended up unusable, keeping its explanation.
 async fn detach(mut slot: Slot) -> Slot {
     if let Some(client) = slot.client.take() {
-        let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+        close_client(client).await;
     }
     slot
 }
@@ -725,4 +1493,19 @@ fn sensitive_sandbox_masks() -> Vec<PathBuf> {
         }
     }
     masks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exponential_backoff_doubles_and_saturates() {
+        let base = Duration::from_secs(1);
+        assert_eq!(backoff_delay(base, 0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(base, 1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(base, 2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(base, 3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(base, 4), Duration::from_secs(16));
+    }
 }
