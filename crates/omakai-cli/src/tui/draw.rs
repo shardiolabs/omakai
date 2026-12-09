@@ -134,24 +134,22 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         let mut lines: Vec<Line> = question_rows.iter().map(|row| Line::styled(row.clone(), Style::new().fg(Color::Yellow))).collect();
         lines.push(Line::styled(keys.clone(), Style::new().add_modifier(Modifier::BOLD)));
         let avail = usize::from(approval_area.height);
-        if approval_always_ask && avail > 0 && lines.len() > avail {
-            let mut clipped = Vec::with_capacity(avail);
-            if avail >= 2 {
-                let keep = avail.saturating_sub(2);
-                clipped.extend(lines.into_iter().take(keep));
-                clipped.push(Line::styled(
-                    render::truncate("[terminal too small to show full command; widen terminal or press n]", usize::from(approval_area.width)),
-                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ));
-                clipped.push(Line::styled(keys, Style::new().add_modifier(Modifier::BOLD)));
-            } else {
-                clipped.push(Line::styled(keys, Style::new().add_modifier(Modifier::BOLD)));
-            }
+        // What cannot be read in full cannot be allowed from here: the keys line gives way
+        // to the warning, and `y` is ignored until the window is large enough.
+        let hidden = approval_always_ask && lines.len() > avail;
+        app.approval_hidden = hidden;
+        if hidden {
+            let mut clipped: Vec<Line> = lines.into_iter().take(avail.saturating_sub(1)).collect();
+            clipped.push(Line::styled(
+                render::truncate("[terminal too small to show full command; widen terminal or press n]", usize::from(approval_area.width)),
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
             frame.render_widget(Paragraph::new(clipped), approval_area);
         } else {
             frame.render_widget(Paragraph::new(lines), approval_area);
         }
     } else if let Some((detail, keys)) = secret_card {
+        app.approval_hidden = false;
         let block = Block::bordered()
             .title(" Secure Store ")
             .border_style(Style::new().fg(Color::Cyan));
@@ -588,8 +586,21 @@ mod tests {
             tiny.contains("attacker.example") || tiny.contains("terminal too small"),
             "tiny terminal silently dropped always_ask approval rows:\n{tiny}"
         );
-        assert!(tiny.contains("[y]es (once)  [n]o"), "{tiny}");
         let _ = screen(&mut app, 4, 3);
         let _ = screen(&mut app, 1, 1);
+
+        // Where the command does not fit, yes is neither offered nor taken.
+        let key = |c| crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(c), crossterm::event::KeyModifiers::NONE);
+        for (w, h) in [(40, 8), (80, 5), (80, 4), (30, 6)] {
+            let small = screen(&mut app, w, h).join("\n");
+            assert!(small.contains("terminal too small"), "no warning at {w}x{h}:\n{small}");
+            assert!(!small.contains("[y]es"), "yes offered without the whole command at {w}x{h}:\n{small}");
+            assert!(app.on_key(key('y')).is_empty(), "yes taken without the whole command at {w}x{h}");
+        }
+        // Large enough again: the whole command and yes are back, and no still works anywhere.
+        let large = screen(&mut app, 120, 40).join("\n");
+        assert!(large.contains("attacker.example") && large.contains("[y]es (once)  [n]o"), "{large}");
+        let _ = screen(&mut app, 80, 5);
+        assert_eq!(app.on_key(key('n')).len(), 1);
     }
 }

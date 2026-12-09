@@ -25,7 +25,7 @@ pub fn all_tools(
 ) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = vec![
         Arc::new(VaultListTool { vault: vault.clone() }),
-        Arc::new(VaultExecTool { vault: vault.clone(), config, approved: Mutex::new(HashMap::new()) }),
+        Arc::new(VaultExecTool { vault: vault.clone(), config, approved: Mutex::new(HashMap::new()), next_prompt: AtomicU64::new(0) }),
     ];
     if let Some(requester) = requester {
         out.push(Arc::new(VaultRequestTool { vault, requester }));
@@ -126,13 +126,13 @@ impl VaultRequestTool {
         let summary = if name.is_empty() {
             "vault request".to_string()
         } else {
-            format!("vault request [{name}]")
+            format!("vault request [{}]", shown_name(name))
         };
         if name.is_empty() {
             return Err((summary, "missing `name`: choose a short lowercase vault entry name (e.g. `github`)".into()));
         }
-        if let Err(e) = check_name(name) {
-            return Err((summary, format!("{e:#}")));
+        if check_name(name).is_err() {
+            return Err((summary, invalid_name(name)));
         }
         if prompt.is_empty() {
             return Err((summary, "missing `prompt`: explain in one short line what secret is needed".into()));
@@ -143,7 +143,12 @@ impl VaultRequestTool {
             "api_key" | "api-key" => VaultKind::ApiKey,
             "login" => VaultKind::Login,
             "totp" => VaultKind::Totp,
-            other => return Err((summary, format!("invalid `kind` `{other}`: use `token`, `api_key`, `login`, or `totp`"))),
+            other => {
+                return Err((
+                    summary,
+                    format!("invalid `kind` `{}`: use `token`, `api_key`, `login`, or `totp`", shown_name(other)),
+                ));
+            }
         };
         let origin = match args.get("origin").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match canonicalize_origin(raw, true) {
@@ -237,6 +242,11 @@ impl Tool for VaultRequestTool {
         if ctx.unattended {
             return ToolOutput::error(
                 "Cannot ask for a secret during an unattended run because nobody is at the terminal.",
+            );
+        }
+        if ctx.read_only {
+            return ToolOutput::error(
+                "Not run: this channel is in read-only mode, so it cannot ask for a secret or store one. Do not retry it or try another way; tell the user to ask from the desktop chat, or to run `omakai vault add <name>` there.",
             );
         }
         let parsed = match self.parse_args(&args) {
@@ -341,10 +351,23 @@ struct ApprovedMeta {
 struct VaultExecTool {
     vault: Arc<Vault>,
     config: VaultConfig,
-    /// Snapshot of the entry metadata shown in the latest `risk_in_session` prompt for
-    /// `(session, entry, command)` so `call` refuses if the resolved entry changed mid-flight.
-    approved: Mutex<HashMap<(String, String, String), ApprovedMeta>>,
+    /// What the latest `risk_in_session` prompt showed, one per session, so `call` refuses
+    /// if the resolved entry changed mid-flight. A session's tool calls run one at a time
+    /// (ask, then run), so its next prompt replaces a snapshot whose approval was denied.
+    approved: Mutex<HashMap<String, PendingExec>>,
+    next_prompt: AtomicU64,
 }
+
+struct PendingExec {
+    entry: String,
+    command: String,
+    meta: ApprovedMeta,
+    /// Order of asking, for dropping the oldest when the map is full.
+    asked: u64,
+}
+
+/// Sessions with a prompt not yet used. Past this the oldest snapshot is dropped.
+const MAX_PENDING_EXEC: usize = 256;
 
 struct ValidatedExec {
     entry: String,
@@ -359,18 +382,20 @@ impl VaultExecTool {
         let entry = args.get("entry").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let raw_command = args.get("command").and_then(Value::as_str).unwrap_or("");
         let command = raw_command.trim();
+        // The model chooses the entry name, and a refused name is still shown to the user.
+        let shown_entry = shown_name(entry);
         let summary = if entry.is_empty() {
             "vault exec".to_string()
         } else if command.is_empty() {
-            format!("vault exec [{entry}]")
+            format!("vault exec [{shown_entry}]")
         } else {
-            format!("vault exec [{entry}] {}", compact_one_line(command, MAX_EXEC_COMMAND_CHARS))
+            format!("vault exec [{shown_entry}] {}", ascii_only(&compact_one_line(command, MAX_EXEC_COMMAND_CHARS)))
         };
         if entry.is_empty() {
             return Err((summary, "missing `entry`: pass a vault entry name from `vault__list`".into()));
         }
-        if let Err(e) = check_name(entry) {
-            return Err((summary, format!("{e:#}")));
+        if check_name(entry).is_err() {
+            return Err((summary, invalid_name(entry)));
         }
         if command.is_empty() {
             return Err((summary, "missing `command`: pass the shell command to run".into()));
@@ -378,7 +403,7 @@ impl VaultExecTool {
         if raw_command.chars().any(is_disallowed_exec_char) {
             return Err((
                 summary,
-                "vault__exec commands cannot contain newlines or control characters so the approval prompt matches what bash runs. Rewrite as a single-line command without control characters.".into(),
+                "vault__exec commands can only contain printable ASCII characters (no newlines, tabs, control characters, accented letters or other Unicode), so the approval prompt shows exactly what bash runs. Rewrite it as a single-line ASCII command; for other text, put it in a file first and have the command read the file.".into(),
             ));
         }
         let char_len = command.chars().count();
@@ -444,12 +469,20 @@ impl VaultExecTool {
             Ok(ValidatedExec { entry, kind, env_var, origin, command }) => {
                 if let Some(s) = session {
                     let mut map = self.approved.lock().unwrap_or_else(|p| p.into_inner());
-                    if map.len() >= 256 {
-                        map.clear();
+                    if !map.contains_key(s) && map.len() >= MAX_PENDING_EXEC {
+                        let oldest = map.iter().min_by_key(|(_, pending)| pending.asked).map(|(session, _)| session.clone());
+                        if let Some(oldest) = oldest {
+                            map.remove(&oldest);
+                        }
                     }
                     map.insert(
-                        (s.to_string(), entry.clone(), command.clone()),
-                        ApprovedMeta { kind, env_var: env_var.clone(), origin: origin.clone() },
+                        s.to_string(),
+                        PendingExec {
+                            entry: entry.clone(),
+                            command: command.clone(),
+                            meta: ApprovedMeta { kind, env_var: env_var.clone(), origin: origin.clone() },
+                            asked: self.next_prompt.fetch_add(1, Ordering::Relaxed),
+                        },
                     );
                 }
                 // Show the exact validated single-line command without truncation.
@@ -457,7 +490,7 @@ impl VaultExecTool {
                 let origin_tag = origin.map(|o| format!(", origin {o}")).unwrap_or_default();
                 RiskDecision::ask_always(
                     format!("vault exec [{entry} -> ${env_var}{origin_tag}] {shown}"),
-                    "it runs a command with a secret injected from your vault (always asks; secret is redacted from output as a safety net)",
+                    "it runs a command with a secret injected from your vault. The command's output goes to the model, and redaction cannot catch a secret the command has transformed (for example reversed or cut).",
                 )
             }
             Err((summary, why)) => RiskDecision::deny(summary, why),
@@ -465,10 +498,10 @@ impl VaultExecTool {
     }
 
     fn take_approved(&self, session: &str, entry: &str, command: &str) -> Option<ApprovedMeta> {
-        self.approved
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(session.to_string(), entry.to_string(), command.to_string()))
+        let mut map = self.approved.lock().unwrap_or_else(|p| p.into_inner());
+        // Used once: whatever was asked last in this session is gone after this call.
+        let pending = map.remove(session)?;
+        (pending.entry == entry && pending.command == command).then_some(pending.meta)
     }
 }
 
@@ -569,8 +602,33 @@ impl Tool for VaultExecTool {
     }
 }
 
+/// Anything outside printable ASCII. Control characters can hide part of a command, and
+/// Unicode format characters (bidirectional overrides, zero-width and tag characters) can
+/// reorder or hide it where the approval is shown, so the command is ASCII or it is refused.
 fn is_disallowed_exec_char(c: char) -> bool {
-    c == '\n' || c == '\r' || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+    !(' '..='~').contains(&c)
+}
+
+/// `text` with everything outside printable ASCII written as an escape.
+fn ascii_only(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if (' '..='~').contains(&c) { out.push(c) } else { out.extend(c.escape_unicode()) }
+    }
+    out
+}
+
+/// An entry name the model sent, safe to show: escaped, and no longer than a valid name.
+fn shown_name(name: &str) -> String {
+    let escaped = ascii_only(name);
+    if escaped.len() > 48 { format!("{}...", &escaped[..48]) } else { escaped }
+}
+
+fn invalid_name(name: &str) -> String {
+    format!(
+        "`{}` is not a valid vault entry name. Use lowercase letters, digits, hyphens, or underscores (e.g. `github`).",
+        shown_name(name)
+    )
 }
 
 /// Escape newlines and control characters so raw terminal escape sequences or multi-line
@@ -618,5 +676,56 @@ mod tests {
         let escaped = single_line(ansi);
         assert_eq!(escaped, r"echo hi\x1b[2K\r\x08\x00\tbye");
         assert!(!escaped.chars().any(char::is_control), "{escaped:?}");
+    }
+
+    #[test]
+    fn names_are_shown_escaped_and_short() {
+        assert_eq!(shown_name("gh\u{1b}[2K\n\u{202e}"), "gh\\u{1b}[2K\\u{a}\\u{202e}");
+        assert_eq!(shown_name(&"a".repeat(60)), format!("{}...", "a".repeat(48)));
+    }
+
+    #[tokio::test]
+    async fn approval_snapshots_are_used_once_replaced_per_session_and_bounded() {
+        use crate::store::MemorySecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new())));
+        let entry = VaultEntry {
+            kind: VaultKind::Token,
+            origin: None,
+            username: None,
+            env_var: Some("GH".into()),
+            description: String::new(),
+        };
+        vault.add("gh", entry, "ghp_secret_123456").await.unwrap();
+        let tool = VaultExecTool {
+            vault,
+            config: VaultConfig::default(),
+            approved: Mutex::new(HashMap::new()),
+            next_prompt: AtomicU64::new(0),
+        };
+        let pending = |tool: &VaultExecTool| tool.approved.lock().unwrap().len();
+        let ask = |session: &str, command: &str| {
+            let decision = tool.risk_in_session(&json!({"entry": "gh", "command": command}), session);
+            assert_eq!(decision.risk, Risk::Ask, "{decision:?}");
+        };
+
+        // A prompt that was denied is never used: the session's next prompt takes its place.
+        ask("s", "echo denied");
+        ask("s", "echo allowed");
+        assert_eq!(pending(&tool), 1);
+        assert!(tool.take_approved("s", "gh", "echo denied").is_none());
+        assert_eq!(pending(&tool), 0, "a snapshot is gone once a call looked at it");
+        ask("s", "echo allowed");
+        assert!(tool.take_approved("s", "gh", "echo allowed").is_some());
+        assert!(tool.take_approved("s", "gh", "echo allowed").is_none(), "used once");
+
+        // Full: only the oldest goes, never the one just asked.
+        for n in 0..MAX_PENDING_EXEC + 10 {
+            ask(&format!("s{n}"), "echo ok");
+        }
+        assert_eq!(pending(&tool), MAX_PENDING_EXEC);
+        assert!(tool.take_approved("s0", "gh", "echo ok").is_none());
+        assert!(tool.take_approved("s10", "gh", "echo ok").is_some());
+        assert!(tool.take_approved(&format!("s{}", MAX_PENDING_EXEC + 9), "gh", "echo ok").is_some());
     }
 }

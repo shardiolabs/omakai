@@ -165,6 +165,8 @@ pub struct App {
     /// When the approval now shown appeared. Keys pressed in the moment after are for
     /// whatever the user was doing, not an answer.
     approval_shown: Option<std::time::Instant>,
+    /// Set by the last draw: the always-ask approval now shown did not fit the window.
+    pub approval_hidden: bool,
 }
 
 impl App {
@@ -393,7 +395,8 @@ impl App {
         let settled = self.approval_shown.is_none_or(|shown| shown.elapsed() >= APPROVAL_GRACE);
         if let Some(approval) = self.approvals.front().filter(|_| self.input.is_empty() && settled) {
             let decision = match key.code {
-                KeyCode::Char('y' | 'Y') => Some(Decision::Allow),
+                // An always-ask command the window was too small to show whole cannot be allowed.
+                KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
                 KeyCode::Char('s' | 'S') if !approval.always_ask => Some(Decision::AllowSession),
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,

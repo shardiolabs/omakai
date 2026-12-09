@@ -156,12 +156,23 @@ pub(crate) async fn notify_approval_in(
     let _ = tokio::fs::remove_file(&answer).await;
 
     let short_id = if cleaned.len() <= 8 { cleaned } else { tag };
-    let headline = format!("Omakai: allow {}? ({short_id})", one_line(&approval.tool, 40));
-    let mut body = one_line(&approval.summary, 300);
-    if !approval.reason.is_empty() {
-        body.push('\n');
-        body.push_str(&one_line(&approval.reason, 200));
-    }
+    // A toast cuts long text, so it must not offer to allow what it may not show in full.
+    // An approval that always asks is only announced here: it can be refused from the
+    // toast, and is allowed where the whole command is shown.
+    let announce_only = approval.always_ask;
+    let (headline, body) = if announce_only {
+        (
+            format!("Omakai: approval waiting for {} ({short_id})", one_line(&approval.tool, 40)),
+            "This one always asks. Answer it in the chat or the bar popup, where the whole command is shown.".to_string(),
+        )
+    } else {
+        let mut body = one_line(&approval.summary, 300);
+        if !approval.reason.is_empty() {
+            body.push('\n');
+            body.push_str(&one_line(&approval.reason, 200));
+        }
+        (format!("Omakai: allow {}? ({short_id})", one_line(&approval.tool, 40)), body)
+    };
     let cleanup = Cleanup {
         answer: answer.clone(),
         dismiss: env.find("omarchy-notification-dismiss").map(|binary| (binary, headline.clone())),
@@ -174,7 +185,12 @@ pub(crate) async fn notify_approval_in(
     let mut cmd = env.command(&send);
     // critical: stays until answered. transient: not restored after a shell restart.
     cmd.args(["-u", "critical", "--transient"]).arg(&headline).arg(&body);
-    for (label, word) in [("Allow", "allow"), ("Allow for session", "allow_session"), ("Deny", "deny")] {
+    let buttons: &[(&str, &str)] = if announce_only {
+        &[("Deny", "deny")]
+    } else {
+        &[("Allow", "allow"), ("Allow for session", "allow_session"), ("Deny", "deny")]
+    };
+    for (label, word) in buttons {
         cmd.args(["--action", label, "sh", "-c", WRITE, "omakai-approval", word]).arg(&answer);
     }
     let sent = run::run(cmd, Duration::from_secs(5), 2000, &CancellationToken::new()).await;
@@ -190,8 +206,8 @@ pub(crate) async fn notify_approval_in(
     let decision = loop {
         if let Ok(text) = tokio::fs::read_to_string(&answer).await {
             match text.trim() {
-                "allow" => break Some(Decision::Allow),
-                "allow_session" => break Some(Decision::AllowSession),
+                "allow" if !announce_only => break Some(Decision::Allow),
+                "allow_session" if !announce_only => break Some(Decision::AllowSession),
                 "deny" => break Some(Decision::Deny),
                 _ => {}
             }

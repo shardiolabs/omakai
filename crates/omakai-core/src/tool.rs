@@ -53,11 +53,14 @@ pub struct ToolCtx {
     pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
     /// True when the turn is running unattended (e.g. a scheduled trigger) with nobody to prompt.
     pub unattended: bool,
+    /// True when the turn came from a channel set to read-only. Such a turn is refused
+    /// anything that asks, so a tool that prompts by itself must refuse too.
+    pub read_only: bool,
 }
 
 impl ToolCtx {
     pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
-        Self { session: session.into(), cwd, cancel, events: None, unattended: false }
+        Self { session: session.into(), cwd, cancel, events: None, unattended: false, read_only: false }
     }
 }
 

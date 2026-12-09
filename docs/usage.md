@@ -43,6 +43,8 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
 
+Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read, a request from a channel. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
+
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
 Commands that need `sudo` open in a terminal window, where you type the password yourself.

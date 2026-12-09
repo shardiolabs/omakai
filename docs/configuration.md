@@ -37,7 +37,7 @@ api_key_file = "/path/to/key"
 
 [approvals]
 timeout_secs = 120             # an unanswered request counts as a no
-notify = true                  # also ask through a desktop notification
+notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 yolo = false                   # allow everything that would ask
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
 

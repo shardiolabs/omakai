@@ -636,6 +636,7 @@ impl Agent {
             cancel: turn.cancel.clone(),
             events: Some(turn.events.clone()),
             unattended: turn.unattended.is_some(),
+            read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
         let output = tokio::select! {
             output = tool.call(args, &ctx) => output,

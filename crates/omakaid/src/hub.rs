@@ -217,6 +217,10 @@ impl Approver for Hub {
         let notification = async {
             if self.notify {
                 match omakai_omarchy::notify_approval(&approval).await {
+                    // The toast may have cut the command short, so for an approval that
+                    // always asks it can only refuse. It offers no Allow; this holds even
+                    // if one arrives.
+                    Some(Decision::Allow | Decision::AllowSession) if approval.always_ask => std::future::pending().await,
                     Some(decision) => decision,
                     None => std::future::pending().await,
                 }
