@@ -15,7 +15,7 @@ use omakai_core::{
     ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -206,21 +206,28 @@ impl Agent {
                     return reply(last_text, StopReason::Cancelled);
                 }
             };
-            // Run the call and forward its deltas as they arrive.
+            // Run the call and forward its deltas as they arrive. If the client pauses or lags,
+            // coalesce overflow into `pending` (bounded by `max_output_tokens`) so we neither drop
+            // bytes nor hold `model_slot` waiting on a slow reader.
             let (tx, mut rx) = mpsc::channel::<ModelEvent>(64);
             let chat = client.chat(request, tx, cancel.clone());
             tokio::pin!(chat);
             let mut streamed = String::new();
-            let mut client_stalled = false;
+            let mut pending: VecDeque<Event> = VecDeque::new();
             let outcome = loop {
                 tokio::select! {
                     out = &mut chat => {
                         while let Ok(ev) = rx.try_recv() {
-                            forward(ev, &events, &cancel, &mut streamed, &mut client_stalled).await;
+                            enqueue_delta(ev, &events, &mut streamed, &mut pending);
                         }
                         break Some(out);
                     }
-                    Some(ev) = rx.recv() => forward(ev, &events, &cancel, &mut streamed, &mut client_stalled).await,
+                    Some(ev) = rx.recv() => enqueue_delta(ev, &events, &mut streamed, &mut pending),
+                    Ok(permit) = events.reserve(), if !pending.is_empty() => {
+                        if let Some(ev) = pending.pop_front() {
+                            permit.send(ev);
+                        }
+                    }
                     _ = cancel.cancelled() => break None,
                 }
             };
@@ -238,6 +245,24 @@ impl Agent {
                 }
                 None => bail!("The model call stopped without a result."),
             };
+
+            // Deliver any deltas buffered while the client fell behind, after releasing `model_slot`.
+            while let Some(ev) = pending.pop_front() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = events.send(ev) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                let said = if streamed.trim().is_empty() { CANCELLED_NOTE } else { streamed.as_str() };
+                store.append(&session.id, &Message::assistant(said, vec![]))?;
+                return reply(streamed, StopReason::Cancelled);
+            }
 
             let usage = &outcome.usage;
             let _ = events
@@ -583,12 +608,19 @@ impl Agent {
     }
 }
 
-async fn forward(
+fn push_pending(pending: &mut VecDeque<Event>, event: Event) {
+    match (pending.back_mut(), event) {
+        (Some(Event::TextDelta { text: prev }), Event::TextDelta { text }) => prev.push_str(&text),
+        (Some(Event::ReasoningDelta { text: prev }), Event::ReasoningDelta { text }) => prev.push_str(&text),
+        (_, ev) => pending.push_back(ev),
+    }
+}
+
+fn enqueue_delta(
     event: ModelEvent,
     events: &mpsc::Sender<Event>,
-    cancel: &CancellationToken,
     streamed: &mut String,
-    client_stalled: &mut bool,
+    pending: &mut VecDeque<Event>,
 ) {
     let event = match event {
         ModelEvent::TextDelta(text) => {
@@ -597,19 +629,13 @@ async fn forward(
         }
         ModelEvent::ReasoningDelta(text) => Event::ReasoningDelta { text },
     };
-    if *client_stalled {
-        let _ = events.try_send(event);
-        return;
-    }
-    // Never let a stopped/slow client hold `model_slot` indefinitely or ignore `Call::Cancel`.
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {}
-        res = tokio::time::timeout(std::time::Duration::from_millis(500), events.send(event)) => {
-            if res.is_err() {
-                *client_stalled = true;
-            }
+    if pending.is_empty() {
+        match events.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(ev)) => push_pending(pending, ev),
         }
+    } else {
+        push_pending(pending, event);
     }
 }
 

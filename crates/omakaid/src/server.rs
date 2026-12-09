@@ -459,8 +459,14 @@ async fn bind(socket: &Path) -> Result<(UnixListener, std::fs::File)> {
         .truncate(false)
         .open(&lock_path)
         .with_context(|| format!("cannot open {}", lock_path.display()))?;
-    if lock_file.try_lock().is_err() {
-        anyhow::bail!("omakaid is already running on {}. Run `omakai status` or `omakai daemon restart`.", socket.display());
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("omakaid is already running on {}. Run `omakai status` or `omakai daemon restart`.", socket.display());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("cannot lock {}", lock_path.display()));
+        }
     }
     if socket.exists() {
         if UnixStream::connect(socket).await.is_ok() {
