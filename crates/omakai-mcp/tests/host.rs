@@ -216,7 +216,7 @@ async fn add_and_remove_round_trip() {
     let host = fx.start(&Config::default()).await;
 
     let target = format!("'{}' --flag", server_bin());
-    host.add(McpAddParams { name: "local".into(), target, env: vec![("OMAKAI_TEST_VAR".into(), "42".into())] })
+    host.add(McpAddParams { name: "local".into(), target, env: vec![("OMAKAI_TEST_VAR".into(), "42".into())], ..Default::default() })
         .await
         .unwrap();
     let text = fx.text();
@@ -230,7 +230,7 @@ async fn add_and_remove_round_trip() {
     assert_eq!(out.content, "42");
 
     // A URL is a remote server. Nothing listens there: it is added and listed with the error.
-    host.add(McpAddParams { name: "remote".into(), target: "http://127.0.0.1:1/mcp".into(), env: vec![] })
+    host.add(McpAddParams { name: "remote".into(), target: "http://127.0.0.1:1/mcp".into(), ..Default::default() })
         .await
         .unwrap();
     assert!(fx.text().contains("url = \"http://127.0.0.1:1/mcp\""), "{}", fx.text());
@@ -240,9 +240,9 @@ async fn add_and_remove_round_trip() {
     assert_eq!(remote.target, "http://127.0.0.1:1/mcp");
     assert!(remote.detail.as_deref().unwrap().contains("127.0.0.1:1"), "{:?}", remote.detail);
 
-    let dup = host.add(McpAddParams { name: "local".into(), target: "x".into(), env: vec![] }).await.unwrap_err();
+    let dup = host.add(McpAddParams { name: "local".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(dup.to_string().contains("already exists"), "{dup}");
-    let bad = host.add(McpAddParams { name: "a b".into(), target: "x".into(), env: vec![] }).await.unwrap_err();
+    let bad = host.add(McpAddParams { name: "a b".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(bad.to_string().contains("server name"), "{bad}");
 
     // What was written is what a fresh host reads.
@@ -373,5 +373,124 @@ async fn a_server_that_dies_is_reported() {
     host.set_enabled("test", true).await.unwrap();
     assert_eq!(host.list().await[0].state, "connected");
     assert_eq!(tool(&host, "test__echo").await.call(json!({"text": "up"}), &ctx()).await.content, "up");
+    host.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandboxed_stdio_server_wraps_command_with_bwrap_and_rejects_remote_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new("");
+    let args_log = fx._dir.path().join("bwrap.args");
+    let rw_dir = fx._dir.path().join("rw-data");
+    std::fs::create_dir_all(&rw_dir).unwrap();
+
+    // Fake bwrap: logs every flag, then execs whatever follows `--`.
+    let fake_bwrap = fx._dir.path().join("fake-bwrap");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" > "{log}"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    exec "$@"
+  fi
+  shift
+done
+exit 2
+"#,
+        log = args_log.display()
+    );
+    std::fs::write(&fake_bwrap, script).unwrap();
+    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = Config::default();
+    config.sandbox.bwrap_binary = Some(fake_bwrap);
+    let host = fx.start(&config).await;
+
+    // Sandbox flags on a remote URL are rejected cleanly.
+    let err = host
+        .add(McpAddParams {
+            name: "badremote".into(),
+            target: "https://mcp.example.invalid/mcp".into(),
+            sandbox: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("local command"), "{err}");
+
+    host.add(McpAddParams {
+        name: "box".into(),
+        target: format!("'{}'", server_bin()),
+        sandbox: true,
+        sandbox_rw: vec![rw_dir.display().to_string()],
+        sandbox_no_net: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(host.list().await[0].state, "connected");
+    assert_eq!(tool(&host, "box__echo").await.call(json!({"text": "isolated"}), &ctx()).await.content, "isolated");
+
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged.contains("--die-with-parent"), "{logged}");
+    assert!(logged.contains("--unshare-pid"), "{logged}");
+    assert!(logged.contains("--ro-bind / /"), "{logged}");
+    assert!(logged.contains("--tmpfs /tmp"), "{logged}");
+    assert!(logged.contains("--unshare-net"), "{logged}");
+    let rw_flag = format!("--bind {} {}", rw_dir.display(), rw_dir.display());
+    assert!(logged.contains(&rw_flag), "{logged}");
+    if std::path::Path::new("/run/user").is_dir() {
+        let bind_pos = logged.find(&rw_flag).unwrap();
+        let mask_pos = logged.find("--tmpfs /run/user").expect("must mask /run/user");
+        assert!(mask_pos > bind_pos, "masks must come AFTER --bind so parent binds cannot uncover them: {logged}");
+    }
+
+    // `/` as a writable bind, plus relative and missing sandbox paths, are refused with clear errors.
+    let root_err = host
+        .add(McpAddParams {
+            name: "rootbox".into(),
+            target: format!("'{}'", server_bin()),
+            sandbox: true,
+            sandbox_rw: vec!["/".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(root_err.to_string().contains("`/`"), "{root_err}");
+
+    let rel_err = host
+        .add(McpAddParams {
+            name: "relbox".into(),
+            target: format!("'{}'", server_bin()),
+            sandbox: true,
+            sandbox_rw: vec!["relative/dir".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(rel_err.to_string().contains("relative/dir") && rel_err.to_string().contains("absolute"), "{rel_err}");
+
+    let missing_path = fx._dir.path().join("does-not-exist").display().to_string();
+    let miss_err = host
+        .add(McpAddParams {
+            name: "missbox".into(),
+            target: format!("'{}'", server_bin()),
+            sandbox: true,
+            sandbox_ro: vec![missing_path.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(miss_err.to_string().contains(&missing_path) && miss_err.to_string().contains("does not exist"), "{miss_err}");
+
+    let saved = fx.text();
+    assert!(saved.contains("sandbox = true"), "{saved}");
+    assert!(saved.contains("sandbox_no_net = true"), "{saved}");
+
     host.shutdown().await;
 }

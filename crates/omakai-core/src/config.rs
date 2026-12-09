@@ -15,6 +15,7 @@ pub struct Config {
     pub approvals: ApprovalConfig,
     pub mcp: McpConfig,
     pub skills: SkillsConfig,
+    pub sandbox: SandboxConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +243,22 @@ pub struct SkillsConfig {
     /// Also load the skills Omarchy ships for coding agents. Off by default: they are long
     /// and written for large models, and they crowd the index a small model has to read.
     pub include_omarchy: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Run `shell` tool commands inside Linux `bwrap` (bubblewrap): read-only `/`, private
+    /// `/tmp`, and writable `cwd` plus `rw_paths`. Off by default.
+    pub shell: bool,
+    /// Extra directories mounted read-write inside the `shell` sandbox.
+    pub rw_paths: Vec<PathBuf>,
+    /// Extra directories mounted read-only inside the `shell` sandbox.
+    pub ro_paths: Vec<PathBuf>,
+    /// Drop network access (`--unshare-net`) inside the `shell` sandbox.
+    pub unshare_net: bool,
+    /// Override path to the `bwrap` binary (defaults to searching `PATH`).
+    pub bwrap_binary: Option<PathBuf>,
 }
 
 impl Config {

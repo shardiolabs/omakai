@@ -172,12 +172,43 @@ fn say_servers(reply: Reply, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Expand leading `~` and resolve relative sandbox bind paths against the caller's cwd so the
+/// daemon receives an unambiguous existing absolute path.
+fn resolve_sandbox_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Usage("sandbox path cannot be empty".into()).into());
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage(format!("cannot expand `{trimmed}`: HOME is not set")))?;
+        std::path::PathBuf::from(home).join(rest)
+    } else if trimmed == "~" {
+        let home = std::env::var_os("HOME").ok_or_else(|| Usage("cannot expand `~`: HOME is not set".into()))?;
+        std::path::PathBuf::from(home)
+    } else {
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().context("cannot determine current directory")?.join(p)
+        }
+    };
+    if !expanded.exists() {
+        return Err(Usage(format!("sandbox path `{}` does not exist", expanded.display())).into());
+    }
+    Ok(expanded.display().to_string())
+}
+
 pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
     // Check arguments before talking to the daemon, so usage errors never depend on it.
     let action = match action {
-        Some(McpCmd::Add { name, target, env }) => {
+        Some(McpCmd::Add { name, target, env, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
-            Ok(McpAddParams { name, target: target.join(" "), env })
+            let sandbox_rw = sandbox_rw.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
+            let sandbox_ro = sandbox_ro.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
+            let sandbox = sandbox || !sandbox_rw.is_empty() || !sandbox_ro.is_empty() || no_net;
+            Ok(McpAddParams { name, target: target.join(" "), env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net: no_net })
         }
         other => Err(other),
     };

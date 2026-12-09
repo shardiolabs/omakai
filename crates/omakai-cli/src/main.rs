@@ -217,6 +217,18 @@ pub enum McpCmd {
         /// Environment for a local server, KEY=VALUE; repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// Run a local server inside Linux `bwrap` (bubblewrap) with `/` read-only
+        #[arg(long)]
+        sandbox: bool,
+        /// Directory mounted read-write inside the sandbox (implies --sandbox; repeat for more)
+        #[arg(long, value_name = "PATH")]
+        sandbox_rw: Vec<String>,
+        /// Directory mounted read-only inside the sandbox (implies --sandbox; repeat for more)
+        #[arg(long, value_name = "PATH")]
+        sandbox_ro: Vec<String>,
+        /// Disable network access inside the sandbox (--unshare-net; implies --sandbox)
+        #[arg(long)]
+        no_net: bool,
     },
     Remove { name: String },
     Enable { name: String },

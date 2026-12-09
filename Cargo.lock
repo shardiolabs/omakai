@@ -1695,6 +1695,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "libc",
  "omakai-core",
  "omakai-proto",
  "reqwest",

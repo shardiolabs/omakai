@@ -354,8 +354,151 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+/// Build a `bwrap` (bubblewrap) wrapper around `program` and `args`: read-only `/`,
+/// private `/tmp`, writable `sandbox.rw_paths` and non-home `cwd`, optional `--unshare-net`,
+/// `--die-with-parent`, and `--tmpfs` masks applied last so parent binds never uncover them.
+pub fn wrap_bwrap(
+    env: &Env,
+    sandbox: &omakai_core::config::SandboxConfig,
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Result<Command, String> {
+    let bwrap = match sandbox.bwrap_binary.as_deref() {
+        Some(path) if is_executable(path) => path.to_path_buf(),
+        Some(path) => {
+            return Err(format!(
+                "Sandbox enabled, but configured bwrap binary `{}` is missing or not executable.",
+                path.display()
+            ));
+        }
+        None => env.find("bwrap").ok_or_else(|| {
+            "Sandbox enabled, but `bwrap` (bubblewrap) was not found on PATH. Install bubblewrap (`sudo pacman -S bubblewrap`) or set `[sandbox] shell = false`.".to_string()
+        })?,
+    };
+    let masks = sensitive_sandbox_masks();
+    let mut cmd = env.command(&bwrap);
+    cmd.args([
+        "--die-with-parent",
+        "--unshare-pid",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    if sandbox.unshare_net {
+        cmd.arg("--unshare-net");
+    }
+    for path in &sandbox.ro_paths {
+        if !path.is_absolute() {
+            return Err(format!(
+                "Sandbox `ro_paths` entry `{}` must be an absolute path.",
+                path.display()
+            ));
+        }
+        if !path.exists() {
+            return Err(format!(
+                "Sandbox `ro_paths` entry `{}` does not exist.",
+                path.display()
+            ));
+        }
+        cmd.arg("--ro-bind").arg(path).arg(path);
+    }
+    for path in &sandbox.rw_paths {
+        if !path.is_absolute() {
+            return Err(format!(
+                "Sandbox `rw_paths` entry `{}` must be an absolute path.",
+                path.display()
+            ));
+        }
+        if !path.exists() {
+            return Err(format!(
+                "Sandbox `rw_paths` entry `{}` does not exist.",
+                path.display()
+            ));
+        }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if path == Path::new("/") || canon == Path::new("/") {
+            return Err("Sandbox `rw_paths` cannot include `/` (it would make the whole filesystem writable).".to_string());
+        }
+        cmd.arg("--bind").arg(path).arg(path);
+    }
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        if should_bind_cwd_rw(dir, &masks) {
+            cmd.arg("--bind").arg(dir).arg(dir);
+        }
+        cmd.arg("--chdir").arg(dir);
+    }
+    // Apply masks AFTER all binds: bwrap processes mounts in order, so a parent `--bind`
+    // (e.g. `rw_paths = ["/home/user"]`) must never uncover masked credential or runtime dirs.
+    for mask in &masks {
+        cmd.arg("--tmpfs").arg(mask);
+    }
+    cmd.arg("--").arg(program).args(args);
+    Ok(cmd)
+}
+
+fn should_bind_cwd_rw(dir: &Path, masks: &[PathBuf]) -> bool {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if dir == Path::new("/") || canon_dir == Path::new("/") {
+        return false;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        if dir == home || canon_dir == canon_home {
+            return false;
+        }
+    }
+    !masks.iter().any(|mask| {
+        let canon_mask = std::fs::canonicalize(mask).unwrap_or_else(|_| mask.clone());
+        mask.starts_with(dir) || canon_mask.starts_with(&canon_dir)
+    })
+}
+
+fn push_mask_if_dir(masks: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.is_absolute() || !p.is_dir() {
+        return;
+    }
+    if !masks.contains(&p) {
+        masks.push(p.clone());
+    }
+    if let Ok(canon) = std::fs::canonicalize(&p)
+        && canon != p
+        && canon.is_dir()
+        && !masks.contains(&canon)
+    {
+        masks.push(canon);
+    }
+}
+
+fn sensitive_sandbox_masks() -> Vec<PathBuf> {
+    let mut masks = Vec::new();
+    let run_user = PathBuf::from("/run/user");
+    push_mask_if_dir(&mut masks, run_user.clone());
+    if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && !xdg_rt.starts_with(&run_user)
+    {
+        push_mask_if_dir(&mut masks, xdg_rt);
+    }
+    push_mask_if_dir(&mut masks, omakai_core::paths::config_dir());
+    push_mask_if_dir(&mut masks, omakai_core::paths::state_dir());
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".ssh", ".gnupg", ".aws", ".config/omakai", ".local/state/omakai"] {
+            push_mask_if_dir(&mut masks, home.join(rel));
+        }
+    }
+    masks
+}
+
 /// Run `cmd` to the end, to `timeout`, or until `cancel`, whichever comes first. The
 /// child gets its own process group so stopping it also stops what it started.
+/// On Linux, sets `PR_SET_NO_NEW_PRIVS` so background tool calls cannot escalate via setuid.
 pub async fn run(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
     run_inner(cmd, timeout, cap, cancel, true).await
 }
@@ -374,6 +517,16 @@ async fn run_inner(
     merge_stderr: bool,
 ) -> Finished {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and takes no pointers.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
