@@ -249,10 +249,14 @@ impl CdpClient {
         self.cached_ref_for_tab(&tab_id, ref_id)
     }
 
+    pub(crate) fn cached_url_for_tab(&self, tab_id: &str) -> Option<String> {
+        let guard = self.snapshot_cache.lock().ok()?;
+        guard.get(tab_id).map(|s| s.url.clone())
+    }
+
     pub(crate) fn cached_url_for_active(&self) -> Option<String> {
         let tab_id = self.active_id_sync()?;
-        let guard = self.snapshot_cache.lock().ok()?;
-        guard.get(&tab_id).map(|s| s.url.clone())
+        self.cached_url_for_tab(&tab_id)
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -430,7 +434,17 @@ impl CdpClient {
                 "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
             )
         })?;
-        Ok(targets.into_iter().filter(|t| t.kind == "page").collect())
+        let pages: Vec<TargetInfo> = targets.into_iter().filter(|t| t.kind == "page").collect();
+        for p in &pages {
+            if !p.url.trim().is_empty()
+                && let Ok(mut guard) = self.snapshot_cache.lock()
+            {
+                guard
+                    .entry(p.id.clone())
+                    .or_insert_with(|| CachedSnapshot { url: p.url.clone(), refs: HashMap::new() });
+            }
+        }
+        Ok(pages)
     }
 
     /// Look up one tab by id without activating or switching to it (strictly read-only).
@@ -440,6 +454,15 @@ impl CdpClient {
             .into_iter()
             .find(|p| p.id == tab_id)
             .ok_or_else(|| anyhow!("no browser tab `{tab_id}` found. Run browser__tabs to list open tabs."))
+    }
+
+    /// Return the currently selected active page without falling back to another tab.
+    /// Used by interactive tools so `call()` always targets the exact tab `risk()` inspected.
+    pub(crate) async fn active_page_strict(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let Some(wanted) = self.active_id_sync() else {
+            bail!("No active browser tab is selected. Call browser__snapshot or browser__navigate first.");
+        };
+        self.find_page(&wanted, cancel).await
     }
 
     /// Return the currently selected page target, or fall back to the first open page.
@@ -566,9 +589,10 @@ impl CdpClient {
         }
     }
 
-    /// Evaluate a JS expression in an isolated world on the active page (falling back to the main
-    /// world only when the DevTools target does not support `Page.createIsolatedWorld`) and return
-    /// its JSON value. Page-controlled exception details are never forwarded raw to the model.
+    /// Evaluate a JS expression in an isolated world on the active page and return its JSON value.
+    /// Fails closed if `Page.createIsolatedWorld` is rejected or returns no executionContextId so
+    /// page scripts never run in the page's untrusted main world. Page-controlled exception details
+    /// are never forwarded raw to the model.
     pub(crate) async fn eval_json(
         &self,
         target: &TargetInfo,
@@ -596,19 +620,24 @@ impl CdpClient {
                 if v.get("id").and_then(Value::as_u64) != Some(iso_id) {
                     continue;
                 }
+                if v.get("error").is_some() {
+                    break None;
+                }
                 break v.get("result").and_then(|r| r.get("executionContextId")).and_then(Value::as_i64);
+            };
+            let Some(cid) = context_id else {
+                ws.close().await;
+                bail!("browser refused to create an isolated script world for this tab");
             };
 
             let eval_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mut params = json!({
+            let params = json!({
                 "expression": expression,
                 "returnByValue": true,
                 "awaitPromise": false,
                 "userGesture": true,
+                "contextId": cid,
             });
-            if let Some(cid) = context_id {
-                params["contextId"] = json!(cid);
-            }
             let eval_req = json!({ "id": eval_id, "method": "Runtime.evaluate", "params": params });
             ws.send_text(&eval_req.to_string()).await?;
             let res = loop {

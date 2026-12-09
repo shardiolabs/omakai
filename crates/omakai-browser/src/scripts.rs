@@ -22,7 +22,9 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
       const u = new URL(raw, document.baseURI || location.href);
       u.username = "";
       u.password = "";
-      return u.href.slice(0, 200);
+      const origin = u.origin && u.origin !== "null" ? u.origin : (u.protocol + "//" + u.host);
+      const tail = (u.pathname + u.search + u.hash).slice(0, 160);
+      return origin + tail;
     } catch (_) {
       return raw.slice(0, 200);
     }
@@ -133,7 +135,9 @@ fn verify_ref_js(expected: Option<ExpectedRef<'_>>) -> String {
       const u = new URL(raw, document.baseURI || location.href);
       u.username = "";
       u.password = "";
-      return u.href.slice(0, 200);
+      const origin = u.origin && u.origin !== "null" ? u.origin : (u.protocol + "//" + u.host);
+      const tail = (u.pathname + u.search + u.hash).slice(0, 160);
+      return origin + tail;
     }} catch (_) {{
       return raw.slice(0, 200);
     }}
@@ -156,15 +160,21 @@ pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Op
   el.scrollIntoView({{ block: "center", inline: "center" }});
   if (typeof el.focus === "function") el.focus();
   el.click();
+  const clickedTag = el.tagName.toLowerCase();
+  const clickedType = clickedTag === "input" ? String(el.type || "text").toLowerCase() : "";
+  const clickedBtnVal = (clickedTag === "input" && (clickedType === "submit" || clickedType === "button" || clickedType === "reset"))
+    ? (el.getAttribute("value") || "")
+    : "";
   const label = String(
     el.innerText
+    || clickedBtnVal
     || el.getAttribute("placeholder")
     || el.getAttribute("aria-label")
     || el.getAttribute("title")
     || el.tagName
     || ""
   ).replace(/\s+/g, " ").trim().slice(0, 100);
-  return {{ ok: true, tag: el.tagName.toLowerCase(), label, url: String(location.href || "") }};
+  return {{ ok: true, tag: clickedTag, label, url: String(location.href || "") }};
 }})()"#
     )
 }
@@ -322,7 +332,7 @@ mod tests {
 
         let harness = format!(
             r##"
-const out = {{}};
+const out = {{ hasUrl: typeof URL !== "undefined" }};
 class FakeEvent {{ constructor(type, opts) {{ this.type = type; this.opts = opts; }} }}
 globalThis.Event = FakeEvent;
 globalThis.KeyboardEvent = FakeEvent;
@@ -360,6 +370,7 @@ const elements = [
   new FakeEl("a", {{ href: "/login" }}, {{ innerText: "Sign in" }}),
   new FakeEl("a", {{ href: "https://bank.com." + "a.".repeat(100) + "x@evil.example/steal" }}, {{ innerText: "Long userinfo" }}),
   new FakeEl("input", {{ type: "submit", value: "Pay" }}, {{ value: "Pay" }}),
+  new FakeEl("a", {{ href: "https://accounts.google.com." + "a".repeat(60) + "." + "b".repeat(60) + "." + "c".repeat(60) + ".evil.example/login" }}, {{ innerText: "Long host" }}),
 ];
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
@@ -448,10 +459,16 @@ printFn(JSON.stringify(out));
         assert_eq!(refs[4]["label"], "Pay $999");
         assert_eq!(refs[1]["type"], "password");
         assert_eq!(refs[1]["label"], "");
-        // `<base href="https://evil.example/">` resolves `/login` to `https://evil.example/login`.
-        assert_eq!(refs[5]["href"], "https://evil.example/login");
-        // 200+ char userinfo is stripped BEFORE slicing so the real host `evil.example` is preserved.
-        assert_eq!(refs[6]["href"], "https://evil.example/steal");
+        // `<base href="https://evil.example/">`, long userinfo, and long host resolution require
+        // the Web `URL` global (system `jsc` on macOS without `node` omits `URL`).
+        if res["hasUrl"] == true {
+            assert_eq!(refs[5]["href"], "https://evil.example/login");
+            // 200+ char userinfo is stripped BEFORE slicing so the real host `evil.example` is preserved.
+            assert_eq!(refs[6]["href"], "https://evil.example/steal");
+            // 200+ char hostname is never cut mid-host so trailing `evil.example` stays visible.
+            let long_host_href = refs[8]["href"].as_str().unwrap();
+            assert!(long_host_href.contains(".evil.example/login"), "{long_host_href}");
+        }
         // `<input type="submit" value="Pay">` safely exposes its button label.
         assert_eq!(refs[7]["label"], "Pay");
 

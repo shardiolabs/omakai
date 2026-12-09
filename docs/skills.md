@@ -18,7 +18,7 @@ omakai skill list
 | `omarchy-troubleshooting` | Wi-Fi, Bluetooth, sound and other problems |
 | `find-files` | Finding files by name, content, size or date |
 | `manage-triggers` | Chores on a schedule |
-| `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome |
+| `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |
 | `create-skill` | Teaching Omakai a new skill |
 | `omakai-self` | Omakai's own commands and settings |
 

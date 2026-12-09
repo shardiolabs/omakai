@@ -180,7 +180,8 @@ fn format_snapshot_inner(v: &Value) -> String {
             let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
             let role = item.get("role").and_then(Value::as_str).unwrap_or("");
             let label = sanitize_inline(item.get("label").and_then(Value::as_str).unwrap_or(""), 100);
-            let href = sanitize_inline(item.get("href").and_then(Value::as_str).unwrap_or(""), 140);
+            let raw_href = item.get("href").and_then(Value::as_str).unwrap_or("");
+            let href = format_href_for_approval(&url, raw_href);
 
             let kind = format_kind(tag, ty, role);
             let mut line = format!("  [{n}] {kind}");
@@ -394,13 +395,24 @@ impl Tool for ClickTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        if args.get("ref").and_then(Value::as_u64).is_none()
-            && args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-            && self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty())
-        {
+        if let Some(n) = args.get("ref").and_then(Value::as_u64) {
+            if self.cdp.cached_ref_for_active(n).is_none() {
+                return RiskDecision::deny(
+                    format!("browser click #{n}"),
+                    "Element ref is not cached for the active tab. Call browser__snapshot on the active tab first so the approval shows the exact element and page.",
+                );
+            }
+        } else if args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+            if self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty()) {
+                return RiskDecision::deny(
+                    format!("browser click {}", describe_target(&self.cdp, args)),
+                    "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being clicked.",
+                );
+            }
+        } else {
             return RiskDecision::deny(
-                format!("browser click {}", describe_target(&self.cdp, args)),
-                "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being clicked.",
+                "browser click",
+                "Provide either `ref` (from browser__snapshot) or `selector`.",
             );
         }
         let target = describe_target(&self.cdp, args);
@@ -413,7 +425,7 @@ impl Tool for ClickTool {
         if ref_id.is_none() && selector.is_none() {
             return ToolOutput::error("Provide either `ref` (from browser__snapshot) or `selector`.");
         }
-        let page = match self.cdp.active_page(false, &ctx.cancel).await {
+        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
@@ -481,13 +493,24 @@ impl Tool for TypeTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        if args.get("ref").and_then(Value::as_u64).is_none()
-            && args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-            && self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty())
-        {
+        if let Some(n) = args.get("ref").and_then(Value::as_u64) {
+            if self.cdp.cached_ref_for_active(n).is_none() {
+                return RiskDecision::deny(
+                    format!("browser type #{n}"),
+                    "Input ref is not cached for the active tab. Call browser__snapshot on the active tab first so the approval shows the exact field and page.",
+                );
+            }
+        } else if args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+            if self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty()) {
+                return RiskDecision::deny(
+                    format!("browser type {}", describe_target(&self.cdp, args)),
+                    "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being typed into.",
+                );
+            }
+        } else {
             return RiskDecision::deny(
-                format!("browser type {}", describe_target(&self.cdp, args)),
-                "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being typed into.",
+                "browser type",
+                "Provide either `ref` (from browser__snapshot) or `selector`.",
             );
         }
         let target = describe_target(&self.cdp, args);
@@ -512,7 +535,7 @@ impl Tool for TypeTool {
         }
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-        let page = match self.cdp.active_page(false, &ctx.cancel).await {
+        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
@@ -579,15 +602,29 @@ impl Tool for PressTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        if let Some(dir) = args.get("scroll").and_then(Value::as_str) {
-            return RiskDecision::ask(format!("browser scroll {dir}"), "it scrolls the current web page");
-        }
-        let key = sanitize_inline(args.get("key").and_then(Value::as_str).unwrap_or("?"), 32);
-        RiskDecision::ask(format!("browser press {key}"), "it sends a key press to the current web page")
+        let label = if let Some(dir) = args.get("scroll").and_then(Value::as_str) {
+            format!("browser scroll {}", sanitize_inline(dir, 16))
+        } else {
+            let key = sanitize_inline(args.get("key").and_then(Value::as_str).unwrap_or("?"), 32);
+            format!("browser press {key}")
+        };
+        let Some(url) = self.cdp.cached_url_for_active().filter(|u| !u.is_empty()) else {
+            return RiskDecision::deny(
+                label,
+                "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page receives the input.",
+            );
+        };
+        let host = page_host_for_approval(&url);
+        let reason = if args.get("scroll").is_some() {
+            "it scrolls the current web page"
+        } else {
+            "it sends a key press to the current web page"
+        };
+        RiskDecision::ask(format!("{label} on {host}"), reason)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let page = match self.cdp.active_page(false, &ctx.cancel).await {
+        let page = match self.cdp.active_page_strict(&ctx.cancel).await {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
@@ -647,8 +684,21 @@ impl Tool for HistoryTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         let action = sanitize_inline(args.get("action").and_then(Value::as_str).unwrap_or("?"), 20);
-        let tab = args.get("tab_id").and_then(Value::as_str).map(|t| format!(" {}", sanitize_inline(t, 32))).unwrap_or_default();
-        RiskDecision::ask(format!("browser {action}{tab}"), "it changes browser navigation or tabs")
+        let tab_id = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let tab_suffix = tab_id.map(|t| format!(" {}", sanitize_inline(t, 32))).unwrap_or_default();
+        let url = match (action.as_str(), tab_id) {
+            ("switch" | "close", Some(id)) => self.cdp.cached_url_for_tab(id),
+            _ => self.cdp.cached_url_for_active(),
+        }
+        .filter(|u| !u.is_empty());
+        let Some(url) = url else {
+            return RiskDecision::deny(
+                format!("browser {action}{tab_suffix}"),
+                "The target tab's page URL is not known yet. Call browser__tabs, browser__snapshot, or browser__navigate first so the approval names the site.",
+            );
+        };
+        let host = page_host_for_approval(&url);
+        RiskDecision::ask(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs")
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -666,7 +716,7 @@ impl Tool for HistoryTool {
             "close" => {
                 let tab_id = match args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     Some(id) => id.to_string(),
-                    None => match self.cdp.active_page(false, &ctx.cancel).await {
+                    None => match self.cdp.active_page_strict(&ctx.cancel).await {
                         Ok(p) => p.id,
                         Err(e) => return ToolOutput::error(format!("{e:#}")),
                     },
@@ -677,7 +727,7 @@ impl Tool for HistoryTool {
                 }
             }
             "reload" => {
-                let page = match self.cdp.active_page(false, &ctx.cancel).await {
+                let page = match self.cdp.active_page_strict(&ctx.cancel).await {
                     Ok(p) => p,
                     Err(e) => return ToolOutput::error(format!("{e:#}")),
                 };
@@ -691,7 +741,7 @@ impl Tool for HistoryTool {
                 }
             }
             "back" | "forward" => {
-                let page = match self.cdp.active_page(false, &ctx.cancel).await {
+                let page = match self.cdp.active_page_strict(&ctx.cancel).await {
                     Ok(p) => p,
                     Err(e) => return ToolOutput::error(format!("{e:#}")),
                 };
@@ -737,8 +787,24 @@ async fn wait_for_ready(cdp: &CdpClient, page: &crate::cdp::TargetInfo, cancel: 
     }
 }
 
-/// Format an element's `href` for an approval prompt with its resolved host first and userinfo
-/// stripped so a long `https://bank.com/...@evil.com` link cannot spoof the destination.
+/// Extract the full `host[:port]` (or scheme/fallback for non-HTTP pages like `about:blank`)
+/// without ever cutting inside the hostname.
+fn page_host_for_approval(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(p) => sanitize_inline_unbounded(&format!("{host}:{p}")),
+                None => sanitize_inline_unbounded(host),
+            };
+        }
+        return sanitize_inline(parsed.as_str(), 60);
+    }
+    sanitize_inline(url, 80)
+}
+
+/// Format an element's `href` for an approval prompt or snapshot line with userinfo stripped
+/// and the entire hostname preserved (never cutting mid-host so long subdomain prefixes cannot
+/// hide the real destination domain).
 fn format_href_for_approval(page_url: &str, raw_href: &str) -> String {
     let trimmed = raw_href.trim();
     if trimmed.is_empty() {
@@ -754,8 +820,10 @@ fn format_href_for_approval(page_url: &str, raw_href: &str) -> String {
                 Some(p) => format!("{host}:{p}"),
                 None => host.to_string(),
             };
+            let clean_host = sanitize_inline_unbounded(&host_port);
             let rest = format!("{}{}", url.path(), url.query().map(|q| format!("?{q}")).unwrap_or_default());
-            return sanitize_inline(&format!("{host_port}{rest}"), 120);
+            let clean_rest = sanitize_inline(&rest, 80);
+            return format!("{clean_host}{clean_rest}");
         }
         return sanitize_inline(&format!("{}:", url.scheme()), 40);
     }

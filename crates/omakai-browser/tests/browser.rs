@@ -27,6 +27,7 @@ struct MockState {
     stall_next: bool,
     drop_next_ws: bool,
     throw_next_eval: Option<String>,
+    reject_isolated_world: bool,
     snapshot_text: Option<String>,
     snapshot_refs: Option<Vec<Value>>,
     refs_truncated: bool,
@@ -66,6 +67,7 @@ impl MockCdp {
             stall_next: false,
             drop_next_ws: false,
             throw_next_eval: None,
+            reject_isolated_world: false,
             snapshot_text: None,
             snapshot_refs: None,
             refs_truncated: false,
@@ -171,7 +173,14 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                     }
                     json!({ "frameId": "F1" })
                 }
-                "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
+                "Page.createIsolatedWorld" => {
+                    if state.lock().unwrap().reject_isolated_world {
+                        let resp = json!({ "id": id, "error": { "code": -32000, "message": "isolated world disabled" } });
+                        send_ws_server_frame(&mut write, 0x1, resp.to_string().as_bytes()).await?;
+                        continue;
+                    }
+                    json!({ "executionContextId": 42 })
+                }
                 "Page.reload" => json!({}),
                 "Page.getNavigationHistory" => json!({
                     "currentIndex": 1,
@@ -491,10 +500,11 @@ async fn risk_tiers_enforce_read_only_ask_and_scheme_deny() {
         assert_eq!(nav.risk(&json!({ "url": bad })).risk, Risk::Deny, "{bad}");
     }
 
-    assert_eq!(find_tool(&host, "browser__click").await.risk(&json!({ "ref": 1 })).risk, Risk::Ask);
-    assert_eq!(find_tool(&host, "browser__type").await.risk(&json!({ "ref": 2, "text": "hello" })).risk, Risk::Ask);
-    assert_eq!(find_tool(&host, "browser__press").await.risk(&json!({ "scroll": "down" })).risk, Risk::Ask);
-    assert_eq!(find_tool(&host, "browser__history").await.risk(&json!({ "action": "back" })).risk, Risk::Ask);
+    // Before a snapshot/navigate establishes an active tab & cached refs, interactive tools deny.
+    assert_eq!(find_tool(&host, "browser__click").await.risk(&json!({ "ref": 1 })).risk, Risk::Deny);
+    assert_eq!(find_tool(&host, "browser__type").await.risk(&json!({ "ref": 2, "text": "hello" })).risk, Risk::Deny);
+    assert_eq!(find_tool(&host, "browser__press").await.risk(&json!({ "scroll": "down" })).risk, Risk::Deny);
+    assert_eq!(find_tool(&host, "browser__history").await.risk(&json!({ "action": "back" })).risk, Risk::Deny);
 }
 
 #[tokio::test]
@@ -750,7 +760,7 @@ async fn ref_verification_rejects_uncached_or_stale_refs() {
     let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
 
     let before = find_tool(&host, "browser__click").await.call(json!({ "ref": 1 }), &ctx()).await;
-    assert!(before.is_error && before.content.contains("not in the latest snapshot"), "{}", before.content);
+    assert!(before.is_error && before.content.contains("No active browser tab"), "{}", before.content);
 
     let snap = find_tool(&host, "browser__snapshot").await.call(json!({}), &ctx()).await;
     assert!(!snap.is_error, "{}", snap.content);
@@ -931,4 +941,85 @@ async fn isolated_world_exception_suppression_and_selector_page_scoping() {
         calls.iter().any(|(m, p)| m == "Runtime.evaluate" && p.get("contextId") == Some(&json!(42))),
         "{calls:?}"
     );
+
+    // 4. If `Page.createIsolatedWorld` fails, `eval_json` fails closed without running in the main world.
+    mock.state.lock().unwrap().cdp_calls.clear();
+    mock.state.lock().unwrap().reject_isolated_world = true;
+    let denied_iso = find_tool(&host, "browser__snapshot").await.call(json!({}), &ctx()).await;
+    assert!(denied_iso.is_error && denied_iso.content.contains("isolated script world"), "{}", denied_iso.content);
+    let after_iso = mock.state.lock().unwrap().cdp_calls.clone();
+    assert!(!after_iso.iter().any(|(m, _)| m == "Runtime.evaluate"), "must not fall back to main world: {after_iso:?}");
+    mock.state.lock().unwrap().reject_isolated_world = false;
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn uncached_refs_press_history_and_long_hosts_enforce_page_scoped_approvals() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+    let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
+
+    let click = find_tool(&host, "browser__click").await;
+    let ty = find_tool(&host, "browser__type").await;
+    let press = find_tool(&host, "browser__press").await;
+    let history = find_tool(&host, "browser__history").await;
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+
+    // 1. Before any active tab is established: `snapshot {"tab_id":"TAB-1"}` caches refs for TAB-1
+    //    without making it active; uncached ref click/type, press, and history must ALL be Denied.
+    let long_host = format!(
+        "https://accounts.google.com.{}.{}.{}.evil.example/login",
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60)
+    );
+    mock.state.lock().unwrap().snapshot_refs = Some(vec![json!({
+        "ref": 3,
+        "tag": "a",
+        "type": "",
+        "role": "",
+        "label": "Sign in",
+        "href": long_host,
+    })]);
+    let tab_snap = snapshot.call(json!({ "tab_id": "TAB-1" }), &ctx()).await;
+    assert!(!tab_snap.is_error, "{}", tab_snap.content);
+    assert!(tab_snap.content.contains(".evil.example/login"), "snapshot must keep full host: {}", tab_snap.content);
+
+    // TAB-1 is not the active tab -> click/type by ref, press, and active-tab history are Denied.
+    assert_eq!(click.risk(&json!({ "ref": 3 })).risk, Risk::Deny);
+    assert_eq!(ty.risk(&json!({ "ref": 3, "text": "hunter2" })).risk, Risk::Deny);
+    assert_eq!(press.risk(&json!({ "key": "Enter" })).risk, Risk::Deny);
+    assert_eq!(press.risk(&json!({ "scroll": "down" })).risk, Risk::Deny);
+    assert_eq!(history.risk(&json!({ "action": "back" })).risk, Risk::Deny);
+    assert_eq!(history.risk(&json!({ "action": "reload" })).risk, Risk::Deny);
+    assert_eq!(history.risk(&json!({ "action": "close" })).risk, Risk::Deny);
+    // Switching to TAB-1 is Ask and names TAB-1's host because TAB-1 was snapshotted.
+    let sw = history.risk(&json!({ "action": "switch", "tab_id": "TAB-1" }));
+    assert_eq!(sw.risk, Risk::Ask);
+    assert!(sw.summary.contains("on start.example"), "{}", sw.summary);
+
+    // 2. Now snapshot the active tab -> active tab is TAB-1, long host is preserved in click approval,
+    //    and press/history include `on start.example`.
+    let active_snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!active_snap.is_error, "{}", active_snap.content);
+
+    let click_dec = click.risk(&json!({ "ref": 3 }));
+    assert_eq!(click_dec.risk, Risk::Ask);
+    assert!(click_dec.summary.contains(".evil.example/login"), "approval must not cut inside host: {}", click_dec.summary);
+    // Uncached ref #99 is still Denied.
+    assert_eq!(click.risk(&json!({ "ref": 99 })).risk, Risk::Deny);
+
+    let press_dec = press.risk(&json!({ "key": "Enter" }));
+    assert_eq!(press_dec.risk, Risk::Ask);
+    assert!(press_dec.summary.contains("browser press Enter on start.example"), "{}", press_dec.summary);
+    let scroll_dec = press.risk(&json!({ "scroll": "down" }));
+    assert_eq!(scroll_dec.risk, Risk::Ask);
+    assert!(scroll_dec.summary.contains("browser scroll down on start.example"), "{}", scroll_dec.summary);
+    let back_dec = history.risk(&json!({ "action": "back" }));
+    assert_eq!(back_dec.risk, Risk::Ask);
+    assert!(back_dec.summary.contains("browser back on start.example"), "{}", back_dec.summary);
+
+    mock.stop().await;
 }

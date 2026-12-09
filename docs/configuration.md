@@ -58,10 +58,13 @@ unshare_net = false            # drop network access inside the `shell` sandbox 
 [browser]
 enabled = false                # set true to expose native CDP browser navigation tools (`browser__*`)
 cdp_url = "http://127.0.0.1:9222"
+binary = ""                    # auto-detect Chromium/Chrome/Brave/Vivaldi on PATH, or set an explicit binary
 auto_launch = false            # set true to start a dedicated isolated Chromium
 attach_existing = false        # set true to attach to an already-running browser Omakai did not launch
 headless = false
+allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
+output_bytes = 16000           # max bytes returned by one browser tool call
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.
