@@ -76,17 +76,24 @@ impl Fake {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
-            .args(args)
+        self.run_with_stdin(args, None)
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin_data: Option<&str>) -> Run {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_omakai"));
+        cmd.args(args)
             .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
             .env("OMAKAI_CONFIG_DIR", self.config())
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
             .env("STUB_LOG", self.dir.path().join("log"))
-            .current_dir(self.dir.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        Run::from(out)
+            .current_dir(self.dir.path());
+        if let Some(data) = stdin_data {
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
+            Run::from(child.wait_with_output().unwrap())
+        } else {
+            Run::from(cmd.stdin(Stdio::null()).output().unwrap())
+        }
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -459,6 +466,89 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
     }
     assert_eq!(fake.log().trim(), "xdg-open https://auth.example/authorize?x=1");
     assert_eq!(fake.calls(), [Call::McpLogin { name: "files".into() }]);
+}
+
+#[test]
+fn mcp_add_sends_headers_and_rejects_bad_headers_without_echoing_value() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    let run = fake.run(&[
+        "mcp",
+        "add",
+        "docs",
+        "https://example.com/mcp",
+        "--header",
+        "Authorization=Bearer ${secret:token}",
+        "--header",
+        "X-Literal=p${w0rd!}x",
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        fake.calls(),
+        [Call::McpAdd(McpAddParams {
+            name: "docs".into(),
+            target: "https://example.com/mcp".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer ${secret:token}".into()),
+                ("X-Literal".into(), "p${w0rd!}x".into()),
+            ],
+            ..Default::default()
+        })]
+    );
+
+    // Bad header format or control char exits 2 and never echoes the header value.
+    assert_eq!(fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "NoEquals"]).code, 2);
+    let bad_name = fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "X-Key: secret123=val"]);
+    assert_eq!(bad_name.code, 2);
+    assert!(bad_name.stderr.contains("--header") && !bad_name.stderr.contains("secret123"), "{}", bad_name.stderr);
+    let bad_val = fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "X-Key=secret123\nInjected: 1"]);
+    assert_eq!(bad_val.code, 2);
+    assert!(bad_val.stderr.contains("X-Key") && !bad_val.stderr.contains("secret123"), "{}", bad_val.stderr);
+}
+
+#[test]
+fn mcp_secret_set_list_clear_send_rpc_calls() {
+    let fake = Fake::start(|r| match &r.call {
+        Call::McpSecretSet { .. } => vec![ok(r.id, Reply::Ok)],
+        Call::McpSecretList { .. } => vec![ok(r.id, Reply::McpSecrets { keys: vec!["api_key".into(), "token".into()] })],
+        Call::McpSecretClear { key, .. } => vec![ok(r.id, Reply::McpSecretCleared { removed: key == "token" })],
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+
+    let set = fake.run_with_stdin(&["mcp", "secret", "set", "docs", "token"], Some("my-secret-val\n"));
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    assert!(set.stdout.contains("Saved secret `token` for `docs`") && !set.stdout.contains("my-secret-val"), "{}", set.stdout);
+
+    let list = fake.run(&["mcp", "secret", "list", "docs"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    assert_eq!(list.stdout.lines().collect::<Vec<_>>(), ["api_key", "token"]);
+
+    let clear_hit = fake.run(&["mcp", "secret", "clear", "docs", "token"]);
+    assert_eq!(clear_hit.code, 0, "{}", clear_hit.stderr);
+    assert!(clear_hit.stdout.contains("Removed secret `token` for `docs`"), "{}", clear_hit.stdout);
+
+    let clear_miss = fake.run(&["mcp", "secret", "clear", "docs", "missing"]);
+    assert_eq!(clear_miss.code, 0, "{}", clear_miss.stderr);
+    assert!(clear_miss.stdout.contains("No secret `missing` stored for `docs`"), "{}", clear_miss.stdout);
+
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::McpSecretSet { server: "docs".into(), key: "token".into(), value: "my-secret-val".into() },
+            Call::McpSecretList { server: "docs".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "token".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "missing".into() },
+        ]
+    );
+
+    // Empty stdin on `secret set` fails cleanly with exit 2 and actionable message.
+    let empty = fake.run(&["mcp", "secret", "set", "docs", "token"]);
+    assert_eq!(empty.code, 2);
+    assert!(empty.stderr.contains("cannot be empty") && empty.stderr.contains("omakai mcp secret set docs token"), "{}", empty.stderr);
+
+    // Invalid server or key name exits 2 before even needing a daemon.
+    let down = Fake::down();
+    assert_eq!(down.run(&["mcp", "secret", "set", "bad__name", "token"]).code, 2);
+    assert_eq!(down.run(&["mcp", "secret", "set", "docs", "-bad"]).code, 2);
 }
 
 // ---- skills and sessions ----
