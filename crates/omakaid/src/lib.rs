@@ -77,16 +77,22 @@ pub async fn build(config: Config) -> Result<Built> {
     core_tools.push(omakai_skills::load_skill_tool(skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
+    let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
+    let spaces_host = omakai_spaces::SpacesHost::new(spaces.clone());
+    let spaces_for_ctx = spaces.clone();
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone()],
+        deferred: vec![mcp.clone(), browser.clone(), spaces_host],
         skills: skills.clone(),
         approver: hub.clone(),
         hints: Some(hints),
         context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+        space_context: Some(Arc::new(move |name: &str| {
+            spaces_for_ctx.context_block(name).unwrap_or_default()
+        })),
     }));
 
     let keeper = {

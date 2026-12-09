@@ -466,7 +466,7 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
 #[test]
 fn skill_and_session_lists_have_json() {
     let skills = vec![SkillInfo { name: "omarchy-themes".into(), description: "Change the theme".into(), path: "/x/SKILL.md".into() }];
-    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3 }];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, space: None }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
         Call::SkillsList => vec![ok(r.id, Reply::Skills { skills: sk.clone() })],
@@ -573,7 +573,7 @@ fn a_prompt_may_contain_command_names() {
 fn one_shot_continue_uses_the_last_session() {
     let fake = Fake::start(|r| match r.call {
         Call::SessionsList { limit: 1 } => {
-            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1 }] })]
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, space: None }] })]
         }
         _ => turn(r.id),
     });

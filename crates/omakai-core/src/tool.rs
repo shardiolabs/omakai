@@ -48,6 +48,16 @@ pub struct ToolCtx {
     /// Working directory of the client that sent the prompt.
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
+    /// Active Space bound to this turn, if any.
+    pub space: Option<String>,
+    /// Turn event channel so tools (like `artifact__write`) can stream UI events.
+    pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
+}
+
+impl ToolCtx {
+    pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
+        Self { session: session.into(), cwd, cancel, space: None, events: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

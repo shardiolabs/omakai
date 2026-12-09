@@ -78,7 +78,7 @@ impl Machine {
     }
 
     fn ctx(&self) -> ToolCtx {
-        ToolCtx { session: "test".into(), cwd: self.dir.path().to_path_buf(), cancel: CancellationToken::new() }
+        ToolCtx::new("test", self.dir.path().to_path_buf(), CancellationToken::new())
     }
 }
 

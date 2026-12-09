@@ -6,7 +6,7 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 12] = [
+const EXPECTED: [&str; 13] = [
     "browser-navigation",
     "create-skill",
     "find-files",
@@ -19,6 +19,7 @@ const EXPECTED: [&str; 12] = [
     "omarchy-troubleshooting",
     "omarchy-windows",
     "quick-reference",
+    "spaces",
 ];
 
 fn skills_dir() -> PathBuf {
@@ -198,7 +199,7 @@ fn skills_say_which_tool_to_call() {
         let fragments = code_fragments(&body);
         let uses = |tool: &str| fragments.iter().any(|f| f.trim_start().starts_with(&format!("{tool}: ")));
         assert!(
-            uses("omarchy") || uses("hyprctl") || uses("shell"),
+            uses("omarchy") || uses("hyprctl") || uses("shell") || uses("find_tools") || uses("call_tool"),
             "{}: no `tool: argument` line",
             meta.name
         );

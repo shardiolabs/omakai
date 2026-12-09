@@ -24,7 +24,7 @@ fn simple(name: &str, description: &str, body: &str) -> String {
 }
 
 fn ctx() -> ToolCtx {
-    ToolCtx { session: "s".into(), cwd: PathBuf::from("/"), cancel: CancellationToken::new() }
+    ToolCtx::new("s", PathBuf::from("/"), CancellationToken::new())
 }
 
 fn names(skills: &Skills) -> Vec<String> {

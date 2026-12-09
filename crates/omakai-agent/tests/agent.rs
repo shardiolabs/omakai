@@ -164,6 +164,7 @@ fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams
         session: None,
         text: "use nord".into(),
         cwd: Some("/tmp".into()),
+        space: None,
         unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
         asking: None,
     }

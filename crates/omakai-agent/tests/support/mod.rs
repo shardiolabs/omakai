@@ -293,6 +293,7 @@ pub fn harness_in(dir: Arc<tempfile::TempDir>, model: Arc<Model>, opts: Opts) ->
                 format!("date: tick {}", *n)
             })
         }),
+        space_context: None,
     });
     Harness { agent, model, approver, store, omarchy, shell, github, calendar, context_calls, dir }
 }
@@ -325,7 +326,7 @@ impl Harness {
         cancel: CancellationToken,
         asking: Option<omakai_core::proto::Asking>,
     ) -> anyhow::Result<Turn> {
-        let params = PromptParams { session: session.map(str::to_string), text: text.into(), cwd: Some("/tmp".into()), unattended: None, asking };
+        let params = PromptParams { session: session.map(str::to_string), text: text.into(), cwd: Some("/tmp".into()), space: None, unattended: None, asking };
         self.turn_params(params, cancel).await
     }
 

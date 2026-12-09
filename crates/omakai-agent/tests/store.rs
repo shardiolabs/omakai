@@ -94,3 +94,19 @@ fn database_and_parent_directory_have_private_permissions() {
     assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn session_space_persists_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let session_id = {
+        let store = Store::open(&db).unwrap();
+        let s = store.create_session("S", &[]).unwrap();
+        assert_eq!(s.space, None);
+        store.set_space(&s.id, Some("japan-trip")).unwrap();
+        s.id
+    };
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(reopened.session(&session_id).unwrap().unwrap().space.as_deref(), Some("japan-trip"));
+    assert_eq!(reopened.list(10).unwrap()[0].space.as_deref(), Some("japan-trip"));
+}

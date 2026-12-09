@@ -46,6 +46,9 @@ struct Cli {
     /// Continue this session (an id from `omakai sessions`)
     #[arg(long, value_name = "SESSION", conflicts_with = "continue_last")]
     resume: Option<String>,
+    /// Attach this chat or prompt to a Space (project workspace with instructions and artifacts)
+    #[arg(long, value_name = "SPACE")]
+    space: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
     /// Ask once and print the answer; without it the chat opens
@@ -105,6 +108,16 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ChannelCmd>,
     },
+    /// Persistent local Spaces (project workspaces with instructions and artifacts)
+    Space {
+        #[command(subcommand)]
+        action: Option<SpaceCmd>,
+    },
+    /// Versioned Artifacts inside Spaces: list, show, diff, history, open, serve, remove
+    Artifact {
+        #[command(subcommand)]
+        action: Option<ArtifactCmd>,
+    },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
     Prime {
@@ -129,6 +142,9 @@ enum Cmd {
         /// Continue the last session
         #[arg(short = 'c', long = "continue")]
         continue_last: bool,
+        /// Attach this turn to a Space
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
         /// Run with nobody to approve: what would ask is refused unless --allow covers it
         #[arg(long, hide = true)]
         unattended: bool,
@@ -350,6 +366,93 @@ pub enum TriggerCmd {
     Tick,
 }
 
+#[derive(Subcommand)]
+pub enum SpaceCmd {
+    /// List configured Spaces
+    List {
+        /// One JSON SpaceInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a Space
+    #[command(after_help = "Example:\n  omakai space new japan-trip --description \"October Tokyo + Kyoto\" --instructions \"Price everything in USD and JPY.\"")]
+    New {
+        /// Lowercase slug (e.g. japan-trip, homelab)
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Optional default working directory for this Space
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Optional pinned instructions (saved to INSTRUCTIONS.md)
+        #[arg(long)]
+        instructions: Option<String>,
+    },
+    /// Show a Space's metadata, instructions, and artifacts
+    Show {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print or replace a Space's INSTRUCTIONS.md
+    Instructions {
+        name: String,
+        /// New instruction text (omit to print current, or pipe via stdin)
+        text: Vec<String>,
+    },
+    /// Delete a Space and all its artifacts
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum ArtifactCmd {
+    /// List artifacts in one Space (or across all Spaces when omitted)
+    List {
+        space: Option<String>,
+        /// One JSON ArtifactInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an artifact's text (latest or a specific historical revision)
+    Show {
+        space: String,
+        name: String,
+        #[arg(long, value_name = "N")]
+        version: Option<u32>,
+    },
+    /// List saved revision numbers for an artifact
+    History { space: String, name: String },
+    /// Show a unified diff between two revisions of an artifact
+    Diff {
+        space: String,
+        name: String,
+        #[arg(long, value_name = "N")]
+        from: Option<u32>,
+        #[arg(long, value_name = "N")]
+        to: Option<u32>,
+    },
+    /// Open an artifact on the desktop (serves HTML artifacts with sibling files over 127.0.0.1)
+    Open {
+        space: String,
+        name: String,
+        /// Always serve this Space's artifacts over a local loopback HTTP server
+        #[arg(long)]
+        serve: bool,
+    },
+    /// Serve a Space's artifacts over 127.0.0.1 so HTML artifacts can load sibling JSON/CSS/JS/SVG files
+    Serve {
+        space: String,
+        /// Artifact filename or slug to open in the browser right away
+        #[arg(long)]
+        open: Option<String>,
+        /// Loopback port (0 picks an available ephemeral port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Delete an artifact and its revision history
+    Remove { space: String, name: String },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum DaemonCmd {
     Start,
@@ -387,7 +490,7 @@ fn main() {
 
 async fn run(cli: Cli) -> Result<i32> {
     let Some(command) = cli.command else {
-        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, false).await;
+        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, cli.space, false).await;
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
@@ -406,16 +509,18 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Yolo { mode } => commands::yolo(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,
+        Cmd::Space { action } => commands::space(action)?,
+        Cmd::Artifact { action } => commands::artifact(action).await?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, unattended, allow, pretend, text } => {
+        Cmd::Ask { json, session, continue_last, space, unattended, allow, pretend, text } => {
             if unattended {
                 let mut client = Client::connect().await?;
                 let unattended = Some(omakai_proto::Unattended { allow, pretend });
-                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, json, unattended }).await;
+                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, space, json, unattended }).await;
             }
-            return chat_or_ask(text, continue_last, session, json).await;
+            return chat_or_ask(text, continue_last, session, space, json).await;
         }
         Cmd::Daemon { action } => return commands::daemon(action),
         Cmd::Doctor => return commands::doctor().await,
@@ -424,13 +529,13 @@ async fn run(cli: Cli) -> Result<i32> {
 }
 
 /// No prompt opens the chat; a prompt runs one turn.
-async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, json: bool) -> Result<i32> {
+async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, space: Option<String>, json: bool) -> Result<i32> {
     let text = prompt.join(" ");
     if text.trim().is_empty() {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
         }
-        tui::chat(Client::connect().await?, continue_last, session).await?;
+        tui::chat(Client::connect().await?, continue_last, session, space).await?;
         return Ok(0);
     }
     let mut client = Client::connect().await?;
@@ -442,7 +547,7 @@ async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<S
     // A plain one-shot is followed by another one, in a new session: say so, so the model
     // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
     let fresh_next = session.is_none() && !json;
-    let code = oneshot::run(&mut client, oneshot::Turn { text, session, json, unattended: None }).await?;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, session, space, json, unattended: None }).await?;
     if fresh_next {
         let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
     }

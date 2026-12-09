@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS sessions(
     system_prompt TEXT NOT NULL,
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
     cut_seq       INTEGER NOT NULL DEFAULT 0,
-    tainted       INTEGER NOT NULL DEFAULT 0
+    tainted       INTEGER NOT NULL DEFAULT 0,
+    space         TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages(
@@ -64,6 +65,8 @@ pub struct SessionRecord {
     pub created_at: i64,
     /// Unix seconds.
     pub updated_at: i64,
+    /// Space bound to this session, if any.
+    pub space: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -120,13 +123,16 @@ impl Store {
         conn.execute_batch(SCHEMA).with_context(|| {
             format!("cannot set up the session database {} (move it away to start fresh)", path.display())
         })?;
-        let has_tainted = conn
+        let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(sessions)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(|r| r.ok())
-            .any(|col| col == "tainted");
-        if !has_tainted {
+            .collect();
+        if !cols.iter().any(|c| c == "tainted") {
             conn.execute("ALTER TABLE sessions ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !cols.iter().any(|c| c == "space") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN space TEXT", [])?;
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -161,6 +167,7 @@ impl Store {
                     tainted: false,
                     created_at: now / 1000,
                     updated_at: now / 1000,
+                    space: None,
                 });
             }
         }
@@ -171,7 +178,7 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted FROM sessions WHERE id = ?1",
+                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted, space FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -182,11 +189,14 @@ impl Store {
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)? != 0,
+                        r.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted)) = row else { return Ok(None) };
+        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted, space)) = row else {
+            return Ok(None);
+        };
         let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
         Ok(Some(SessionRecord {
             id: id.to_string(),
@@ -197,12 +207,24 @@ impl Store {
             tainted,
             created_at: created / 1000,
             updated_at: updated / 1000,
+            space,
         }))
     }
 
     /// Permanently mark a session as having received untrusted external content.
     pub fn mark_tainted(&self, session: &str) -> Result<()> {
         self.conn().execute("UPDATE sessions SET tainted = 1 WHERE id = ?1", params![session])?;
+        Ok(())
+    }
+
+    /// Bind or clear the Space associated with a session.
+    pub fn set_space(&self, session: &str, space: Option<&str>) -> Result<()> {
+        let changed = self
+            .conn()
+            .execute("UPDATE sessions SET space = ?2 WHERE id = ?1", params![session, space])?;
+        if changed == 0 {
+            bail!("session {session} does not exist");
+        }
         Ok(())
     }
 
@@ -265,11 +287,18 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user')
+                    (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user'),
+                    s.space
              FROM sessions s ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| {
-            Ok(SessionInfo { id: r.get(0)?, title: r.get(1)?, updated_at: r.get::<_, i64>(2)? / 1000, turns: r.get(3)? })
+            Ok(SessionInfo {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                updated_at: r.get::<_, i64>(2)? / 1000,
+                turns: r.get(3)?,
+                space: r.get(4)?,
+            })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
@@ -312,7 +341,13 @@ impl Store {
                 }
             }
         }
-        let info = SessionInfo { id: record.id, title: record.title, updated_at: record.updated_at, turns };
+        let info = SessionInfo {
+            id: record.id,
+            title: record.title,
+            updated_at: record.updated_at,
+            turns,
+            space: record.space,
+        };
         Ok((info, entries))
     }
 }

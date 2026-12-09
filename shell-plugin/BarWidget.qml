@@ -61,6 +61,9 @@ BarWidget {
   // What a slash command printed; shown instead of an answer.
   property string output: ""
   property var triggers: []
+  property var spaces: []
+  property var spaceArtifacts: []
+  property string activeSpace: ""
   // Models that cannot run on this machine are listed only on request.
   property bool showUnfit: false
   readonly property var fitModels: models.filter(function(m) { return !m.unfit_reason || m.active === true })
@@ -87,7 +90,7 @@ BarWidget {
     view = name
     popupOpen = true
     if (link !== "ok" && !watchProc.running) startWatch()
-    if (name === "menu") { refreshModels(); refreshTriggers() }
+    if (name === "menu") { refreshModels(); refreshTriggers(); refreshSpaces() }
   }
 
   onPopupOpenChanged: {
@@ -218,6 +221,7 @@ BarWidget {
     answered = false
     var args = ["ask", "--json"]
     if (session !== "") args.push("--session", session)
+    if (activeSpace !== "") args.push("--space", activeSpace)
     askProc.command = cli(args.concat(["--", words]))
     askProc.running = true
     return true
@@ -264,9 +268,11 @@ BarWidget {
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
     "/mcp list             MCP servers",
     "/channel list         chats that reach Omakai, such as WhatsApp",
+    "/space [name]         list or switch active Space",
+    "/artifact list        list artifacts in your Spaces",
     "/doctor               check the setup"
   ]
-  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "doctor", "cancel", "model", "sessions", "daemon"]
+  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -304,6 +310,48 @@ BarWidget {
   function refreshTriggers() {
     if (link !== "ok" || triggersProc.running) return
     triggersProc.running = true
+  }
+
+  function refreshSpaces() {
+    if (link !== "ok" || spacesProc.running) return
+    spacesProc.running = true
+  }
+
+  function refreshArtifacts(spaceName) {
+    if (link !== "ok" || artifactsProc.running) return
+    if (!spaceName || spaceName === "") {
+      spaceArtifacts = []
+      return
+    }
+    artifactsProc.command = cli(["artifact", "list", String(spaceName), "--json"])
+    artifactsProc.running = true
+  }
+
+  function selectSpace(name) {
+    var next = String(name || "")
+    activeSpace = (activeSpace === next) ? "" : next
+    refreshArtifacts(activeSpace)
+  }
+
+  function readSpaces(text) {
+    var lines = String(text || "").split("\n")
+    var list = []
+    for (var i = 0; i < lines.length && list.length < 20; i++) {
+      var one = parse(lines[i])
+      if (one && typeof one.name === "string" && one.name !== "") list.push(one)
+    }
+    spaces = list
+    if (activeSpace !== "") refreshArtifacts(activeSpace)
+  }
+
+  function readArtifacts(text) {
+    var lines = String(text || "").split("\n")
+    var list = []
+    for (var i = 0; i < lines.length && list.length < 20; i++) {
+      var one = parse(lines[i])
+      if (one && typeof one.name === "string" && one.name !== "") list.push(one)
+    }
+    spaceArtifacts = list
   }
 
   function readTriggers(text) {
@@ -375,6 +423,12 @@ BarWidget {
       break
     case "progress":
       activity = String(value.message || value.stage || "")
+      break
+    case "artifact_updated":
+      if (value.artifact && value.artifact.name) {
+        activity = "Saved artifact " + String(value.artifact.name) + "." + String(value.artifact.format || "md") + " (v" + String(value.artifact.version || 1) + ")"
+        refreshSpaces()
+      }
       break
     case "turn":
       // The last line of a turn. Its text only matters when nothing streamed.
@@ -548,6 +602,23 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.readTriggers(text)
+    }
+  }
+
+  Process {
+    id: spacesProc
+    command: root.cli(["space", "list", "--json"])
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readSpaces(text)
+    }
+  }
+
+  Process {
+    id: artifactsProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readArtifacts(text)
     }
   }
 
@@ -1118,6 +1189,43 @@ BarWidget {
           detail: root.alwaysOn ? "Always on: uses memory all the time" : "Sleeps while unused, wakes when you open this"
           checked: root.alwaysOn
           onToggled: root.run(["model", "keep", root.alwaysOn ? "smart" : "always"])
+        }
+
+        Item { width: 1; height: Style.space(6) }
+        PanelSectionHeader {
+          text: root.activeSpace !== "" ? "SPACES  ·  ◆ " + root.activeSpace : "SPACES"
+          foreground: root.textColor
+        }
+
+        Label {
+          width: parent.width
+          visible: root.spaces.length === 0
+          text: "No spaces yet. Create one with: omakai space new <name>"
+          color: root.dimColor
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: root.spaces
+
+          MenuRow {
+            required property var modelData
+            title: "◆ " + String(modelData.name)
+            detail: String(modelData.artifacts || 0) + " artifacts" + (modelData.description ? " · " + String(modelData.description) : "")
+            checked: root.activeSpace === String(modelData.name)
+            onTriggered: root.selectSpace(modelData.name)
+          }
+        }
+
+        Repeater {
+          model: root.spaceArtifacts
+
+          MenuRow {
+            required property var modelData
+            title: "  " + String(modelData.name) + "." + String(modelData.format || "md") + " (v" + String(modelData.version || 1) + ")"
+            detail: String(modelData.title || "")
+            onTriggered: root.run(["artifact", "open", String(modelData.space), String(modelData.name)])
+          }
         }
 
         Item { width: 1; height: Style.space(6) }

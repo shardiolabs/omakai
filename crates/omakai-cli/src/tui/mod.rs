@@ -4,11 +4,14 @@
 pub mod app;
 mod draw;
 pub mod picker;
+pub mod spaces;
 
+use std::collections::HashMap;
 use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
 use omakai_proto::{ActiveModel, Call, Event, Frame, RecipeInfo, Reply};
+use omakai_spaces::{ArtifactServer, Spaces};
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::client::{Client, DaemonError, LOST};
@@ -16,9 +19,9 @@ use app::App;
 use picker::{Outcome, Picker};
 
 /// Run the full-screen chat until the user quits.
-pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String>) -> Result<()> {
+pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String>, space: Option<String>) -> Result<()> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-    let mut app = App::new(continue_last, cwd);
+    let mut app = App::new(continue_last, cwd).with_space(space);
     app.resume = resume;
     for request in app.start() {
         client.send_request(&request).await?;
@@ -37,6 +40,9 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
     let mut connected = true;
     // What `omakai` commands run for slash commands printed.
     let (printed, mut outputs) = tokio::sync::mpsc::channel::<String>(8);
+    // TUI-scoped loopback servers for HTML artifacts so sibling files (e.g. ./data.json) load
+    // without file:// CORS errors; dropped automatically when the chat exits.
+    let mut artifact_servers: HashMap<String, ArtifactServer> = HashMap::new();
     while !app.quit {
         terminal.draw(|frame| draw::chat(frame, app)).context("Drawing the chat failed")?;
         let requests = tokio::select! {
@@ -90,8 +96,43 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 let _ = printed.send(run_omakai(argv).await).await;
             });
         }
+        let to_open: Vec<(String, String)> = app.to_open_artifact.drain(..).collect();
+        for (space, name) in to_open {
+            let msg = open_tui_artifact(&mut artifact_servers, &space, &name).await;
+            app.on_command_output(msg);
+        }
     }
     Ok(())
+}
+
+async fn open_tui_artifact(servers: &mut HashMap<String, ArtifactServer>, space: &str, name: &str) -> String {
+    let store = Spaces::default_dir();
+    let info = match store.find_artifact(space, name) {
+        Ok(Some(info)) => info,
+        Ok(None) => return format!("Artifact `{space}/{name}` was not found."),
+        Err(e) => return format!("{e:#}"),
+    };
+    if info.format == "html" {
+        if !servers.contains_key(space) {
+            let dir = match store.artifacts_dir(space) {
+                Ok(d) => d,
+                Err(e) => return format!("{e:#}"),
+            };
+            match ArtifactServer::start(dir, 0).await {
+                Ok(srv) => {
+                    servers.insert(space.to_string(), srv);
+                }
+                Err(e) => return format!("Could not start local artifact server: {e:#}"),
+            }
+        }
+        if let Some(srv) = servers.get(space) {
+            let url = srv.artifact_url(&format!("{}.{}", info.name, info.format));
+            crate::commands::open_desktop_target(&url);
+            return format!("Opened {url} (serving space `{space}` locally while chat stays open).");
+        }
+    }
+    crate::commands::open_desktop_target(&info.path);
+    format!("Opened {}", info.path)
 }
 
 /// Run this same program with `argv`, away from the terminal the chat owns, and return

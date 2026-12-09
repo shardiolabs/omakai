@@ -5,11 +5,12 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SessionInfo, State, Status, StopReason,
-    TranscriptEntry,
+    ActiveModel, Approval, ArtifactInfo, Call, Decision, Event, Frame, PromptParams, Reply, Request, SessionInfo, State,
+    Status, StopReason, TranscriptEntry,
 };
 
 use super::picker::{Outcome, Picker};
+use super::spaces::{ArtifactDrawer, ArtifactOutcome, ArtifactOverlay, SpaceOutcome, SpaceOverlay};
 use crate::client::LOST;
 use crate::render;
 
@@ -31,6 +32,10 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("model", "pick a model; or: /model list, /model use <name>, /model stop", Runs::Native),
     ("new", "start a new session", Runs::Native),
     ("sessions", "open an earlier session", Runs::Native),
+    ("space", "switch or create a Space; or: /space <name>, /space off", Runs::Native),
+    ("spaces", "browse and switch Spaces", Runs::Native),
+    ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
+    ("artifact", "/artifact list, show, diff, history, open, serve, remove", Runs::Cli),
     ("quit", "leave the chat", Runs::Native),
     ("status", "what is running", Runs::Cli),
     ("yolo", "/yolo on or /yolo off: stop or resume asking for approval", Runs::Cli),
@@ -54,6 +59,7 @@ pub enum Entry {
     User(String),
     Assistant(String),
     Tool { call_id: String, tool: String, summary: String, done: Option<bool>, preview: String },
+    Artifact(ArtifactInfo),
     Notice(String),
     Error(String),
     /// What an `omakai` command run from a slash command printed.
@@ -66,6 +72,7 @@ pub enum Kind {
     Assistant,
     Tool,
     ToolFailed,
+    Artifact,
     Notice,
     Error,
     Blank,
@@ -90,6 +97,8 @@ pub enum Overlay {
     None,
     Models(Picker),
     Sessions(SessionList),
+    Spaces(SpaceOverlay),
+    Artifacts(ArtifactOverlay),
 }
 
 #[derive(Debug, Default)]
@@ -124,6 +133,16 @@ pub struct App {
     continue_last: bool,
     /// `omakai` commands asked for with a slash command, for the terminal loop to run.
     pub to_run: Vec<Vec<String>>,
+    /// Active Space attached to this chat, if any.
+    pub space: Option<String>,
+    /// Collapsible right-hand Artifact Drawer.
+    pub drawer: Option<ArtifactDrawer>,
+    /// Most recently viewed or updated artifact `(space, name)` so `Ctrl+A` can reopen it.
+    last_artifact: Option<(String, String)>,
+    /// Artifacts queued to open in browser (via loopback server for HTML) or desktop app.
+    pub to_open_artifact: Vec<(String, String)>,
+    /// Override spaces root in unit tests.
+    spaces_root: Option<std::path::PathBuf>,
     /// `--resume`: the session to open at the start.
     pub resume: Option<String>,
     /// The daemon closed the connection; the next request tries to connect again.
@@ -136,6 +155,24 @@ pub struct App {
 impl App {
     pub fn new(continue_last: bool, cwd: Option<String>) -> Self {
         Self { continue_last, cwd, next_id: 1, ..Self::default() }
+    }
+
+    pub fn with_space(mut self, space: Option<String>) -> Self {
+        self.space = space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_spaces_root(mut self, root: std::path::PathBuf) -> Self {
+        self.spaces_root = Some(root);
+        self
+    }
+
+    fn spaces_store(&self) -> omakai_spaces::Spaces {
+        match &self.spaces_root {
+            Some(root) => omakai_spaces::Spaces::new(root.clone()),
+            None => omakai_spaces::Spaces::default_dir(),
+        }
     }
 
     /// The requests to send right after connecting.
@@ -211,6 +248,88 @@ impl App {
                 }
                 return vec![];
             }
+            Overlay::Spaces(ov) => {
+                match ov.on_key(key) {
+                    SpaceOutcome::Stay => {}
+                    SpaceOutcome::Close => self.overlay = Overlay::None,
+                    SpaceOutcome::Select(name) => {
+                        self.space = Some(name.clone());
+                        self.overlay = Overlay::None;
+                        self.notice(format!("Active space: {name}."));
+                    }
+                    SpaceOutcome::ClearActive => {
+                        self.space = None;
+                        self.overlay = Overlay::None;
+                        self.notice("Cleared active space.");
+                    }
+                    SpaceOutcome::Create { name, description, instructions } => {
+                        let store = self.spaces_store();
+                        let inst = (!instructions.is_empty()).then_some(instructions.as_str());
+                        match store.create_space(&name, &description, None, inst) {
+                            Ok(_) => {
+                                self.space = Some(name.clone());
+                                self.overlay = Overlay::None;
+                                self.notice(format!("Created and switched to space `{name}`."));
+                            }
+                            Err(e) => {
+                                if let Overlay::Spaces(ov) = &mut self.overlay
+                                    && let super::spaces::SpaceMode::New(ref mut form) = ov.mode
+                                {
+                                    form.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        }
+                    }
+                    SpaceOutcome::Delete(name) => {
+                        let store = self.spaces_store();
+                        let _ = store.remove_space(&name);
+                        if self.space.as_deref() == Some(name.as_str()) {
+                            self.space = None;
+                        }
+                        if self.drawer.as_ref().is_some_and(|d| d.info.space == name) {
+                            self.drawer = None;
+                        }
+                        let list = store.list_spaces().unwrap_or_default();
+                        self.overlay = Overlay::Spaces(SpaceOverlay::new(list, self.space.clone()));
+                        self.notice(format!("Deleted space `{name}`."));
+                    }
+                }
+                return vec![];
+            }
+            Overlay::Artifacts(ov) => {
+                match ov.on_key(key) {
+                    ArtifactOutcome::Stay => {}
+                    ArtifactOutcome::Close => self.overlay = Overlay::None,
+                    ArtifactOutcome::Preview { space, name } => {
+                        let store = self.spaces_store();
+                        match ArtifactDrawer::load(&store, &space, &name, None) {
+                            Ok(drawer) => {
+                                self.last_artifact = Some((space, name));
+                                self.drawer = Some(drawer);
+                                self.overlay = Overlay::None;
+                            }
+                            Err(e) => {
+                                self.overlay = Overlay::None;
+                                self.entries.push(Entry::Error(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    ArtifactOutcome::OpenExternal { space, name } => {
+                        self.to_open_artifact.push((space, name));
+                        self.overlay = Overlay::None;
+                    }
+                    ArtifactOutcome::Delete { space, name } => {
+                        let store = self.spaces_store();
+                        let _ = store.remove_artifact(&space, &name);
+                        if self.drawer.as_ref().is_some_and(|d| d.info.space == space && d.info.name == name) {
+                            self.drawer = None;
+                        }
+                        self.open_artifacts_overlay();
+                        self.notice(format!("Removed artifact `{space}/{name}`."));
+                    }
+                }
+                return vec![];
+            }
             Overlay::None => {}
         }
         // Only with an empty input, and not in the instant it appears: a letter typed ahead
@@ -231,7 +350,31 @@ impl App {
                 return vec![self.request(Call::Approve { approval_id, decision })];
             }
         }
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Char('a') if ctrl => self.toggle_artifact_drawer(),
+            KeyCode::Char('o') if ctrl => {
+                if let Some(ref drawer) = self.drawer {
+                    self.to_open_artifact.push((drawer.info.space.clone(), drawer.info.name.clone()));
+                }
+            }
+            KeyCode::Char('d') if alt => {
+                if let Some(ref mut drawer) = self.drawer {
+                    drawer.toggle_diff();
+                }
+            }
+            KeyCode::Left if alt => {
+                let store = self.spaces_store();
+                if let Some(ref mut drawer) = self.drawer {
+                    drawer.step_version(&store, -1);
+                }
+            }
+            KeyCode::Right if alt => {
+                let store = self.spaces_store();
+                if let Some(ref mut drawer) = self.drawer {
+                    drawer.step_version(&store, 1);
+                }
+            }
             KeyCode::Esc => return self.cancel_turn(),
             KeyCode::Enter => return self.submit(),
             KeyCode::Tab => self.complete(),
@@ -242,7 +385,7 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(SCROLL_STEP),
             KeyCode::Char('u') if ctrl => self.input.clear(),
             // While an approval waits, the keyboard answers it; do not type into the box.
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && self.approvals.is_empty() => {
+            KeyCode::Char(c) if !ctrl && !alt && self.approvals.is_empty() => {
                 self.input.push(c);
             }
             _ => {}
@@ -293,7 +436,14 @@ impl App {
         self.scroll = 0;
         self.streamed = false;
         self.entries.push(Entry::User(text.clone()));
-        let request = self.request(Call::Prompt(PromptParams { session: self.session.clone(), text, cwd: self.cwd.clone(), unattended: None, asking: None }));
+        let request = self.request(Call::Prompt(PromptParams {
+            session: self.session.clone(),
+            text,
+            cwd: self.cwd.clone(),
+            space: self.space.clone(),
+            unattended: None,
+            asking: None,
+        }));
         self.turn = Some(request.id);
         vec![request]
     }
@@ -356,6 +506,37 @@ impl App {
         match name {
             "model" | "models" => vec![self.request(Call::ModelList)],
             "sessions" => vec![self.request(Call::SessionsList { limit: 20 })],
+            "space" | "spaces" => {
+                if let Some(arg) = args.first().map(String::as_str) {
+                    match arg {
+                        "off" | "none" | "clear" => {
+                            self.space = None;
+                            self.notice("Cleared active space.");
+                        }
+                        "list" | "new" | "show" | "instructions" | "remove" => {
+                            self.run_cli(command, cli(&["space"]));
+                        }
+                        slug => {
+                            if let Err(e) = omakai_spaces::check_slug(slug) {
+                                self.entries.push(Entry::Error(format!("{e:#}")));
+                            } else {
+                                let store = self.spaces_store();
+                                let _ = store.ensure_space(slug);
+                                self.space = Some(slug.to_string());
+                                self.notice(format!("Active space: {slug}."));
+                            }
+                        }
+                    }
+                } else {
+                    let list = self.spaces_store().list_spaces().unwrap_or_default();
+                    self.overlay = Overlay::Spaces(SpaceOverlay::new(list, self.space.clone()));
+                }
+                vec![]
+            }
+            "artifacts" => {
+                self.open_artifacts_overlay();
+                vec![]
+            }
             "quit" | "q" | "exit" => {
                 self.quit = true;
                 self.cancel_turn()
@@ -384,6 +565,54 @@ impl App {
         self.entries.push(Entry::User(format!("/{typed}")));
         self.scroll = 0;
         self.to_run.push(argv);
+    }
+
+    fn open_artifacts_overlay(&mut self) {
+        let store = self.spaces_store();
+        let items = match &self.space {
+            Some(sp) => store.list_artifacts(sp).unwrap_or_default(),
+            None => {
+                let mut all = Vec::new();
+                for sp in store.list_spaces().unwrap_or_default() {
+                    all.extend(store.list_artifacts(&sp.name).unwrap_or_default());
+                }
+                all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+                all
+            }
+        };
+        self.overlay = Overlay::Artifacts(ArtifactOverlay::new(self.space.clone(), items));
+    }
+
+    fn toggle_artifact_drawer(&mut self) {
+        if self.drawer.is_some() {
+            self.drawer = None;
+            return;
+        }
+        let store = self.spaces_store();
+        if let Some((ref sp, ref name)) = self.last_artifact
+            && let Ok(drawer) = ArtifactDrawer::load(&store, sp, name, None)
+        {
+            self.drawer = Some(drawer);
+            return;
+        }
+        let candidate = match &self.space {
+            Some(sp) => store.list_artifacts(sp).ok().and_then(|mut v| (!v.is_empty()).then(|| v.remove(0))),
+            None => store
+                .list_spaces()
+                .ok()
+                .into_iter()
+                .flatten()
+                .flat_map(|s| store.list_artifacts(&s.name).unwrap_or_default())
+                .next(),
+        };
+        if let Some(art) = candidate
+            && let Ok(drawer) = ArtifactDrawer::load(&store, &art.space, &art.name, None)
+        {
+            self.last_artifact = Some((art.space, art.name));
+            self.drawer = Some(drawer);
+        } else {
+            self.notice("No artifacts yet. Ask Omakai to create one, or open /artifacts.");
+        }
     }
 
     // ---- frames ----
@@ -486,6 +715,15 @@ impl App {
                 _ => self.notice(format!("{stage}: {message}")),
             },
             Event::AuthUrl { url } => self.notice(format!("Open to sign in: {url}")),
+            Event::ArtifactUpdated { artifact } => {
+                self.last_artifact = Some((artifact.space.clone(), artifact.name.clone()));
+                if self.drawer.is_some()
+                    && let Ok(drawer) = ArtifactDrawer::load(&self.spaces_store(), &artifact.space, &artifact.name, None)
+                {
+                    self.drawer = Some(drawer);
+                }
+                self.entries.push(Entry::Artifact(artifact));
+            }
             Event::Status { status } => self.on_status(status),
         }
     }
@@ -543,6 +781,9 @@ impl App {
                     return vec![];
                 }
                 self.session = Some(session.id);
+                if self.space.is_none() && session.space.is_some() {
+                    self.space = session.space;
+                }
                 self.entries = entries.into_iter().map(from_transcript).collect();
                 self.approvals.clear();
                 self.cache = None;
@@ -591,6 +832,13 @@ impl App {
                     };
                     let line = if tail.is_empty() { format!("{mark} {what}") } else { format!("{mark} {what} — {tail}") };
                     push(kind, render::truncate(&line, width));
+                }
+                Entry::Artifact(art) => {
+                    let line = format!(
+                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+A pane · /artifacts]",
+                        art.space, art.name, art.format, art.version, art.title
+                    );
+                    push(Kind::Artifact, render::truncate(&line, width));
                 }
                 Entry::Notice(text) => {
                     for line in render::wrap(text, width) {
@@ -649,6 +897,9 @@ impl App {
             Some((_, 0)) | None => {}
             Some((connected, total)) => second.push(format!("MCP {connected}/{total} connected")),
         }
+        if let Some(ref sp) = self.space {
+            second.push(format!("◆ space: {sp}"));
+        }
         second.push(match &self.session {
             Some(id) => format!("session {id}"),
             None => "new session".to_string(),
@@ -672,6 +923,9 @@ impl App {
             }
             .to_string(),
         );
+        if let Some(ref sp) = self.space {
+            parts.push(format!("◆ {sp}"));
+        }
         if let Some((cached, prompt)) = self.cache {
             parts.push(format!("cache {cached}/{prompt}"));
         }
@@ -790,7 +1044,7 @@ mod tests {
         let mut app = App::new(false, Some("/home/me".into()));
         let sent = type_text(&mut app, "  hello  ");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), cwd: Some("/home/me".into()), unattended: None, asking: None }));
+        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), cwd: Some("/home/me".into()), space: None, unattended: None, asking: None }));
         assert!(app.busy());
         assert_eq!(app.input, "");
         assert_eq!(app.entries, [Entry::User("hello".into())]);
@@ -975,14 +1229,14 @@ mod tests {
 
     fn sessions() -> Vec<SessionInfo> {
         vec![
-            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1 },
-            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4 },
+            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1, space: None },
+            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4, space: None },
         ]
     }
 
     fn transcript(id: &str) -> Reply {
         Reply::Transcript {
-            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1 },
+            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, space: None },
             entries: vec![
                 TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None },
                 TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()) },
@@ -1177,5 +1431,60 @@ mod tests {
         let first = app.on_reconnect();
         assert_eq!(first.iter().map(|r| r.call.clone()).collect::<Vec<_>>(), [Call::Status, Call::Subscribe]);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("again")));
+    }
+
+    #[test]
+    fn space_overlay_artifact_events_and_drawer_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = omakai_spaces::Spaces::new(dir.path().to_path_buf());
+        store
+            .create_space("japan-trip", "Tokyo + Kyoto", None, Some("Use USD & JPY."))
+            .unwrap();
+        let w1 = store
+            .write_artifact("japan-trip", "itinerary", "md", Some("Itinerary"), "# Day 1\nTokyo\n", None)
+            .unwrap();
+        let w2 = store
+            .write_artifact("japan-trip", "itinerary", "md", Some("Itinerary"), "# Day 1\nTokyo\n# Day 2\nKyoto\n", None)
+            .unwrap();
+        assert_eq!(w1.info.version, 1);
+        assert_eq!(w2.info.version, 2);
+
+        let mut app = App::new(false, None).with_spaces_root(dir.path().to_path_buf());
+
+        // `/space` opens the Space switcher overlay and Enter selects `japan-trip`.
+        assert!(type_text(&mut app, "/space").is_empty());
+        assert!(matches!(app.overlay, Overlay::Spaces(_)));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.space.as_deref(), Some("japan-trip"));
+        assert!(app.header()[1].contains("◆ space: japan-trip"));
+
+        // Sending a prompt attaches `space: Some("japan-trip")`.
+        let sent = type_text(&mut app, "update itinerary");
+        assert!(matches!(&sent[0].call, Call::Prompt(p) if p.space.as_deref() == Some("japan-trip")));
+
+        // `Event::ArtifactUpdated` adds an inline Artifact card in the transcript.
+        event(&mut app, sent[0].id, Event::ArtifactUpdated { artifact: w2.info.clone() });
+        assert!(matches!(app.entries.last(), Some(Entry::Artifact(a)) if a.name == "itinerary" && a.version == 2));
+
+        // Ctrl+A opens the Artifact Drawer at v2; Alt+Left steps back to v1; Alt+D toggles diff; Ctrl+O queues open.
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        let drawer = app.drawer.as_ref().expect("drawer should open");
+        assert_eq!(drawer.info.version, 2);
+        assert!(!drawer.diff_mode);
+
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert!(app.drawer.as_ref().unwrap().diff_mode);
+        assert!(app.drawer.as_ref().unwrap().display_text().contains("+ Kyoto"));
+
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.drawer.as_ref().unwrap().info.version, 1);
+
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.to_open_artifact, vec![("japan-trip".to_string(), "itinerary".to_string())]);
+
+        // Ctrl+A again closes the drawer.
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.drawer.is_none());
     }
 }
