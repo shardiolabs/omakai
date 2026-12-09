@@ -2,6 +2,8 @@
 
 Omakai includes an optional local credential vault so API tokens, keys, and web logins stay out of prompts, tool outputs, and session history.
 
+![In-chat Secure Store prompt and vault execution demo](vault-demo.gif)
+
 - **Off by default.** The model sees no vault tools until you set `[vault] enabled = true` in `~/.config/omakai/config.toml` and restart `omakaid`.
 - **Metadata and secrets are separate.** Entry metadata lives in `~/.config/omakai/vault.toml` (`0600`) and never contains secret values. Secret values live in the system keyring (`secret-tool` on Linux), falling back to one `0600` file per entry under `~/.local/state/omakai/vault-secrets/` (`0700`).
 - **Origin-bound.** Entries can be bound to an exact canonical origin (`https://<host>[:port]`, or loopback `http://`). `login` entries always require `--origin`.
