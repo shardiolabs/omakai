@@ -21,7 +21,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/skills` | list the skills |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `enable`, `disable`, `remove`) |
 | `/mcp list` | MCP servers |
-| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `yolo <name> on\|off\|read-only`) |
+| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
@@ -58,7 +58,7 @@ omakai yolo        # show which
 
 The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
-Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel yolo <name> on` (skip asking), `off` (ask again), or `read-only` (refuse all changes).
+Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel approvals <name> yolo` (skip asking), `ask` (ask again), or `read-only` (refuse all changes).
 
 ## Sessions
 

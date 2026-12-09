@@ -270,7 +270,11 @@ pub enum ChannelCmd {
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
-    /// Set approval mode for a chat: `on` (yolo), `off` (ask), or `read-only` (queries only)
+    /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
+    #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
+    Approvals { name: String, mode: String },
+    /// The older spelling of `approvals`: `on` is yolo, `off` is ask
+    #[command(hide = true)]
     Yolo { name: String, mode: String },
 }
 
