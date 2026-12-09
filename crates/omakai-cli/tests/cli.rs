@@ -2,7 +2,6 @@
 //! request with scripted frames.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -67,8 +66,7 @@ impl Fake {
     /// Put an executable shell script on the PATH the binary will see.
     fn stub(&self, name: &str, body: &str) {
         let path = self.dir.path().join("bin").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        omakai_testkit::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     fn log(&self) -> String {

@@ -21,6 +21,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |
+| `crates/omakai-testkit` | Helpers shared by the tests of the other crates (writing a stub script that can be run at once). Dev-dependency only. |
 | `skills/` | Bundled skills, one directory each with a `SKILL.md`. |
 | `recipes/` | Model recipes that ship with Omakai: a CapyCTL `deployment.yaml` and an `omakai.toml` saying what it needs and how to download it. |
 | `shell-plugin/` | The bar widget (Quickshell QML). |

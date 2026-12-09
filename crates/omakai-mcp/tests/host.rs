@@ -467,8 +467,6 @@ async fn a_server_that_dies_is_reported() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sandboxed_stdio_server_wraps_command_with_bwrap_and_rejects_remote_sandbox() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fx = Fixture::new("");
     let args_log = fx._dir.path().join("bwrap.args");
     let rw_dir = fx._dir.path().join("rw-data");
@@ -491,8 +489,7 @@ exit 2
 "#,
         log = args_log.display()
     );
-    std::fs::write(&fake_bwrap, script).unwrap();
-    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bwrap, &script);
 
     let mut config = Config::default();
     config.sandbox.bwrap_binary = Some(fake_bwrap);
