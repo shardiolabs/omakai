@@ -1,0 +1,12 @@
+# omakai-agent
+
+The agent loop (`src/agent.rs`), the cached request prefix (`src/prompt.rs`), the two meta-tools (`src/meta.rs`) and the session store (`src/store.rs`, SQLite).
+
+- The prompt cache is why a small local model feels fast. A request is the system prompt plus the stored messages with the session's stored tool list, and request N must be a byte prefix of request N+1. Never rebuild, reorder, trim or edit what was already sent.
+- Whatever changes per turn (desktop context) goes into the new user message. The clock time goes after the user's text, so everything before it can be read ahead.
+- `prompt.rs` must be deterministic: same input, same bytes. No timestamps, no map iteration order, no machine paths.
+- The model sees six tools in a fixed order. MCP tools are reached through `find_tools` and `call_tool`, whose specs never change, so servers can come and go without touching the prefix.
+- The fixed instructions are part of the product, like the skills. A wording change is kept only when the benchmark passes at least as many tasks and is not slower; see `bench/AGENTS.md`.
+- Unattended runs never ask. They refuse anything outside their allow-list, and yolo does not apply to them. With `pretend` set, a would-be change is accepted and not run; `tests/agent.rs` covers it.
+
+Test: `cargo test -p omakai-agent`, with the fake model and tools in `tests/support`.
