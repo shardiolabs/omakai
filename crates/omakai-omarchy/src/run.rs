@@ -723,6 +723,16 @@ mod tests {
         assert!(err.output.contains("out") && err.output.contains("boom"), "output was: {}", err.output);
     }
 
+    /// A killed process whose new parent never waits for it stays in the process table, and
+    /// `kill(pid, 0)` still finds it. That is the case in a container without an init, where the
+    /// release is built.
+    fn is_zombie(pid: libc::pid_t) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with('Z')))
+            .unwrap_or(false)
+    }
+
     #[tokio::test]
     async fn dropping_run_future_kills_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -753,7 +763,7 @@ mod tests {
         let mut dead = false;
         for _ in 0..20 {
             // SAFETY: kill(pid, 0) checks process existence without sending a signal.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+            if unsafe { libc::kill(pid, 0) } != 0 || is_zombie(pid) {
                 dead = true;
                 break;
             }
