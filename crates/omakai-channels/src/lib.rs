@@ -5,6 +5,7 @@
 mod manager;
 pub mod runner;
 pub mod store;
+pub mod telegram;
 pub mod whatsapp;
 
 pub use manager::Manager;
@@ -15,10 +16,19 @@ use omakai_core::CancellationToken;
 use omakai_proto::{Decision, Event, PromptParams, Reply};
 use tokio::sync::mpsc;
 
-/// One message from the person on the other end.
+/// One message (or bound inline approval button tap) from the person on the other end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inbound {
     pub text: String,
+    /// Set when an inline approval button (e.g. Telegram callback) was tapped, binding the
+    /// decision strictly to the `approval_id` on that button.
+    pub approval_reply: Option<(String, Decision)>,
+}
+
+impl Inbound {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self { text: text.into(), approval_reply: None }
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +53,11 @@ pub trait Channel: Send + Sync {
     /// Wait for messages. Returns an empty list when the wait ran out with nothing new.
     async fn receive(&self) -> Result<Vec<Inbound>, ChannelError>;
     async fn send(&self, text: &str) -> Result<(), ChannelError>;
+    /// Ask for approval in the chat (channels with inline buttons like Telegram can attach
+    /// Allow / Always / Deny controls; default sends plain text).
+    async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
+        self.send(text).await
+    }
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
     /// Longest message the service takes, in characters.

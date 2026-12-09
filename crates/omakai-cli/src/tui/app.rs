@@ -40,7 +40,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("trigger", "/trigger list, run, log, show, enable, disable, remove <name>", Runs::Cli),
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
     ("mcp", "/mcp list, add, remove, enable, disable, login", Runs::Cli),
-    ("channel", "/channel list, enable, disable, remove, yolo <name> on|off", Runs::Cli),
+    ("channel", "/channel list, enable, disable, remove, yolo <name> on|off|read-only", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),

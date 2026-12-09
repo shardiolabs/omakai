@@ -246,20 +246,43 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             let mut client = Client::connect().await?;
             return say_channels(client.call(Call::ChannelsList).await?, json);
         }
-        Some(ChannelCmd::Add { kind, name, key_file, yolo }) => {
+        Some(ChannelCmd::Add { kind, name, chat_id, key_file, yolo, read_only }) => {
             let name = name.unwrap_or_else(|| kind.clone());
-            let file = store::ChannelFile { kind: kind.clone(), approvals: if yolo { "yolo" } else { "ask" }.into(), ..store::ChannelFile::default() };
+            let approvals = if read_only {
+                "read_only"
+            } else if yolo {
+                "yolo"
+            } else {
+                "ask"
+            };
+            let file = store::ChannelFile {
+                kind: kind.clone(),
+                approvals: approvals.into(),
+                chat_id,
+                ..store::ChannelFile::default()
+            };
             store::check_name(&name).and_then(|_| store::check(&file)).map_err(|e| Usage(format!("{e:#}")))?;
-            say("Messages you send to this chat, and Omakai's answers, pass through WhatsApp's servers and are not end-to-end encrypted.");
-            say(if yolo {
+            match kind.as_str() {
+                "telegram" => {
+                    say("Messages you send to this bot, and Omakai's answers, pass through Telegram's Bot API servers (not end-to-end encrypted).");
+                    say("Only your configured chat_id is accepted; messages from anyone else are ignored.");
+                    say("In Telegram: message @BotFather, run /newbot, and copy the bot token.");
+                }
+                _ => {
+                    say("Messages you send to this chat, and Omakai's answers, pass through WhatsApp's servers and are not end-to-end encrypted.");
+                    say("In WhatsApp: Settings, Agents, create an agent (or open its chat, Chat info, API key) and copy the key.");
+                }
+            }
+            say(if read_only {
+                "With --read-only, every state-changing action from this chat is denied automatically (queries only)."
+            } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else {
                 "Before anything changes this computer, Omakai asks in the chat and waits for your yes."
             });
-            say("In WhatsApp: Settings, Agents, create an agent (or open its chat, Chat info, API key) and copy the key.");
             let key = match key_file {
                 Some(path) => std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,
-                None => ask_key("Paste the key and press Enter (it is not shown): ")?,
+                None => ask_key("Paste the key or bot token and press Enter (it is not shown): ")?,
             };
             store::save_key(&dir, &name, &key).map_err(|e| Usage(format!("{e:#} Nothing was saved.")))?;
             store::save(&dir, &name, &file)?;
@@ -277,7 +300,8 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             let approvals = match mode.as_str() {
                 "on" => "yolo",
                 "off" => "ask",
-                other => return Err(Usage(format!("`omakai channel yolo <name>` takes on or off, not `{other}`.")).into()),
+                "read-only" | "read_only" => "read_only",
+                other => return Err(Usage(format!("`omakai channel yolo <name>` takes on, off, or read-only, not `{other}`.")).into()),
             };
             edit_channel(&dir, &name, |f| f.approvals = approvals.into())?;
         }
@@ -288,7 +312,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let reply = client.call(Call::ChannelsList).await?;
     if matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
-        say("Now send a message to the agent in WhatsApp.");
+        say("Connected. Send a message to your bot or agent chat to start talking.");
     }
     say_channels(reply, false)
 }

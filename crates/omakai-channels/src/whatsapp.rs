@@ -230,7 +230,7 @@ impl Channel for WhatsApp {
                 state.cursor.user = Some(message.from);
                 state.last_message = Some(message.id);
                 match message.text {
-                    Some(text) => out.push(Inbound { text }),
+                    Some(text) => out.push(Inbound::text(text)),
                     None => unreadable = true,
                 }
             }

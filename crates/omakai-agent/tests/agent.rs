@@ -587,3 +587,60 @@ async fn sessions_and_transcript() {
     }
     assert!(h.agent.transcript("missing").is_err());
 }
+
+#[tokio::test]
+async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_session() {
+    let h = harness(Opts { decisions: vec![Decision::AllowSession], ..Opts::default() });
+    // Turn 1 (ask mode): user answers "always" (AllowSession) for `omarchy set nord`.
+    h.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("set it"),
+    ]);
+    let (tx1, _rx1) = tokio::sync::mpsc::channel(32);
+    let Reply::Turn { session: sid, .. } = h
+        .agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "nord".into(),
+                cwd: None,
+                unattended: None,
+                asking: Some(omakai_core::proto::Asking::Always),
+            },
+            tx1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn reply");
+    };
+    assert_eq!(h.omarchy.calls().len(), 1);
+
+    // Turn 2 (switched to Asking::ReadOnly on the same session): must STILL refuse `set nord`
+    // without running it or asking.
+    h.model.push(vec![
+        Step::Calls(vec![("c2", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("blocked"),
+    ]);
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
+    h.agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(sid),
+                text: "nord again".into(),
+                cwd: None,
+                unattended: None,
+                asking: Some(omakai_core::proto::Asking::ReadOnly),
+            },
+            tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.omarchy.calls().len(), 1, "read-only channel must refuse even previously AllowSession commands");
+    assert_eq!(h.approver.seen().len(), 1, "read-only channel must not prompt for approval");
+    let reqs = h.model.requests();
+    let tool_msg = reqs.last().unwrap().messages.iter().rev().find(|m| m.role == Role::Tool).unwrap();
+    assert!(tool_msg.content.contains("read-only mode"), "{}", tool_msg.content);
+}

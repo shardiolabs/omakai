@@ -493,9 +493,15 @@ impl Agent {
                             decision.summary
                         )));
                     }
+                } else if turn.asking == Some(omakai_core::proto::Asking::ReadOnly) {
+                    tracing::info!(tool = name, summary = %decision.summary, "refused: read-only channel");
+                    return done(ToolOutput::error(format!(
+                        "Not run: `{}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries.",
+                        decision.summary
+                    )));
                 } else if match turn.asking {
                     // A channel decides for itself: yolo is a choice made at the desktop.
-                    Some(omakai_core::proto::Asking::Always) => false,
+                    Some(omakai_core::proto::Asking::Always) | Some(omakai_core::proto::Asking::ReadOnly) => false,
                     Some(omakai_core::proto::Asking::Never) => true,
                     None => self.deps.approver.allows_everything(),
                 } {

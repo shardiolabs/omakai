@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const KINDS: [&str; 1] = ["whatsapp"];
+pub const KINDS: [&str; 2] = ["whatsapp", "telegram"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -15,7 +15,11 @@ pub struct ChannelFile {
     pub enabled: bool,
     /// `ask`: anything that changes the system is asked about in the chat, whatever the
     /// desktop's yolo setting. `yolo`: nothing is asked for messages from this channel.
+    /// `read_only`: every state-changing tool call is denied automatically.
     pub approvals: String,
+    /// Telegram: numeric chat/user ID allowed to talk to this computer. Ignored for WhatsApp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
     /// A conversation left alone this long starts fresh, so it cannot outgrow the model.
     pub new_session_after_hours: u64,
     /// Another address for the service; empty for its own.
@@ -24,13 +28,24 @@ pub struct ChannelFile {
 
 impl Default for ChannelFile {
     fn default() -> Self {
-        Self { kind: String::new(), enabled: true, approvals: "ask".into(), new_session_after_hours: 4, base_url: String::new() }
+        Self {
+            kind: String::new(),
+            enabled: true,
+            approvals: "ask".into(),
+            chat_id: None,
+            new_session_after_hours: 4,
+            base_url: String::new(),
+        }
     }
 }
 
 impl ChannelFile {
     pub fn yolo(&self) -> bool {
         self.approvals == "yolo"
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.approvals == "read_only"
     }
 }
 
@@ -55,8 +70,11 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if !KINDS.contains(&file.kind.as_str()) {
         bail!("Unknown channel kind `{}`. Known: {}.", file.kind, KINDS.join(", "));
     }
-    if !["ask", "yolo"].contains(&file.approvals.as_str()) {
-        bail!("`approvals` is `ask` or `yolo`, not `{}`.", file.approvals);
+    if !["ask", "yolo", "read_only"].contains(&file.approvals.as_str()) {
+        bail!("`approvals` is `ask`, `yolo`, or `read_only`, not `{}`.", file.approvals);
+    }
+    if file.kind == "telegram" && !file.chat_id.is_some_and(|id| id > 0) {
+        bail!("A Telegram channel requires a positive `--chat-id <ID>` (your numeric Telegram user ID for a private chat) so nobody else can control this computer.");
     }
     Ok(())
 }

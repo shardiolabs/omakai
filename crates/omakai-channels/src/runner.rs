@@ -24,6 +24,8 @@ pub struct Runner {
     pub channel: Arc<dyn Channel>,
     pub host: Arc<dyn Host>,
     pub yolo: bool,
+    /// When true, every state-changing approval is denied automatically without prompting.
+    pub read_only: bool,
     /// Where the conversation's session id is kept between messages and restarts.
     pub session_file: PathBuf,
     pub new_session_after: Duration,
@@ -86,6 +88,21 @@ impl Runner {
     }
 
     async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+        // Inline approval button taps carry the exact `approval_id` they were rendered with.
+        // Ignore stale or orphaned taps so an old button can never approve a later prompt
+        // or start a stray turn.
+        if let Some((cb_id, decision)) = message.approval_reply {
+            if let Some(running) = turn
+                && let Some(approval) = &running.asking
+                && approval.id == cb_id
+            {
+                if !self.host.answer(&approval.id, decision) {
+                    let _ = self.say("That question was already answered or timed out.").await;
+                }
+                running.asking = None;
+            }
+            return;
+        }
         let text = message.text.trim();
         if text.is_empty() {
             return;
@@ -138,7 +155,13 @@ impl Runner {
             text: text.to_string(),
             cwd: std::env::var("HOME").ok(),
             unattended: None,
-            asking: Some(if self.yolo { Asking::Never } else { Asking::Always }),
+            asking: Some(if self.read_only {
+                Asking::ReadOnly
+            } else if self.yolo {
+                Asking::Never
+            } else {
+                Asking::Always
+            }),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);
         let forward = {
@@ -166,8 +189,20 @@ impl Runner {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::ApprovalRequested { approval }) => {
+                if self.read_only {
+                    let _ = self.host.answer(&approval.id, Decision::Deny);
+                    let _ = self.say(&format!("Blocked (read-only channel): `{}`.", approval.summary)).await;
+                    return;
+                }
                 let prompt = format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason);
-                if self.say(&prompt).await.is_ok() {
+                let sent = match self.channel.send_approval(&approval.id, &prompt).await {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        tracing::warn!(channel = %self.name, "could not send approval prompt: {e}");
+                        Err(e)
+                    }
+                };
+                if sent.is_ok() {
                     // Drain any messages queued before the prompt finished sending (including while
                     // rate-paced) so an earlier "yes" cannot approve a command the user never saw,
                     // while still honoring any queued "stop" / "cancel".

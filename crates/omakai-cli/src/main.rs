@@ -233,26 +233,32 @@ pub enum ChannelCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Connect a chat. Asks for the key the service gave you
-    #[command(after_help = "Example:\n  omakai channel add whatsapp\n\nIn WhatsApp: Settings, Agents, create an agent, and copy its API key.")]
+    /// Connect a chat. Asks for the key or bot token the service gave you
+    #[command(after_help = "Examples:\n  omakai channel add whatsapp\n  omakai channel add telegram --chat-id 123456789\n  omakai channel add telegram --chat-id 123456789 --read-only")]
     Add {
-        /// The service: whatsapp
+        /// The service: whatsapp or telegram
         kind: String,
         /// What to call it here (default: the service's name)
         #[arg(long)]
         name: Option<String>,
-        /// Read the key from this file instead of asking for it
+        /// Telegram only: your numeric chat/user ID (locks the bot strictly to you)
+        #[arg(long, value_name = "ID")]
+        chat_id: Option<i64>,
+        /// Read the key or bot token from this file instead of asking for it
         #[arg(long, value_name = "FILE")]
         key_file: Option<std::path::PathBuf>,
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
-        #[arg(long)]
+        #[arg(long, conflicts_with = "read_only")]
         yolo: bool,
+        /// Deny all state-changing tool calls from this chat automatically (queries only)
+        #[arg(long)]
+        read_only: bool,
     },
     /// Disconnect a chat and delete its key
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
-    /// Stop (`on`) or resume (`off`) asking in the chat before changing the system
+    /// Set approval mode for a chat: `on` (yolo), `off` (ask), or `read-only` (queries only)
     Yolo { name: String, mode: String },
 }
 

@@ -251,7 +251,11 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
     let rows: Vec<Vec<String>> = channels
         .iter()
         .map(|c| {
-            let approvals = if c.approvals == "yolo" { "yolo, nothing is asked" } else { "asks in the chat" };
+            let approvals = match c.approvals.as_str() {
+                "yolo" => "yolo, nothing is asked",
+                "read_only" => "read-only, changes are refused",
+                _ => "asks in the chat",
+            };
             let mut state = c.state.clone();
             if let Some(detail) = &c.detail {
                 state = format!("{state}: {}", first_line(detail));

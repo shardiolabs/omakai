@@ -21,14 +21,14 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/skills` | list the skills |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `enable`, `disable`, `remove`) |
 | `/mcp list` | MCP servers |
-| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `yolo <name> on`) |
+| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `yolo <name> on\|off\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
 
 **One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session.
 
-**From your phone.** Connect a WhatsApp chat with `omakai channel add whatsapp` and write to Omakai from anywhere. See [Channels](channels.md).
+**From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 
 ## Approvals
 
@@ -56,7 +56,7 @@ omakai yolo        # show which
 
 The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. The setting survives restarts.
 
-Yolo is for the desktop. A channel keeps asking in its chat until you turn it off for that channel: `omakai channel yolo whatsapp on`.
+Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel yolo <name> on` (skip asking), `off` (ask again), or `read-only` (refuse all changes).
 
 ## Sessions
 

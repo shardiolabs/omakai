@@ -26,7 +26,7 @@ The installer sets up the user service, the bar widget, the menu entries and a k
 | Chat window | `SUPER + ALT + O`, or `omakai` in a terminal |
 | One question | `omakai "switch to a dark theme"` |
 | Continue the last chat | `omakai -c` |
-| From your phone | A WhatsApp chat: `omakai channel add whatsapp` |
+| From your phone | WhatsApp or Telegram: `omakai channel add whatsapp` or `omakai channel add telegram --chat-id <ID>` |
 
 Omakai asks before it changes anything. Answer in the popup, the chat, or the notification.
 
@@ -37,7 +37,7 @@ omakai model keep always|smart    keep the model loaded, or let it sleep while u
 omakai yolo on|off                stop or resume asking for approval
 omakai skill list                 what it knows how to do
 omakai trigger list               what it does on a schedule
-omakai channel                    chats that reach it, such as WhatsApp
+omakai channel                    chats that reach it (WhatsApp, Telegram)
 omakai doctor                     check the setup
 ```
 
@@ -48,7 +48,7 @@ omakai doctor                     check the setup
 - [Models](docs/models.md): sources, switching, sleeping and speed
 - [Skills](docs/skills.md): what ships, and teaching it new ones
 - [Triggers](docs/triggers.md): chores on a schedule
-- [Channels](docs/channels.md): reach it from WhatsApp
+- [Channels](docs/channels.md): reach it from WhatsApp or Telegram
 - [MCP servers](docs/mcp.md)
 - [Configuration](docs/configuration.md): every setting and file
 - [Benchmark](docs/benchmark.md): pass rates and speed by model, and what the skills add
