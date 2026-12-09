@@ -79,15 +79,19 @@ pub async fn build(config: Config) -> Result<Built> {
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
-    let artifact_server = match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
-        Ok(srv) => {
-            tracing::info!(url = %srv.base_url(), "serving Space artifacts on loopback");
-            Some(srv)
+    let artifact_server = if config.spaces.artifact_server {
+        match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
+            Ok(srv) => {
+                tracing::info!(addr = %srv.addr(), "serving Space artifacts on loopback");
+                Some(srv)
+            }
+            Err(e) => {
+                tracing::warn!("could not start loopback artifact server: {e:#}");
+                None
+            }
         }
-        Err(e) => {
-            tracing::warn!("could not start loopback artifact server: {e:#}");
-            None
-        }
+    } else {
+        None
     };
     let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
     hub.set_artifacts_url(artifacts_url.clone());

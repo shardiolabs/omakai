@@ -44,6 +44,9 @@ ask_after_untrusted = true     # keep asking after reading MCP or browser tool o
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
 
+[spaces]
+artifact_server = true         # host the token-authenticated loopback preview server in omakaid
+
 [mcp]
 call_timeout_secs = 60
 
@@ -82,6 +85,7 @@ When `[sandbox] shell = true` is set on Linux, `shell` commands run inside `bwra
 | Your triggers | `~/.config/omakai/triggers/` |
 | Your channels and their keys | `~/.config/omakai/channels/` |
 | Sessions and state | `~/.local/state/omakai/` |
+| Spaces and artifacts | `~/.local/share/omakai/spaces/` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |
 | Logs | `journalctl --user -u omakai` |
 

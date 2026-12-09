@@ -162,17 +162,20 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     assert!(sp_read.content.contains("Space: homelab"));
 }
 
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+async fn http_raw(addr: std::net::SocketAddr, raw: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    http_raw(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await
+}
+
 #[tokio::test]
-async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
+async fn artifact_server_serves_sibling_files_and_enforces_security_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let store = Spaces::new(dir.path().to_path_buf());
     store
@@ -188,6 +191,9 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
             None,
         )
         .unwrap();
+    store
+        .write_artifact("other", "secret", "json", Some("Secret"), r#"{"private":"yes"}"#, None)
+        .unwrap();
 
     // Also place a secret outside artifacts/ and symlink to it on Unix.
     let outside = dir.path().join("outside.txt");
@@ -200,85 +206,188 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
 
     let server = ArtifactServer::start(store.artifacts_dir("demo").unwrap(), 0).await.unwrap();
     let addr = server.addr();
+    let tok = server.token();
 
-    // HTML and sibling JSON both load over the same loopback origin with no-store & proper MIME types.
-    let html_resp = http_get(addr, "/dashboard.html").await;
+    // Unauthenticated or wrong-token requests are rejected on single-space server.
+    for unauth in ["/", "/dashboard.html", "/t/wrong/dashboard.html"] {
+        let resp = http_get(addr, unauth).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{unauth} -> {resp}");
+    }
+
+    // DNS rebinding: missing, wrong-host, wrong-port, or duplicate Host headers are rejected.
+    let bad_hosts = [
+        format!("GET /t/{tok}/dashboard.html HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        format!("GET /t/{tok}/dashboard.html HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", addr.port()),
+        format!("GET /t/{tok}/dashboard.html HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n"),
+        format!("GET /t/{tok}/dashboard.html HTTP/1.1\r\nHost: {addr}\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
+    ];
+    for req in bad_hosts {
+        let resp = http_raw(addr, &req).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "bad host -> {resp}");
+    }
+
+    // `localhost:<port>` Host header is accepted.
+    let localhost_resp = http_raw(
+        addr,
+        &format!("GET /t/{tok}/data.json HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", addr.port()),
+    )
+    .await;
+    assert!(localhost_resp.starts_with("HTTP/1.1 200 OK"), "{localhost_resp}");
+
+    // HTML and sibling JSON both load over the same loopback origin with no-store, CSP & proper MIME types.
+    let html_resp = http_get(addr, &format!("/t/{tok}/dashboard.html")).await;
     assert!(html_resp.starts_with("HTTP/1.1 200 OK"), "{html_resp}");
     assert!(html_resp.contains("Content-Type: text/html; charset=utf-8"), "{html_resp}");
     assert!(html_resp.contains("Cache-Control: no-store"), "{html_resp}");
+    assert!(html_resp.contains("Referrer-Policy: no-referrer"), "{html_resp}");
+    assert!(html_resp.contains("Content-Security-Policy:"), "{html_resp}");
+    assert!(html_resp.contains("connect-src 'self'"), "{html_resp}");
     assert!(html_resp.contains("fetch('./data.json')"), "{html_resp}");
 
-    let json_resp = http_get(addr, "/data.json").await;
+    let json_resp = http_get(addr, &format!("/t/{tok}/data.json")).await;
     assert!(json_resp.starts_with("HTTP/1.1 200 OK"), "{json_resp}");
     assert!(json_resp.contains("Content-Type: application/json; charset=utf-8"), "{json_resp}");
     assert!(json_resp.contains(r#"{"ok":true,"count":42}"#), "{json_resp}");
 
     // Index lists sibling artifacts, never dotfiles.
-    let index = http_get(addr, "/").await;
+    let index = http_get(addr, &format!("/t/{tok}/")).await;
     assert!(index.starts_with("HTTP/1.1 200 OK"), "{index}");
     assert!(index.contains("dashboard.html") && index.contains("data.json"));
     assert!(!index.contains(".meta") && !index.contains(".history"));
 
     // Dotfiles, metadata, history, path traversal, and escaping symlinks are all forbidden.
-    for blocked in ["/.meta/data.toml", "/.history/data.v1.json", "/../space.toml", "/%2e%2e/space.toml"] {
-        let resp = http_get(addr, blocked).await;
+    for blocked in [
+        format!("/t/{tok}/.meta/data.toml"),
+        format!("/t/{tok}/.history/data.v1.json"),
+        format!("/t/{tok}/../space.toml"),
+        format!("/t/{tok}/%2e%2e/space.toml"),
+    ] {
+        let resp = http_get(addr, &blocked).await;
         assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{blocked} -> {resp}");
     }
     #[cfg(unix)]
     {
-        let resp = http_get(addr, "/escape.txt").await;
+        let resp = http_get(addr, &format!("/t/{tok}/escape.txt")).await;
         assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "symlink escape -> {resp}");
     }
 
-    // Multi-space daemon server serves `/view/<space>/<file>`, `/api/spaces/<space>`, and `/spaces/<space>/<file>`.
+    // Multi-space daemon server requires `/t/<token>/...` and isolates executable artifacts on a second loopback port.
     let multi = ArtifactServer::start_spaces(dir.path().to_path_buf(), 0).await.unwrap();
     let maddr = multi.addr();
+    let saddr = multi.sandbox_addr().expect("sandbox listener must run in multi-space mode");
+    assert_ne!(maddr.port(), saddr.port());
+    let mtok = multi.token();
 
-    let view = http_get(maddr, "/view/demo/dashboard.html").await;
+    // Missing or wrong daemon token -> 403 on every API/view/space route.
+    for unauth in ["/", "/view/demo/dashboard.html", "/api/spaces/demo", "/spaces/demo/data.json", "/t/bad/api/spaces/demo"] {
+        let resp = http_get(maddr, unauth).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{unauth} -> {resp}");
+    }
+
+    // DNS rebinding Host rejected on multi-space API port.
+    let rebound = http_raw(
+        maddr,
+        &format!("GET /t/{mtok}/api/spaces/demo HTTP/1.1\r\nHost: attacker.test:{}\r\nConnection: close\r\n\r\n", maddr.port()),
+    )
+    .await;
+    assert!(rebound.starts_with("HTTP/1.1 403 Forbidden"), "{rebound}");
+
+    let view = http_get(maddr, &format!("/t/{mtok}/view/demo/dashboard.html")).await;
     assert!(view.starts_with("HTTP/1.1 200 OK"), "{view}");
     assert!(view.contains("◆ demo"), "{view}");
+    assert!(view.contains("sandbox=\"allow-scripts allow-same-origin\""), "{view}");
+    assert!(view.contains("referrerpolicy=\"no-referrer\""), "{view}");
+    assert!(view.contains("Referrer-Policy: no-referrer"), "{view}");
     assert!(view.contains("/api/spaces/"), "{view}");
     assert!(view.contains("collapse-btn"), "{view}");
     assert!(view.contains("/api/panel/state"), "{view}");
 
-    let api = http_get(maddr, "/api/spaces/demo").await;
+    let api = http_get(maddr, &format!("/t/{mtok}/api/spaces/demo")).await;
     assert!(api.starts_with("HTTP/1.1 200 OK"), "{api}");
-    assert!(api.contains("dashboard") && api.contains("data"), "{api}");
+    let api_json = json_body(&api);
+    let sandbox_url = api_json["sandbox_url"].as_str().expect("sandbox_url present");
+    assert!(sandbox_url.starts_with(&format!("http://{saddr}/s/")), "{sandbox_url}");
 
-    let raw_json = http_get(maddr, "/spaces/demo/data.json").await;
+    // Sandbox listener serves demo's HTML and sibling JSON with strict CSP and blocks everything else.
+    let sandbox_prefix = sandbox_url.strip_prefix(&format!("http://{saddr}")).unwrap();
+    let sb_html = http_get(saddr, &format!("{sandbox_prefix}/dashboard.html")).await;
+    assert!(sb_html.starts_with("HTTP/1.1 200 OK"), "{sb_html}");
+    assert!(sb_html.contains("Content-Security-Policy:"), "{sb_html}");
+    assert!(sb_html.contains("connect-src 'self'"), "{sb_html}");
+    assert!(sb_html.contains("form-action 'none'"), "{sb_html}");
+    assert!(sb_html.contains(&format!("frame-ancestors http://127.0.0.1:{}", maddr.port())), "{sb_html}");
+    assert!(sb_html.contains("fetch('./data.json')"), "{sb_html}");
+
+    let sb_json = http_get(saddr, &format!("{sandbox_prefix}/data.json")).await;
+    assert!(sb_json.starts_with("HTTP/1.1 200 OK"), "{sb_json}");
+    assert!(sb_json.contains(r#"{"ok":true,"count":42}"#), "{sb_json}");
+
+    // Sandbox listener blocks cross-Space reads (using demo's token cannot read other's `secret.json`),
+    // blocks `/`, `/api/*`, wrong tokens, DNS-rebound Host headers, and POST requests.
+    let cross_space = http_get(saddr, &format!("{sandbox_prefix}/secret.json")).await;
+    assert!(cross_space.starts_with("HTTP/1.1 404 Not Found"), "{cross_space}");
+    for sb_blocked in ["/", "/api/spaces/demo", "/spaces/other/secret.json", "/s/wrongtoken/secret.json", sandbox_prefix] {
+        let resp = http_get(saddr, sb_blocked).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "sandbox {sb_blocked} -> {resp}");
+    }
+    let sb_post = http_raw(
+        saddr,
+        &format!("POST {sandbox_prefix}/data.json HTTP/1.1\r\nHost: {saddr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(sb_post.starts_with("HTTP/1.1 405 Method Not Allowed"), "{sb_post}");
+    let sb_bad_host = http_raw(
+        saddr,
+        &format!("GET {sandbox_prefix}/data.json HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", saddr.port()),
+    )
+    .await;
+    assert!(sb_bad_host.starts_with("HTTP/1.1 403 Forbidden"), "{sb_bad_host}");
+
+    // Raw `/spaces/` files on the API port carry `default-src 'none'; sandbox` so scripts cannot execute in the API origin.
+    let raw_json = http_get(maddr, &format!("/t/{mtok}/spaces/demo/data.json")).await;
     assert!(raw_json.starts_with("HTTP/1.1 200 OK"), "{raw_json}");
+    assert!(raw_json.contains("Content-Security-Policy: default-src 'none'; sandbox"), "{raw_json}");
     assert!(raw_json.contains(r#"{"ok":true,"count":42}"#), "{raw_json}");
 
-    let bad_space = http_get(maddr, "/spaces/../outside.txt").await;
+    let bad_space = http_get(maddr, &format!("/t/{mtok}/spaces/../outside.txt")).await;
     assert!(bad_space.starts_with("HTTP/1.1 403 Forbidden"), "{bad_space}");
 
-    let diff_resp = http_get(maddr, "/api/diff/demo/data.json").await;
+    let diff_resp = http_get(maddr, &format!("/t/{mtok}/api/diff/demo/data.json")).await;
     assert!(diff_resp.starts_with("HTTP/1.1 200 OK"), "{diff_resp}");
 
-    // Cross-origin POSTs to `/api/edit/...` and `/api/panel/toggle` are rejected (CSRF protection).
-    for path in ["/api/edit/demo/data.json", "/api/panel/toggle"] {
-        let mut stream = tokio::net::TcpStream::connect(maddr).await.unwrap();
-        let csrf_req = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(csrf_req.as_bytes()).await.unwrap();
-        let mut csrf_buf = Vec::new();
-        stream.read_to_end(&mut csrf_buf).await.unwrap();
-        let csrf_resp = String::from_utf8_lossy(&csrf_buf);
-        assert!(csrf_resp.starts_with("HTTP/1.1 403 Forbidden"), "{path} -> {csrf_resp}");
+    // POST CSRF & origin checks:
+    // 1. Cross-origin POSTs (evil site or sandbox origin) are rejected even with a valid URL token.
+    // 2. Origin-less POSTs without `X-Omakai-Token` are also rejected.
+    for path in [format!("/t/{mtok}/api/edit/demo/data.json"), format!("/t/{mtok}/api/panel/toggle")] {
+        let evil_origin = http_raw(
+            maddr,
+            &format!("POST {path} HTTP/1.1\r\nHost: {maddr}\r\nOrigin: https://evil.example\r\nX-Omakai-Token: {mtok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(evil_origin.starts_with("HTTP/1.1 403 Forbidden"), "{path} evil origin -> {evil_origin}");
+
+        let sandbox_origin = http_raw(
+            maddr,
+            &format!("POST {path} HTTP/1.1\r\nHost: {maddr}\r\nOrigin: http://{saddr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(sandbox_origin.starts_with("HTTP/1.1 403 Forbidden"), "{path} sandbox origin -> {sandbox_origin}");
+
+        let missing_origin = http_raw(
+            maddr,
+            &format!("POST {path} HTTP/1.1\r\nHost: {maddr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(missing_origin.starts_with("HTTP/1.1 403 Forbidden"), "{path} missing origin -> {missing_origin}");
     }
 }
 
-async fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+async fn http_post_same_origin(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    String::from_utf8_lossy(&buf).into_owned()
+    http_raw(addr, &req).await
 }
 
 fn json_body(http_resp: &str) -> serde_json::Value {
@@ -295,23 +404,24 @@ async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
 
     let server = ArtifactServer::start_spaces(dir.path().to_path_buf(), 0).await.unwrap();
     let addr = server.addr();
+    let tok = server.token().to_string();
     let base = server.base_url();
 
     // 1. Cold start: Toggle asks caller to open a new Preview Panel window.
     let first = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
     assert_eq!(first, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
 
-    // 2. Opening `/view/...` registers panel #1 and marks it live.
-    let page1 = http_get(addr, "/view/demo/dashboard.html").await;
+    // 2. Opening `/t/<token>/view/...` registers panel #1 and marks it live.
+    let page1 = http_get(addr, &format!("/t/{tok}/view/demo/dashboard.html")).await;
     assert!(page1.contains("const PANEL_ID = 1;"), "{page1}");
-    let st1 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    let st1 = json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=1")).await);
     assert_eq!(st1["should_close"], false);
     let seq0 = st1["nav_seq"].as_u64().unwrap();
 
     // 3. Focus switches the open panel in place without spawning a duplicate window.
     let nav = request_panel_action(&base, "demo", "data.json", PanelMode::Focus).await.unwrap();
     assert_eq!(nav, PanelAction::Navigated { url: format!("{base}/view/demo/data.json") });
-    let st2 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    let st2 = json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=1")).await);
     assert_eq!(st2["should_close"], false);
     assert_eq!(st2["file"], "data.json");
     assert!(st2["nav_seq"].as_u64().unwrap() > seq0);
@@ -319,19 +429,19 @@ async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
     // 4. Toggle while live collapses the panel and signals `should_close: true` to panel #1.
     let closed = request_panel_action(&base, "demo", "data.json", PanelMode::Toggle).await.unwrap();
     assert_eq!(closed, PanelAction::Closed);
-    let st3 = json_body(&http_get(addr, "/api/panel/state?id=1").await);
+    let st3 = json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=1")).await);
     assert_eq!(st3["should_close"], true);
 
-    // 5. Next Toggle immediately reopens; loading `/view/...` registers panel #2 and forces stale panel #1 to close.
+    // 5. Next Toggle immediately reopens; loading `/t/<token>/view/...` registers panel #2 and forces stale panel #1 to close.
     let reopen = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
     assert_eq!(reopen, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
-    let page2 = http_get(addr, "/view/demo/dashboard.html").await;
+    let page2 = http_get(addr, &format!("/t/{tok}/view/demo/dashboard.html")).await;
     assert!(page2.contains("const PANEL_ID = 2;"), "{page2}");
-    assert_eq!(json_body(&http_get(addr, "/api/panel/state?id=2").await)["should_close"], false);
-    assert_eq!(json_body(&http_get(addr, "/api/panel/state?id=1").await)["should_close"], true);
+    assert_eq!(json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=2")).await)["should_close"], false);
+    assert_eq!(json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=1")).await)["should_close"], true);
 
-    // 6. Panel unload (`POST /api/panel/closed?id=2`) clears live state so Toggle reopens right away.
-    let unload = http_post(addr, "/api/panel/closed?id=2", "").await;
+    // 6. Panel unload (`POST /t/<token>/api/panel/closed?id=2`) clears live state so Toggle reopens right away.
+    let unload = http_post_same_origin(addr, &format!("/t/{tok}/api/panel/closed?id=2"), "").await;
     assert!(unload.starts_with("HTTP/1.1 200 OK"), "{unload}");
     let after_unload = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
     assert_eq!(after_unload, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });

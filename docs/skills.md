@@ -20,6 +20,7 @@ omakai skill list
 | `manage-triggers` | Chores on a schedule |
 | `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |
 | `create-skill` | Teaching Omakai a new skill |
+| `spaces` | Creating and updating persistent Spaces and versioned artifacts |
 | `omakai-self` | Omakai's own commands and settings |
 
 ## Teach it something

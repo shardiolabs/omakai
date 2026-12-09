@@ -33,6 +33,16 @@ const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 const MAX_ALLOWED_SESSIONS: usize = 256;
 
+/// Callback returning the compact context block for an active Space.
+pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+fn is_valid_space_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 pub struct AgentDeps {
     pub config: Config,
     pub store: Arc<Store>,
@@ -50,7 +60,7 @@ pub struct AgentDeps {
     pub context: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>,
     /// Compact context block for an active Space (instructions & artifacts). Called once per turn;
     /// goes inside `<context>` in the user message so the prompt cache stays byte-stable.
-    pub space_context: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    pub space_context: Option<SpaceContextFn>,
 }
 
 pub struct Agent {
@@ -162,6 +172,9 @@ impl Agent {
         };
         let active_space = match params.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(sp) => {
+                if !is_valid_space_slug(sp) {
+                    bail!("Invalid space name `{sp}`: use lowercase letters, digits, '-' or '_'.");
+                }
                 if session.space.as_deref() != Some(sp) {
                     store.set_space(&session.id, Some(sp))?;
                 }

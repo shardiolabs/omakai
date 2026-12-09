@@ -2,15 +2,23 @@
 //!
 //! Supports two modes:
 //! - **Multi-space daemon mode** ([`ArtifactServer::start_spaces`]): hosted automatically by
-//!   `omakaid` on `127.0.0.1:0` and serves `/spaces/<space>/<filename>` for every Space, so
-//!   HTML artifacts opened from chat or the bar widget can call `fetch("./data.json")`,
-//!   load `./styles.css` or `./diagram.svg`, and keep working even after the terminal closes.
+//!   `omakaid` on `127.0.0.1:0` with a per-daemon secret token (`/t/<token>/...`). It exposes
+//!   the Preview Panel viewer shell and JSON API on the primary loopback port, and serves
+//!   executable HTML/SVG artifacts from a second loopback port (`/s/<space-token>/<file>`)
+//!   inside a cross-origin sandboxed iframe with a strict Content-Security-Policy so sibling
+//!   fetches (`fetch("./data.json")`) work within that Space while scripts cannot reach
+//!   `/api/*`, other Spaces, or external hosts.
 //! - **Single-space mode** ([`ArtifactServer::start`]): serves one Space's `artifacts/`
-//!   directory at `/<filename>`.
+//!   directory at `/t/<token>/<filename>` with strict `Host` checking and CSP.
 //!
 //! Security properties:
 //! - Binds strictly to `127.0.0.1` (never exposed on LAN).
-//! - Serves only `GET` and `HEAD` requests for top-level non-dot files inside `artifacts/`.
+//! - Rejects DNS rebinding: `Host` must strictly match `127.0.0.1:<port>` or `localhost:<port>`.
+//! - Requires a 128-bit per-daemon token in the URL path (`/t/<token>/...`), distributed only
+//!   over the `0600` per-user daemon socket and never logged.
+//! - Rejects `POST` requests without a matching loopback `Origin` or `X-Omakai-Token`.
+//! - Serves HTML/SVG previews on a separate loopback origin scoped per Space (`/s/<space-token>/`)
+//!   with `sandbox="allow-scripts allow-same-origin"` and a strict `Content-Security-Policy`.
 //! - Rejects `..`, nested paths, dotfiles (`.meta`, `.history`), invalid space slugs, and
 //!   symlinks escaping that Space's `artifacts/` directory.
 
@@ -18,6 +26,7 @@ use crate::open::{close_preview_window, open_editor};
 use crate::store::{Spaces, check_slug};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -66,30 +75,58 @@ impl PanelState {
 
 #[derive(Clone)]
 enum ServerRoot {
-    SingleSpace(PathBuf),
+    SingleSpace {
+        root: PathBuf,
+        port: u16,
+        token: String,
+    },
     AllSpaces {
         root: PathBuf,
+        port: u16,
+        token: String,
         base_url: String,
+        sandbox_addr: SocketAddr,
+        space_tokens: Arc<Mutex<HashMap<String, String>>>,
         panel: Arc<Mutex<PanelState>>,
+    },
+    Sandbox {
+        root: PathBuf,
+        port: u16,
+        api_port: u16,
+        space_tokens: Arc<Mutex<HashMap<String, String>>>,
     },
 }
 
+impl ServerRoot {
+    fn port(&self) -> u16 {
+        match self {
+            ServerRoot::SingleSpace { port, .. }
+            | ServerRoot::AllSpaces { port, .. }
+            | ServerRoot::Sandbox { port, .. } => *port,
+        }
+    }
+}
+
 /// A running loopback HTTP server for Space artifacts.
-/// Dropping the handle aborts the background accept loop.
+/// Dropping the handle aborts the background accept loop(s).
 pub struct ArtifactServer {
     addr: SocketAddr,
+    sandbox_addr: Option<SocketAddr>,
+    token: String,
     task: JoinHandle<()>,
+    sandbox_task: Option<JoinHandle<()>>,
 }
 
 impl ArtifactServer {
-    /// Serve one Space's `artifacts/` directory at `http://127.0.0.1:<port>/<filename>`.
+    /// Serve one Space's `artifacts/` directory at `http://127.0.0.1:<port>/t/<token>/<filename>`.
     pub async fn start(artifacts_dir: PathBuf, port: u16) -> Result<Self> {
         let root = std::fs::canonicalize(&artifacts_dir)
             .with_context(|| format!("cannot resolve artifacts directory {}", artifacts_dir.display()))?;
         Self::spawn_single(root, port).await
     }
 
-    /// Serve every Space under `spaces_root` at `http://127.0.0.1:<port>/spaces/<space>/<filename>`.
+    /// Serve every Space under `spaces_root` with token authentication and a second loopback
+    /// sandbox listener for cross-origin HTML/SVG iframe previews.
     /// Creates `spaces_root` if it does not exist yet so `omakaid` can start it unconditionally.
     pub async fn start_spaces(spaces_root: PathBuf, port: u16) -> Result<Self> {
         std::fs::create_dir_all(&spaces_root)
@@ -100,12 +137,32 @@ impl ArtifactServer {
             .await
             .with_context(|| format!("cannot bind artifact server on 127.0.0.1:{port}"))?;
         let addr = listener.local_addr()?;
-        let mode = ServerRoot::AllSpaces {
-            root,
-            base_url: format!("http://{addr}"),
+        let sandbox_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("cannot bind sandbox artifact server on 127.0.0.1:0")?;
+        let sandbox_addr = sandbox_listener.local_addr()?;
+        let token = generate_token()?;
+        let base_url = format!("http://{addr}/t/{token}");
+        let space_tokens = Arc::new(Mutex::new(HashMap::new()));
+
+        let api_mode = ServerRoot::AllSpaces {
+            root: root.clone(),
+            port: addr.port(),
+            token: token.clone(),
+            base_url,
+            sandbox_addr,
+            space_tokens: space_tokens.clone(),
             panel: Arc::new(Mutex::new(PanelState::default())),
         };
-        Ok(Self::accept_loop(listener, addr, mode))
+        let sandbox_mode = ServerRoot::Sandbox {
+            root,
+            port: sandbox_addr.port(),
+            api_port: addr.port(),
+            space_tokens,
+        };
+        let task = spawn_accept_loop(listener, api_mode);
+        let sandbox_task = spawn_accept_loop(sandbox_listener, sandbox_mode);
+        Ok(Self { addr, sandbox_addr: Some(sandbox_addr), token, task, sandbox_task: Some(sandbox_task) })
     }
 
     async fn spawn_single(root: PathBuf, port: u16) -> Result<Self> {
@@ -113,68 +170,206 @@ impl ArtifactServer {
             .await
             .with_context(|| format!("cannot bind artifact server on 127.0.0.1:{port}"))?;
         let addr = listener.local_addr()?;
-        Ok(Self::accept_loop(listener, addr, ServerRoot::SingleSpace(root)))
-    }
-
-    fn accept_loop(listener: TcpListener, addr: SocketAddr, mode: ServerRoot) -> Self {
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
-                let mode = mode.clone();
-                tokio::spawn(async move {
-                    let _ = handle_connection(stream, &mode).await;
-                });
-            }
-        });
-        Self { addr, task }
+        let token = generate_token()?;
+        let mode = ServerRoot::SingleSpace { root, port: addr.port(), token: token.clone() };
+        let task = spawn_accept_loop(listener, mode);
+        Ok(Self { addr, sandbox_addr: None, token, task, sandbox_task: None })
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
+    /// Loopback address of the cross-origin artifact sandbox listener (multi-space mode only).
+    pub fn sandbox_addr(&self) -> Option<SocketAddr> {
+        self.sandbox_addr
+    }
+
+    /// Per-server secret token required in the `/t/<token>/...` path prefix.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Authenticated loopback base URL (`http://127.0.0.1:<port>/t/<token>`).
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}/t/{}", self.addr, self.token)
     }
 
-    /// URL in single-space mode (`http://127.0.0.1:<port>/<filename>`).
+    /// URL in single-space mode (`http://127.0.0.1:<port>/t/<token>/<filename>`).
     pub fn artifact_url(&self, filename: &str) -> String {
-        format!("http://{}/{}", self.addr, filename.trim_start_matches('/'))
+        format!("{}/{}", self.base_url(), filename.trim_start_matches('/'))
     }
 
-    /// URL in multi-space daemon mode (`http://127.0.0.1:<port>/spaces/<space>/<filename>`).
+    /// URL in multi-space daemon mode (`http://127.0.0.1:<port>/t/<token>/spaces/<space>/<filename>`).
     pub fn space_artifact_url(&self, space: &str, filename: &str) -> String {
-        format!("http://{}/spaces/{}/{}", self.addr, space, filename.trim_start_matches('/'))
+        format!("{}/spaces/{}/{}", self.base_url(), space, filename.trim_start_matches('/'))
     }
 
-    /// Chromeless integrated viewer URL (`http://127.0.0.1:<port>/view/<space>/<filename>`).
+    /// Chromeless integrated viewer URL (`http://127.0.0.1:<port>/t/<token>/view/<space>/<filename>`).
     pub fn viewer_url(&self, space: &str, filename: &str) -> String {
-        format!("http://{}/view/{}/{}", self.addr, space, filename.trim_start_matches('/'))
+        format!("{}/view/{}/{}", self.base_url(), space, filename.trim_start_matches('/'))
     }
 }
 
 impl Drop for ArtifactServer {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(task) = &self.sandbox_task {
+            task.abort();
+        }
     }
+}
+
+fn spawn_accept_loop(listener: TcpListener, mode: ServerRoot) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let mode = mode.clone();
+            tokio::spawn(async move {
+                let _ = handle_connection(stream, &mode).await;
+            });
+        }
+    })
+}
+
+fn generate_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").context("cannot open /dev/urandom")?;
+        f.read_exact(&mut bytes).context("cannot read random bytes from /dev/urandom")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        bytes.copy_from_slice(&t.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_host(raw_req: &str, port: u16) -> bool {
+    let headers = raw_req.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(raw_req);
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_localhost = format!("localhost:{port}");
+    let mut found = false;
+    for line in headers.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("host")
+        {
+            if found {
+                return false;
+            }
+            let val = v.trim();
+            if !val.eq_ignore_ascii_case(&expected_ip) && !val.eq_ignore_ascii_case(&expected_localhost) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn is_allowed_post_origin(raw_req: &str, port: u16, expected_token: &str) -> bool {
+    let headers = raw_req.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(raw_req);
+    let expected_ip = format!("http://127.0.0.1:{port}");
+    let expected_localhost = format!("http://localhost:{port}");
+    let mut saw_origin = false;
+    let mut origin_ok = false;
+    let mut token_header_ok = false;
+    for line in headers.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("origin") {
+                if saw_origin {
+                    return false;
+                }
+                saw_origin = true;
+                origin_ok = val.eq_ignore_ascii_case(&expected_ip) || val.eq_ignore_ascii_case(&expected_localhost);
+            } else if key.eq_ignore_ascii_case("x-omakai-token") {
+                token_header_ok = ct_eq(val, expected_token);
+            }
+        }
+    }
+    if saw_origin { origin_ok } else { token_header_ok }
+}
+
+fn strip_token_prefix<'a>(rel: &'a str, expected_token: &str) -> Option<&'a str> {
+    let after_t = rel.strip_prefix("t/")?;
+    let (tok, rest) = match after_t.split_once('/') {
+        Some((t, r)) => (t, r),
+        None => (after_t, ""),
+    };
+    if ct_eq(tok, expected_token) { Some(rest) } else { None }
+}
+
+fn space_token_for(space_tokens: &Arc<Mutex<HashMap<String, String>>>, space: &str) -> Result<String> {
+    let mut map = space_tokens.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tok) = map.get(space) {
+        return Ok(tok.clone());
+    }
+    let tok = generate_token()?;
+    map.insert(space.to_string(), tok.clone());
+    Ok(tok)
+}
+
+fn resolve_space_by_token(space_tokens: &Arc<Mutex<HashMap<String, String>>>, candidate: &str) -> Option<String> {
+    let map = space_tokens.lock().unwrap_or_else(|e| e.into_inner());
+    let mut matched = None;
+    for (space, tok) in map.iter() {
+        if ct_eq(tok, candidate) {
+            matched = Some(space.clone());
+        }
+    }
+    matched
 }
 
 /// Ask the running daemon's loopback artifact server to toggle, collapse, or focus the
 /// right-side Preview Panel without spawning duplicate windows.
 pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode: PanelMode) -> Result<PanelAction> {
-    let host_port = base_url
+    let rest = base_url
         .trim()
+        .trim_end_matches('/')
         .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("invalid loopback artifact URL `{base_url}`"))?
-        .split('/')
-        .next()
-        .unwrap_or("");
+        .ok_or_else(|| anyhow!("invalid loopback artifact URL `{base_url}`"))?;
+    let (host_port, path_prefix) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, String::new()),
+    };
     let addr: SocketAddr = host_port
         .parse()
         .with_context(|| format!("invalid loopback address `{host_port}`"))?;
     if !addr.ip().is_loopback() {
         return Err(anyhow!("refusing to send panel control to non-loopback address {addr}"));
     }
+    let token = path_prefix.strip_prefix("/t/").unwrap_or("");
     let payload = serde_json::to_vec(&serde_json::json!({
         "space": space,
         "file": file,
@@ -184,8 +379,13 @@ pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode:
         .await
         .context("timed out connecting to artifact panel server")?
         .context("cannot connect to artifact panel server")?;
+    let token_hdr = if token.is_empty() {
+        String::new()
+    } else {
+        format!("X-Omakai-Token: {token}\r\n")
+    };
     let req = format!(
-        "POST /api/panel/toggle HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path_prefix}/api/panel/toggle HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(req.as_bytes()).await?;
@@ -194,9 +394,13 @@ pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode:
     let mut resp = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp)).await;
     let text = String::from_utf8_lossy(&resp);
-    let (_, body) = text
+    let (head, body) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow!("malformed HTTP response from artifact panel server"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(anyhow!("artifact panel server rejected request: {status_line}"));
+    }
     let action: PanelAction = serde_json::from_str(body.trim())
         .with_context(|| format!("unexpected panel response: {}", body.trim()))?;
     Ok(action)
@@ -283,6 +487,12 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
         }
     };
 
+    // Reject DNS rebinding: Host must strictly match this listener's loopback host and port.
+    if !is_allowed_host(&req, mode.port()) {
+        write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden host", head_only).await?;
+        return Ok(());
+    }
+
     let without_frag = raw_target.split('#').next().unwrap_or("/");
     let (path_only, query) = match without_frag.split_once('?') {
         Some((p, q)) => (p, q),
@@ -294,17 +504,76 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
         return Ok(());
     }
 
-    if method == "POST" {
-        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-        return handle_post(&mut stream, mode, &rel, query, &req, body).await;
-    }
-
     match mode {
-        ServerRoot::SingleSpace(root) => serve_from_artifacts_dir(&mut stream, root, &rel, None, head_only).await,
-        ServerRoot::AllSpaces { root, panel, .. } => {
-            serve_all_spaces(&mut stream, root, panel, &rel, query, head_only).await
+        ServerRoot::Sandbox { root, api_port, space_tokens, .. } => {
+            if method == "POST" {
+                write_response(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false)
+                    .await?;
+                return Ok(());
+            }
+            serve_sandbox_artifact(&mut stream, root, *api_port, space_tokens, &rel, head_only).await
+        }
+        ServerRoot::SingleSpace { root, token, .. } => {
+            let Some(inner) = strip_token_prefix(&rel, token) else {
+                write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await?;
+                return Ok(());
+            };
+            if method == "POST" {
+                write_response(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false)
+                    .await?;
+                return Ok(());
+            }
+            let csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+            serve_from_artifacts_dir(&mut stream, root, inner, None, Some(token), Some(csp), head_only).await
+        }
+        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel } => {
+            let Some(inner) = strip_token_prefix(&rel, token) else {
+                write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await?;
+                return Ok(());
+            };
+            if method == "POST" {
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                return handle_post(&mut stream, root, *port, token, base_url, panel, inner, query, &req, body).await;
+            }
+            serve_all_spaces(&mut stream, root, token, *sandbox_addr, space_tokens, panel, inner, query, head_only).await
         }
     }
+}
+
+async fn serve_sandbox_artifact(
+    stream: &mut TcpStream,
+    spaces_root: &Path,
+    api_port: u16,
+    space_tokens: &Arc<Mutex<HashMap<String, String>>>,
+    rel: &str,
+    head_only: bool,
+) -> Result<()> {
+    let Some(after_s) = rel.strip_prefix("s/") else {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    };
+    let Some((tok, file_rel)) = after_s.split_once('/') else {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    };
+    if file_rel.is_empty() || file_rel.contains('/') || file_rel.starts_with('.') {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    }
+    let Some(space) = resolve_space_by_token(space_tokens, tok) else {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    };
+    if check_slug(&space).is_err() {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    }
+    let artifacts_dir = spaces_root.join(&space).join("artifacts");
+    let Ok(canonical_dir) = std::fs::canonicalize(&artifacts_dir) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", head_only).await;
+    };
+    if !canonical_dir.starts_with(spaces_root) {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+    }
+    let csp = format!(
+        "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors http://127.0.0.1:{api_port} http://localhost:{api_port}"
+    );
+    serve_from_artifacts_dir(stream, &canonical_dir, file_rel, Some(&space), None, Some(&csp), head_only).await
 }
 
 #[derive(Deserialize)]
@@ -321,34 +590,28 @@ fn default_toggle_mode() -> PanelMode {
     PanelMode::Toggle
 }
 
-/// Loopback-only POST endpoints:
-/// - `POST /api/edit/<space>/<file>`: open an artifact in an external editor.
-/// - `POST /api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
-/// - `POST /api/panel/close`: collapse the Preview Panel (used by the panel's `×` / `Esc` / `Ctrl+W`).
-/// - `POST /api/panel/closed`: clear live heartbeat on window unload so the next `Ctrl+O` reopens immediately.
+/// Loopback-only POST endpoints (already authenticated via `/t/<token>/...`):
+/// - `POST /t/<token>/api/edit/<space>/<file>`: open an artifact in an external editor.
+/// - `POST /t/<token>/api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
+/// - `POST /t/<token>/api/panel/close`: collapse the Preview Panel (used by the panel's `×` / `Esc` / `Ctrl+W`).
+/// - `POST /t/<token>/api/panel/closed`: clear live heartbeat on window unload so the next `Ctrl+O` reopens immediately.
+#[allow(clippy::too_many_arguments)]
 async fn handle_post(
     stream: &mut TcpStream,
-    mode: &ServerRoot,
+    spaces_root: &Path,
+    port: u16,
+    token: &str,
+    base_url: &str,
+    panel: &Arc<Mutex<PanelState>>,
     rel: &str,
     query: &str,
     raw_req: &str,
     body: &str,
 ) -> Result<()> {
-    // Reject cross-origin POSTs from unrelated websites (CSRF protection on loopback).
-    for line in raw_req.lines().skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("origin")
-            && !v.trim().starts_with("http://127.0.0.1:")
-        {
-            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
-        }
+    // Reject cross-origin POSTs and unauthenticated Origin-less POSTs.
+    if !is_allowed_post_origin(raw_req, port, token) {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
     }
-    let ServerRoot::AllSpaces { root: spaces_root, base_url, panel } = mode else {
-        return write_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false).await;
-    };
 
     if rel == "api/panel/toggle" {
         let req_body: PanelToggleBody = if body.trim().is_empty() {
@@ -468,17 +731,29 @@ async fn handle_post(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_all_spaces(
     stream: &mut TcpStream,
     spaces_root: &Path,
+    token: &str,
+    sandbox_addr: SocketAddr,
+    space_tokens: &Arc<Mutex<HashMap<String, String>>>,
     panel: &Arc<Mutex<PanelState>>,
     rel: &str,
     query: &str,
     head_only: bool,
 ) -> Result<()> {
     if rel.is_empty() || rel == "spaces" || rel == "spaces/" {
-        let html = render_spaces_index(spaces_root);
-        return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
+        let html = render_spaces_index(spaces_root, token);
+        return write_response_with_csp(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
+            head_only,
+        )
+        .await;
     }
     if rel == "api/panel/state" {
         let id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -525,10 +800,13 @@ async fn serve_all_spaces(
         let Some(detail) = store.get_space(space)? else {
             return write_response(stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"not found\"}", head_only).await;
         };
+        let sp_tok = space_token_for(space_tokens, space)?;
+        let sandbox_url = format!("http://{sandbox_addr}/s/{sp_tok}");
         let body = serde_json::to_vec(&serde_json::json!({
             "space": detail.info,
             "instructions": detail.instructions,
             "artifacts": detail.artifacts,
+            "sandbox_url": sandbox_url,
         }))?;
         return write_response(stream, "200 OK", "application/json; charset=utf-8", &body, head_only).await;
     }
@@ -554,8 +832,15 @@ async fn serve_all_spaces(
             st.last_seen = Some(Instant::now());
             st.active_id
         };
-        let html = render_viewer_shell(space, file_rel, panel_id);
-        return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
+        let sp_tok = space_token_for(space_tokens, space)?;
+        let sandbox_url = format!("http://{sandbox_addr}/s/{sp_tok}");
+        let html = render_viewer_shell(space, file_rel, panel_id, token, &sandbox_url);
+        let shell_csp = format!(
+            "default-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:{} http://localhost:{}; connect-src 'self'; form-action 'none'; base-uri 'none'",
+            sandbox_addr.port(),
+            sandbox_addr.port()
+        );
+        return write_response_with_csp(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), Some(&shell_csp), head_only).await;
     }
     let Some(after) = rel.strip_prefix("spaces/") else {
         return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", head_only).await;
@@ -574,7 +859,9 @@ async fn serve_all_spaces(
     if !canonical_dir.starts_with(spaces_root) {
         return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
     }
-    serve_from_artifacts_dir(stream, &canonical_dir, file_rel, Some(space), head_only).await
+    // Raw files on the API port are for viewer `fetch()` text reads only; block script execution if navigated directly.
+    let raw_csp = "default-src 'none'; sandbox";
+    serve_from_artifacts_dir(stream, &canonical_dir, file_rel, Some(space), Some(token), Some(raw_csp), head_only).await
 }
 
 async fn serve_from_artifacts_dir(
@@ -582,11 +869,24 @@ async fn serve_from_artifacts_dir(
     root: &Path,
     rel: &str,
     space_prefix: Option<&str>,
+    token: Option<&str>,
+    csp: Option<&str>,
     head_only: bool,
 ) -> Result<()> {
     if rel.is_empty() {
-        let html = render_index(root, space_prefix);
-        return write_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), head_only).await;
+        let Some(tok) = token else {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await;
+        };
+        let html = render_index(root, space_prefix, tok);
+        return write_response_with_csp(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"),
+            head_only,
+        )
+        .await;
     }
     // Only allow direct, non-dot filenames inside `artifacts/` (blocks `.meta`, `.history`, `..`, subdirs).
     if rel.contains('/') || rel.contains('\\') || rel.starts_with('.') || rel.contains('\0') {
@@ -604,7 +904,7 @@ async fn serve_from_artifacts_dir(
 
     let body = tokio::fs::read(&canonical).await?;
     let mime = content_type_for(&canonical);
-    write_response(stream, "200 OK", mime, &body, head_only).await
+    write_response_with_csp(stream, "200 OK", mime, &body, csp, head_only).await
 }
 
 async fn write_response(
@@ -614,8 +914,20 @@ async fn write_response(
     body: &[u8],
     head_only: bool,
 ) -> Result<()> {
+    write_response_with_csp(stream, status, content_type, body, None, head_only).await
+}
+
+async fn write_response_with_csp(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    csp: Option<&str>,
+    head_only: bool,
+) -> Result<()> {
+    let csp_hdr = csp.map(|c| format!("Content-Security-Policy: {c}\r\n")).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n{csp_hdr}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -641,7 +953,7 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-fn render_spaces_index(spaces_root: &Path) -> String {
+fn render_spaces_index(spaces_root: &Path, token: &str) -> String {
     let mut names = Vec::new();
     if let Ok(rd) = std::fs::read_dir(spaces_root) {
         for entry in rd.flatten() {
@@ -654,11 +966,12 @@ fn render_spaces_index(spaces_root: &Path) -> String {
         }
     }
     names.sort();
+    let tok_esc = html_escape(token);
     let items: String = names
         .iter()
         .map(|s| {
             let e = html_escape(s);
-            format!("<li><a href=\"/spaces/{e}/\">{e}</a></li>")
+            format!("<li><a href=\"/t/{tok_esc}/spaces/{e}/\">{e}</a></li>")
         })
         .collect();
     format!(
@@ -668,7 +981,7 @@ fn render_spaces_index(spaces_root: &Path) -> String {
     )
 }
 
-fn render_index(root: &Path, space_prefix: Option<&str>) -> String {
+fn render_index(root: &Path, space_prefix: Option<&str>, token: &str) -> String {
     let mut files = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {
         for entry in rd.flatten() {
@@ -681,9 +994,10 @@ fn render_index(root: &Path, space_prefix: Option<&str>) -> String {
         }
     }
     files.sort();
+    let tok_esc = html_escape(token);
     let base = match space_prefix {
-        Some(sp) => format!("/spaces/{}/", html_escape(sp)),
-        None => "/".to_string(),
+        Some(sp) => format!("/t/{tok_esc}/spaces/{}/", html_escape(sp)),
+        None => format!("/t/{tok_esc}/"),
     };
     let items: String = files
         .iter()
@@ -704,23 +1018,29 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Unified right-side Preview Panel served at `/view/<space>/<file>`.
+/// Unified right-side Preview Panel served at `/t/<token>/view/<space>/<file>`.
 ///
 /// Handles every artifact type natively with a `Preview | Code | Diff` mode toggle and an `Edit`
 /// button for external editors — no browser navigation chrome:
-/// - HTML / SVG: live same-origin iframe (`fetch("./data.json")` works) + Code + Diff
+/// - HTML / SVG: sandboxed cross-origin iframe scoped to the Space (`/s/<space-token>/`) so
+///   sibling fetches (`fetch("./data.json")`) work while scripts stay isolated from `/api/*`,
+///   other Spaces, and external hosts
 /// - Markdown (`.md`): rendered Markdown preview + Code + Diff
 /// - CSV (`.csv`): formatted interactive table preview + Code + Diff
 /// - JSON / code / text: syntax-highlighted JSON / code viewer + Diff + external Editor
-fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String {
+fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &str, initial_sandbox_url: &str) -> String {
     let sp_esc = html_escape(space);
     let sp_json = serde_json::to_string(space).unwrap_or_else(|_| "\"\"".into());
     let file_json = serde_json::to_string(initial_file).unwrap_or_else(|_| "\"\"".into());
+    let api_base_json = serde_json::to_string(&format!("/t/{token}")).unwrap_or_else(|_| "\"\"".into());
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    let sandbox_json = serde_json::to_string(initial_sandbox_url).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
 <title>Omakai · {sp_esc}</title>
 <style>
   * {{ box-sizing: border-box; }}
@@ -825,14 +1145,17 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
     </div>
   </div>
   <div class="stage">
-    <iframe id="frame" title="Omakai Artifact"></iframe>
+    <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
     <div class="pane" id="rich"></div>
     <div class="pane" id="codepane"><pre class="code-view" id="codeview"></pre></div>
   </div>
 </div>
 <script>
   const PANEL_ID = {panel_id};
+  const API_BASE = {api_base_json};
+  const API_TOKEN = {token_json};
   let SPACE = {sp_json};
+  let sandboxUrl = {sandbox_json};
   let activeFile = {file_json};
   let viewMode = 'preview'; // 'preview' | 'code' | 'diff'
   let artifacts = [];
@@ -847,7 +1170,7 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
     if (closing) return;
     closing = true;
     if (notifyServer) {{
-      try {{ fetch('/api/panel/close', {{ method: 'POST', keepalive: true }}); }} catch (_) {{}}
+      try {{ fetch(`${{API_BASE}}/api/panel/close`, {{ method: 'POST', headers: {{ 'X-Omakai-Token': API_TOKEN }}, keepalive: true }}); }} catch (_) {{}}
     }}
     try {{ window.close(); }} catch (_) {{}}
   }}
@@ -923,10 +1246,10 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
     const sig = `${{SPACE}}:${{viewMode}}:${{fname}}@${{art ? `${{art.version}}:${{art.updated_at}}:${{art.bytes}}` : ''}}`;
     if (!force && sig === loadedSig) return;
     loadedSig = sig;
-    const rawUrl = `/spaces/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`;
+    const rawUrl = `${{API_BASE}}/spaces/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`;
     if (viewMode === 'diff') {{
       showOnly('code');
-      fetch(`/api/diff/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`, {{ cache: 'no-store' }})
+      fetch(`${{API_BASE}}/api/diff/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(fname)}}`, {{ cache: 'no-store' }})
         .then(r => r.text())
         .then(txt => {{ document.getElementById('codeview').innerHTML = renderDiff(txt); }});
       return;
@@ -942,10 +1265,13 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
         }});
       return;
     }}
-    // Preview mode: HTML/SVG in live iframe, Markdown rendered, CSV as table, JSON highlighted.
+    // Preview mode: HTML/SVG in cross-origin sandboxed iframe scoped to this Space,
+    // Markdown rendered, CSV as table, JSON highlighted.
     if (fname.endsWith('.html') || fname.endsWith('.svg')) {{
       showOnly('frame');
-      document.getElementById('frame').src = rawUrl;
+      if (sandboxUrl) {{
+        document.getElementById('frame').src = `${{sandboxUrl}}/${{encodeURIComponent(fname)}}`;
+      }}
     }} else if (fname.endsWith('.md')) {{
       showOnly('rich');
       fetch(rawUrl, {{ cache: 'no-store' }}).then(r => r.text()).then(txt => {{
@@ -988,13 +1314,8 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
     }}
   }}
   window.addEventListener('keydown', handleShortcut);
-  document.getElementById('frame').addEventListener('load', () => {{
-    try {{
-      document.getElementById('frame').contentWindow.addEventListener('keydown', handleShortcut);
-    }} catch (_) {{}}
-  }});
   window.addEventListener('beforeunload', () => {{
-    try {{ navigator.sendBeacon(`/api/panel/closed?id=${{PANEL_ID}}`); }} catch (_) {{}}
+    try {{ navigator.sendBeacon(`${{API_BASE}}/api/panel/closed?id=${{PANEL_ID}}`); }} catch (_) {{}}
   }});
 
   document.querySelectorAll('#mode-seg button').forEach(btn => {{
@@ -1002,14 +1323,14 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
   }});
   document.getElementById('edit-btn').addEventListener('click', () => {{
     if (!activeFile) return;
-    fetch(`/api/edit/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`, {{ method: 'POST' }});
+    fetch(`${{API_BASE}}/api/edit/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`, {{ method: 'POST', headers: {{ 'X-Omakai-Token': API_TOKEN }} }});
   }});
   document.getElementById('collapse-btn').addEventListener('click', () => collapsePanel(true));
 
   async function syncPanel() {{
     if (closing) return;
     try {{
-      const res = await fetch(`/api/panel/state?id=${{PANEL_ID}}`, {{ cache: 'no-store' }});
+      const res = await fetch(`${{API_BASE}}/api/panel/state?id=${{PANEL_ID}}`, {{ cache: 'no-store' }});
       if (!res.ok) return;
       const st = await res.json();
       if (st.should_close) {{
@@ -1022,6 +1343,7 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
         lastNavSeq = st.nav_seq;
         if (st.space && st.space !== SPACE) {{
           SPACE = st.space;
+          sandboxUrl = "";
           document.getElementById('space-pill').textContent = `◆ ${{SPACE}}`;
           document.title = `Omakai · ${{SPACE}}`;
         }}
@@ -1030,7 +1352,7 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
           loadedSig = "";
         }}
         try {{
-          history.replaceState(null, '', `/view/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`);
+          history.replaceState(null, '', `${{API_BASE}}/view/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`);
         }} catch (_) {{}}
         poll();
       }}
@@ -1040,9 +1362,10 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64) -> String
   async function poll() {{
     if (closing) return;
     try {{
-      const res = await fetch(`/api/spaces/${{encodeURIComponent(SPACE)}}`, {{ cache: 'no-store' }});
+      const res = await fetch(`${{API_BASE}}/api/spaces/${{encodeURIComponent(SPACE)}}`, {{ cache: 'no-store' }});
       if (!res.ok) return;
       const data = await res.json();
+      if (data.sandbox_url) sandboxUrl = data.sandbox_url;
       artifacts = data.artifacts || [];
       if (!activeFile && artifacts.length > 0) {{
         const html = artifacts.find(a => a.format === 'html');

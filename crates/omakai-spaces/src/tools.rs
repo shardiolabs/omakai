@@ -412,9 +412,8 @@ impl Tool for ArtifactWriteTool {
             Some(prev) => format!("Updated (v{prev} -> v{}, +{} / -{} lines)", res.info.version, res.added_lines, res.removed_lines),
             None => format!("Created (v1, {} lines)", res.added_lines),
         };
-        let url_line = res.info.url.as_deref().map(|u| format!("\nURL: {u}")).unwrap_or_default();
         ToolOutput::ok(format!(
-            "{verb}: {}/{}.{} ({} bytes)\nPath: {}{url_line}",
+            "{verb}: {}/{}.{} ({} bytes)\nPath: {}",
             res.info.space, res.info.name, res.info.format, res.info.bytes, res.info.path
         ))
     }
@@ -483,13 +482,13 @@ impl Tool for ArtifactOpenTool {
         let filename = format!("{}.{}", info.name, info.format);
         let launched = if let Some(ref base) = self.base_url {
             match request_panel_action(base, &info.space, &filename, PanelMode::Focus).await {
-                Ok(PanelAction::Navigated { url }) => Ok(format!("Switched preview panel to {url}")),
+                Ok(PanelAction::Navigated { .. }) => Ok(format!("Switched preview panel to {}/{filename}", info.space)),
                 Ok(PanelAction::Open { url }) => {
-                    open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+                    open_webapp(&url).map(|via| format!("Opened {}/{filename} in chromeless artifact panel ({via})", info.space))
                 }
                 _ => {
                     let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
-                    open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+                    open_webapp(&url).map(|via| format!("Opened {}/{filename} in chromeless artifact panel ({via})", info.space))
                 }
             }
         } else {

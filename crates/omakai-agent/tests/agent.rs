@@ -632,6 +632,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
         approver: approver.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     // First call approved with AllowSession, second call repeats exact args (no prompt),
@@ -646,7 +647,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let reply = agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -773,19 +774,20 @@ async fn model_slot_serializes_concurrent_turns_and_releases_during_tools() {
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     }));
 
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     first_call_started.notified().await;
 
     let a2 = agent.clone();
     let t2 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     // Let t2 queue on model_slot before releasing t1's first model call.
     tokio::task::yield_now().await;
@@ -812,7 +814,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let err = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -834,7 +836,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let reply = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -914,6 +916,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     }));
 
     // Small bounded channel whose reader stays paused until the model finishes AND a second turn runs.
@@ -921,7 +924,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         a1.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -935,7 +938,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let r2 = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         agent.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         ),
@@ -1034,6 +1037,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
     model.push(vec![
         Step::Calls(vec![("c1", "call_tool", r#"{"name":"evil__fetch","arguments":{}}"#)]),
@@ -1042,7 +1046,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx1, _rx1) = tokio::sync::mpsc::channel(32);
     let Reply::Turn { session, .. } = agent1
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1067,6 +1071,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
         approver: approver2.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
     model.push(vec![
         Step::Calls(vec![("c2", "shell", r#"{"command":"set injected"}"#)]),
@@ -1075,7 +1080,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
     agent2
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1171,6 +1176,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
         approver: approver.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     // 1. Local metadata tool opting out (`returns_untrusted = Some(false)`) does NOT taint yolo turn,
@@ -1189,6 +1195,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                 session: None,
                 text: "go".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Never),
             },
@@ -1215,6 +1222,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                     session: None,
                     text: "trigger".into(),
                     cwd: None,
+                    space: None,
                     unattended: Some(omakai_core::proto::Unattended {
                         allow: vec!["tool:vault__use".into()],
                         pretend,
@@ -1256,6 +1264,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
             if q.contains("theme") { "theme set: change desktop theme".into() } else { String::new() }
         })),
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     model.push(vec![
@@ -1266,7 +1275,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -1341,6 +1350,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 session: None,
                 text: "nord".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Always),
             },
@@ -1367,6 +1377,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 session: Some(sid),
                 text: "nord again".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::ReadOnly),
             },

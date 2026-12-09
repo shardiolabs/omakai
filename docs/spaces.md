@@ -4,11 +4,11 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
 
 - **Space** = the project container (`~/.local/share/omakai/spaces/<slug>/`), holding `space.toml`, optional pinned instructions (`INSTRUCTIONS.md`), and all artifacts for that topic.
 - **Artifact** = a living, versioned file inside a Space (`artifacts/<name>.<ext>`), such as a Markdown itinerary, CSV table, JSON dataset, SVG diagram, or interactive HTML dashboard. Every update snapshots the previous version under `artifacts/.history/`.
-- **Unified right-side Preview Panel (zero CLI commands, zero browser chrome):** `omakaid` automatically serves every Space on loopback (`127.0.0.1`, `Cache-Control: no-store`) with a unified chromeless Preview Panel at `/view/<space>/<file>` (and sibling files at `/spaces/<space>/<file>` so `fetch('./data.json')` works natively). It renders:
-  - **HTML / SVG** interactively (same-origin iframe + `Code` + `Diff`),
+- **Unified right-side Preview Panel (zero CLI commands, zero browser chrome):** `omakaid` hosts a token-authenticated loopback HTTP server (`127.0.0.1`, `Cache-Control: no-store`) for the chromeless Preview Panel and sibling artifact previews. It renders:
+  - **HTML / SVG** interactively inside a cross-origin sandboxed iframe scoped to that Space (sibling `fetch('./data.json')` works, while scripts are isolated from daemon APIs, other Spaces, and external hosts) + `Code` + `Diff`,
   - **Markdown** in rendered `Preview` or `Code` + `Diff` mode,
   - **CSV** as a formatted table + `Code` + `Diff`,
-  - **JSON / code / text** syntax-highlighted + `Diff`, with a one-click **`Edit ↗`** button to open the file in your external editor (`omarchy-launch-editor`, `$VISUAL`, or system default).
+  - **JSON / code / text** syntax-highlighted + `Diff`, with a one-click **`Edit`** button to open the file in your external editor (`omarchy-launch-editor`, `$VISUAL`, or system default).
 - **Prompt-cache & safety friendly:** Space tools (`space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`) stay deferred behind `find_tools` / `call_tool`, leaving the fixed 6-tool prompt untouched. Active Space context goes into the new turn's `<context>` block, and `artifact__write` / `artifact__open` ask for approval (`Ask`).
 
 ## In the TUI chat (`omakai`)
@@ -35,6 +35,15 @@ omakai artifact history japan-trip itinerary
 omakai artifact open japan-trip dashboard
 omakai artifact serve japan-trip --open dashboard
 ```
+
+## Local preview server and security
+
+When `[spaces] artifact_server = true` (the default), `omakaid` listens on loopback (`127.0.0.1`) with two ephemeral ports:
+
+- **Viewer and API port** (`/t/<token>/...`): serves the Preview Panel UI and local panel/editor APIs. The random 128-bit per-daemon token is handed out only to local clients over the `0600` per-user `omakaid.sock` and is never written to logs or model transcripts. Every request checks the `Host` header against the listener's own loopback port (blocking DNS rebinding), and `POST` routes require a matching loopback `Origin` or `X-Omakai-Token`.
+- **Sandboxed artifact port** (`/s/<space-token>/<file>`): serves opened HTML and SVG artifacts inside a cross-origin `<iframe sandbox="allow-scripts allow-same-origin">` with a strict `Content-Security-Policy` (`connect-src 'self'`, `form-action 'none'`, `base-uri 'none'`). Each Space gets its own random token, so an opened HTML artifact can `fetch('./data.json')` within its own Space, while scripts cannot call `/api/*`, read other Spaces, or make external network requests.
+
+To turn off the daemon's loopback HTTP server, set `artifact_server = false` under `[spaces]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`. Artifacts remain plain files under `~/.local/share/omakai/spaces/<slug>/artifacts/` and can still be opened directly or served on demand with `omakai artifact serve <space>`.
 
 ## Bar widget
 
