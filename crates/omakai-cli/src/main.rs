@@ -245,7 +245,7 @@ pub enum ChannelCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Connect a chat. Asks for the key or bot token the service gave you
+    /// Connect a chat. Asks for the key the service gave you (a bot token, for Telegram)
     #[command(after_help = "Examples:\n  omakai channel add whatsapp\n  omakai channel add telegram --chat-id 123456789\n  omakai channel add telegram --chat-id 123456789 --read-only")]
     Add {
         /// The service: whatsapp or telegram
@@ -256,7 +256,7 @@ pub enum ChannelCmd {
         /// Telegram only: your numeric chat/user ID (locks the bot strictly to you)
         #[arg(long, value_name = "ID")]
         chat_id: Option<i64>,
-        /// Read the key or bot token from this file instead of asking for it
+        /// Read the key from this file instead of asking for it
         #[arg(long, value_name = "FILE")]
         key_file: Option<std::path::PathBuf>,
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
