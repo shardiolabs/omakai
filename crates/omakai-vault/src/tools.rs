@@ -133,7 +133,8 @@ impl VaultRequestTool {
             "" | "token" => VaultKind::Token,
             "api_key" | "api-key" => VaultKind::ApiKey,
             "login" => VaultKind::Login,
-            other => return Err((summary, format!("invalid `kind` `{other}`: use `token`, `api_key`, or `login`"))),
+            "totp" => VaultKind::Totp,
+            other => return Err((summary, format!("invalid `kind` `{other}`: use `token`, `api_key`, `login`, or `totp`"))),
         };
         let origin = match args.get("origin").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match canonicalize_origin(raw, true) {
@@ -190,7 +191,7 @@ impl Tool for VaultRequestTool {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["token", "api_key", "login"],
+                        "enum": ["token", "api_key", "login", "totp"],
                         "description": "Credential kind (default: token)"
                     },
                     "origin": {
@@ -358,7 +359,7 @@ impl Tool for VaultExecTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "vault__exec".into(),
-            description: "Run a shell command with one vault secret injected into its configured environment variable. Always asks the user for approval and redacts the secret value from command output.".into(),
+            description: "Run a shell command with one vault secret (or live 6-digit code for `totp` entries) injected into its configured environment variable. Always asks the user for approval and redacts the secret value from command output.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -399,13 +400,13 @@ impl Tool for VaultExecTool {
             Ok(valid) => valid,
             Err((_, why)) => return ToolOutput::error(why),
         };
-        let (env_var, secret) = match self.vault.secret_for_env_in_session(&ctx.session, &entry).await {
-            Ok(pair) => pair,
+        let (env_var, injected, redact_values) = match self.vault.exec_env_in_session(&ctx.session, &entry).await {
+            Ok(triple) => triple,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
 
         let mut cmd = tokio::process::Command::new("bash");
-        cmd.args(["-lc", &command]).current_dir(&ctx.cwd).env(&env_var, &secret);
+        cmd.args(["-lc", &command]).current_dir(&ctx.cwd).env(&env_var, &injected);
 
         let timeout = Duration::from_secs(self.config.timeout_secs.clamp(5, 300));
         let output_cap = self.config.output_bytes.max(512);
@@ -414,7 +415,10 @@ impl Tool for VaultExecTool {
 
         let finished = omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await;
         let (text, is_error) = finished.into_text();
-        let scrubbed = redact_secret(&text, &entry, &secret);
+        let mut scrubbed = text;
+        for secret in &redact_values {
+            scrubbed = redact_secret(&scrubbed, &entry, secret);
+        }
         let capped = omakai_omarchy::run::cap_output(&scrubbed, output_cap);
         ToolOutput { content: capped, is_error, untrusted: true }
     }

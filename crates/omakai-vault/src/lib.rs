@@ -2,8 +2,8 @@
 //!
 //! Secrets live outside the LLM context, prompts, tool outputs, and SQLite transcripts.
 //! Metadata (`vault.toml`) binds entries to exact web origins or environment variable names;
-//! secret values live in the system keyring (`secret-tool` on Linux) with an atomic `0600`
-//! file fallback under `state_dir()/vault-secrets/`.
+//! secret values live in the system keyring (`secret-tool` on Linux, `security` Keychain on
+//! macOS) with an atomic `0600` file fallback under `state_dir()/vault-secrets/`.
 //!
 //! Implements [`omakai_core::ToolProvider`] so vault tools (`vault__*`) stay deferred behind
 //! `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
@@ -11,12 +11,14 @@
 pub mod redact;
 pub mod store;
 mod tools;
+pub mod totp;
 
 pub use redact::redact_secret;
 pub use store::{
-    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, Vault, VaultEntry, VaultKind,
-    canonicalize_origin, check_env_var, check_name, default_secret_store,
+    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, SecurityKeychainStore, Vault,
+    VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, default_secret_store,
 };
+pub use totp::{generate_totp, totp_now, validate_totp_seed};
 
 use async_trait::async_trait;
 use omakai_core::{Config, SecretRequester, Tool, ToolProvider};

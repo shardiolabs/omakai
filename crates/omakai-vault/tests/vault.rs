@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use omakai_core::{CancellationToken, Config, Risk, SecretOutcome, SecretRequester, ToolCtx, ToolProvider};
 use omakai_proto::{Event, SecretRequest};
 use omakai_vault::{
-    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, Vault, VaultEntry, VaultHost,
-    VaultKind, canonicalize_origin, check_env_var, check_name,
+    FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, SecurityKeychainStore, Vault,
+    VaultEntry, VaultHost, VaultKind, canonicalize_origin, check_env_var, check_name,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -382,4 +382,169 @@ async fn vault_request_emits_events_supports_session_only_and_refuses_unattended
     let cancelled = req_tool.call(json!({"name": "other", "prompt": "Other key"}), &ctx).await;
     assert!(cancelled.is_error);
     assert!(cancelled.content.contains("cancelled"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn security_keychain_store_uses_stdin_mode_and_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_store_dir = dir.path().join("fake-keychain");
+    std::fs::create_dir_all(&fake_store_dir).unwrap();
+    let args_log = dir.path().join("args.log");
+    let script_path = dir.path().join("fake-security");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "{args}"
+if [ "${{1:-}}" = "-i" ]; then
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    acct=$(printf '%s\n' "$line" | sed -n 's/.*-a \([^ ]*\).*/\1/p')
+    hex=$(printf '%s\n' "$line" | sed -n 's/.*-X \([0-9a-fA-F]*\).*/\1/p')
+    if [ -z "$acct" ] || [ -z "$hex" ]; then
+      echo "bad interactive command" >&2
+      exit 2
+    fi
+    out=""
+    i=0
+    while [ "$i" -lt "${{#hex}}" ]; do
+      out="${{out}}\x${{hex:$i:2}}"
+      i=$((i + 2))
+    done
+    printf '%b' "$out" > "{dir}/$acct"
+  done
+  exit 0
+fi
+cmd="$1"
+shift
+acct=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -a) acct="$2"; shift 2 ;;
+    -s) shift 2 ;;
+    -w) shift ;;
+    *) shift ;;
+  esac
+done
+file="{dir}/$acct"
+case "$cmd" in
+  find-generic-password)
+    if [ -f "$file" ]; then
+      cat "$file"
+      printf '\n'
+    else
+      echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+      exit 44
+    fi
+    ;;
+  delete-generic-password)
+    if [ -f "$file" ]; then
+      rm -f "$file"
+    else
+      echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+      exit 44
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        args = args_log.display(),
+        dir = fake_store_dir.display(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let keychain = SecurityKeychainStore::with_binary(&script_path);
+    let secret = "kchain secret! with spaces & symbols";
+    keychain.save("demo", secret).await.unwrap();
+    assert_eq!(keychain.load("demo").await.unwrap().as_deref(), Some(secret));
+    keychain.clear("demo").await.unwrap();
+    assert_eq!(keychain.load("demo").await.unwrap(), None);
+    // Clearing a missing item (exit 44) is idempotent.
+    keychain.clear("demo").await.unwrap();
+
+    // Secret must NEVER appear in argv.
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged.contains("-i"), "save must invoke security -i: {logged}");
+    assert!(!logged.contains(secret), "secret leaked into argv: {logged}");
+
+    // Failing keychain falls back cleanly to FileSecretStore.
+    let failing = dir.path().join("failing-security");
+    std::fs::write(&failing, "#!/usr/bin/env bash\necho 'User interaction is not allowed.' >&2\nexit 36\n").unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fallback_dir = dir.path().join("fallback");
+    let combined = KeyringOrFile::new(
+        Arc::new(SecurityKeychainStore::with_binary(&failing)),
+        Arc::new(FileSecretStore::new(&fallback_dir)),
+    );
+    combined.save("macapi", "fallback-macos-secret").await.unwrap();
+    assert_eq!(combined.load("macapi").await.unwrap().as_deref(), Some("fallback-macos-secret"));
+    assert!(fallback_dir.join("macapi.secret").exists());
+}
+
+#[tokio::test]
+async fn totp_entries_validate_seed_enforce_origin_and_inject_live_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new())));
+    let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    // Invalid base32 seed is rejected on add.
+    let bad = vault
+        .add(
+            "bad2fa",
+            VaultEntry {
+                kind: VaultKind::Totp,
+                origin: Some("https://github.com".into()),
+                username: None,
+                env_var: Some("GH_TOTP".into()),
+                description: String::new(),
+            },
+            "not-valid-base32-0189!",
+        )
+        .await;
+    assert!(bad.is_err());
+
+    vault
+        .add(
+            "gh2fa",
+            VaultEntry {
+                kind: VaultKind::Totp,
+                origin: Some("https://github.com".into()),
+                username: Some("octocat".into()),
+                env_var: Some("GH_TOTP".into()),
+                description: "GitHub 2FA".into(),
+            },
+            seed,
+        )
+        .await
+        .unwrap();
+
+    let (code, remaining) = vault.totp_code("gh2fa").await.unwrap();
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()), "expected 6 digits, got {code}");
+    assert!((1..=30).contains(&remaining));
+
+    // Exact origin matching applies to TOTP codes as well.
+    let (entry, origin_code, _) = vault.totp_code_for_origin("gh2fa", "https://github.com/sessions/two-factor").await.unwrap();
+    assert_eq!(entry.kind, VaultKind::Totp);
+    assert_eq!(origin_code.len(), 6);
+    assert!(vault.totp_code_for_origin("gh2fa", "https://evil.github.com/login").await.is_err());
+
+    // vault__exec injects the live 6-digit code (not the raw base32 seed) and redacts it.
+    let mut config = Config::default();
+    config.vault.enabled = true;
+    let host = VaultHost::with_vault(&config, vault);
+    let tools = host.tools().await;
+    let exec_tool = tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
+    let ctx = ToolCtx::new("totp-test", dir.path().to_path_buf(), CancellationToken::new());
+
+    let cmd = r#"printf 'len=%d is_digits=%s leaked=%s\n' "${#GH_TOTP}" "$(echo "$GH_TOTP" | grep -qE '^[0-9]{6}$' && echo yes || echo no)" "$GH_TOTP""#;
+    let out = exec_tool.call(json!({"entry": "gh2fa", "command": cmd}), &ctx).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("len=6 is_digits=yes"), "expected 6-digit TOTP in env: {}", out.content);
+    assert!(out.content.contains("leaked=[REDACTED:vault:gh2fa]"), "live TOTP code must be redacted: {}", out.content);
+    assert!(!out.content.contains(seed), "raw base32 seed must never appear: {}", out.content);
 }

@@ -5,7 +5,7 @@ Omakai includes an optional local credential vault so API tokens, keys, and web 
 ![In-chat Secure Store prompt and vault execution demo](vault-demo.gif)
 
 - **Off by default.** The model sees no vault tools until you set `[vault] enabled = true` in `~/.config/omakai/config.toml` and restart `omakaid`.
-- **Metadata and secrets are separate.** Entry metadata lives in `~/.config/omakai/vault.toml` (`0600`) and never contains secret values. Secret values live in the system keyring (`secret-tool` on Linux), falling back to one `0600` file per entry under `~/.local/state/omakai/vault-secrets/` (`0700`).
+- **Metadata and secrets are separate.** Entry metadata lives in `~/.config/omakai/vault.toml` (`0600`) and never contains secret values. Secret values live in the system keyring (`secret-tool` on Linux, Keychain via `security -i` on macOS—never passing secrets in command-line arguments), falling back to one `0600` file per entry under `~/.local/state/omakai/vault-secrets/` (`0700`).
 - **Origin-bound.** Entries can be bound to an exact canonical origin (`https://<host>[:port]`, or loopback `http://`). `login` entries always require `--origin`.
 - **Always asks.** `vault__exec` always asks for confirmation—even with `yolo` on, `AllowSession`, channel yolo, or unattended triggers—and refuses commands blocked by the shell policy (`sudo`, `rm -rf /`, `curl ... | sh`, etc.).
 - **Redacted output.** Before command output reaches the model or session database, raw, base64, hex, and URL-encoded forms of the injected secret are replaced with `[REDACTED:vault:<name>]`.
@@ -31,10 +31,14 @@ Secrets are read from a hidden terminal prompt or stdin—never from command-lin
 ```
 omakai vault add github --kind token --env GITHUB_TOKEN --origin https://api.github.com
 omakai vault add docs-site --kind login --origin https://docs.example.com --username alice
+omakai vault add github-2fa --kind totp --origin https://github.com --env GITHUB_TOTP
+omakai vault totp github-2fa
 omakai vault list
 omakai vault check docs-site --origin https://docs.example.com/login
 omakai vault remove github
 ```
+
+For `--kind totp`, paste either a base32 TOTP secret or an `otpauth://totp/...` URI. `omakai vault totp <name>` prints the current 6-digit RFC 6238 code for you locally; when a `totp` entry is bound to `--env`, `vault__exec` computes and injects the live 6-digit code (never the raw seed) and redacts both from output.
 
 Protected environment variables (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `XDG_*`, `OMAKAI_*`, `HTTP_PROXY`, `BASH_ENV`, etc.) cannot be bound to vault entries.
 

@@ -388,7 +388,7 @@ fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
 }
 
 pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
-    use omakai_vault::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name};
+    use omakai_vault::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, validate_totp_seed};
     let vault = Vault::default_paths();
     match action {
         None | Some(VaultCmd::List { .. }) => {
@@ -431,9 +431,10 @@ pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
                 "token" => VaultKind::Token,
                 "api_key" | "api-key" => VaultKind::ApiKey,
                 "login" => VaultKind::Login,
+                "totp" => VaultKind::Totp,
                 other => {
                     return Err(Usage(format!(
-                        "`{other}` is not a vault kind. Use: token, api_key, or login."
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
                     ))
                     .into());
                 }
@@ -452,9 +453,17 @@ pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
             if let Some(ref var) = env {
                 check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
             }
-            let secret = ask_key("Enter secret and press Enter (it is not shown): ")?;
+            let prompt = if kind == VaultKind::Totp {
+                "Enter base32 TOTP secret or otpauth:// URI and press Enter (not shown): "
+            } else {
+                "Enter secret and press Enter (it is not shown): "
+            };
+            let secret = ask_key(prompt)?;
             if secret.is_empty() {
                 return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if kind == VaultKind::Totp {
+                validate_totp_seed(&secret).map_err(|e| Usage(format!("{e:#}")))?;
             }
             let entry = VaultEntry { kind, origin, username, env_var: env, description };
             vault.add(&name, entry, &secret).await?;
@@ -478,6 +487,11 @@ pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
                 return Err(anyhow!("Mismatch: vault entry `{name}` is not bound to `{origin}`."));
             }
         }
+        Some(VaultCmd::Totp { name }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let (code, remaining) = vault.totp_code(&name).await?;
+            say(&format!("{code}  (valid for {remaining}s)"));
+        }
         Some(VaultCmd::Respond { request_id, cancel, name, kind, origin, username, env, prompt, once }) => {
             let mut client = Client::connect().await?;
             if cancel {
@@ -497,10 +511,11 @@ pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
             let kind = match kind.as_str() {
                 "login" => VaultKind::Login,
                 "api_key" | "api-key" => VaultKind::ApiKey,
+                "totp" => VaultKind::Totp,
                 "token" | "" => VaultKind::Token,
                 other => {
                     return Err(Usage(format!(
-                        "`{other}` is not a vault kind. Use: token, api_key, or login."
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
                     ))
                     .into());
                 }

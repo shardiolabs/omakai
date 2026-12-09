@@ -1,5 +1,5 @@
 //! Origin-bound vault metadata (`vault.toml`) and private secret storage (`secret-tool`
-//! keyring on Linux with an atomic `0600` file fallback).
+//! keyring on Linux, `security` Keychain on macOS, with an atomic `0600` file fallback).
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -48,6 +48,7 @@ pub enum VaultKind {
     Login,
     ApiKey,
     Token,
+    Totp,
 }
 
 impl VaultKind {
@@ -56,6 +57,7 @@ impl VaultKind {
             Self::Login => "login",
             Self::ApiKey => "api_key",
             Self::Token => "token",
+            Self::Totp => "totp",
         }
     }
 }
@@ -328,6 +330,110 @@ impl SecretStore for SecretToolStore {
     }
 }
 
+/// macOS Keychain via `/usr/bin/security`.
+///
+/// Uses `security -i` (stdin command mode) with `-X <hex>` for writes so secret bytes never
+/// appear in `argv` or process listings (`ps`).
+#[derive(Debug, Clone)]
+pub struct SecurityKeychainStore {
+    binary: PathBuf,
+}
+
+impl SecurityKeychainStore {
+    pub fn find() -> Option<Self> {
+        let standard = PathBuf::from("/usr/bin/security");
+        if is_executable(&standard) {
+            return Some(Self::with_binary(standard));
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("security"))
+            .find(|p| is_executable(p))
+            .map(Self::with_binary)
+    }
+
+    pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
+        Self { binary: binary.into() }
+    }
+
+    async fn run(&self, args: &[&str], stdin_data: Option<&str>) -> Result<std::process::Output> {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
+            .args(args)
+            .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().with_context(|| format!("cannot run {}", self.binary.display()))?;
+        if let Some(input) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin.write_all(input.as_bytes()).await.context("cannot send command to security")?;
+            drop(stdin);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output()).await {
+            Ok(out) => out.context("security did not finish"),
+            Err(_) => bail!("macOS Keychain did not answer within 20 s (is it locked?)"),
+        }
+    }
+}
+
+fn is_keychain_not_found(out: &std::process::Output) -> bool {
+    if out.status.code() == Some(44) {
+        return true;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    stderr.contains("could not be found")
+}
+
+#[async_trait]
+impl SecretStore for SecurityKeychainStore {
+    async fn load(&self, key: &str) -> Result<Option<String>> {
+        check_name(key)?;
+        let out = self.run(&["find-generic-password", "-a", key, "-s", SERVICE, "-w"], None).await?;
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let text = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(&raw);
+            if text.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(text.to_string()));
+        }
+        if is_keychain_not_found(&out) {
+            return Ok(None);
+        }
+        bail!("macOS Keychain could not be read: {}", String::from_utf8_lossy(&out.stderr).trim())
+    }
+
+    async fn save(&self, key: &str, value: &str) -> Result<()> {
+        check_name(key)?;
+        // Hex-encode the secret for `-X` inside `security -i` stdin so arbitrary characters
+        // need no shell escaping and the secret never appears in `argv`.
+        let hex: String = value.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let line = format!("add-generic-password -U -a {key} -s {SERVICE} -l \"Omakai vault: {key}\" -X {hex}\n");
+        let out = self.run(&["-i"], Some(&line)).await?;
+        if !out.status.success() {
+            bail!(
+                "macOS Keychain refused to store the secret: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    async fn clear(&self, key: &str) -> Result<()> {
+        check_name(key)?;
+        let out = self.run(&["delete-generic-password", "-a", key, "-s", SERVICE], None).await?;
+        if out.status.success() || is_keychain_not_found(&out) {
+            return Ok(());
+        }
+        bail!(
+            "macOS Keychain could not clear the secret: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+    }
+}
+
 pub struct KeyringOrFile {
     keyring: Arc<dyn SecretStore>,
     file: Arc<dyn SecretStore>,
@@ -373,6 +479,11 @@ pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
     let file: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(dir));
     if cfg!(target_os = "linux")
         && let Some(keyring) = SecretToolStore::find()
+    {
+        return Arc::new(KeyringOrFile::new(Arc::new(keyring), file));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(keyring) = SecurityKeychainStore::find()
     {
         return Arc::new(KeyringOrFile::new(Arc::new(keyring), file));
     }
@@ -429,6 +540,9 @@ impl Vault {
         }
         if entry.kind == VaultKind::Login && entry.origin.is_none() {
             bail!("a `login` vault entry requires `--origin https://<host>` so it can never be filled on another site");
+        }
+        if entry.kind == VaultKind::Totp {
+            crate::totp::validate_totp_seed(secret)?;
         }
         if let Some(ref var) = entry.env_var {
             check_env_var(var)?;
@@ -510,6 +624,9 @@ impl Vault {
         }
         if entry.kind == VaultKind::Login && entry.origin.is_none() {
             bail!("a `login` vault entry requires `--origin https://<host>` so it can never be filled on another site");
+        }
+        if entry.kind == VaultKind::Totp {
+            crate::totp::validate_totp_seed(&secret)?;
         }
         if let Some(ref var) = entry.env_var {
             check_env_var(var)?;
@@ -604,6 +721,75 @@ impl Vault {
             .await?
             .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
         Ok((env_var, secret))
+    }
+
+    /// Generate the current 6-digit RFC 6238 TOTP code (and seconds remaining) for a `totp` entry.
+    /// Never exposes the raw base32 seed.
+    pub async fn totp_code(&self, name: &str) -> Result<(String, u64)> {
+        let entry = self
+            .get_meta(name)?
+            .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
+        if entry.kind != VaultKind::Totp {
+            bail!(
+                "vault entry `{name}` has kind `{}`, not `totp`",
+                entry.kind.as_str()
+            );
+        }
+        let seed = self
+            .secrets
+            .load(name)
+            .await?
+            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name} --kind totp"))?;
+        crate::totp::totp_now(&seed)
+    }
+
+    /// Generate the current 6-digit TOTP code ONLY when the `totp` entry's bound origin matches
+    /// `target_url`'s exact canonical origin (`scheme://host[:port]`).
+    pub async fn totp_code_for_origin(&self, name: &str, target_url: &str) -> Result<(VaultEntry, String, u64)> {
+        let (entry, seed) = self.secret_for_origin(name, target_url).await?;
+        if entry.kind != VaultKind::Totp {
+            bail!(
+                "vault entry `{name}` has kind `{}`, not `totp`",
+                entry.kind.as_str()
+            );
+        }
+        let (code, remaining) = crate::totp::totp_now(&seed)?;
+        Ok((entry, code, remaining))
+    }
+
+    /// Resolve `(env_var, value_to_inject, values_to_redact)` for `vault__exec`.
+    /// For `totp` entries, injects the live 6-digit TOTP code (not the raw base32 seed) and
+    /// redacts both the live code and the raw seed from command output.
+    pub async fn exec_env_in_session(&self, session: &str, name: &str) -> Result<(String, String, Vec<String>)> {
+        check_name(name)?;
+        let (meta, raw_secret) = if let Some(pair) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_string(), name.to_string()))
+            .cloned()
+        {
+            pair
+        } else {
+            let entry = self
+                .get_meta(name)?
+                .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
+            let secret = self
+                .secrets
+                .load(name)
+                .await?
+                .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+            (entry, secret)
+        };
+        let env_var = meta.env_var.ok_or_else(|| {
+            anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
+        })?;
+        check_env_var(&env_var)?;
+        if meta.kind == VaultKind::Totp {
+            let (code, _) = crate::totp::totp_now(&raw_secret)?;
+            return Ok((env_var, code.clone(), vec![code, raw_secret]));
+        }
+        Ok((env_var, raw_secret.clone(), vec![raw_secret]))
     }
 }
 

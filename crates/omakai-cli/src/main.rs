@@ -292,11 +292,11 @@ pub enum VaultCmd {
         json: bool,
     },
     /// Add or update a vault entry; reads the secret from stdin or a hidden prompt
-    #[command(after_help = "Examples:\n  omakai vault add github --kind token --env GITHUB_TOKEN --origin https://api.github.com\n  omakai vault add example --kind login --origin https://example.com --username alice")]
+    #[command(after_help = "Examples:\n  omakai vault add github --kind token --env GITHUB_TOKEN --origin https://api.github.com\n  omakai vault add example --kind login --origin https://example.com --username alice\n  omakai vault add github-2fa --kind totp --origin https://github.com --env GITHUB_TOTP")]
     Add {
         /// Entry name (lowercase letters, digits, hyphens, underscores)
         name: String,
-        /// Credential kind: token, api_key, or login
+        /// Credential kind: token, api_key, login, or totp
         #[arg(long, default_value = "token")]
         kind: String,
         /// Exact web origin (https://<host>[:port]) this credential is bound to
@@ -320,6 +320,8 @@ pub enum VaultCmd {
         #[arg(long)]
         origin: String,
     },
+    /// Print the current 6-digit TOTP 2FA code for a `totp` vault entry (never shown to the model)
+    Totp { name: String },
     /// Answer a pending secret request from another client (used by the bar widget; reads secret from stdin)
     #[command(hide = true)]
     Respond {

@@ -6,7 +6,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::SecretRequest;
-use omakai_vault::{VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name};
+use omakai_vault::{VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, validate_totp_seed};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VaultOutcome {
@@ -77,7 +77,13 @@ impl AddField {
             Self::Username => "optional",
             Self::EnvVar => "optional: e.g. GITHUB_TOKEN",
             Self::Description => "optional short note",
-            Self::Secret => "masked (paste or type)",
+            Self::Secret => {
+                if kind == VaultKind::Totp {
+                    "masked base32 seed or otpauth:// URI"
+                } else {
+                    "masked (paste or type)"
+                }
+            }
         }
     }
 
@@ -144,9 +150,10 @@ impl AddForm {
         match field {
             AddField::Name => self.name.clone(),
             AddField::Kind => match self.kind {
-                VaultKind::Token => "‹ token ›  (api_key / login)".into(),
-                VaultKind::ApiKey => "‹ api_key ›  (token / login)".into(),
-                VaultKind::Login => "‹ login ›  (token / api_key)".into(),
+                VaultKind::Token => "‹ token ›  (api_key / login / totp)".into(),
+                VaultKind::ApiKey => "‹ api_key ›  (token / login / totp)".into(),
+                VaultKind::Login => "‹ login ›  (token / api_key / totp)".into(),
+                VaultKind::Totp => "‹ totp ›  (token / api_key / login)".into(),
             },
             AddField::Origin => self.origin.clone(),
             AddField::Username => self.username.clone(),
@@ -171,8 +178,9 @@ impl AddForm {
     fn cycle_kind(&mut self, forward: bool) {
         self.kind = match (self.kind, forward) {
             (VaultKind::Token, true) | (VaultKind::Login, false) => VaultKind::ApiKey,
-            (VaultKind::ApiKey, true) | (VaultKind::Token, false) => VaultKind::Login,
-            (VaultKind::Login, true) | (VaultKind::ApiKey, false) => VaultKind::Token,
+            (VaultKind::ApiKey, true) | (VaultKind::Totp, false) => VaultKind::Login,
+            (VaultKind::Login, true) | (VaultKind::Token, false) => VaultKind::Totp,
+            (VaultKind::Totp, true) | (VaultKind::ApiKey, false) => VaultKind::Token,
         };
     }
 
@@ -198,6 +206,9 @@ impl AddForm {
         let secret = self.secret.trim();
         if secret.is_empty() {
             return Err("Secret is empty; type or paste it in the Secret field.".into());
+        }
+        if self.kind == VaultKind::Totp {
+            validate_totp_seed(secret).map_err(|e| format!("{e:#}"))?;
         }
         let username = {
             let u = self.username.trim();
@@ -566,13 +577,11 @@ impl SecretPromptField {
         match self {
             Self::Origin => "Origin",
             Self::Username => "Username",
-            Self::Secret => {
-                if kind == VaultKind::Login {
-                    "Password"
-                } else {
-                    "Secret"
-                }
-            }
+            Self::Secret => match kind {
+                VaultKind::Login => "Password",
+                VaultKind::Totp => "TOTP seed",
+                _ => "Secret",
+            },
             Self::Save => "Store",
         }
     }
@@ -587,13 +596,11 @@ impl SecretPromptField {
                 }
             }
             Self::Username => "Username or email (optional)",
-            Self::Secret => {
-                if kind == VaultKind::Login {
-                    "Enter password (masked)"
-                } else {
-                    "Paste or type secret (masked)"
-                }
-            }
+            Self::Secret => match kind {
+                VaultKind::Login => "Enter password (masked)",
+                VaultKind::Totp => "Enter base32 TOTP secret or otpauth:// URI (masked)",
+                _ => "Paste or type secret (masked)",
+            },
             Self::Save => "",
         }
     }
@@ -650,6 +657,7 @@ impl SecretPromptModal {
         let kind = match request.kind.as_str() {
             "login" => VaultKind::Login,
             "api_key" | "api-key" => VaultKind::ApiKey,
+            "totp" => VaultKind::Totp,
             _ => VaultKind::Token,
         };
         let origin = request.origin.clone().unwrap_or_default();
@@ -775,6 +783,12 @@ impl SecretPromptModal {
         };
         if self.kind == VaultKind::Login && origin.is_none() {
             self.error = Some("A `login` credential requires an origin (https://<host>).".into());
+            return SecretPromptOutcome::Stay;
+        }
+        if self.kind == VaultKind::Totp
+            && let Err(e) = validate_totp_seed(&secret)
+        {
+            self.error = Some(format!("{e:#}"));
             return SecretPromptOutcome::Stay;
         }
         let username = {

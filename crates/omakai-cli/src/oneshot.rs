@@ -188,6 +188,7 @@ async fn handle_secret_request_interactive(client: &mut Client, request: SecretR
     let kind = match request.kind.as_str() {
         "login" => omakai_vault::VaultKind::Login,
         "api_key" | "api-key" => omakai_vault::VaultKind::ApiKey,
+        "totp" => omakai_vault::VaultKind::Totp,
         _ => omakai_vault::VaultKind::Token,
     };
     let entry = omakai_vault::VaultEntry {
