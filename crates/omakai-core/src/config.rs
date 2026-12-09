@@ -210,11 +210,14 @@ pub struct ApprovalConfig {
     /// Allow everything that would ask, without asking. What Omakai refuses outright is
     /// still refused. `omakai yolo on|off` changes it without editing this file.
     pub yolo: bool,
+    /// Ask for approval on state-changing tools after a session reads untrusted MCP tool
+    /// output or metadata, even when `yolo` or session-allow is on.
+    pub ask_after_untrusted: bool,
 }
 
 impl Default for ApprovalConfig {
     fn default() -> Self {
-        Self { timeout_secs: 120, notify: true, yolo: false }
+        Self { timeout_secs: 120, notify: true, yolo: false, ask_after_untrusted: true }
     }
 }
 

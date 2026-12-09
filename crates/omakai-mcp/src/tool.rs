@@ -100,7 +100,7 @@ impl Tool for McpTool {
             Ok(Ok(result)) => {
                 let is_error = result.is_error.unwrap_or(false);
                 let content = cap(&flatten(&result), self.output_bytes);
-                ToolOutput { content, is_error }
+                ToolOutput { content, is_error, untrusted: true }
             }
         }
     }

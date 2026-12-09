@@ -47,7 +47,7 @@ omakai channel yolo whatsapp on     stop asking in the chat before changes (off:
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you turn yolo on for that channel.
+Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you turn yolo on for that channel. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, generate a new key in WhatsApp and run `omakai channel add whatsapp` again. `unreachable` means the network or WhatsApp is down; Omakai keeps trying.
 

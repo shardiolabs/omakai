@@ -14,7 +14,7 @@ use std::time::Duration;
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn decision(verdict: Verdict, summary: String) -> RiskDecision {
-    RiskDecision { risk: verdict.risk, summary, reason: verdict.reason }
+    RiskDecision { risk: verdict.risk, summary, reason: verdict.reason, always_ask: false }
 }
 
 /// The string argument `key`, or a message the model can act on.
@@ -32,7 +32,7 @@ fn cwd_of(ctx: &ToolCtx) -> Option<&std::path::Path> {
 
 fn finish(finished: run::Finished) -> ToolOutput {
     let (content, is_error) = finished.into_text();
-    ToolOutput { content, is_error }
+    ToolOutput { content, is_error, untrusted: false }
 }
 
 // ---------------------------------------------------------------------------------------

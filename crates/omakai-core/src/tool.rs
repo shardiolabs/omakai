@@ -22,17 +22,23 @@ pub struct RiskDecision {
     pub summary: String,
     /// Why this tier applies. Shown with the approval and returned to the model on deny.
     pub reason: String,
+    /// When true on `Risk::Ask`, this call can never be bypassed by `yolo`, `AllowSession`,
+    /// channel yolo, or unattended trigger allow-lists.
+    pub always_ask: bool,
 }
 
 impl RiskDecision {
     pub fn read_only(summary: impl Into<String>) -> Self {
-        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new() }
+        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new(), always_ask: false }
     }
     pub fn ask(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into() }
+        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: false }
+    }
+    pub fn ask_always(summary: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: true }
     }
     pub fn deny(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into() }
+        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into(), always_ask: false }
     }
 }
 
@@ -50,14 +56,23 @@ pub struct ToolOutput {
     /// and say when they truncated it; a 32k-context model cannot absorb a large dump.
     pub content: String,
     pub is_error: bool,
+    /// True when `content` came from an untrusted external source (such as an MCP server).
+    pub untrusted: bool,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false }
+        Self { content: content.into(), is_error: false, untrusted: false }
     }
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true }
+        Self { content: content.into(), is_error: true, untrusted: false }
+    }
+    pub fn untrusted(content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: false, untrusted: true }
+    }
+    pub fn with_untrusted(mut self, untrusted: bool) -> Self {
+        self.untrusted = untrusted;
+        self
     }
 }
 
@@ -69,6 +84,12 @@ pub trait Tool: Send + Sync {
     fn risk(&self, args: &serde_json::Value) -> RiskDecision;
     /// Run the call. Never panics; failures are returned as `ToolOutput::error`.
     async fn call(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput;
+    /// Override whether this tool's output should taint the session as having read untrusted
+    /// external content. `None` (the default) treats deferred tools (MCP/browser) as untrusted
+    /// and core local tools as trusted unless `ToolOutput.untrusted` is set.
+    fn returns_untrusted(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// A source of tools that can change at runtime (MCP servers come and go).

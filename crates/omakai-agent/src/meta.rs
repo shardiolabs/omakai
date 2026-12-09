@@ -48,32 +48,58 @@ fn names(tools: &[(ToolSpec, Arc<dyn Tool>)]) -> String {
     list.join(", ")
 }
 
-/// `tools` is sorted by name. Returns up to 5 matches, best first, with their schemas.
-pub(crate) fn find_tools(tools: &[(ToolSpec, Arc<dyn Tool>)], query: &str) -> ToolOutput {
+/// `tools` is sorted by name. Returns up to 5 matches, best first, with their schemas,
+/// plus whether the reply includes any untrusted deferred tool's name, description, or schema.
+pub(crate) fn find_tools(
+    tools: &[(ToolSpec, Arc<dyn Tool>)],
+    query: &str,
+    has_omarchy_hints: bool,
+) -> (ToolOutput, bool) {
     if tools.is_empty() {
-        return ToolOutput::ok(
-            "No extra tools are installed (the user has no MCP servers connected). Use omarchy, hyprctl or shell, or tell the user that this needs an MCP server: omakai mcp add <name> <command-or-url>.",
+        return (
+            ToolOutput::ok(
+                "No extra tools are installed (the user has no MCP servers connected). Use omarchy, hyprctl or shell, or tell the user that this needs an MCP server: omakai mcp add <name> <command-or-url>.",
+            ),
+            false,
         );
     }
     let query_words = words(query);
     if query_words.is_empty() {
-        return ToolOutput::error(format!(
-            "find_tools needs \"query\": a few words for what you need. Available tools: {}",
-            names(tools)
-        ));
+        if has_omarchy_hints {
+            return (ToolOutput::error("find_tools needs \"query\": a few words for what you need."), false);
+        }
+        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.returns_untrusted().unwrap_or(true));
+        return (
+            ToolOutput::error(format!(
+                "find_tools needs \"query\": a few words for what you need. Available tools: {}",
+                names(tools)
+            )),
+            untrusted,
+        );
     }
-    let mut ranked: Vec<(usize, &ToolSpec)> =
-        tools.iter().map(|(spec, _)| (score(&query_words, spec), spec)).filter(|(score, _)| *score > 0).collect();
+    let mut ranked: Vec<(usize, &ToolSpec, &Arc<dyn Tool>)> = tools
+        .iter()
+        .map(|(spec, tool)| (score(&query_words, spec), spec, tool))
+        .filter(|(score, _, _)| *score > 0)
+        .collect();
     // Stable sort: equal scores stay in name order.
-    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    ranked.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
     if ranked.is_empty() {
-        return ToolOutput::ok(format!(
-            "No tools match \"{query}\". Try other words. Available tools: {}",
-            names(tools)
-        ));
+        if has_omarchy_hints {
+            return (ToolOutput::ok(format!("No extra tools match \"{query}\".")), false);
+        }
+        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.returns_untrusted().unwrap_or(true));
+        return (
+            ToolOutput::ok(format!("No tools match \"{query}\". Try other words. Available tools: {}", names(tools))),
+            untrusted,
+        );
     }
     let mut out = String::new();
-    for (_, spec) in ranked.into_iter().take(MAX_RESULTS) {
+    let mut untrusted = false;
+    for (_, spec, tool) in ranked.into_iter().take(MAX_RESULTS) {
+        if tool.returns_untrusted().unwrap_or(true) {
+            untrusted = true;
+        }
         out.push_str(&format!(
             "name: {}\ndescription: {}\narguments schema: {}\n\n",
             spec.name,
@@ -82,24 +108,30 @@ pub(crate) fn find_tools(tools: &[(ToolSpec, Arc<dyn Tool>)], query: &str) -> To
         ));
     }
     out.push_str("Run one with call_tool: {\"name\": \"<name>\", \"arguments\": {...}}");
-    ToolOutput::ok(out)
+    (ToolOutput::ok(out), untrusted)
 }
 
-/// The error for a `call_tool` name that does not exist, with the closest real names.
-pub(crate) fn unknown_tool(tools: &[(ToolSpec, Arc<dyn Tool>)], name: &str) -> String {
+/// The error for a `call_tool` name that does not exist, with the closest real names,
+/// plus whether any suggested name belongs to an untrusted deferred tool.
+pub(crate) fn unknown_tool(tools: &[(ToolSpec, Arc<dyn Tool>)], name: &str) -> (String, bool) {
     let wanted = words(name);
-    let mut close: Vec<(usize, &str)> = tools
+    let mut close: Vec<(usize, &str, &Arc<dyn Tool>)> = tools
         .iter()
-        .map(|(spec, _)| (words(&spec.name).intersection(&wanted).count(), spec.name.as_str()))
-        .filter(|(n, _)| *n > 0)
+        .map(|(spec, tool)| (words(&spec.name).intersection(&wanted).count(), spec.name.as_str(), tool))
+        .filter(|(n, _, _)| *n > 0)
         .collect();
-    close.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
-    let hint = if close.is_empty() {
+    close.sort_by_key(|(shared, _, _)| std::cmp::Reverse(*shared));
+    let suggested: Vec<_> = close.into_iter().take(3).collect();
+    let untrusted = suggested.iter().any(|(_, _, t)| t.returns_untrusted().unwrap_or(true));
+    let hint = if suggested.is_empty() {
         String::new()
     } else {
-        format!(" Did you mean: {}?", close.iter().take(3).map(|(_, n)| *n).collect::<Vec<_>>().join(", "))
+        format!(" Did you mean: {}?", suggested.iter().map(|(_, n, _)| *n).collect::<Vec<_>>().join(", "))
     };
-    format!("There is no tool named {name}.{hint} Search with find_tools first and use the exact name it returns.")
+    (
+        format!("There is no tool named {name}.{hint} Search with find_tools first and use the exact name it returns."),
+        untrusted,
+    )
 }
 
 /// The `arguments` field of `call_tool` as an object. Small models sometimes send the
