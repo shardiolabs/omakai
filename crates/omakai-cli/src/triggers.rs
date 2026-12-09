@@ -311,7 +311,10 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
     Ok(())
 }
 
-fn quote_systemd_arg(path: &str) -> String {
+fn quote_systemd_arg(path: &str) -> Result<String> {
+    if path.contains(['\n', '\r']) {
+        bail!("cannot write a systemd unit for a binary path containing a newline: {path:?}");
+    }
     let mut out = String::with_capacity(path.len() + 2);
     out.push('"');
     for c in path.chars() {
@@ -319,12 +322,11 @@ fn quote_systemd_arg(path: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
-            '\n' | '\r' => {}
             other => out.push(other),
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 fn unit_dir() -> Option<PathBuf> {
@@ -354,7 +356,7 @@ pub async fn ensure_timer() -> Result<()> {
     }
     let dir = unit_dir().ok_or_else(|| anyhow!("HOME is not set"))?;
     let exe = std::env::current_exe().context("cannot tell where the omakai command is")?;
-    let exe_quoted = quote_systemd_arg(&exe.to_string_lossy());
+    let exe_quoted = quote_systemd_arg(&exe.to_string_lossy())?;
     let service = format!("[Unit]\nDescription=Omakai triggers: run what is due\n\n[Service]\nType=oneshot\nExecStart={exe_quoted} trigger tick\n");
     let timer = "[Unit]\nDescription=Omakai triggers: look for due ones every few minutes\n\n[Timer]\nOnCalendar=*:0/10\nPersistent=true\nRandomizedDelaySec=30\n\n[Install]\nWantedBy=timers.target\n";
     std::fs::create_dir_all(&dir)?;
@@ -419,8 +421,9 @@ mod tests {
         for bad in ["", "d", "0d", "3", "3 days", "-1d", "1.5h", "999999999999999999w"] {
             assert!(parse_every(bad).is_err(), "{bad}");
         }
-        assert!(load("../config").is_err());
-        assert_eq!(quote_systemd_arg(r#"/tmp/my "dir"%1\bin/omakai"#), r#""/tmp/my \"dir\"%%1\\bin/omakai""#);
+        assert_eq!(quote_systemd_arg(r#"/tmp/my "dir"%1\bin/omakai"#).unwrap(), r#""/tmp/my \"dir\"%%1\\bin/omakai""#);
+        assert!(quote_systemd_arg("/tmp/bad\nbin/omakai").is_err());
+        assert!(set_state("../escape", &RunState::default()).is_err());
     }
 
     #[test]

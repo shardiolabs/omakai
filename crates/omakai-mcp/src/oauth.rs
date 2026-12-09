@@ -113,16 +113,24 @@ impl Loopback {
                 .map(|u| u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
                 .unwrap_or_default();
             let get = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            // Fail fast when the provider reports an OAuth error with a matching or absent state,
+            // so a denied login (`?error=access_denied`) does not hang until timeout.
+            if let Some(error) = get("error") {
+                if let (Some(expected), Some(got)) = (expected_state, get("state"))
+                    && got != expected
+                {
+                    respond(&mut stream, "400 Bad Request", "This login link is not for this session.").await;
+                    continue;
+                }
+                let why = get("error_description").unwrap_or("no details given");
+                respond(&mut stream, "200 OK", "Login was not completed. You can close this tab and try again.").await;
+                bail!("the login was refused by the server: {error} ({why}). Run the login again.");
+            }
             if let Some(expected) = expected_state
                 && get("state") != Some(expected)
             {
                 respond(&mut stream, "400 Bad Request", "This login link is not for this session.").await;
                 continue;
-            }
-            if let Some(error) = get("error") {
-                let why = get("error_description").unwrap_or("no details given");
-                respond(&mut stream, "200 OK", "Login was not completed. You can close this tab and try again.").await;
-                bail!("the login was refused by the server: {error} ({why}). Run the login again.");
             }
             if get("code").is_none() || get("state").is_none() {
                 respond(&mut stream, "400 Bad Request", "This login link is incomplete.").await;
@@ -219,7 +227,7 @@ pub(crate) async fn login(
     }
     tokio::time::timeout(Duration::from_secs(60), state.start_authorization(authorization))
         .await
-        .map_err(|_| anyhow!("starting the login for `{server}` timed out"))?
+        .map_err(|_| anyhow!("starting the login for `{server}` timed out. Check your connection and run `omakai mcp login {server}` again."))?
         .map_err(|e| explain_start(server, e))?;
     let url = state
         .get_authorization_url()
@@ -303,10 +311,20 @@ mod tests {
         let loopback = Loopback::bind().await.unwrap();
         let redirect = loopback.redirect_uri();
         let wait = tokio::spawn(loopback.wait());
-        let (status, _) = get(&format!("{redirect}?error=access_denied&error_description=User%20said%20no&state=x")).await;
+        let (status, body) = get(&format!("{redirect}?error=access_denied&error_description=User%20said%20no&state=x")).await;
         assert_eq!(status, 200);
         let error = wait.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("access_denied") && error.contains("User said no"), "{error}");
+        let _ = body;
+
+        // Provider omitting `state` on `?error=access_denied` must still fail fast (not wait out timeout).
+        let loopback2 = Loopback::bind().await.unwrap();
+        let redirect2 = loopback2.redirect_uri();
+        let wait2 = tokio::spawn(async move { loopback2.wait_with_stream(Some("expected-state")).await });
+        let (status2, _) = get(&format!("{redirect2}?error=access_denied")).await;
+        assert_eq!(status2, 200);
+        let err2 = wait2.await.unwrap().unwrap_err().to_string();
+        assert!(err2.contains("access_denied"), "{err2}");
     }
 
     #[tokio::test]

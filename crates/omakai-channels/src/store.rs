@@ -58,9 +58,15 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if !["ask", "yolo"].contains(&file.approvals.as_str()) {
         bail!("`approvals` is `ask` or `yolo`, not `{}`.", file.approvals);
     }
-    if !file.base_url.trim().is_empty() {
-        let parsed = reqwest::Url::parse(file.base_url.trim())
-            .with_context(|| format!("`base_url` is not a valid URL: `{}`", file.base_url))?;
+    Ok(())
+}
+
+/// Validate `base_url` when saving new or edited channel files. Kept out of `load` so
+/// existing configs (such as LAN addresses) keep loading.
+pub fn check_base_url(base_url: &str) -> Result<()> {
+    if !base_url.trim().is_empty() {
+        let parsed = reqwest::Url::parse(base_url.trim())
+            .with_context(|| format!("`base_url` is not a valid URL: `{base_url}`"))?;
         let is_loopback = parsed.host_str().is_some_and(|h| {
             let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
             bare.eq_ignore_ascii_case("localhost")
@@ -152,6 +158,7 @@ pub(crate) fn write_private_atomic(dir: &Path, path: &Path, content: &str) -> Re
 pub fn save(dir: &Path, name: &str, file: &ChannelFile) -> Result<()> {
     check_name(name)?;
     check(file)?;
+    check_base_url(&file.base_url)?;
     let path = dir.join(format!("{name}.toml"));
     write_private_atomic(dir, &path, &toml::to_string(file)?)
 }

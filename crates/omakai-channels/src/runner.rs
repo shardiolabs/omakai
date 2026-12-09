@@ -172,10 +172,13 @@ impl Runner {
                     // rate-paced) so an earlier "yes" cannot approve a command the user never saw,
                     // while still honoring any queued "stop" / "cancel".
                     let mut cancelled = false;
+                    let mut dropped = 0usize;
                     while let Ok(stale) = inbox.try_recv() {
                         let w = stale.text.trim().to_ascii_lowercase();
                         if matches!(w.as_str(), "stop" | "cancel" | "/stop") {
                             cancelled = true;
+                        } else if !w.is_empty() {
+                            dropped += 1;
                         }
                     }
                     if let Some(turn) = turn {
@@ -184,6 +187,11 @@ impl Runner {
                             let _ = self.say("Stopping.").await;
                         } else {
                             turn.asking = Some(approval);
+                            if dropped > 0 {
+                                let _ = self
+                                    .say("Ignored a message sent before the approval prompt arrived. Reply yes or no to the prompt above.")
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -247,7 +255,11 @@ async fn read(name: String, channel: Arc<dyn Channel>, live: Arc<Mutex<Live>>, m
     };
     let mut backoff = Duration::from_secs(1).min(max_backoff);
     loop {
-        match channel.receive().await {
+        let received = tokio::select! {
+            _ = stop.cancelled() => return,
+            res = channel.receive() => res,
+        };
+        match received {
             Ok(messages) => {
                 backoff = Duration::from_secs(1).min(max_backoff);
                 set("connected", None);

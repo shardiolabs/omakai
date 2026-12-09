@@ -43,8 +43,10 @@ latest_version() {
 
 from_release() {
   local version="${1#v}" work="$2" name base expected actual
-  [[ $version =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.]+)?$ ]] ||
+  if [[ ! $version =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
+    [[ -z ${OMAKAI_VERSION:-} ]] && return 1
     die "invalid Omakai version '$1'; expected a version like 0.2.0"
+  fi
   have sha256sum || die "installing a release needs sha256sum"
   have tar || die "installing a release needs tar"
   name="omakai-$version-x86_64-linux.tar.gz"
