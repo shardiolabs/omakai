@@ -12,11 +12,14 @@ use anyhow::{Context, Result};
 use omakai_core::{Config, ModelManager, SkillMeta, SkillSource, paths};
 use std::sync::Arc;
 
-/// Hides feature-gated skills (such as `browser-navigation` while `[browser] enabled = false`)
-/// so disabled features add nothing to the fixed system prompt or skill index.
+/// Hides a feature-gated bundled skill (`browser-navigation` while `[browser] enabled = false`,
+/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
     hidden: &'static str,
+    /// Whether loading the hidden skill says it is disabled, rather than that it does not exist.
+    says_disabled: bool,
 }
 
 impl SkillSource for FilteredSkills {
@@ -26,6 +29,11 @@ impl SkillSource for FilteredSkills {
 
     fn load(&self, name: &str) -> Result<String> {
         if name == self.hidden {
+            if self.says_disabled {
+                anyhow::bail!(
+                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
+                );
+            }
             anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
         }
         self.inner.load(name)
@@ -70,7 +78,12 @@ pub async fn build(config: Config) -> Result<Built> {
     let skills: Arc<dyn SkillSource> = if config.browser.enabled {
         raw_skills
     } else {
-        Arc::new(FilteredSkills { inner: raw_skills, hidden: "browser-navigation" })
+        Arc::new(FilteredSkills { inner: raw_skills, hidden: "browser-navigation", says_disabled: false })
+    };
+    let skills: Arc<dyn SkillSource> = if config.vault.enabled {
+        skills
+    } else {
+        Arc::new(FilteredSkills { inner: skills, hidden: "vault", says_disabled: true })
     };
 
     let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;

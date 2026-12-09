@@ -478,6 +478,75 @@ pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
                 return Err(anyhow!("Mismatch: vault entry `{name}` is not bound to `{origin}`."));
             }
         }
+        Some(VaultCmd::Respond { request_id, cancel, name, kind, origin, username, env, prompt, once }) => {
+            let mut client = Client::connect().await?;
+            if cancel {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: false,
+                        saved: false,
+                        entry_name: None,
+                        username: None,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+                return Ok(());
+            }
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let kind = match kind.as_str() {
+                "login" => VaultKind::Login,
+                "api_key" | "api-key" => VaultKind::ApiKey,
+                "token" | "" => VaultKind::Token,
+                other => {
+                    return Err(Usage(format!(
+                        "`{other}` is not a vault kind. Use: token, api_key, or login."
+                    ))
+                    .into());
+                }
+            };
+            let origin = match origin.filter(|s| !s.trim().is_empty()) {
+                Some(raw) => Some(canonicalize_origin(&raw, true).map_err(|e| Usage(format!("{e:#}")))?),
+                None => None,
+            };
+            if kind == VaultKind::Login && origin.is_none() {
+                return Err(Usage("A `login` vault entry requires `--origin https://<host>`.".into()).into());
+            }
+            let env_var = env.filter(|s| !s.trim().is_empty());
+            if let Some(ref var) = env_var {
+                check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let username = username.filter(|s| !s.trim().is_empty());
+            let secret = ask_key("Enter secret (not shown): ")?;
+            if secret.is_empty() {
+                return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if once {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: false,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: Some(secret),
+                    })
+                    .await?;
+            } else {
+                let entry = VaultEntry { kind, origin, username: username.clone(), env_var, description: prompt };
+                vault.add(&name, entry, &secret).await?;
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: true,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+            }
+        }
     }
     Ok(())
 }

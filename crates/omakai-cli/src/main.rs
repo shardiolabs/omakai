@@ -320,6 +320,28 @@ pub enum VaultCmd {
         #[arg(long)]
         origin: String,
     },
+    /// Answer a pending secret request from another client (used by the bar widget; reads secret from stdin)
+    #[command(hide = true)]
+    Respond {
+        request_id: String,
+        #[arg(long)]
+        cancel: bool,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "token")]
+        kind: String,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, value_name = "VAR")]
+        env: Option<String>,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Use once for this session only instead of saving to the vault
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Subcommand)]
