@@ -14,8 +14,10 @@
 //! Security properties:
 //! - Binds strictly to `127.0.0.1` (never exposed on LAN).
 //! - Rejects DNS rebinding: `Host` must strictly match `127.0.0.1:<port>` or `localhost:<port>`.
-//! - Requires a 128-bit per-daemon token in the URL path (`/t/<token>/...`), distributed only
-//!   over the `0600` per-user daemon socket and never logged.
+//! - Requires a 128-bit per-daemon token in the URL path (`/t/<token>/...`), returned to local
+//!   clients over the `0600` per-user daemon socket (`Status.artifacts_url`) and never logged.
+//! - Browser launches use a short-lived, single-use `/open/<ticket>` URL bound to one target,
+//!   redeemed once via `302 Found` so the long-lived daemon token never appears in browser argv.
 //! - Rejects `POST` requests without a matching loopback `Origin` or `X-Omakai-Token`.
 //! - Serves HTML/SVG previews on a separate loopback origin scoped per Space (`/s/<space-token>/`)
 //!   with `sandbox="allow-scripts allow-same-origin"` and a strict `Content-Security-Policy`.
@@ -23,7 +25,7 @@
 //!   symlinks escaping that Space's `artifacts/` directory.
 
 use crate::open::{close_preview_window, open_editor};
-use crate::store::{Spaces, check_slug};
+use crate::store::{Spaces, check_slug, normalize_format};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -36,6 +38,66 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 const PANEL_HEARTBEAT_TTL: Duration = Duration::from_secs(3);
+const TICKET_TTL: Duration = Duration::from_secs(60);
+const MAX_TICKETS: usize = 64;
+
+#[derive(Clone)]
+struct LaunchTicket {
+    target_path: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Default)]
+struct TicketStore {
+    inner: Arc<Mutex<HashMap<String, LaunchTicket>>>,
+}
+
+impl TicketStore {
+    fn issue(&self, target_path: String, ttl: Duration) -> Result<String> {
+        let ticket = generate_token()?;
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, entry| entry.expires_at > now);
+        while map.len() >= MAX_TICKETS {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        map.insert(ticket.clone(), LaunchTicket { target_path, expires_at: now + ttl });
+        Ok(ticket)
+    }
+
+    fn redeem(&self, candidate: &str) -> Option<String> {
+        if candidate.is_empty() || candidate.contains('/') || candidate.contains('\\') || candidate.contains('\0') {
+            return None;
+        }
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, entry| entry.expires_at > now);
+        let mut matched_key = None;
+        for key in map.keys() {
+            if ct_eq(key, candidate) {
+                matched_key = Some(key.clone());
+            }
+        }
+        matched_key.and_then(|k| map.remove(&k)).map(|entry| entry.target_path)
+    }
+}
+
+fn is_valid_artifact_filename(file: &str) -> bool {
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+        return false;
+    }
+    check_slug(stem).is_ok() && normalize_format(ext).is_ok()
+}
 
 /// How a caller wants to interact with the live right-side Preview Panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +141,7 @@ enum ServerRoot {
         root: PathBuf,
         port: u16,
         token: String,
+        tickets: TicketStore,
     },
     AllSpaces {
         root: PathBuf,
@@ -88,6 +151,7 @@ enum ServerRoot {
         sandbox_addr: SocketAddr,
         space_tokens: Arc<Mutex<HashMap<String, String>>>,
         panel: Arc<Mutex<PanelState>>,
+        tickets: TicketStore,
     },
     Sandbox {
         root: PathBuf,
@@ -113,6 +177,7 @@ pub struct ArtifactServer {
     addr: SocketAddr,
     sandbox_addr: Option<SocketAddr>,
     token: String,
+    tickets: TicketStore,
     task: JoinHandle<()>,
     sandbox_task: Option<JoinHandle<()>>,
 }
@@ -144,6 +209,7 @@ impl ArtifactServer {
         let token = generate_token()?;
         let base_url = format!("http://{addr}/t/{token}");
         let space_tokens = Arc::new(Mutex::new(HashMap::new()));
+        let tickets = TicketStore::default();
 
         let api_mode = ServerRoot::AllSpaces {
             root: root.clone(),
@@ -153,6 +219,7 @@ impl ArtifactServer {
             sandbox_addr,
             space_tokens: space_tokens.clone(),
             panel: Arc::new(Mutex::new(PanelState::default())),
+            tickets: tickets.clone(),
         };
         let sandbox_mode = ServerRoot::Sandbox {
             root,
@@ -162,7 +229,7 @@ impl ArtifactServer {
         };
         let task = spawn_accept_loop(listener, api_mode);
         let sandbox_task = spawn_accept_loop(sandbox_listener, sandbox_mode);
-        Ok(Self { addr, sandbox_addr: Some(sandbox_addr), token, task, sandbox_task: Some(sandbox_task) })
+        Ok(Self { addr, sandbox_addr: Some(sandbox_addr), token, tickets, task, sandbox_task: Some(sandbox_task) })
     }
 
     async fn spawn_single(root: PathBuf, port: u16) -> Result<Self> {
@@ -171,9 +238,15 @@ impl ArtifactServer {
             .with_context(|| format!("cannot bind artifact server on 127.0.0.1:{port}"))?;
         let addr = listener.local_addr()?;
         let token = generate_token()?;
-        let mode = ServerRoot::SingleSpace { root, port: addr.port(), token: token.clone() };
+        let tickets = TicketStore::default();
+        let mode = ServerRoot::SingleSpace {
+            root,
+            port: addr.port(),
+            token: token.clone(),
+            tickets: tickets.clone(),
+        };
         let task = spawn_accept_loop(listener, mode);
-        Ok(Self { addr, sandbox_addr: None, token, task, sandbox_task: None })
+        Ok(Self { addr, sandbox_addr: None, token, tickets, task, sandbox_task: None })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -209,6 +282,41 @@ impl ArtifactServer {
     pub fn viewer_url(&self, space: &str, filename: &str) -> String {
         format!("{}/view/{}/{}", self.base_url(), space, filename.trim_start_matches('/'))
     }
+
+    /// Issue a single-use, short-lived `/open/<ticket>` launch URL bound to one viewer target
+    /// (`/t/<token>/view/<space>/<filename>`). Use this whenever passing a URL to a browser.
+    pub fn issue_viewer_ticket(&self, space: &str, filename: &str) -> Result<String> {
+        self.issue_viewer_ticket_with_ttl(space, filename, TICKET_TTL)
+    }
+
+    /// Issue a single-use viewer launch ticket with a custom TTL (useful for expiry testing).
+    pub fn issue_viewer_ticket_with_ttl(&self, space: &str, filename: &str, ttl: Duration) -> Result<String> {
+        check_slug(space)?;
+        let file = filename.trim_start_matches('/');
+        if !is_valid_artifact_filename(file) {
+            return Err(anyhow!("invalid artifact filename `{filename}`"));
+        }
+        let target_path = format!("/t/{}/view/{space}/{file}", self.token);
+        let ticket = self.tickets.issue(target_path, ttl)?;
+        Ok(format!("http://{}/open/{ticket}", self.addr))
+    }
+
+    /// Issue a single-use, short-lived `/open/<ticket>` launch URL bound to one artifact in
+    /// single-space mode (`/t/<token>/<filename>`).
+    pub fn issue_artifact_ticket(&self, filename: &str) -> Result<String> {
+        self.issue_artifact_ticket_with_ttl(filename, TICKET_TTL)
+    }
+
+    /// Issue a single-use single-space launch ticket with a custom TTL.
+    pub fn issue_artifact_ticket_with_ttl(&self, filename: &str, ttl: Duration) -> Result<String> {
+        let file = filename.trim_start_matches('/');
+        if !is_valid_artifact_filename(file) {
+            return Err(anyhow!("invalid artifact filename `{filename}`"));
+        }
+        let target_path = format!("/t/{}/{file}", self.token);
+        let ticket = self.tickets.issue(target_path, ttl)?;
+        Ok(format!("http://{}/open/{ticket}", self.addr))
+    }
 }
 
 impl Drop for ArtifactServer {
@@ -242,11 +350,7 @@ fn generate_token() -> Result<String> {
     }
     #[cfg(not(unix))]
     {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        bytes.copy_from_slice(&t.to_le_bytes());
+        return Err(anyhow!("cryptographic random source is required for artifact server tokens on this platform"));
     }
     let mut hex = String::with_capacity(32);
     for b in bytes {
@@ -351,9 +455,7 @@ fn resolve_space_by_token(space_tokens: &Arc<Mutex<HashMap<String, String>>>, ca
     matched
 }
 
-/// Ask the running daemon's loopback artifact server to toggle, collapse, or focus the
-/// right-side Preview Panel without spawning duplicate windows.
-pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode: PanelMode) -> Result<PanelAction> {
+fn parse_loopback_base_url(base_url: &str) -> Result<(SocketAddr, String, String)> {
     let rest = base_url
         .trim()
         .trim_end_matches('/')
@@ -369,12 +471,12 @@ pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode:
     if !addr.ip().is_loopback() {
         return Err(anyhow!("refusing to send panel control to non-loopback address {addr}"));
     }
-    let token = path_prefix.strip_prefix("/t/").unwrap_or("");
-    let payload = serde_json::to_vec(&serde_json::json!({
-        "space": space,
-        "file": file,
-        "mode": mode,
-    }))?;
+    let token = path_prefix.strip_prefix("/t/").unwrap_or("").to_string();
+    Ok((addr, path_prefix, token))
+}
+
+async fn post_loopback_json(base_url: &str, endpoint: &str, payload: &[u8]) -> Result<String> {
+    let (addr, path_prefix, token) = parse_loopback_base_url(base_url)?;
     let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
         .await
         .context("timed out connecting to artifact panel server")?
@@ -385,11 +487,11 @@ pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode:
         format!("X-Omakai-Token: {token}\r\n")
     };
     let req = format!(
-        "POST {path_prefix}/api/panel/toggle HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path_prefix}{endpoint} HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(req.as_bytes()).await?;
-    stream.write_all(&payload).await?;
+    stream.write_all(payload).await?;
     stream.flush().await?;
     let mut resp = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp)).await;
@@ -401,9 +503,39 @@ pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode:
     if !status_line.contains(" 200 ") {
         return Err(anyhow!("artifact panel server rejected request: {status_line}"));
     }
-    let action: PanelAction = serde_json::from_str(body.trim())
-        .with_context(|| format!("unexpected panel response: {}", body.trim()))?;
+    Ok(body.trim().to_string())
+}
+
+/// Ask the running daemon's loopback artifact server to toggle, collapse, or focus the
+/// right-side Preview Panel without spawning duplicate windows.
+pub async fn request_panel_action(base_url: &str, space: &str, file: &str, mode: PanelMode) -> Result<PanelAction> {
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "space": space,
+        "file": file,
+        "mode": mode,
+    }))?;
+    let body = post_loopback_json(base_url, "/api/panel/toggle", &payload).await?;
+    let action: PanelAction = serde_json::from_str(&body)
+        .with_context(|| format!("unexpected panel response: {body}"))?;
     Ok(action)
+}
+
+#[derive(Deserialize)]
+struct TicketResponse {
+    url: String,
+}
+
+/// Request a short-lived, single-use `/open/<ticket>` launch URL from the running daemon's
+/// loopback artifact server so browser command-line arguments never contain the daemon token.
+pub async fn request_launch_ticket(base_url: &str, space: &str, file: &str) -> Result<String> {
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "space": space,
+        "file": file,
+    }))?;
+    let body = post_loopback_json(base_url, "/api/ticket", &payload).await?;
+    let resp: TicketResponse = serde_json::from_str(&body)
+        .with_context(|| format!("unexpected ticket response: {body}"))?;
+    Ok(resp.url)
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
@@ -513,7 +645,10 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             }
             serve_sandbox_artifact(&mut stream, root, *api_port, space_tokens, &rel, head_only).await
         }
-        ServerRoot::SingleSpace { root, token, .. } => {
+        ServerRoot::SingleSpace { root, token, tickets, .. } => {
+            if let Some(ticket) = rel.strip_prefix("open/") {
+                return handle_open_ticket(&mut stream, method, tickets, ticket).await;
+            }
             let Some(inner) = strip_token_prefix(&rel, token) else {
                 write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await?;
                 return Ok(());
@@ -526,14 +661,17 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             let csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
             serve_from_artifacts_dir(&mut stream, root, inner, None, Some(token), Some(csp), head_only).await
         }
-        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel } => {
+        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel, tickets } => {
+            if let Some(ticket) = rel.strip_prefix("open/") {
+                return handle_open_ticket(&mut stream, method, tickets, ticket).await;
+            }
             let Some(inner) = strip_token_prefix(&rel, token) else {
                 write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", head_only).await?;
                 return Ok(());
             };
             if method == "POST" {
                 let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                return handle_post(&mut stream, root, *port, token, base_url, panel, inner, query, &req, body).await;
+                return handle_post(&mut stream, root, *port, token, base_url, panel, tickets, inner, query, &req, body).await;
             }
             serve_all_spaces(&mut stream, root, token, *sandbox_addr, space_tokens, panel, inner, query, head_only).await
         }
@@ -576,6 +714,27 @@ async fn serve_sandbox_artifact(
     serve_from_artifacts_dir(stream, &canonical_dir, file_rel, Some(&space), None, Some(&csp), head_only).await
 }
 
+async fn handle_open_ticket(
+    stream: &mut TcpStream,
+    method: &str,
+    tickets: &TicketStore,
+    ticket: &str,
+) -> Result<()> {
+    if method != "GET" {
+        return write_response(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"method not allowed", false).await;
+    }
+    let Some(location) = tickets.redeem(ticket) else {
+        return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"invalid or expired launch ticket", false).await;
+    };
+    write_redirect(stream, &location).await
+}
+
+#[derive(Deserialize)]
+struct TicketBody {
+    space: String,
+    file: String,
+}
+
 #[derive(Deserialize)]
 struct PanelToggleBody {
     #[serde(default)]
@@ -591,6 +750,7 @@ fn default_toggle_mode() -> PanelMode {
 }
 
 /// Loopback-only POST endpoints (already authenticated via `/t/<token>/...`):
+/// - `POST /t/<token>/api/ticket`: issue a single-use `/open/<ticket>` launch URL for one target.
 /// - `POST /t/<token>/api/edit/<space>/<file>`: open an artifact in an external editor.
 /// - `POST /t/<token>/api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
 /// - `POST /t/<token>/api/panel/close`: collapse the Preview Panel (used by the panel's `×` / `Esc` / `Ctrl+W`).
@@ -603,6 +763,7 @@ async fn handle_post(
     token: &str,
     base_url: &str,
     panel: &Arc<Mutex<PanelState>>,
+    tickets: &TicketStore,
     rel: &str,
     query: &str,
     raw_req: &str,
@@ -611,6 +772,23 @@ async fn handle_post(
     // Reject cross-origin POSTs and unauthenticated Origin-less POSTs.
     if !is_allowed_post_origin(raw_req, port, token) {
         return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
+    }
+
+    if rel == "api/ticket" {
+        let req_body: TicketBody = match serde_json::from_str(body.trim()) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad json", false).await;
+            }
+        };
+        if check_slug(&req_body.space).is_err() || !is_valid_artifact_filename(&req_body.file) {
+            return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
+        }
+        let target_path = format!("/t/{token}/view/{}/{}", req_body.space, req_body.file);
+        let ticket = tickets.issue(target_path, TICKET_TTL)?;
+        let url = format!("http://127.0.0.1:{port}/open/{ticket}");
+        let resp = serde_json::to_vec(&serde_json::json!({ "ticket": ticket, "url": url }))?;
+        return write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await;
     }
 
     if rel == "api/panel/toggle" {
@@ -635,7 +813,7 @@ async fn handle_post(
         if !req_body.space.is_empty() && check_slug(&req_body.space).is_err() {
             return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
         }
-        if !req_body.file.is_empty() && (req_body.file.contains('/') || req_body.file.starts_with('.')) {
+        if !req_body.file.is_empty() && !is_valid_artifact_filename(&req_body.file) {
             return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden", false).await;
         }
 
@@ -668,7 +846,9 @@ async fn handle_post(
                 st.should_close = false;
                 st.space = req_body.space.clone();
                 st.file = req_body.file.clone();
-                let url = format!("{base_url}/view/{}/{}", req_body.space, req_body.file);
+                let target_path = format!("/t/{token}/view/{}/{}", req_body.space, req_body.file);
+                let ticket = tickets.issue(target_path, TICKET_TTL)?;
+                let url = format!("http://127.0.0.1:{port}/open/{ticket}");
                 PanelAction::Open { url }
             }
         };
@@ -905,6 +1085,15 @@ async fn serve_from_artifacts_dir(
     let body = tokio::fs::read(&canonical).await?;
     let mime = content_type_for(&canonical);
     write_response_with_csp(stream, "200 OK", mime, &body, csp, head_only).await
+}
+
+async fn write_redirect(stream: &mut TcpStream, location: &str) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 async fn write_response(

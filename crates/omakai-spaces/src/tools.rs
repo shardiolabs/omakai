@@ -2,7 +2,7 @@
 //! `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`.
 
 use crate::open::{open_default, open_webapp};
-use crate::serve::{PanelAction, PanelMode, request_panel_action};
+use crate::serve::{PanelAction, PanelMode, request_launch_ticket, request_panel_action};
 use crate::store::{DEFAULT_SPACE, Spaces, check_slug, normalize_format};
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -18,7 +18,7 @@ pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn T
         Arc::new(SpaceReadTool { spaces: spaces.clone() }),
         Arc::new(ArtifactListTool { spaces: spaces.clone() }),
         Arc::new(ArtifactReadTool { spaces: spaces.clone() }),
-        Arc::new(ArtifactWriteTool { spaces: spaces.clone(), base_url: base_url.clone() }),
+        Arc::new(ArtifactWriteTool { spaces: spaces.clone() }),
         Arc::new(ArtifactOpenTool { spaces, base_url }),
     ]
 }
@@ -53,6 +53,10 @@ impl Tool for SpaceListTool {
 
     fn risk(&self, _args: &Value) -> RiskDecision {
         RiskDecision::read_only("space list")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
@@ -106,6 +110,10 @@ impl Tool for SpaceReadTool {
     fn risk(&self, args: &Value) -> RiskDecision {
         let space = args.get("space").and_then(Value::as_str).unwrap_or("active");
         RiskDecision::read_only(format!("space read {space}"))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -167,6 +175,10 @@ impl Tool for ArtifactListTool {
         RiskDecision::read_only(format!("artifact list {space}"))
     }
 
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let space = resolve_space(&args, ctx);
         let list = match self.spaces.list_artifacts(&space) {
@@ -221,6 +233,10 @@ impl Tool for ArtifactReadTool {
         RiskDecision::read_only(format!("artifact read {name}"))
     }
 
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let space = resolve_space(&args, ctx);
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
@@ -249,7 +265,6 @@ impl Tool for ArtifactReadTool {
 
 struct ArtifactWriteTool {
     spaces: Arc<Spaces>,
-    base_url: Option<String>,
 }
 
 struct ParsedWrite {
@@ -379,13 +394,17 @@ impl Tool for ArtifactWriteTool {
         }
     }
 
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let parsed = match self.parse(&args) {
             Ok(p) => p,
             Err((_, why)) => return ToolOutput::error(why),
         };
         let space = parsed.space.or_else(|| ctx.space.clone()).unwrap_or_else(|| DEFAULT_SPACE.to_string());
-        let mut res = match self.spaces.write_artifact(
+        let res = match self.spaces.write_artifact(
             &space,
             &parsed.name,
             parsed.format,
@@ -396,15 +415,6 @@ impl Tool for ArtifactWriteTool {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
-        if let Some(ref base) = self.base_url {
-            res.info.url = Some(format!(
-                "{}/view/{}/{}.{}",
-                base.trim_end_matches('/'),
-                res.info.space,
-                res.info.name,
-                res.info.format
-            ));
-        }
         if let Some(events) = &ctx.events {
             let _ = events.send(Event::ArtifactUpdated { artifact: res.info.clone() }).await;
         }
@@ -468,6 +478,10 @@ impl Tool for ArtifactOpenTool {
         )
     }
 
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let space = resolve_space(&args, ctx);
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
@@ -486,10 +500,12 @@ impl Tool for ArtifactOpenTool {
                 Ok(PanelAction::Open { url }) => {
                     open_webapp(&url).map(|via| format!("Opened {}/{filename} in chromeless artifact panel ({via})", info.space))
                 }
-                _ => {
-                    let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
-                    open_webapp(&url).map(|via| format!("Opened {}/{filename} in chromeless artifact panel ({via})", info.space))
-                }
+                _ => match request_launch_ticket(base, &info.space, &filename).await {
+                    Ok(ticket_url) => {
+                        open_webapp(&ticket_url).map(|via| format!("Opened {}/{filename} in chromeless artifact panel ({via})", info.space))
+                    }
+                    Err(e) => Err(e),
+                },
             }
         } else {
             open_default(&info.path).map(|via| format!("Opened {} ({via})", info.path))

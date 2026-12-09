@@ -7,6 +7,7 @@
 //! 4. Platform default opener (`open` on macOS, `xdg-open` on Linux)
 
 use anyhow::{Context, Result, anyhow};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -36,40 +37,73 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    find_in_path_env(name, std::env::var_os("PATH").as_deref())
+}
+
+fn find_in_path_env(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    std::env::split_paths(path)
         .map(|dir| dir.join(name))
         .find(|p| is_executable(p))
 }
 
+fn has_daemon_token_path(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let Some((_, path)) = rest.split_once('/') else { return false };
+    path.starts_with("t/")
+}
+
 /// Open `url` inside a chromeless desktop app window (no address bar, tabs, or browser nav).
+/// Refuses URLs carrying a long-lived `/t/<token>/...` path so daemon tokens never appear in
+/// browser command-line arguments (`/proc/<pid>/cmdline`).
 pub fn open_webapp(url: &str) -> Result<&'static str> {
-    if let Some(bin) = find_in_path("omarchy-launch-webapp") {
+    open_webapp_with_path(url, std::env::var_os("PATH").as_deref())
+}
+
+/// Same as [`open_webapp`], searching `path_env` instead of the process `PATH`.
+pub fn open_webapp_with_path(url: &str, path_env: Option<&OsStr>) -> Result<&'static str> {
+    if has_daemon_token_path(url) {
+        return Err(anyhow!(
+            "refusing to pass a tokened artifact URL on the browser command line; issue a single-use /open/<ticket> URL instead"
+        ));
+    }
+    if let Some(bin) = find_in_path_env("omarchy-launch-webapp", path_env) {
         spawn_detached(&bin, &[url])?;
         return Ok("omarchy-launch-webapp");
     }
     for name in CHROMIUM_BINS {
-        if let Some(bin) = find_in_path(name) {
+        if let Some(bin) = find_in_path_env(name, path_env) {
             let app_arg = format!("--app={url}");
             spawn_detached(&bin, &[&app_arg])?;
             return Ok(name);
         }
     }
     if !cfg!(target_os = "macos")
-        && let Some(bin) = find_in_path("firefox")
+        && let Some(bin) = find_in_path_env("firefox", path_env)
         && let Ok(profile) = ensure_chromeless_firefox_profile()
     {
         let prof_str = profile.display().to_string();
         spawn_detached(&bin, &["--new-instance", "--profile", &prof_str, "--new-window", url])?;
         return Ok("firefox (chromeless)");
     }
-    open_default(url)
+    open_default_with_path(url, path_env)
 }
 
 /// Open a local file or fallback URL with the system default handler.
 pub fn open_default(target: &str) -> Result<&'static str> {
+    open_default_with_path(target, std::env::var_os("PATH").as_deref())
+}
+
+fn open_default_with_path(target: &str, path_env: Option<&OsStr>) -> Result<&'static str> {
+    if has_daemon_token_path(target) {
+        return Err(anyhow!(
+            "refusing to pass a tokened artifact URL on the browser command line; issue a single-use /open/<ticket> URL instead"
+        ));
+    }
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let bin = find_in_path(opener).ok_or_else(|| anyhow!("`{opener}` was not found on PATH"))?;
+    let bin = find_in_path_env(opener, path_env).ok_or_else(|| anyhow!("`{opener}` was not found on PATH"))?;
     spawn_detached(&bin, &[target])?;
     Ok(opener)
 }

@@ -1,10 +1,12 @@
 use omakai_core::{CancellationToken, Risk, ToolCtx, ToolProvider};
 use omakai_proto::Event;
 use omakai_spaces::{
-    ArtifactServer, PanelAction, PanelMode, Spaces, SpacesHost, check_slug, normalize_format, request_panel_action,
+    ArtifactServer, PanelAction, PanelMode, Spaces, SpacesHost, check_slug, normalize_format,
+    open_webapp_with_path, request_launch_ticket, request_panel_action,
 };
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
@@ -115,6 +117,16 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     let read_art = tools.iter().find(|t| t.spec().name == "artifact__read").unwrap();
     let write_art = tools.iter().find(|t| t.spec().name == "artifact__write").unwrap();
     let open_art = tools.iter().find(|t| t.spec().name == "artifact__open").unwrap();
+
+    // Local Space/Artifact tools opt out of untrusted-session tainting.
+    for tool in &tools {
+        assert_eq!(
+            tool.returns_untrusted(),
+            Some(false),
+            "{} must opt out of untrusted tainting",
+            tool.spec().name
+        );
+    }
 
     // Risk tiers: reads are ReadOnly, writes/opens are Ask, bad slugs are Deny.
     assert_eq!(list_spaces.risk(&json!({})).risk, Risk::ReadOnly);
@@ -407,9 +419,19 @@ async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
     let tok = server.token().to_string();
     let base = server.base_url();
 
-    // 1. Cold start: Toggle asks caller to open a new Preview Panel window.
+    // 1. Cold start: Toggle asks caller to open a new Preview Panel window via a single-use `/open/<ticket>` URL.
     let first = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
-    assert_eq!(first, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+    let PanelAction::Open { url: first_url } = first else {
+        panic!("expected PanelAction::Open, got {first:?}");
+    };
+    assert!(first_url.starts_with(&format!("http://{addr}/open/")), "{first_url}");
+    assert!(!first_url.contains(&tok), "open URL must not leak master token: {first_url}");
+    let ticket_path = first_url.strip_prefix(&format!("http://{addr}")).unwrap();
+    let redir = http_get(addr, ticket_path).await;
+    assert!(redir.starts_with("HTTP/1.1 302 Found"), "{redir}");
+    assert!(redir.contains(&format!("Location: /t/{tok}/view/demo/dashboard.html\r\n")), "{redir}");
+    assert!(redir.contains("Cache-Control: no-store"), "{redir}");
+    assert!(redir.contains("Referrer-Policy: no-referrer"), "{redir}");
 
     // 2. Opening `/t/<token>/view/...` registers panel #1 and marks it live.
     let page1 = http_get(addr, &format!("/t/{tok}/view/demo/dashboard.html")).await;
@@ -432,9 +454,15 @@ async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
     let st3 = json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=1")).await);
     assert_eq!(st3["should_close"], true);
 
-    // 5. Next Toggle immediately reopens; loading `/t/<token>/view/...` registers panel #2 and forces stale panel #1 to close.
+    // 5. Next Toggle immediately reopens via a fresh ticket; loading `/t/<token>/view/...` registers panel #2 and forces stale panel #1 to close.
     let reopen = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
-    assert_eq!(reopen, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+    match reopen {
+        PanelAction::Open { url } => {
+            assert!(url.starts_with(&format!("http://{addr}/open/")), "{url}");
+            assert!(!url.contains(&tok), "{url}");
+        }
+        other => panic!("expected PanelAction::Open, got {other:?}"),
+    }
     let page2 = http_get(addr, &format!("/t/{tok}/view/demo/dashboard.html")).await;
     assert!(page2.contains("const PANEL_ID = 2;"), "{page2}");
     assert_eq!(json_body(&http_get(addr, &format!("/t/{tok}/api/panel/state?id=2")).await)["should_close"], false);
@@ -444,9 +472,146 @@ async fn panel_toggle_focus_navigation_and_collapse_lifecycle() {
     let unload = http_post_same_origin(addr, &format!("/t/{tok}/api/panel/closed?id=2"), "").await;
     assert!(unload.starts_with("HTTP/1.1 200 OK"), "{unload}");
     let after_unload = request_panel_action(&base, "demo", "dashboard.html", PanelMode::Toggle).await.unwrap();
-    assert_eq!(after_unload, PanelAction::Open { url: format!("{base}/view/demo/dashboard.html") });
+    match after_unload {
+        PanelAction::Open { url } => {
+            assert!(url.starts_with(&format!("http://{addr}/open/")), "{url}");
+            assert!(!url.contains(&tok), "{url}");
+        }
+        other => panic!("expected PanelAction::Open, got {other:?}"),
+    }
 
     // 7. Toggle with empty target when no panel is open returns None cleanly.
     let none = request_panel_action(&base, "", "", PanelMode::Toggle).await.unwrap();
     assert_eq!(none, PanelAction::None);
+}
+
+#[tokio::test]
+async fn launch_tickets_are_single_use_target_bound_expiring_and_keep_token_out_of_browser_argv() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Spaces::new(dir.path().to_path_buf());
+    store
+        .write_artifact("demo", "dashboard", "html", Some("Dash"), "<h1>Hi</h1>", None)
+        .unwrap();
+
+    let server = ArtifactServer::start_spaces(dir.path().to_path_buf(), 0).await.unwrap();
+    let addr = server.addr();
+    let tok = server.token().to_string();
+    let base = server.base_url();
+
+    // Ticket API requires valid daemon token + origin/header auth and valid space/filename.
+    let bad_tok = http_raw(
+        addr,
+        &format!(
+            "POST /t/wrong/api/ticket HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 38\r\nConnection: close\r\n\r\n{{\"space\":\"demo\",\"file\":\"dashboard.html\"}}"
+        ),
+    )
+    .await;
+    assert!(bad_tok.starts_with("HTTP/1.1 403 Forbidden"), "{bad_tok}");
+
+    let bad_file = http_post_same_origin(
+        addr,
+        &format!("/t/{tok}/api/ticket"),
+        r#"{"space":"demo","file":"../secret.txt"}"#,
+    )
+    .await;
+    assert!(bad_file.starts_with("HTTP/1.1 403 Forbidden"), "{bad_file}");
+
+    // Issue a single-use launch ticket via the HTTP API.
+    let ticket_url = request_launch_ticket(&base, "demo", "dashboard.html").await.unwrap();
+    assert!(ticket_url.starts_with(&format!("http://{addr}/open/")), "{ticket_url}");
+    assert!(!ticket_url.contains(&tok), "ticket URL must never contain master token: {ticket_url}");
+    let ticket_path = ticket_url.strip_prefix(&format!("http://{addr}")).unwrap();
+
+    // Non-loopback Host is rejected without consuming the ticket.
+    let bad_host = http_raw(
+        addr,
+        &format!("GET {ticket_path} HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", addr.port()),
+    )
+    .await;
+    assert!(bad_host.starts_with("HTTP/1.1 403 Forbidden"), "{bad_host}");
+
+    // HEAD/POST are rejected without consuming the ticket.
+    let head_resp = http_raw(
+        addr,
+        &format!("HEAD {ticket_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(head_resp.starts_with("HTTP/1.1 405 Method Not Allowed"), "{head_resp}");
+
+    // First valid GET exchanges the ticket once for a 302 to its exact bound viewer target.
+    let first = http_get(addr, ticket_path).await;
+    assert!(first.starts_with("HTTP/1.1 302 Found"), "{first}");
+    assert!(first.contains(&format!("Location: /t/{tok}/view/demo/dashboard.html\r\n")), "{first}");
+    assert!(first.contains("Cache-Control: no-store"), "{first}");
+    assert!(first.contains("Referrer-Policy: no-referrer"), "{first}");
+
+    // Reusing the same ticket fails.
+    let second = http_get(addr, ticket_path).await;
+    assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "reused ticket must fail: {second}");
+
+    // Unknown ticket fails.
+    let unknown = http_get(addr, "/open/00000000000000000000000000000000").await;
+    assert!(unknown.starts_with("HTTP/1.1 403 Forbidden"), "{unknown}");
+
+    // Expired ticket fails.
+    let expiring_url = server
+        .issue_viewer_ticket_with_ttl("demo", "dashboard.html", Duration::from_millis(15))
+        .unwrap();
+    let expiring_path = expiring_url.strip_prefix(&format!("http://{addr}")).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let expired = http_get(addr, expiring_path).await;
+    assert!(expired.starts_with("HTTP/1.1 403 Forbidden"), "expired ticket must fail: {expired}");
+
+    // Single-space server tickets also redirect once and reject reuse.
+    let single = ArtifactServer::start(store.artifacts_dir("demo").unwrap(), 0).await.unwrap();
+    let single_ticket = single.issue_artifact_ticket("dashboard.html").unwrap();
+    assert!(single_ticket.starts_with(&format!("http://{}/open/", single.addr())), "{single_ticket}");
+    assert!(!single_ticket.contains(single.token()), "{single_ticket}");
+    let single_path = single_ticket.strip_prefix(&format!("http://{}", single.addr())).unwrap();
+    let s1 = http_get(single.addr(), single_path).await;
+    assert!(s1.starts_with("HTTP/1.1 302 Found"), "{s1}");
+    assert!(s1.contains(&format!("Location: /t/{}/dashboard.html\r\n", single.token())), "{s1}");
+    let s2 = http_get(single.addr(), single_path).await;
+    assert!(s2.starts_with("HTTP/1.1 403 Forbidden"), "{s2}");
+
+    // Defense-in-depth: `open_webapp_with_path` refuses any `/t/<token>/...` URL directly.
+    let tokened = server.viewer_url("demo", "dashboard.html");
+    let refused = open_webapp_with_path(&tokened, None);
+    assert!(refused.is_err(), "open_webapp must refuse tokened URLs");
+
+    // Verify launched browser command-line args contain `/open/<ticket>` and NEVER the master token.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_dir = tempfile::tempdir().unwrap();
+        let argv_file = stub_dir.path().join("argv.txt");
+        let stub = stub_dir.path().join("chromium");
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", argv_file.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let launch_url = request_launch_ticket(&base, "demo", "dashboard.html").await.unwrap();
+        let via = open_webapp_with_path(&launch_url, Some(stub_dir.path().as_os_str())).unwrap();
+        assert_eq!(via, "chromium");
+
+        let mut recorded = String::new();
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&argv_file)
+                && !text.is_empty()
+            {
+                recorded = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(recorded.contains(&format!("--app={launch_url}")), "recorded argv: {recorded}");
+        assert!(recorded.contains("/open/"), "recorded argv: {recorded}");
+        assert!(!recorded.contains(&tok), "browser argv leaked master token: {recorded}");
+        assert!(!recorded.contains("/t/"), "browser argv leaked /t/ prefix: {recorded}");
+    }
 }

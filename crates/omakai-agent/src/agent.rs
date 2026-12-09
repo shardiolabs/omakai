@@ -38,8 +38,8 @@ pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 fn is_valid_space_slug(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 64
-        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.len() <= 48
+        && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 

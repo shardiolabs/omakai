@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
 use omakai_proto::{ActiveModel, Call, Event, Frame, RecipeInfo, Reply};
-use omakai_spaces::{ArtifactServer, PanelAction, PanelMode, Spaces, request_panel_action};
+use omakai_spaces::{ArtifactServer, PanelAction, PanelMode, Spaces, request_launch_ticket, request_panel_action};
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::client::{Client, DaemonError, LOST};
@@ -145,10 +145,12 @@ async fn open_tui_artifact(
                 return "No artifact to preview yet. Open one with /artifacts.".into();
             }
             Err(_) if !space.is_empty() => {
-                let url = format!("{}/view/{space}/{filename}", base.trim_end_matches('/'));
-                return match omakai_spaces::open_webapp(&url) {
-                    Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
-                    Err(e) => format!("Could not open preview panel: {e:#}"),
+                return match request_launch_ticket(base, &space, &filename).await {
+                    Ok(ticket_url) => match omakai_spaces::open_webapp(&ticket_url) {
+                        Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                        Err(e) => format!("Could not open preview panel: {e:#}"),
+                    },
+                    Err(e) => format!("Could not reach preview panel server: {e:#}"),
                 };
             }
             Err(e) => return format!("Could not reach preview panel server: {e:#}"),
@@ -189,9 +191,11 @@ async fn open_tui_artifact(
         }
     }
     if let Some(srv) = servers.get("__spaces__") {
-        let url = srv.viewer_url(&info.space, &filename);
-        return match omakai_spaces::open_webapp(&url) {
-            Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+        return match srv.issue_viewer_ticket(&info.space, &filename) {
+            Ok(ticket_url) => match omakai_spaces::open_webapp(&ticket_url) {
+                Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                Err(e) => format!("Could not open preview panel: {e:#}"),
+            },
             Err(e) => format!("Could not open preview panel: {e:#}"),
         };
     }

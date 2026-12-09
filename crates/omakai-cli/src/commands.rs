@@ -976,23 +976,38 @@ pub async fn artifact(action: Option<ArtifactCmd>) -> Result<()> {
                 .find_artifact(&space, &name)?
                 .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`. List with: omakai artifact list {space}")))?;
             let filename = format!("{}.{}", info.name, info.format);
-            // Prefer the running daemon's built-in loopback artifact server in chromeless web-app mode.
+            // Prefer the running daemon's built-in loopback artifact server in chromeless web-app mode,
+            // using a single-use `/open/<ticket>` launch URL so the daemon token never appears in argv or stdout.
             if !serve
                 && let Ok(mut client) = Client::connect().await
                 && let Ok(Reply::Status { status }) = client.call(Call::Status).await
                 && let Some(base) = status.artifacts_url
             {
-                let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
-                let _ = omakai_spaces::open_webapp(&url);
-                say(&format!("Opened {space}/{filename} in artifact panel ({url})."));
-                return Ok(());
+                match omakai_spaces::request_panel_action(&base, &info.space, &filename, omakai_spaces::PanelMode::Focus).await {
+                    Ok(omakai_spaces::PanelAction::Navigated { .. }) => {
+                        say(&format!("Switched artifact panel to {}/{filename}.", info.space));
+                        return Ok(());
+                    }
+                    Ok(omakai_spaces::PanelAction::Open { url }) => {
+                        let _ = omakai_spaces::open_webapp(&url);
+                        say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                        return Ok(());
+                    }
+                    _ => {
+                        if let Ok(ticket_url) = omakai_spaces::request_launch_ticket(&base, &info.space, &filename).await {
+                            let _ = omakai_spaces::open_webapp(&ticket_url);
+                            say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                            return Ok(());
+                        }
+                    }
+                }
             }
             let needs_server = serve || (info.format == "html" && store.references_sibling(&space, &info));
             if needs_server {
                 let server = omakai_spaces::ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await?;
-                let url = server.viewer_url(&info.space, &filename);
-                let _ = omakai_spaces::open_webapp(&url);
-                say(&format!("Opened {space}/{filename} in artifact panel ({url})."));
+                let ticket_url = server.issue_viewer_ticket(&info.space, &filename)?;
+                let _ = omakai_spaces::open_webapp(&ticket_url);
+                say(&format!("Opened {}/{filename} in artifact panel on http://{}.", info.space, server.addr()));
                 say("Press Ctrl+C to stop serving.");
                 let _ = tokio::signal::ctrl_c().await;
             } else {
@@ -1006,18 +1021,24 @@ pub async fn artifact(action: Option<ArtifactCmd>) -> Result<()> {
                 return Err(Usage(format!("Space `{space}` has no artifacts yet. Create one first.")).into());
             }
             let server = omakai_spaces::ArtifactServer::start(dir, port).await?;
-            let url = match open {
+            match open {
                 Some(ref name) => {
                     let info = store
                         .find_artifact(&space, name)?
                         .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`.")))?;
-                    let target = server.artifact_url(&format!("{}.{}", info.name, info.format));
-                    open_desktop_target(&target);
-                    target
+                    let filename = format!("{}.{}", info.name, info.format);
+                    let ticket_url = server.issue_artifact_ticket(&filename)?;
+                    open_desktop_target(&ticket_url);
+                    say(&format!(
+                        "Serving space `{space}` artifacts on http://{} (127.0.0.1 only, no-store); opened {filename}.",
+                        server.addr()
+                    ));
                 }
-                None => server.base_url(),
-            };
-            say(&format!("Serving space `{space}` artifacts on {url} (127.0.0.1 only, no-store)."));
+                None => {
+                    let url = server.base_url();
+                    say(&format!("Serving space `{space}` artifacts on {url} (127.0.0.1 only, no-store)."));
+                }
+            }
             say("Press Ctrl+C to stop.");
             let _ = tokio::signal::ctrl_c().await;
         }
