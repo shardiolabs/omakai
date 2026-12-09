@@ -346,6 +346,7 @@ impl Tool for NavigateTool {
                         return ToolOutput::error(format!("navigation failed: {err}"));
                     }
                     self.cdp.invalidate_tab_snapshot(&page.id);
+                    self.cdp.set_tab_url(&page.id, &url);
                     page
                 }
                 Err(e) => return ToolOutput::error(format!("{e:#}")),
@@ -356,10 +357,14 @@ impl Tool for NavigateTool {
             Ok(v) => {
                 let title = sanitize_inline(v.get("title").and_then(Value::as_str).unwrap_or(""), 120);
                 let now_url = sanitize_inline(v.get("url").and_then(Value::as_str).unwrap_or(&url), 200);
+                self.cdp.set_tab_url(&page.id, &now_url);
                 let inner = format!("Opened {now_url}\nTitle: {title}\nCall browser__snapshot to inspect the page.");
                 ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
             }
-            Err(_) => ToolOutput::ok(format!("Opened {url}\nCall browser__snapshot to inspect the page.")),
+            Err(_) => {
+                self.cdp.set_tab_url(&page.id, &url);
+                ToolOutput::ok(format!("Opened {url}\nCall browser__snapshot to inspect the page."))
+            }
         }
     }
 }
@@ -389,6 +394,15 @@ impl Tool for ClickTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
+        if args.get("ref").and_then(Value::as_u64).is_none()
+            && args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            && self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty())
+        {
+            return RiskDecision::deny(
+                format!("browser click {}", describe_target(&self.cdp, args)),
+                "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being clicked.",
+            );
+        }
         let target = describe_target(&self.cdp, args);
         RiskDecision::ask(format!("browser click {target}"), "it clicks an element on the current web page")
     }
@@ -467,6 +481,15 @@ impl Tool for TypeTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
+        if args.get("ref").and_then(Value::as_u64).is_none()
+            && args.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            && self.cdp.cached_url_for_active().is_none_or(|u| u.is_empty())
+        {
+            return RiskDecision::deny(
+                format!("browser type {}", describe_target(&self.cdp, args)),
+                "No active page URL is known yet. Call browser__snapshot or browser__navigate first so the approval shows which page is being typed into.",
+            );
+        }
         let target = describe_target(&self.cdp, args);
         let text = sanitize_inline_unbounded(args.get("text").and_then(Value::as_str).unwrap_or(""));
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
@@ -687,10 +710,12 @@ impl Tool for HistoryTool {
                 };
                 match self.cdp.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), &ctx.cancel).await {
                     Ok(_) => {
-                        self.cdp.invalidate_tab_snapshot(&page.id);
-                        wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
                         let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
-                        ToolOutput::ok(format!("Went {action} to {}.", sanitize_inline(url, 160)))
+                        self.cdp.invalidate_tab_snapshot(&page.id);
+                        self.cdp.set_tab_url(&page.id, url);
+                        wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                        let inner = format!("Went {action} to {}.", sanitize_inline(url, 160));
+                        ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
                     }
                     Err(e) => ToolOutput::error(format!("{e:#}")),
                 }

@@ -195,7 +195,29 @@ impl CdpClient {
 
     pub(crate) fn invalidate_tab_snapshot(&self, tab_id: &str) {
         if let Ok(mut guard) = self.snapshot_cache.lock() {
+            // Clear stale element refs while keeping the tab's last known URL so follow-up
+            // selector approvals stay scoped to a specific page.
+            if let Some(snap) = guard.get_mut(tab_id) {
+                snap.refs.clear();
+            }
+        }
+    }
+
+    pub(crate) fn remove_tab_snapshot(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
             guard.remove(tab_id);
+        }
+    }
+
+    pub(crate) fn set_tab_url(&self, tab_id: &str, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            let entry = guard
+                .entry(tab_id.to_string())
+                .or_insert_with(|| CachedSnapshot { url: String::new(), refs: HashMap::new() });
+            entry.url = url.to_string();
         }
     }
 
@@ -464,6 +486,7 @@ impl CdpClient {
             )
         })?;
         self.invalidate_tab_snapshot(&target.id);
+        self.set_tab_url(&target.id, url);
         self.set_active_id(Some(target.id.clone()));
         Ok(target)
     }
@@ -494,7 +517,7 @@ impl CdpClient {
         if !resp.status().is_success() {
             bail!("no browser tab `{tab_id}` found (HTTP {})", resp.status().as_u16());
         }
-        self.invalidate_tab_snapshot(tab_id);
+        self.remove_tab_snapshot(tab_id);
         if self.active_id_sync().as_deref() == Some(tab_id) {
             self.set_active_id(None);
         }
@@ -543,36 +566,77 @@ impl CdpClient {
         }
     }
 
-    /// Evaluate a JS expression in the active page and return its JSON value.
+    /// Evaluate a JS expression in an isolated world on the active page (falling back to the main
+    /// world only when the DevTools target does not support `Page.createIsolatedWorld`) and return
+    /// its JSON value. Page-controlled exception details are never forwarded raw to the model.
     pub(crate) async fn eval_json(
         &self,
         target: &TargetInfo,
         expression: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let res = self
-            .send_cdp(
-                target,
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                    "userGesture": true,
-                }),
-                cancel,
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            let msg = exc
-                .get("exception")
-                .and_then(|e| e.get("description"))
-                .and_then(Value::as_str)
-                .or_else(|| exc.get("text").and_then(Value::as_str))
-                .unwrap_or("page script threw an exception");
-            bail!("page script failed: {msg}");
+        let ws_url = target
+            .ws_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("tab `{}` has no DevTools WebSocket URL (is DevTools already attached?)", target.id))?;
+        let timeout = self.timeout();
+        let fut = async {
+            let mut ws = WsStream::connect(ws_url, self.config.allow_remote).await?;
+            let iso_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let iso_req = json!({
+                "id": iso_id,
+                "method": "Page.createIsolatedWorld",
+                "params": { "frameId": target.id, "worldName": "omakai" }
+            });
+            ws.send_text(&iso_req.to_string()).await?;
+            let context_id = loop {
+                let raw = ws.recv_text().await?;
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("id").and_then(Value::as_u64) != Some(iso_id) {
+                    continue;
+                }
+                break v.get("result").and_then(|r| r.get("executionContextId")).and_then(Value::as_i64);
+            };
+
+            let eval_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut params = json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": false,
+                "userGesture": true,
+            });
+            if let Some(cid) = context_id {
+                params["contextId"] = json!(cid);
+            }
+            let eval_req = json!({ "id": eval_id, "method": "Runtime.evaluate", "params": params });
+            ws.send_text(&eval_req.to_string()).await?;
+            let res = loop {
+                let raw = ws.recv_text().await?;
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("id").and_then(Value::as_u64) != Some(eval_id) {
+                    continue;
+                }
+                ws.close().await;
+                if let Some(err) = v.get("error") {
+                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown CDP error");
+                    bail!("browser command `Runtime.evaluate` failed: {msg}");
+                }
+                break v.get("result").cloned().unwrap_or(Value::Null);
+            };
+            if res.get("exceptionDetails").is_some() {
+                // Never forward page-chosen exception text unframed to the model.
+                bail!("page script threw an exception");
+            }
+            Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("cancelled by the user"),
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => bail!("browser command `Runtime.evaluate` timed out after {} s", timeout.as_secs()),
+            }
         }
-        Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
 
     /// Stop any Chromium process launched by Omakai itself. Never touches an external browser.

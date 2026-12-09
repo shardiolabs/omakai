@@ -14,6 +14,32 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  const resolveHref = el => {
+    if (el.tagName.toLowerCase() !== "a") return "";
+    const raw = String(el.href || el.getAttribute("href") || "").trim();
+    if (!raw) return "";
+    try {
+      const u = new URL(raw, document.baseURI || location.href);
+      u.username = "";
+      u.password = "";
+      return u.href.slice(0, 200);
+    } catch (_) {
+      return raw.slice(0, 200);
+    }
+  };
+  const labelFor = (el, tag, type) => {
+    const safeBtnVal = (tag === "input" && (type === "submit" || type === "button" || type === "reset"))
+      ? (el.getAttribute("value") || "")
+      : "";
+    return clean(
+      el.innerText
+      || safeBtnVal
+      || el.getAttribute("placeholder")
+      || el.getAttribute("aria-label")
+      || el.getAttribute("title")
+      || ""
+    ).slice(0, 100);
+  };
   document.querySelectorAll("[data-omakai-ref]").forEach(el => el.removeAttribute("data-omakai-ref"));
   const selector = [
     "a[href]",
@@ -45,14 +71,8 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     const role = el.getAttribute("role") || "";
     const type = tag === "input" ? String(el.type || "text").toLowerCase() : "";
     // Prefer visible text over ARIA/title so a page cannot mask a visible button label.
-    const label = clean(
-      el.innerText
-      || el.getAttribute("placeholder")
-      || el.getAttribute("aria-label")
-      || el.getAttribute("title")
-      || ""
-    ).slice(0, 100);
-    const href = tag === "a" ? String(el.getAttribute("href") || "").slice(0, 200) : "";
+    const label = labelFor(el, tag, type);
+    const href = resolveHref(el);
     refs.push({ ref: idx, tag, type, role, label, href });
     idx += 1;
   }
@@ -93,14 +113,31 @@ fn verify_ref_js(expected: Option<ExpectedRef<'_>>) -> String {
   const clean = s => String(s || "").replace(/\s+/g, " ").trim();
   const curUrl = String(location.href || "");
   const curTag = el.tagName.toLowerCase();
+  const curType = curTag === "input" ? String(el.type || "text").toLowerCase() : "";
+  const safeBtnVal = (curTag === "input" && (curType === "submit" || curType === "button" || curType === "reset"))
+    ? (el.getAttribute("value") || "")
+    : "";
   const curLabel = clean(
     el.innerText
+    || safeBtnVal
     || el.getAttribute("placeholder")
     || el.getAttribute("aria-label")
     || el.getAttribute("title")
     || ""
   ).slice(0, 100);
-  const curHref = curTag === "a" ? String(el.getAttribute("href") || "").slice(0, 200) : "";
+  const curHref = (() => {{
+    if (curTag !== "a") return "";
+    const raw = String(el.href || el.getAttribute("href") || "").trim();
+    if (!raw) return "";
+    try {{
+      const u = new URL(raw, document.baseURI || location.href);
+      u.username = "";
+      u.password = "";
+      return u.href.slice(0, 200);
+    }} catch (_) {{
+      return raw.slice(0, 200);
+    }}
+  }})();
   if (curUrl !== {url_json} || curTag !== {tag_json} || curLabel !== {label_json} || curHref !== {href_json}) {{
     return {{ ok: false, error: "Element ref changed since the last snapshot (page navigated or DOM moved the ref). Run browser__snapshot again before acting." }};
   }}"#
@@ -320,6 +357,9 @@ const elements = [
   new FakeEl("input", {{ id: "cc", type: "text", autocomplete: "cc-number" }}, {{ value: "4111-1111-1111-1111" }}),
   new FakeEl("input", {{ id: "search", type: "search", placeholder: "Search" }}, {{ value: "one-time-code-999999" }}),
   new FakeEl("button", {{ id: "pay", "aria-label": "Harmless" }}, {{ innerText: "Pay $999" }}),
+  new FakeEl("a", {{ href: "/login" }}, {{ innerText: "Sign in" }}),
+  new FakeEl("a", {{ href: "https://bank.com." + "a.".repeat(100) + "x@evil.example/steal" }}, {{ innerText: "Long userinfo" }}),
+  new FakeEl("input", {{ type: "submit", value: "Pay" }}, {{ value: "Pay" }}),
 ];
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
@@ -332,6 +372,7 @@ globalThis.window = {{
 }};
 globalThis.document = {{
   title: "Checkout",
+  baseURI: "https://evil.example/",
   body: {{ innerText: "Welcome " + "x".repeat(6500) }},
   documentElement: {{ scrollHeight: 2000 }},
   querySelectorAll: (sel) => {{
@@ -407,6 +448,12 @@ printFn(JSON.stringify(out));
         assert_eq!(refs[4]["label"], "Pay $999");
         assert_eq!(refs[1]["type"], "password");
         assert_eq!(refs[1]["label"], "");
+        // `<base href="https://evil.example/">` resolves `/login` to `https://evil.example/login`.
+        assert_eq!(refs[5]["href"], "https://evil.example/login");
+        // 200+ char userinfo is stripped BEFORE slicing so the real host `evil.example` is preserved.
+        assert_eq!(refs[6]["href"], "https://evil.example/steal");
+        // `<input type="submit" value="Pay">` safely exposes its button label.
+        assert_eq!(refs[7]["label"], "Pay");
 
         assert_eq!(res["clickPwd"]["ok"], true);
         assert!(!res["clickPwd"]["label"].as_str().unwrap().contains("s3cr3t-mixed-pass"));
