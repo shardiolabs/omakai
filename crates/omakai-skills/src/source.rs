@@ -318,24 +318,51 @@ impl Skills {
         let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
         let _ = self.refresh_if_changed();
 
-        let dest_dir = self.user_dir.join(&skill_name);
+        // Skills are known by the name in their front matter, which need not be the name of
+        // their directory. A user skill that is already loaded under this name is replaced
+        // where it lives; anything written beside it would stay hidden behind it.
+        let loaded = {
+            let st = self.read();
+            st.skills.get(&skill_name).map(|s| (s.origin, s.meta.path.parent().map(Path::to_path_buf)))
+        };
+        let loaded_user_dir = match &loaded {
+            Some((SkillOrigin::User, Some(dir))) if dir.parent() == Some(self.user_dir.as_path()) => Some(dir.clone()),
+            _ => None,
+        };
+        let dest_dir = loaded_user_dir.clone().unwrap_or_else(|| self.user_dir.join(&skill_name));
+        if loaded_user_dir.is_none()
+            && let Some(other) = manage::skill_name_in_dir(&dest_dir)
+            && other != skill_name
+        {
+            // --force replaces the skill of the same name, never a different one that happens
+            // to sit in the directory this name would use.
+            bail!(
+                "Cannot install '{skill_name}': {} holds a different skill, '{other}'. Pass --name <other-name> to install under another name, or remove that skill first with: omakai skill remove {other}",
+                dest_dir.display()
+            );
+        }
         if !params.force {
-            if dest_dir.exists() || std::fs::symlink_metadata(&dest_dir).is_ok() {
+            if std::fs::symlink_metadata(&dest_dir).is_ok() {
                 bail!(
                     "The skill '{skill_name}' already exists at {}. Pass --force to replace it, or use --name to pick another name.",
                     dest_dir.display()
                 );
             }
-            let st = self.read();
-            if let Some(existing) = st.skills.get(&skill_name) {
+            if let Some((origin, _)) = &loaded {
                 bail!(
                     "A {} skill named '{skill_name}' already exists. Pass --force to override it, or use --name to pick another name.",
-                    existing.origin.as_str()
+                    origin.as_str()
                 );
             }
         }
+        let Some(dir_name) = dest_dir.file_name().and_then(|n| n.to_str()) else {
+            bail!(
+                "Cannot install '{skill_name}' into {}: its directory name is not plain text. Rename that directory, then run `omakai skill install` again.",
+                dest_dir.display()
+            );
+        };
 
-        manage::write_skill_dir_atomic(&self.user_dir, &skill_name, &skill_md, &fetched.files, params.force)?;
+        manage::write_skill_dir_atomic(&self.user_dir, dir_name, &skill_name, &skill_md, &fetched.files, params.force)?;
 
         let disabled = self.read_disabled_for_reload();
         let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());

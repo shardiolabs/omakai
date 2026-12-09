@@ -28,6 +28,10 @@ omakai skill install https://example.invalid/my-skill/SKILL.md
 omakai skill install ./my-skill --name other-name --force
 ```
 
+A skill is known by the `name:` in its `SKILL.md`, not by its directory. `--force` replaces your skill of that name where it is; when the directory a new skill would use holds a skill with another name, the install is refused and names that skill.
+
+A download follows a redirect only to the address you typed or to another `https://` address that is not on this machine or the local network.
+
 Remove a user skill from `~/.config/omakai/skills/`:
 
 ```
@@ -89,6 +93,6 @@ What makes a skill work:
 - Commands are written as tool calls: `shell: ...`, `omarchy: ...`, `hyprctl: ...`.
 - No passwords or keys in a skill.
 
-Your skills live in `~/.config/omakai/skills/`. One with the same name as a bundled skill replaces it.
+Your skills live in `~/.config/omakai/skills/`. One with the same name as a bundled skill replaces it. A directory there whose name starts with `.` is skipped.
 
 Omarchy ships its own, much longer skills for coding agents. Omakai leaves them out by default; `include_omarchy = true` under `[skills]` adds them. To disable individual skills in `config.toml`, list them in `disabled = ["<name>"]` under `[skills]`.

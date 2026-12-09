@@ -266,13 +266,19 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
     table(&rows)
 }
 
+/// Text from a skill file is written by someone else and is printed to a terminal, so control
+/// characters (which could move the cursor, recolour or rewrite what the user sees) are dropped.
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| *c == '\t' || !c.is_control()).collect()
+}
+
 pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
     let rows: Vec<Vec<String>> = skills
         .iter()
         .map(|s| {
             let state = if s.enabled { "enabled" } else { "disabled" };
             let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
-            vec![s.name.clone(), state.to_string(), source.to_string(), first_line(&s.description).to_string()]
+            vec![printable(&s.name), state.to_string(), printable(source), printable(first_line(&s.description))]
         })
         .collect();
     table(&rows)
@@ -284,7 +290,7 @@ pub fn skill_modal_rows(skills: &[SkillInfo]) -> Vec<String> {
         .map(|s| {
             let badge = if s.enabled { "[on]" } else { "[off]" };
             let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
-            vec![badge.to_string(), s.name.clone(), source.to_string(), first_line(&s.description).to_string()]
+            vec![badge.to_string(), printable(&s.name), printable(source), printable(first_line(&s.description))]
         })
         .collect();
     table(&rows)
@@ -294,16 +300,16 @@ pub fn skill_detail_lines(detail: &SkillDetail) -> Vec<String> {
     let state = if detail.info.enabled { "enabled" } else { "disabled" };
     let source = if detail.info.source.is_empty() { "-" } else { detail.info.source.as_str() };
     let mut out = vec![
-        format!("{} ({state}, {source})", detail.info.name),
-        format!("  path: {}", detail.info.path),
-        format!("  description: {}", detail.info.description),
+        format!("{} ({state}, {})", printable(&detail.info.name), printable(source)),
+        format!("  path: {}", printable(&detail.info.path)),
+        format!("  description: {}", printable(&detail.info.description)),
     ];
     if !detail.files.is_empty() {
-        out.push(format!("  files: {}", detail.files.join(", ")));
+        out.push(format!("  files: {}", printable(&detail.files.join(", "))));
     }
     if !detail.body.is_empty() {
         out.push(String::new());
-        out.extend(detail.body.lines().map(str::to_string));
+        out.extend(detail.body.lines().map(printable));
     }
     out
 }
@@ -325,6 +331,29 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_text_cannot_send_control_sequences_to_the_terminal() {
+        let info = SkillInfo {
+            name: "demo\u{1b}[2J".into(),
+            description: "Desc\u{1b}]0;title\u{7}\u{9b}31m".into(),
+            path: "/p/SKILL.md\r".into(),
+            enabled: true,
+            source: "user".into(),
+        };
+        let detail = SkillDetail {
+            info: info.clone(),
+            files: vec!["a\u{1b}[1A.sh".into()],
+            body: "# Demo\n\u{1b}[31mred\u{8}\u{8}\n\tkept".into(),
+        };
+        let mut lines = skill_detail_lines(&detail);
+        lines.extend(skill_rows(std::slice::from_ref(&info)));
+        lines.extend(skill_modal_rows(&[info]));
+        for line in &lines {
+            assert!(line.chars().all(|c| c == '\t' || !c.is_control()), "{line:?}");
+        }
+        assert!(lines.iter().any(|l| l == "\tkept"), "{lines:?}");
+    }
 
     #[test]
     fn token_counts_are_short() {

@@ -1,6 +1,6 @@
 //! Installing, removing, inspecting companion files and persisting disabled skills.
 
-use crate::frontmatter::{NAME_RULE, valid_name};
+use crate::frontmatter::{self, NAME_RULE, valid_name};
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -136,6 +136,36 @@ fn is_loopback_host(url: &reqwest::Url) -> bool {
     }
 }
 
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Whether a URL names this machine or a private, link-local or unspecified address. A public
+/// name that resolves to such an address is not caught here.
+fn is_local_target(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return true };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let seg = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                })
+        }
+        Err(_) => false,
+    }
+}
+
 fn validate_skill_url(raw: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(raw).with_context(|| {
         format!(
@@ -246,15 +276,21 @@ fn collect_install_files(
 }
 
 async fn fetch_url(url: reqwest::Url) -> Result<String> {
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+    // A public page must not be able to send the download to a service on this machine or the
+    // local network: a redirect is followed only to the address the user typed, or to an
+    // https:// host that is not a local address.
+    let start = url.clone();
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             attempt.error("too many redirects")
-        } else if attempt.url().scheme() == "https"
-            || (attempt.url().scheme() == "http" && is_loopback_host(attempt.url()))
+        } else if same_origin(attempt.url(), &start)
+            || (attempt.url().scheme() == "https" && !is_local_target(attempt.url()))
         {
             attempt.follow()
         } else {
-            attempt.error("redirect to a plain http:// URL is not allowed; use an https:// URL")
+            attempt.error(
+                "redirect to a plain http:// or local address is not allowed; download SKILL.md and install it from a local path",
+            )
         }
     });
     let client = reqwest::Client::builder()
@@ -299,10 +335,18 @@ async fn fetch_url(url: reqwest::Url) -> Result<String> {
     })
 }
 
-/// Write `SKILL.md` and companion files into `user_dir/<skill_name>/` atomically via a staging
-/// directory on the same filesystem.
+/// The front-matter name of the skill in `dir`, when it holds a `SKILL.md` that parses.
+pub(crate) fn skill_name_in_dir(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+    frontmatter::parse(&text).ok().map(|parsed| parsed.name)
+}
+
+/// Write `SKILL.md` and companion files into `user_dir/<dir_name>/` atomically via a staging
+/// directory on the same filesystem. `dir_name` is the skill's name for a new skill, and the
+/// directory an existing skill of that name was loaded from when it is being replaced.
 pub(crate) fn write_skill_dir_atomic(
     user_dir: &Path,
+    dir_name: &str,
     skill_name: &str,
     skill_md: &str,
     files: &[(PathBuf, Vec<u8>)],
@@ -311,10 +355,17 @@ pub(crate) fn write_skill_dir_atomic(
     if !valid_name(skill_name) {
         bail!("'{skill_name}' cannot be a skill name: {NAME_RULE}. Pass --name <valid-name> or fix `name:` in SKILL.md.");
     }
+    let mut parts = Path::new(dir_name).components();
+    if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) || dir_name.starts_with('.') {
+        bail!(
+            "Cannot install '{skill_name}' into '{dir_name}': it is not a skill directory inside {}. Pass --name <other-name> to install under another name.",
+            user_dir.display()
+        );
+    }
     std::fs::create_dir_all(user_dir)
         .with_context(|| format!("Could not create {}. Check that you can write to it.", user_dir.display()))?;
 
-    let dest = user_dir.join(skill_name);
+    let dest = user_dir.join(dir_name);
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() {
             bail!(
@@ -332,7 +383,7 @@ pub(crate) fn write_skill_dir_atomic(
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let staging = user_dir.join(format!(".{skill_name}.{pid}.{seq}.staging"));
+    let staging = user_dir.join(format!(".{dir_name}.{pid}.{seq}.staging"));
     std::fs::create_dir(&staging).with_context(|| {
         format!("Could not create staging directory {}. Check permissions and free disk space in {}.", staging.display(), user_dir.display())
     })?;
@@ -362,7 +413,7 @@ pub(crate) fn write_skill_dir_atomic(
     }
 
     if dest.exists() {
-        let backup = user_dir.join(format!(".{skill_name}.{pid}.{seq}.old"));
+        let backup = user_dir.join(format!(".{dir_name}.{pid}.{seq}.old"));
         if let Err(e) = std::fs::rename(&dest, &backup) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e).with_context(|| {
@@ -688,4 +739,46 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::{is_local_target, same_origin};
+
+    fn url(raw: &str) -> reqwest::Url {
+        reqwest::Url::parse(raw).expect("test URL")
+    }
+
+    #[test]
+    fn local_addresses_are_recognised_in_every_spelling() {
+        for raw in [
+            "https://localhost/x",
+            "https://LOCALHOST./x",
+            "https://app.localhost/x",
+            "https://127.0.0.1:8443/x",
+            "https://127.9.9.9/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://0.0.0.0/x",
+            "https://10.0.0.5/x",
+            "https://192.168.1.1/x",
+            "https://169.254.169.254/latest",
+            "https://[fe80::1]/x",
+            "https://[fd00::1]/x",
+        ] {
+            assert!(is_local_target(&url(raw)), "{raw}");
+        }
+        for raw in ["https://example.com/x", "https://93.184.216.34/x", "https://localhost.example.com/x"] {
+            assert!(!is_local_target(&url(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_the_typed_address_counts_as_the_same_origin() {
+        let start = url("http://127.0.0.1:8080/SKILL.md");
+        assert!(same_origin(&url("http://127.0.0.1:8080/other"), &start));
+        assert!(!same_origin(&url("http://127.0.0.1:9090/other"), &start));
+        assert!(!same_origin(&url("http://localhost:8080/other"), &start));
+        assert!(!same_origin(&url("https://127.0.0.1:8080/other"), &start));
+    }
 }

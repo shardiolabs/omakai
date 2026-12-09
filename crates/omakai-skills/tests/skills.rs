@@ -862,6 +862,75 @@ fn remove_deletes_loaded_directory_when_dir_name_differs_from_skill_name() {
 }
 
 #[tokio::test]
+async fn install_replaces_the_directory_a_skill_was_loaded_from_and_never_a_different_skill() {
+    let user_only = |user: &Path| {
+        Skills::with_sources(vec![(user.to_path_buf(), omakai_skills::SkillOrigin::User)], user.to_path_buf(), None, vec![], true)
+            .unwrap()
+    };
+    let install = |source: &Path, force: bool| omakai_proto::SkillInstallParams {
+        source: source.display().to_string(),
+        name: None,
+        force,
+    };
+
+    // Case 1: skills/abc declares `name: bar`. Installing `bar` must replace skills/abc, not
+    // write a skills/bar that the old one keeps hiding.
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("skills");
+    write_skill(&user, "abc", &simple("bar", "Old bar inside abc dir", "old body\n"));
+    fs::write(user.join("abc/old-notes.txt"), "old").unwrap();
+    let source = write_skill(root.path(), "incoming", &simple("bar", "New bar", "new body\n"));
+    let skills = user_only(&user);
+
+    let err = skills.install(install(&source, false)).await.unwrap_err().to_string();
+    assert!(err.contains(&user.join("abc").display().to_string()) && err.contains("--force"), "{err}");
+    assert_eq!(skills.load("bar").unwrap(), "old body\n", "nothing changes without --force");
+    assert!(!user.join("bar").exists());
+
+    let installed = skills.install(install(&source, true)).await.unwrap();
+    assert_eq!(installed.info.name, "bar");
+    assert_eq!(installed.info.description, "New bar");
+    assert_eq!(installed.body, "new body\n");
+    assert_eq!(installed.info.path, user.join("abc/SKILL.md").display().to_string());
+    assert_eq!(fs::read_to_string(user.join("abc/SKILL.md")).unwrap(), simple("bar", "New bar", "new body\n"));
+    assert!(!user.join("abc/old-notes.txt").exists(), "the old skill's files are gone");
+    assert!(!user.join("bar").exists(), "no second copy beside the one that is loaded");
+    let on_disk: Vec<String> =
+        fs::read_dir(&user).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(on_disk, ["abc"], "no staging or backup directory is left behind");
+    assert_eq!(names(&skills), ["bar"]);
+    assert_eq!(skills.load("bar").unwrap(), "new body\n");
+
+    // Case 2: skills/bar declares `name: baz`. Installing `bar` must not delete `baz`, with or
+    // without --force, and the refusal names the skill that is really there.
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("skills");
+    let baz = simple("baz", "Skill baz inside bar dir", "baz body\n");
+    write_skill(&user, "bar", &baz);
+    let source = write_skill(root.path(), "incoming", &simple("bar", "New bar", "new body\n"));
+    let skills = user_only(&user);
+
+    for force in [false, true] {
+        let err = skills.install(install(&source, force)).await.unwrap_err().to_string();
+        assert!(err.contains("'baz'"), "force={force}: {err}");
+        assert!(err.contains("--name") && err.contains("omakai skill remove baz"), "force={force}: {err}");
+        assert_eq!(fs::read_to_string(user.join("bar/SKILL.md")).unwrap(), baz, "force={force}");
+        assert_eq!(names(&skills), ["baz"], "force={force}");
+        assert_eq!(skills.load("baz").unwrap(), "baz body\n", "force={force}");
+    }
+
+    // The next step the message gives works: under another name both skills are kept.
+    let renamed = skills
+        .install(omakai_proto::SkillInstallParams { source: source.display().to_string(), name: Some("bar-two".into()), force: false })
+        .await
+        .unwrap();
+    assert_eq!(renamed.info.path, user.join("bar-two/SKILL.md").display().to_string());
+    assert_eq!(renamed.body, "new body\n");
+    assert_eq!(names(&skills), ["bar-two", "baz"]);
+    assert_eq!(fs::read_to_string(user.join("bar/SKILL.md")).unwrap(), baz);
+}
+
+#[tokio::test]
 async fn install_refuses_non_loopback_http_urls_with_guidance() {
     let root = TempDir::new().unwrap();
     let user = root.path().join("user");

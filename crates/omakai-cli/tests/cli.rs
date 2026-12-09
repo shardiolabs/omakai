@@ -467,24 +467,28 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
 fn skill_and_session_lists_have_json() {
     let skills = vec![
         SkillInfo {
-            name: "omarchy-themes".into(),
-            description: "Change the theme".into(),
-            path: "/x/SKILL.md".into(),
-            enabled: true,
-            source: "bundled".into(),
-        },
-        SkillInfo {
             name: "my-deploy".into(),
             description: "Deploy app".into(),
             path: "/u/SKILL.md".into(),
             enabled: false,
             source: "user".into(),
         },
+        SkillInfo {
+            name: "omarchy-themes".into(),
+            description: "Change the theme".into(),
+            path: "/x/SKILL.md".into(),
+            enabled: true,
+            source: "bundled".into(),
+        },
     ];
     let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3 }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
-        Call::SkillsList => vec![ok(r.id, Reply::Skills { skills: sk.clone() })],
+        // As the daemon sends it: the disabled skills in their own field.
+        Call::SkillsList => {
+            let (skills, disabled) = sk.iter().cloned().partition(|s| s.enabled);
+            vec![ok(r.id, Reply::Skills { skills, disabled })]
+        }
         _ => vec![ok(r.id, Reply::Sessions { sessions: se.clone() })],
     });
     assert_eq!(lines::<SkillInfo>(&fake.run(&["skill", "list", "--json"]).stdout), skills);
@@ -512,7 +516,7 @@ fn skill_show_enable_disable_remove_and_install_send_their_calls() {
     let d = detail.clone();
     let fake = Fake::start(move |r| match &r.call {
         Call::SkillShow { .. } | Call::SkillInstall(_) => vec![ok(r.id, Reply::Skill { skill: d.clone() })],
-        Call::SkillSetEnabled { .. } | Call::SkillRemove { .. } => vec![ok(r.id, Reply::Skills { skills: vec![] })],
+        Call::SkillSetEnabled { .. } | Call::SkillRemove { .. } => vec![ok(r.id, Reply::Skills { skills: vec![], disabled: vec![] })],
         _ => vec![ok(r.id, Reply::Ok)],
     });
 

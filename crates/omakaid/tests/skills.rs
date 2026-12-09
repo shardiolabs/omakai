@@ -147,7 +147,8 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     let mut client = Client::connect(&socket).await;
 
     // 1. SkillsList reports source and enabled state; SkillShow returns companion files and body.
-    let Reply::Skills { skills } = client.call_result(1, Call::SkillsList).await.unwrap() else { panic!() };
+    let Reply::Skills { skills, disabled } = client.call_result(1, Call::SkillsList).await.unwrap() else { panic!() };
+    assert!(disabled.is_empty());
     assert_eq!(skills.len(), 2);
     assert_eq!((skills[0].name.as_str(), skills[0].enabled, skills[0].source.as_str()), ("demo", true, "user"));
     assert_eq!((skills[1].name.as_str(), skills[1].enabled, skills[1].source.as_str()), ("shipped", true, "bundled"));
@@ -166,10 +167,14 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     };
 
     // 3. Disable `shipped` via RPC and drop a brand-new `hot-skill` on disk WITHOUT calling Reload.
-    let Reply::Skills { skills } = client.call_result(4, Call::SkillSetEnabled { name: "shipped".into(), enabled: false }).await.unwrap() else {
+    let Reply::Skills { skills, disabled } =
+        client.call_result(4, Call::SkillSetEnabled { name: "shipped".into(), enabled: false }).await.unwrap()
+    else {
         panic!()
     };
-    assert!(!skills.iter().find(|s| s.name == "shipped").unwrap().enabled);
+    // An older client reads only `skills` and counts each entry as in use.
+    assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["demo"]);
+    assert_eq!(disabled.iter().map(|s| (s.name.as_str(), s.enabled)).collect::<Vec<_>>(), [("shipped", false)]);
     let persisted = omakai_core::Config::load().unwrap();
     assert_eq!(persisted.skills.disabled, ["shipped"]);
 
@@ -178,8 +183,10 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     std::fs::write(hot.join("SKILL.md"), "---\nname: hot-skill\ndescription: Added directly on disk.\n---\nHot body.\n").unwrap();
 
     // SkillsList sees `hot-skill` automatically.
-    let Reply::Skills { skills } = client.call_result(5, Call::SkillsList).await.unwrap() else { panic!() };
+    let Reply::Skills { skills, disabled } = client.call_result(5, Call::SkillsList).await.unwrap() else { panic!() };
     assert!(skills.iter().any(|s| s.name == "hot-skill" && s.enabled && s.source == "user"));
+    assert!(skills.iter().all(|s| s.enabled), "a disabled skill is never in `skills`");
+    assert_eq!(disabled.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["shipped"]);
 
     // 4. Continue existing session S1: system prompt MUST stay byte-identical (prompt cache untouched).
     let Reply::Turn { stopped: StopReason::Done, .. } = client
@@ -226,10 +233,12 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     let err = client.call_result(9, Call::SkillRemove { name: "shipped".into() }).await.unwrap_err();
     assert!(err.message.contains("omakai skill disable shipped"), "{}", err.message);
 
-    let Reply::Skills { skills } = client.call_result(10, Call::SkillRemove { name: "installed-one".into() }).await.unwrap() else {
+    let Reply::Skills { skills, disabled } =
+        client.call_result(10, Call::SkillRemove { name: "installed-one".into() }).await.unwrap()
+    else {
         panic!()
     };
-    assert!(!skills.iter().any(|s| s.name == "installed-one"));
+    assert!(!skills.iter().chain(&disabled).any(|s| s.name == "installed-one"));
 
     assert_eq!(client.call_result(11, Call::Shutdown).await.unwrap(), Reply::Ok);
     serving.await.unwrap().unwrap();

@@ -139,7 +139,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
 
     let Reply::Status { status } = client.call(1, Call::Status).await else { panic!("expected status") };
     assert_eq!(status.state, State::Idle);
-    let Reply::Skills { skills } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
+    let Reply::Skills { skills, .. } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
     assert!(skills.iter().any(|s| s.name == "demo"));
 
     client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), unattended: None, asking: None })).await;

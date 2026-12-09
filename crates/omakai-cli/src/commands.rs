@@ -12,7 +12,7 @@ use omakai_proto::{
 };
 use serde::Serialize;
 
-use crate::client::{Client, DaemonError, unexpected};
+use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
 use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, ModelCmd, SkillCmd, Usage, tui};
 
@@ -409,7 +409,8 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         None | Some(SkillCmd::List { .. }) => {
             let json = matches!(action, Some(SkillCmd::List { json: true }));
             let reply = Client::connect().await?.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
             say_rows(&skills, json, render::skill_rows, "No skills found. Create one with: omakai skill new <name>");
         }
         Some(SkillCmd::Show { name, json }) => {
@@ -449,7 +450,8 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
             let mut client = Client::connect().await?;
             client.call(Call::Reload).await?;
             let reply = client.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
             let enabled = skills.iter().filter(|s| s.enabled).count();
             if enabled == skills.len() {
                 say(&format!("Read {} skills. New chats use them.", skills.len()));

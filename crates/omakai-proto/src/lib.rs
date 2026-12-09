@@ -67,7 +67,7 @@ pub enum Call {
     McpSetEnabled { name: String, enabled: bool },
     /// Run the OAuth login for a remote server. Streams `Event::AuthUrl`. -> `Reply::McpServers`
     McpLogin { name: String },
-    /// -> `Reply::Skills`
+    /// Every skill found. -> `Reply::Skills`
     SkillsList,
     /// Show metadata, companion files and full body of one skill. -> `Reply::Skill`
     SkillShow { name: String },
@@ -284,7 +284,14 @@ pub enum Reply {
     Models { models: Vec<RecipeInfo> },
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
-    Skills { skills: Vec<SkillInfo> },
+    /// `skills` holds the enabled skills only, as it did before a skill could be disabled: a
+    /// client that predates `disabled` reads every entry of `skills` as in use. The skills
+    /// that are turned off come in `disabled`; both lists are sorted by name.
+    Skills {
+        skills: Vec<SkillInfo>,
+        #[serde(default)]
+        disabled: Vec<SkillInfo>,
+    },
     Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
 }
@@ -581,6 +588,41 @@ mod tests {
             let r = Request { id: 9, call };
             assert_eq!(serde_json::from_str::<Request>(&encode(&r)).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn a_skills_reply_keeps_disabled_skills_away_from_older_clients() {
+        let skill = |name: &str, enabled: bool| SkillInfo {
+            name: name.into(),
+            description: "Desc".into(),
+            path: format!("/s/{name}/SKILL.md"),
+            enabled,
+            source: "user".into(),
+        };
+        let reply = Reply::Skills { skills: vec![skill("on", true)], disabled: vec![skill("off", false)] };
+        let encoded = encode(&reply);
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply);
+
+        // A client from before `disabled` and `enabled` existed reads only `skills`, and counts
+        // each entry as in use. The skill that is turned off must not be among them.
+        #[derive(Deserialize)]
+        struct OldSkill {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldReply {
+            Skills { skills: Vec<OldSkill> },
+        }
+        let OldReply::Skills { skills } = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["on"]);
+
+        // A daemon from before `disabled` leaves the field out; every skill it lists is enabled.
+        let old = r#"{"type":"skills","skills":[{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}]}"#;
+        let Reply::Skills { skills, disabled } = serde_json::from_str(old).unwrap() else { panic!("expected skills") };
+        assert_eq!(skills.len(), 1);
+        assert!(skills[0].enabled);
+        assert!(disabled.is_empty());
     }
 
     #[test]

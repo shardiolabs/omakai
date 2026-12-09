@@ -328,18 +328,18 @@ impl Daemon {
                 Ok(Reply::McpServers { servers: p.mcp.list().await })
             }
 
-            Call::SkillsList => Ok(Reply::Skills { skills: listed_skills(&p.config, p.skills.list_all()) }),
+            Call::SkillsList => Ok(skills_reply(&p.config, p.skills.list_all())),
             Call::SkillShow { name } => {
                 let skill = p.skills.show(&name).map_err(|e| Failure::new("not_found", format!("{e:#}")))?;
                 Ok(Reply::Skill { skill })
             }
             Call::SkillSetEnabled { name, enabled } => {
                 let skills = p.skills.set_enabled(&name, enabled).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
-                Ok(Reply::Skills { skills: listed_skills(&p.config, skills) })
+                Ok(skills_reply(&p.config, skills))
             }
             Call::SkillRemove { name } => {
                 let skills = p.skills.remove(&name).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
-                Ok(Reply::Skills { skills: listed_skills(&p.config, skills) })
+                Ok(skills_reply(&p.config, skills))
             }
             Call::SkillInstall(params) => {
                 let skill = p.skills.install(params).await.map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
@@ -452,11 +452,14 @@ impl Daemon {
 
 /// The skills a client is shown: one that belongs to a feature turned off in the
 /// configuration is left out, as it is left out of what the model sees.
-fn listed_skills(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Vec<omakai_proto::SkillInfo> {
+/// The reply for a skill list. Disabled skills travel in their own field: a client older than
+/// that field treats everything in `skills` as in use.
+fn skills_reply(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Reply {
     if !config.browser.enabled {
         skills.retain(|s| s.name != crate::BROWSER_SKILL);
     }
-    skills
+    let (skills, disabled) = skills.into_iter().partition(|s| s.enabled);
+    Reply::Skills { skills, disabled }
 }
 
 /// Bind the socket under an exclusive lockfile: private directory, private socket, and

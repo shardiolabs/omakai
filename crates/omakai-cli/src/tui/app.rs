@@ -604,7 +604,8 @@ impl App {
                 self.cache = None;
                 self.scroll = 0;
             }
-            Reply::Skills { skills } => {
+            Reply::Skills { skills, disabled } => {
+                let skills = crate::client::all_skills(skills, disabled);
                 self.skills = Some(skills.iter().filter(|s| s.enabled).count());
                 if self.skills_req == Some(id) {
                     self.skills_req = None;
@@ -859,7 +860,7 @@ mod tests {
         assert_eq!(app.status_line(), format!("no model · disconnected · {HELP}"));
         app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: Status { yolo: true, ..status(State::Idle) } } });
         assert_eq!(app.status_line(), format!("fast · idle · {HELP}"));
-        app.on_frame(Frame::Result { id: 4, result: Reply::Skills { skills: vec![] } });
+        app.on_frame(Frame::Result { id: 4, result: Reply::Skills { skills: vec![], disabled: vec![] } });
         assert_eq!(app.header(), ["Omakai · fast · 32k context · local".to_string(), "approvals: yolo, nothing is asked · model: sleeps while unused · 0 skills · new session".to_string()]);
     }
 
@@ -1261,6 +1262,12 @@ mod tests {
     fn slash_skills_opens_modal_toggles_inspects_reloads_and_closes() {
         use omakai_proto::{SkillDetail, SkillInfo};
 
+        // As the daemon sends it: the disabled skills in their own field.
+        fn skills_reply(all: &[SkillInfo]) -> Reply {
+            let (skills, disabled) = all.iter().cloned().partition(|s| s.enabled);
+            Reply::Skills { skills, disabled }
+        }
+
         let mut app = App::new(false, None);
         let startup = app.start();
         let startup_skills_id = startup.iter().find(|r| r.call == Call::SkillsList).unwrap().id;
@@ -1269,7 +1276,7 @@ mod tests {
             SkillInfo { name: "beta".into(), description: "Beta skill".into(), path: "/b/beta/SKILL.md".into(), enabled: false, source: "bundled".into() },
         ];
         // Startup SkillsList updates the header count only; it must not open the modal.
-        app.on_frame(Frame::Result { id: startup_skills_id, result: Reply::Skills { skills: initial.clone() } });
+        app.on_frame(Frame::Result { id: startup_skills_id, result: skills_reply(&initial) });
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.skills, Some(1), "header counts enabled skills");
 
@@ -1277,7 +1284,7 @@ mod tests {
         let sent = type_text(&mut app, "/skills");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].call, Call::SkillsList);
-        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Skills { skills: initial.clone() } });
+        app.on_frame(Frame::Result { id: sent[0].id, result: skills_reply(&initial) });
         assert!(matches!(app.overlay, Overlay::Skills(_)));
 
         // Navigate down to `beta`, toggle it on with Space.
@@ -1286,7 +1293,7 @@ mod tests {
         assert_eq!(sent[0].call, Call::SkillSetEnabled { name: "beta".into(), enabled: true });
         let mut updated = initial.clone();
         updated[1].enabled = true;
-        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Skills { skills: updated.clone() } });
+        app.on_frame(Frame::Result { id: sent[0].id, result: skills_reply(&updated) });
         assert_eq!(app.skills, Some(2));
 
         // Inspect with Enter -> shows detail view -> Backspace returns to list.
@@ -1308,7 +1315,7 @@ mod tests {
         assert_eq!(sent[0].call, Call::Reload);
         assert_eq!(sent[1].call, Call::SkillsList);
         app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Ok });
-        app.on_frame(Frame::Result { id: sent[1].id, result: Reply::Skills { skills: updated } });
+        app.on_frame(Frame::Result { id: sent[1].id, result: skills_reply(&updated) });
 
         // Errors stay inside the modal.
         let sent = app.on_key(key(KeyCode::Char('e')));
