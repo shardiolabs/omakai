@@ -327,13 +327,8 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
         }
         Some(ChannelCmd::Enable { name }) => edit_channel(&dir, &name, |f| f.enabled = true)?,
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
-        Some(ChannelCmd::Yolo { name, mode }) => {
-            let approvals = match mode.as_str() {
-                "on" => "yolo",
-                "off" => "ask",
-                "read-only" | "read_only" => "read_only",
-                other => return Err(Usage(format!("`omakai channel yolo <name>` takes on, off, or read-only, not `{other}`.")).into()),
-            };
+        Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
+            let approvals = approvals_mode(&mode).map_err(Usage)?;
             edit_channel(&dir, &name, |f| f.approvals = approvals.into())?;
         }
     }
@@ -346,6 +341,17 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
         say("Connected. Send a message to your bot or agent chat to start talking.");
     }
     say_channels(reply, false)
+}
+
+/// The value kept in the channel file for a mode typed in a command. `on` and `off` are
+/// what `channel yolo` took before `channel approvals` existed.
+fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
+    match mode {
+        "ask" | "off" => Ok("ask"),
+        "yolo" | "on" => Ok("yolo"),
+        "read-only" | "read_only" => Ok("read_only"),
+        other => Err(format!("`omakai channel approvals <name>` takes ask, yolo or read-only, not `{other}`.")),
+    }
 }
 
 fn edit_channel(dir: &std::path::Path, name: &str, change: impl FnOnce(&mut omakai_channels::store::ChannelFile)) -> Result<()> {
@@ -782,4 +788,18 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
         triggers::summarise(true, text.trim())
     };
     Ok(Outcome { ok: !refused && finished, summary, output: log })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::approvals_mode;
+
+    #[test]
+    fn a_channel_mode_is_stored_the_same_whichever_spelling_was_typed() {
+        for (typed, stored) in [("ask", "ask"), ("off", "ask"), ("yolo", "yolo"), ("on", "yolo"), ("read-only", "read_only"), ("read_only", "read_only")] {
+            assert_eq!(approvals_mode(typed), Ok(stored), "{typed}");
+        }
+        let refused = approvals_mode("maybe").unwrap_err();
+        assert!(refused.contains("ask, yolo or read-only") && refused.contains("maybe"), "{refused}");
+    }
 }

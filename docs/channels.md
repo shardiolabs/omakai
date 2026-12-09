@@ -58,12 +58,13 @@ A conversation left alone for four hours starts fresh by itself. Only text messa
 omakai channel                      list channels and whether each is connected
 omakai channel disable whatsapp     stop listening, keep the key
 omakai channel enable whatsapp
-omakai channel yolo whatsapp on     stop asking in the chat before changes (off: ask again)
-omakai channel yolo telegram read-only   allow queries only; deny all changes automatically
+omakai channel approvals whatsapp ask         ask in the chat before changes (the default)
+omakai channel approvals whatsapp yolo        make changes without asking
+omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you turn yolo on for that channel. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
+Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, generate a new API key in WhatsApp (or rotate your Telegram bot token with `@BotFather`) and run `omakai channel add ...` again. `unreachable` means the network or the chat service (WhatsApp or Telegram) is down; Omakai keeps trying.
 
