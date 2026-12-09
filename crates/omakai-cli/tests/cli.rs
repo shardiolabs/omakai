@@ -129,6 +129,7 @@ fn status(state: State) -> Status {
         keep: Default::default(),
         yolo: false,
         asleep: None,
+        artifacts_url: None,
     }
 }
 

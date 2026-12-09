@@ -50,6 +50,8 @@ BarWidget {
   readonly property bool yolo: status && status.yolo === true
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
+  readonly property string artifactsUrl: status && typeof status.artifacts_url === "string" ? status.artifacts_url : ""
+  property var lastArtifact: null
 
   // The session the popup is talking in, so a second question follows the
   // first. A popup opened again starts a new one.
@@ -333,6 +335,12 @@ BarWidget {
     refreshArtifacts(activeSpace)
   }
 
+  function openArtifact(art) {
+    if (!art || !art.space || !art.name) return
+    // `omakai artifact open` launches the chromeless web-app panel via omakaid's built-in loopback server.
+    run(["artifact", "open", String(art.space), String(art.name)])
+  }
+
   function readSpaces(text) {
     var lines = String(text || "").split("\n")
     var list = []
@@ -426,6 +434,7 @@ BarWidget {
       break
     case "artifact_updated":
       if (value.artifact && value.artifact.name) {
+        lastArtifact = value.artifact
         activity = "Saved artifact " + String(value.artifact.name) + "." + String(value.artifact.format || "md") + " (v" + String(value.artifact.version || 1) + ")"
         refreshSpaces()
       }
@@ -1107,6 +1116,12 @@ BarWidget {
               onClicked: root.stopAsking()
             }
             Button {
+              visible: root.lastArtifact !== null
+              text: root.lastArtifact ? "Open " + String(root.lastArtifact.name) + "." + String(root.lastArtifact.format || "md") : "Open"
+              bordered: true
+              onClicked: root.openArtifact(root.lastArtifact)
+            }
+            Button {
               text: root.answered ? "Continue in chat" : "Open chat"
               bordered: true
               onClicked: root.openChat()
@@ -1224,7 +1239,7 @@ BarWidget {
             required property var modelData
             title: "  " + String(modelData.name) + "." + String(modelData.format || "md") + " (v" + String(modelData.version || 1) + ")"
             detail: String(modelData.title || "")
-            onTriggered: root.run(["artifact", "open", String(modelData.space), String(modelData.name)])
+            onTriggered: root.openArtifact(modelData)
           }
         }
 

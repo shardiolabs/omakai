@@ -12,10 +12,12 @@
 //! Implements [`omakai_core::ToolProvider`] so space and artifact tools stay deferred behind
 //! `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
 
+pub mod open;
 pub mod serve;
 pub mod store;
 mod tools;
 
+pub use open::{open_default, open_webapp};
 pub use serve::ArtifactServer;
 pub use store::{
     ArtifactContent, ArtifactWriteResult, DEFAULT_SPACE, SpaceDetail, Spaces, check_slug, normalize_format,
@@ -31,7 +33,11 @@ pub struct SpacesHost {
 
 impl SpacesHost {
     pub fn new(spaces: Arc<Spaces>) -> Arc<Self> {
-        Arc::new(Self { tools: tools::all_tools(spaces) })
+        Self::new_with_base_url(spaces, None)
+    }
+
+    pub fn new_with_base_url(spaces: Arc<Spaces>, base_url: Option<String>) -> Arc<Self> {
+        Arc::new(Self { tools: tools::all_tools(spaces, base_url) })
     }
 }
 

@@ -105,20 +105,23 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     let store = Arc::new(Spaces::new(dir.path().to_path_buf()));
     let host = SpacesHost::new(store.clone());
     let tools = host.tools().await;
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
 
     let list_spaces = tools.iter().find(|t| t.spec().name == "space__list").unwrap();
     let read_space = tools.iter().find(|t| t.spec().name == "space__read").unwrap();
     let list_arts = tools.iter().find(|t| t.spec().name == "artifact__list").unwrap();
     let read_art = tools.iter().find(|t| t.spec().name == "artifact__read").unwrap();
     let write_art = tools.iter().find(|t| t.spec().name == "artifact__write").unwrap();
+    let open_art = tools.iter().find(|t| t.spec().name == "artifact__open").unwrap();
 
-    // Risk tiers: reads are ReadOnly, writes are Ask, bad slugs are Deny.
+    // Risk tiers: reads are ReadOnly, writes/opens are Ask, bad slugs are Deny.
     assert_eq!(list_spaces.risk(&json!({})).risk, Risk::ReadOnly);
     assert_eq!(read_space.risk(&json!({})).risk, Risk::ReadOnly);
     assert_eq!(list_arts.risk(&json!({})).risk, Risk::ReadOnly);
     assert_eq!(read_art.risk(&json!({"name": "plan"})).risk, Risk::ReadOnly);
     assert_eq!(write_art.risk(&json!({"name": "plan", "content": "hi"})).risk, Risk::Ask);
+    assert_eq!(open_art.risk(&json!({"name": "plan"})).risk, Risk::Ask);
+    assert_eq!(open_art.risk(&json!({"name": "../bad"})).risk, Risk::Deny);
     assert_eq!(write_art.risk(&json!({"name": "../bad", "content": "hi"})).risk, Risk::Deny);
     assert_eq!(write_art.risk(&json!({"name": "plan", "format": "exe", "content": "hi"})).risk, Risk::Deny);
 
@@ -224,4 +227,24 @@ async fn artifact_server_serves_sibling_files_and_blocks_escapes() {
         let resp = http_get(addr, "/escape.txt").await;
         assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "symlink escape -> {resp}");
     }
+
+    // Multi-space daemon server serves `/view/<space>/<file>`, `/api/spaces/<space>`, and `/spaces/<space>/<file>`.
+    let multi = ArtifactServer::start_spaces(dir.path().to_path_buf(), 0).await.unwrap();
+    let maddr = multi.addr();
+
+    let view = http_get(maddr, "/view/demo/dashboard.html").await;
+    assert!(view.starts_with("HTTP/1.1 200 OK"), "{view}");
+    assert!(view.contains("◆ demo"), "{view}");
+    assert!(view.contains("/api/spaces/"), "{view}");
+
+    let api = http_get(maddr, "/api/spaces/demo").await;
+    assert!(api.starts_with("HTTP/1.1 200 OK"), "{api}");
+    assert!(api.contains("dashboard") && api.contains("data"), "{api}");
+
+    let raw_json = http_get(maddr, "/spaces/demo/data.json").await;
+    assert!(raw_json.starts_with("HTTP/1.1 200 OK"), "{raw_json}");
+    assert!(raw_json.contains(r#"{"ok":true,"count":42}"#), "{raw_json}");
+
+    let bad_space = http_get(maddr, "/spaces/../outside.txt").await;
+    assert!(bad_space.starts_with("HTTP/1.1 403 Forbidden"), "{bad_space}");
 }

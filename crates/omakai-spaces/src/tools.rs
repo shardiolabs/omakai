@@ -1,6 +1,7 @@
 //! Deferred tools exposed by [`crate::SpacesHost`]:
-//! `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`.
+//! `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`.
 
+use crate::open::{open_default, open_webapp};
 use crate::store::{DEFAULT_SPACE, Spaces, check_slug, normalize_format};
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -10,13 +11,14 @@ use std::sync::Arc;
 
 const READ_CAP_BYTES: usize = 16_000;
 
-pub fn all_tools(spaces: Arc<Spaces>) -> Vec<Arc<dyn Tool>> {
+pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SpaceListTool { spaces: spaces.clone() }),
         Arc::new(SpaceReadTool { spaces: spaces.clone() }),
         Arc::new(ArtifactListTool { spaces: spaces.clone() }),
         Arc::new(ArtifactReadTool { spaces: spaces.clone() }),
-        Arc::new(ArtifactWriteTool { spaces }),
+        Arc::new(ArtifactWriteTool { spaces: spaces.clone(), base_url: base_url.clone() }),
+        Arc::new(ArtifactOpenTool { spaces, base_url }),
     ]
 }
 
@@ -246,6 +248,7 @@ impl Tool for ArtifactReadTool {
 
 struct ArtifactWriteTool {
     spaces: Arc<Spaces>,
+    base_url: Option<String>,
 }
 
 struct ParsedWrite {
@@ -381,7 +384,7 @@ impl Tool for ArtifactWriteTool {
             Err((_, why)) => return ToolOutput::error(why),
         };
         let space = parsed.space.or_else(|| ctx.space.clone()).unwrap_or_else(|| DEFAULT_SPACE.to_string());
-        let res = match self.spaces.write_artifact(
+        let mut res = match self.spaces.write_artifact(
             &space,
             &parsed.name,
             parsed.format,
@@ -392,6 +395,15 @@ impl Tool for ArtifactWriteTool {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
+        if let Some(ref base) = self.base_url {
+            res.info.url = Some(format!(
+                "{}/view/{}/{}.{}",
+                base.trim_end_matches('/'),
+                res.info.space,
+                res.info.name,
+                res.info.format
+            ));
+        }
         if let Some(events) = &ctx.events {
             let _ = events.send(Event::ArtifactUpdated { artifact: res.info.clone() }).await;
         }
@@ -399,10 +411,84 @@ impl Tool for ArtifactWriteTool {
             Some(prev) => format!("Updated (v{prev} -> v{}, +{} / -{} lines)", res.info.version, res.added_lines, res.removed_lines),
             None => format!("Created (v1, {} lines)", res.added_lines),
         };
+        let url_line = res.info.url.as_deref().map(|u| format!("\nURL: {u}")).unwrap_or_default();
         ToolOutput::ok(format!(
-            "{verb}: {}/{}.{} ({} bytes)\nPath: {}",
+            "{verb}: {}/{}.{} ({} bytes)\nPath: {}{url_line}",
             res.info.space, res.info.name, res.info.format, res.info.bytes, res.info.path
         ))
+    }
+}
+
+struct ArtifactOpenTool {
+    spaces: Arc<Spaces>,
+    base_url: Option<String>,
+}
+
+#[async_trait]
+impl Tool for ArtifactOpenTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "artifact__open".into(),
+            description: "Open an artifact on the user's desktop browser or viewer (uses omakaid's built-in loopback server for HTML/SVG artifacts so sibling files like ./data.json load automatically).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "space": {
+                        "type": "string",
+                        "description": "Space name (defaults to the active session Space or `inbox`)"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Artifact slug or filename (e.g. `dashboard` or `dashboard.html`)"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("artifact open", "missing `name`: pass the artifact name to open");
+        }
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        if let Err(e) = check_slug(stem) {
+            return RiskDecision::deny(format!("artifact open {name}"), format!("{e:#}"));
+        }
+        if let Some(sp) = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            && let Err(e) = check_slug(sp)
+        {
+            return RiskDecision::deny(format!("artifact open {sp}/{name}"), format!("{e:#}"));
+        }
+        RiskDecision::ask(
+            format!("artifact open {name}"),
+            "it opens the artifact in your desktop browser or default app",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let space = resolve_space(&args, ctx);
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return ToolOutput::error("missing `name`");
+        }
+        let info = match self.spaces.find_artifact(&space, name) {
+            Ok(Some(info)) => info,
+            Ok(None) => return ToolOutput::error(format!("No artifact `{name}` in space `{space}`.")),
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
+        let launched = if let Some(ref base) = self.base_url {
+            let url = format!("{}/view/{}/{}.{}", base.trim_end_matches('/'), info.space, info.name, info.format);
+            open_webapp(&url).map(|via| format!("Opened {url} in chromeless artifact panel ({via})"))
+        } else {
+            open_default(&info.path).map(|via| format!("Opened {} ({via})", info.path))
+        };
+        match launched {
+            Ok(msg) => ToolOutput::ok(msg),
+            Err(e) => ToolOutput::error(format!("Could not open artifact: {e:#}")),
+        }
     }
 }
 

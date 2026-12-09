@@ -13,7 +13,7 @@ Search once before calling a space or artifact tool:
 
 - `find_tools: {"query": "space artifact"}`
 
-This returns `space__list`, `space__read`, `artifact__list`, `artifact__read`, and `artifact__write`.
+This returns `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, and `artifact__open`.
 
 ## Common workflows
 
@@ -34,4 +34,4 @@ This returns `space__list`, `space__read`, `artifact__list`, `artifact__read`, a
 - Omit `space` to target the active session's Space (defaults to `inbox` when no Space is active).
 - Always read an existing artifact with `artifact__read` before editing it so you do not drop earlier items.
 - Keep filenames short lowercase slugs (`itinerary`, `budget`, `network-map`).
-- After writing an HTML artifact, tell the user they can press `Ctrl+O` in chat or run `omakai artifact open <space> <name>` to view it live.
+- After writing an interactive HTML or SVG artifact, call `call_tool: {"name": "artifact__open", "arguments": {"name": "dashboard"}}` when the user wants to view it, or tell them to press `Ctrl+O` in chat to open the chromeless side panel.

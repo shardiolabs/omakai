@@ -341,6 +341,9 @@ pub struct Status {
     /// The model that is asleep and loads on demand, when one is.
     #[serde(default)]
     pub asleep: Option<String>,
+    /// Loopback base URL (`http://127.0.0.1:<port>`) served by `omakaid` for Space artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -465,6 +468,9 @@ pub struct ArtifactInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub bytes: u64,
+    /// Live loopback URL (`http://127.0.0.1:<port>/spaces/<space>/<name>.<format>`) when served by `omakaid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

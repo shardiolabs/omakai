@@ -975,21 +975,29 @@ pub async fn artifact(action: Option<ArtifactCmd>) -> Result<()> {
             let info = store
                 .find_artifact(&space, &name)?
                 .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`. List with: omakai artifact list {space}")))?;
+            let filename = format!("{}.{}", info.name, info.format);
+            // Prefer the running daemon's built-in loopback artifact server in chromeless web-app mode.
+            if !serve
+                && let Ok(mut client) = Client::connect().await
+                && let Ok(Reply::Status { status }) = client.call(Call::Status).await
+                && let Some(base) = status.artifacts_url
+            {
+                let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
+                let _ = omakai_spaces::open_webapp(&url);
+                say(&format!("Opened {space}/{filename} in artifact panel ({url})."));
+                return Ok(());
+            }
             let needs_server = serve || (info.format == "html" && store.references_sibling(&space, &info));
             if needs_server {
-                let dir = store.artifacts_dir(&space)?;
-                let server = omakai_spaces::ArtifactServer::start(dir, 0).await?;
-                let url = server.artifact_url(&format!("{}.{}", info.name, info.format));
-                open_desktop_target(&url);
-                say(&format!("Serving space `{space}` artifacts at {url} (sibling files like ./data.json are reachable)."));
+                let server = omakai_spaces::ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await?;
+                let url = server.viewer_url(&info.space, &filename);
+                let _ = omakai_spaces::open_webapp(&url);
+                say(&format!("Opened {space}/{filename} in artifact panel ({url})."));
                 say("Press Ctrl+C to stop serving.");
                 let _ = tokio::signal::ctrl_c().await;
             } else {
-                open_desktop_target(&info.path);
+                let _ = omakai_spaces::open_default(&info.path);
                 say(&format!("Opened {}", info.path));
-                if info.format == "html" {
-                    say(&format!("Tip: to let this HTML load sibling files (like ./data.json), run: omakai artifact serve {space} --open {}", info.name));
-                }
             }
         }
         Some(ArtifactCmd::Serve { space, open, port }) => {

@@ -135,11 +135,15 @@ pub struct App {
     pub to_run: Vec<Vec<String>>,
     /// Active Space attached to this chat, if any.
     pub space: Option<String>,
-    /// Collapsible right-hand Artifact Drawer.
+    /// Sibling artifacts in the active Space, displayed in the Muse-style sidebar.
+    pub sidebar_artifacts: Vec<ArtifactInfo>,
+    /// Collapsible right-hand Space & Artifact Sidebar.
     pub drawer: Option<ArtifactDrawer>,
-    /// Most recently viewed or updated artifact `(space, name)` so `Ctrl+A` can reopen it.
+    /// Most recently viewed or updated artifact `(space, name)` so `Ctrl+A` / `Ctrl+O` can act on it.
     last_artifact: Option<(String, String)>,
-    /// Artifacts queued to open in browser (via loopback server for HTML) or desktop app.
+    /// Built-in loopback base URL reported by `omakaid` (`Status.artifacts_url`).
+    pub artifacts_url: Option<String>,
+    /// Artifacts queued to open in browser or desktop app.
     pub to_open_artifact: Vec<(String, String)>,
     /// Override spaces root in unit tests.
     spaces_root: Option<std::path::PathBuf>,
@@ -253,12 +257,14 @@ impl App {
                     SpaceOutcome::Stay => {}
                     SpaceOutcome::Close => self.overlay = Overlay::None,
                     SpaceOutcome::Select(name) => {
-                        self.space = Some(name.clone());
+                        self.activate_space(&name);
                         self.overlay = Overlay::None;
                         self.notice(format!("Active space: {name}."));
                     }
                     SpaceOutcome::ClearActive => {
                         self.space = None;
+                        self.sidebar_artifacts.clear();
+                        self.drawer = None;
                         self.overlay = Overlay::None;
                         self.notice("Cleared active space.");
                     }
@@ -267,7 +273,7 @@ impl App {
                         let inst = (!instructions.is_empty()).then_some(instructions.as_str());
                         match store.create_space(&name, &description, None, inst) {
                             Ok(_) => {
-                                self.space = Some(name.clone());
+                                self.activate_space(&name);
                                 self.overlay = Overlay::None;
                                 self.notice(format!("Created and switched to space `{name}`."));
                             }
@@ -356,8 +362,15 @@ impl App {
             KeyCode::Char('o') if ctrl => {
                 if let Some(ref drawer) = self.drawer {
                     self.to_open_artifact.push((drawer.info.space.clone(), drawer.info.name.clone()));
+                } else if let Some((ref sp, ref name)) = self.last_artifact {
+                    self.to_open_artifact.push((sp.clone(), name.clone()));
+                } else if let Some(first) = self.sidebar_artifacts.first() {
+                    self.to_open_artifact.push((first.space.clone(), first.name.clone()));
                 }
             }
+            KeyCode::Char(']') if ctrl => self.cycle_sidebar_artifact(1),
+            KeyCode::Up if alt => self.cycle_sidebar_artifact(-1),
+            KeyCode::Down if alt => self.cycle_sidebar_artifact(1),
             KeyCode::Char('d') if alt => {
                 if let Some(ref mut drawer) = self.drawer {
                     drawer.toggle_diff();
@@ -511,6 +524,8 @@ impl App {
                     match arg {
                         "off" | "none" | "clear" => {
                             self.space = None;
+                            self.sidebar_artifacts.clear();
+                            self.drawer = None;
                             self.notice("Cleared active space.");
                         }
                         "list" | "new" | "show" | "instructions" | "remove" => {
@@ -522,7 +537,7 @@ impl App {
                             } else {
                                 let store = self.spaces_store();
                                 let _ = store.ensure_space(slug);
-                                self.space = Some(slug.to_string());
+                                self.activate_space(slug);
                                 self.notice(format!("Active space: {slug}."));
                             }
                         }
@@ -583,12 +598,49 @@ impl App {
         self.overlay = Overlay::Artifacts(ArtifactOverlay::new(self.space.clone(), items));
     }
 
+    fn activate_space(&mut self, name: &str) {
+        self.space = Some(name.to_string());
+        let store = self.spaces_store();
+        self.sidebar_artifacts = store.list_artifacts(name).unwrap_or_default();
+        if let Some(first) = self.sidebar_artifacts.first()
+            && let Ok(drawer) = ArtifactDrawer::load(&store, &first.space, &first.name, None)
+        {
+            self.last_artifact = Some((first.space.clone(), first.name.clone()));
+            self.drawer = Some(drawer);
+        }
+    }
+
+    fn cycle_sidebar_artifact(&mut self, delta: isize) {
+        let store = self.spaces_store();
+        if let Some(ref sp) = self.space {
+            self.sidebar_artifacts = store.list_artifacts(sp).unwrap_or_default();
+        }
+        if self.sidebar_artifacts.len() <= 1 {
+            return;
+        }
+        let cur_idx = self
+            .drawer
+            .as_ref()
+            .and_then(|d| self.sidebar_artifacts.iter().position(|a| a.name == d.info.name && a.space == d.info.space))
+            .unwrap_or(0);
+        let n = self.sidebar_artifacts.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(n)) as usize;
+        let next = &self.sidebar_artifacts[next_idx];
+        if let Ok(drawer) = ArtifactDrawer::load(&store, &next.space, &next.name, None) {
+            self.last_artifact = Some((next.space.clone(), next.name.clone()));
+            self.drawer = Some(drawer);
+        }
+    }
+
     fn toggle_artifact_drawer(&mut self) {
         if self.drawer.is_some() {
             self.drawer = None;
             return;
         }
         let store = self.spaces_store();
+        if let Some(ref sp) = self.space {
+            self.sidebar_artifacts = store.list_artifacts(sp).unwrap_or_default();
+        }
         if let Some((ref sp, ref name)) = self.last_artifact
             && let Ok(drawer) = ArtifactDrawer::load(&store, sp, name, None)
         {
@@ -672,6 +724,9 @@ impl App {
         self.yolo = status.yolo;
         self.keep = status.keep;
         self.asleep = status.asleep;
+        if status.artifacts_url.is_some() {
+            self.artifacts_url = status.artifacts_url;
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -716,10 +771,10 @@ impl App {
             },
             Event::AuthUrl { url } => self.notice(format!("Open to sign in: {url}")),
             Event::ArtifactUpdated { artifact } => {
+                let store = self.spaces_store();
+                self.sidebar_artifacts = store.list_artifacts(&artifact.space).unwrap_or_default();
                 self.last_artifact = Some((artifact.space.clone(), artifact.name.clone()));
-                if self.drawer.is_some()
-                    && let Ok(drawer) = ArtifactDrawer::load(&self.spaces_store(), &artifact.space, &artifact.name, None)
-                {
+                if let Ok(drawer) = ArtifactDrawer::load(&store, &artifact.space, &artifact.name, None) {
                     self.drawer = Some(drawer);
                 }
                 self.entries.push(Entry::Artifact(artifact));
@@ -835,7 +890,7 @@ impl App {
                 }
                 Entry::Artifact(art) => {
                     let line = format!(
-                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+A pane · /artifacts]",
+                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+O open · Ctrl+A sidebar]",
                         art.space, art.name, art.format, art.version, art.title
                     );
                     push(Kind::Artifact, render::truncate(&line, width));
@@ -1004,6 +1059,7 @@ mod tests {
             keep: Default::default(),
             yolo: false,
             asleep: None,
+            artifacts_url: None,
         }
     }
 
@@ -1451,28 +1507,27 @@ mod tests {
 
         let mut app = App::new(false, None).with_spaces_root(dir.path().to_path_buf());
 
-        // `/space` opens the Space switcher overlay and Enter selects `japan-trip`.
+        // `/space` opens the Space switcher overlay and Enter selects `japan-trip`, auto-opening the sidebar.
         assert!(type_text(&mut app, "/space").is_empty());
         assert!(matches!(app.overlay, Overlay::Spaces(_)));
         assert!(app.on_key(key(KeyCode::Enter)).is_empty());
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.space.as_deref(), Some("japan-trip"));
         assert!(app.header()[1].contains("◆ space: japan-trip"));
+        assert!(app.drawer.is_some(), "selecting a Space with artifacts opens the sidebar");
 
         // Sending a prompt attaches `space: Some("japan-trip")`.
         let sent = type_text(&mut app, "update itinerary");
         assert!(matches!(&sent[0].call, Call::Prompt(p) if p.space.as_deref() == Some("japan-trip")));
 
-        // `Event::ArtifactUpdated` adds an inline Artifact card in the transcript.
+        // `Event::ArtifactUpdated` adds an inline Artifact card and keeps the sidebar synced to v2.
         event(&mut app, sent[0].id, Event::ArtifactUpdated { artifact: w2.info.clone() });
         assert!(matches!(app.entries.last(), Some(Entry::Artifact(a)) if a.name == "itinerary" && a.version == 2));
-
-        // Ctrl+A opens the Artifact Drawer at v2; Alt+Left steps back to v1; Alt+D toggles diff; Ctrl+O queues open.
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
-        let drawer = app.drawer.as_ref().expect("drawer should open");
+        let drawer = app.drawer.as_ref().expect("drawer should stay open on update");
         assert_eq!(drawer.info.version, 2);
         assert!(!drawer.diff_mode);
 
+        // Alt+D toggles diff; Alt+Left steps back to v1; Ctrl+O queues open; Ctrl+A hides then reopens.
         app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
         assert!(app.drawer.as_ref().unwrap().diff_mode);
         assert!(app.drawer.as_ref().unwrap().display_text().contains("+ Kyoto"));
@@ -1483,8 +1538,9 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert_eq!(app.to_open_artifact, vec![("japan-trip".to_string(), "itinerary".to_string())]);
 
-        // Ctrl+A again closes the drawer.
         app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert!(app.drawer.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.drawer.is_some());
     }
 }

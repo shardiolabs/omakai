@@ -45,6 +45,7 @@ pub struct Built {
     config: Config,
     agent: Arc<omakai_agent::Agent>,
     keeper: Arc<keeper::Keeper>,
+    _artifact_server: Option<omakai_spaces::ArtifactServer>,
 }
 
 /// Wire every crate together from the directories in `paths`.
@@ -78,7 +79,19 @@ pub async fn build(config: Config) -> Result<Built> {
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
-    let spaces_host = omakai_spaces::SpacesHost::new(spaces.clone());
+    let artifact_server = match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
+        Ok(srv) => {
+            tracing::info!(url = %srv.base_url(), "serving Space artifacts on loopback");
+            Some(srv)
+        }
+        Err(e) => {
+            tracing::warn!("could not start loopback artifact server: {e:#}");
+            None
+        }
+    };
+    let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
+    hub.set_artifacts_url(artifacts_url.clone());
+    let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
     let spaces_for_ctx = spaces.clone();
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
@@ -103,7 +116,7 @@ pub async fn build(config: Config) -> Result<Built> {
     };
     let daemon =
         Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), skills, keeper: keeper.clone() });
-    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper })
+    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
 impl Built {

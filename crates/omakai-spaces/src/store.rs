@@ -373,6 +373,7 @@ impl Spaces {
                 summary: meta.summary,
                 updated_at: if meta.updated_at > 0 { meta.updated_at } else { mtime },
                 bytes: fs_meta.len(),
+                url: None,
             };
             by_name.insert(stem.to_string(), info);
         }
@@ -533,6 +534,7 @@ impl Spaces {
             summary: summary_str,
             updated_at: now,
             bytes: content.len() as u64,
+            url: None,
         };
 
         Ok(ArtifactWriteResult { info, previous_version, added_lines, removed_lines })

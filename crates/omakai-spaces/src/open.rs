@@ -1,0 +1,131 @@
+//! Launch Space artifacts in a chromeless desktop window (no browser tabs or URL bar).
+//!
+//! Resolution order for web/viewer URLs:
+//! 1. `omarchy-launch-webapp` (native Hyprland tiled chromeless web-app window on Omarchy)
+//! 2. Chromium-family `--app=<url>` (`chromium`, `google-chrome`, `brave`, etc.)
+//! 3. Firefox with a dedicated chromeless profile (`userChrome.css` hides `#navigator-toolbox`)
+//! 4. Platform default opener (`open` on macOS, `xdg-open` on Linux)
+
+use anyhow::{Context, Result, anyhow};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CHROMIUM_BINS: &[&str] = &[
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "brave",
+    "brave-browser",
+];
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
+/// Open `url` inside a chromeless desktop app window (no address bar, tabs, or browser nav).
+pub fn open_webapp(url: &str) -> Result<&'static str> {
+    if let Some(bin) = find_in_path("omarchy-launch-webapp") {
+        spawn_detached(&bin, &[url])?;
+        return Ok("omarchy-launch-webapp");
+    }
+    for name in CHROMIUM_BINS {
+        if let Some(bin) = find_in_path(name) {
+            let app_arg = format!("--app={url}");
+            spawn_detached(&bin, &[&app_arg])?;
+            return Ok(name);
+        }
+    }
+    if !cfg!(target_os = "macos")
+        && let Some(bin) = find_in_path("firefox")
+        && let Ok(profile) = ensure_chromeless_firefox_profile()
+    {
+        let prof_str = profile.display().to_string();
+        spawn_detached(&bin, &["--new-instance", "--profile", &prof_str, "--new-window", url])?;
+        return Ok("firefox (chromeless)");
+    }
+    open_default(url)
+}
+
+/// Open a local file or fallback URL with the system default handler.
+pub fn open_default(target: &str) -> Result<&'static str> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let bin = find_in_path(opener).ok_or_else(|| anyhow!("`{opener}` was not found on PATH"))?;
+    spawn_detached(&bin, &[target])?;
+    Ok(opener)
+}
+
+fn spawn_detached(bin: &Path, args: &[&str]) -> Result<()> {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("could not launch {}", bin.display()))?;
+    Ok(())
+}
+
+/// Prepare a tiny Firefox profile with `userChrome.css` collapsing all browser navigation chrome
+/// (tabs, address bar, bookmarks bar) so Space artifacts open as a clean native pane.
+pub fn ensure_chromeless_firefox_profile() -> Result<PathBuf> {
+    // Snap-packaged Firefox on Ubuntu can only access profiles under `~/snap/firefox/common/`.
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.join("snap/firefox/common").is_dir())
+        .map(|h| h.join("snap/firefox/common/omakai-artifact-viewer"))
+        .unwrap_or_else(|| omakai_proto::paths::state_dir().join("artifact-viewer-profile"));
+    let chrome_dir = base.join("chrome");
+    std::fs::create_dir_all(&chrome_dir)
+        .with_context(|| format!("cannot create viewer profile {}", chrome_dir.display()))?;
+    let user_js = base.join("user.js");
+    if !user_js.exists() {
+        std::fs::write(
+            &user_js,
+            concat!(
+                "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n",
+                "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n",
+                "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n",
+                "user_pref(\"browser.aboutwelcome.enabled\", false);\n",
+                "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n",
+                "user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);\n",
+                "user_pref(\"browser.tabs.warnOnClose\", false);\n",
+                "user_pref(\"ui.systemUsesDarkTheme\", 1);\n",
+            ),
+        )?;
+    }
+    let css = chrome_dir.join("userChrome.css");
+    if !css.exists() {
+        std::fs::write(
+            &css,
+            concat!(
+                "#navigator-toolbox, #TabsToolbar, #nav-bar, #PersonalToolbar {\n",
+                "  visibility: collapse !important;\n",
+                "  max-height: 0 !important;\n",
+                "  min-height: 0 !important;\n",
+                "  overflow: hidden !important;\n",
+                "}\n",
+            ),
+        )?;
+    }
+    Ok(base)
+}

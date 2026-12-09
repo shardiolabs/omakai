@@ -97,41 +97,55 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
             });
         }
         let to_open: Vec<(String, String)> = app.to_open_artifact.drain(..).collect();
+        let daemon_base = app.artifacts_url.clone();
         for (space, name) in to_open {
-            let msg = open_tui_artifact(&mut artifact_servers, &space, &name).await;
+            let msg = open_tui_artifact(&mut artifact_servers, daemon_base.as_deref(), &space, &name).await;
             app.on_command_output(msg);
         }
     }
     Ok(())
 }
 
-async fn open_tui_artifact(servers: &mut HashMap<String, ArtifactServer>, space: &str, name: &str) -> String {
+async fn open_tui_artifact(
+    servers: &mut HashMap<String, ArtifactServer>,
+    daemon_base: Option<&str>,
+    space: &str,
+    name: &str,
+) -> String {
     let store = Spaces::default_dir();
     let info = match store.find_artifact(space, name) {
         Ok(Some(info)) => info,
         Ok(None) => return format!("Artifact `{space}/{name}` was not found."),
         Err(e) => return format!("{e:#}"),
     };
-    if info.format == "html" {
+    let filename = format!("{}.{}", info.name, info.format);
+    // Prefer omakaid's built-in loopback server with the chromeless `/view/<space>/<file>` shell
+    // so the panel opens tiled right beside chat with zero browser chrome and stays live if chat closes.
+    if let Some(base) = daemon_base {
+        let url = format!("{}/view/{}/{filename}", base.trim_end_matches('/'), info.space);
+        return match omakai_spaces::open_webapp(&url) {
+            Ok(_) => format!("Opened {space}/{filename} in artifact panel."),
+            Err(e) => format!("Could not open artifact panel: {e:#}"),
+        };
+    }
+    if matches!(info.format.as_str(), "html" | "svg") {
         if !servers.contains_key(space) {
-            let dir = match store.artifacts_dir(space) {
-                Ok(d) => d,
-                Err(e) => return format!("{e:#}"),
-            };
-            match ArtifactServer::start(dir, 0).await {
+            match ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await {
                 Ok(srv) => {
                     servers.insert(space.to_string(), srv);
                 }
-                Err(e) => return format!("Could not start local artifact server: {e:#}"),
+                Err(e) => return format!("Could not start local artifact panel: {e:#}"),
             }
         }
         if let Some(srv) = servers.get(space) {
-            let url = srv.artifact_url(&format!("{}.{}", info.name, info.format));
-            crate::commands::open_desktop_target(&url);
-            return format!("Opened {url} (serving space `{space}` locally while chat stays open).");
+            let url = srv.viewer_url(&info.space, &filename);
+            return match omakai_spaces::open_webapp(&url) {
+                Ok(_) => format!("Opened {space}/{filename} in artifact panel."),
+                Err(e) => format!("Could not open artifact panel: {e:#}"),
+            };
         }
     }
-    crate::commands::open_desktop_target(&info.path);
+    let _ = omakai_spaces::open_default(&info.path);
     format!("Opened {}", info.path)
 }
 
