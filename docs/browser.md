@@ -26,7 +26,7 @@ Because web pages are untrusted external content, once any browser tool runs in 
 
 Browser navigation is **off by default**. Enable it under `[browser]` in `~/.config/omakai/config.toml` and choose how Omakai connects to `http://127.0.0.1:9222`:
 
-- **Auto-launch (recommended)**: set `enabled = true` and `auto_launch = true`. Omakai launches a local Chromium-family browser (`chromium`, `google-chrome-stable`, `brave`, `vivaldi`) with its own isolated profile under `~/.local/state/omakai/browser-profile` and stops it when `omakaid` exits. That managed profile keeps cookies and logins across runs and is read without asking (`browser__tabs` and `browser__snapshot` are `ReadOnly` on the managed profile).
+- **Auto-launch (recommended)**: set `enabled = true` and `auto_launch = true`. Omakai launches a local Chromium-family browser (`chromium`, `google-chrome-stable`, `google-chrome`, `brave`, `brave-browser`, `vivaldi`) with its own isolated profile under `~/.local/state/omakai/browser-profile` and stops it when `omakaid` exits. That managed profile keeps cookies and logins across runs and is read without asking (`browser__tabs` and `browser__snapshot` are `ReadOnly` on the managed profile).
 - **Attach to an existing browser (opt-in)**: start Chromium with `--remote-debugging-port=9222` and set `attach_existing = true`. Omakai never silently attaches to a browser it did not launch, and `browser__tabs` / `browser__snapshot` ask for approval when reading an existing browser.
 
 ## Configuration

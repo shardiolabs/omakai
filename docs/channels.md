@@ -59,7 +59,7 @@ omakai channel approvals whatsapp read-only   answer questions only; refuse ever
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
+Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even when a channel is set to yolo, once an MCP or browser tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, get a new key from the service (a new API key in WhatsApp, a new bot token from `@BotFather` in Telegram) and run the same `omakai channel add` command again. `unreachable` means the network or the chat service is down; Omakai keeps trying.
 
