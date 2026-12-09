@@ -91,7 +91,7 @@ struct Setup {
 
 impl Setup {
     fn say(&self, text: &str) {
-        self.write.send(Ok(Inbound { text: text.into() })).unwrap();
+        self.write.send(Ok(Inbound::text(text))).unwrap();
     }
 
     async fn next(&mut self) -> String {
@@ -116,6 +116,7 @@ fn start(yolo: bool) -> Setup {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo,
+        read_only: false,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
@@ -356,6 +357,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        read_only: false,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -363,7 +365,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
     };
     tokio::spawn(runner.run(stop.clone()));
 
-    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    write.send(Ok(Inbound::text("please change it"))).unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     // The approval prompt failed to send: must NOT have auto-denied it!
     assert!(daemon.answers.lock().unwrap().is_empty(), "failed prompt send must not auto-deny an approval the desktop can still answer");
@@ -420,6 +422,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        read_only: false,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -428,11 +431,11 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
     tokio::spawn(runner.run(stop.clone()));
 
     // Trigger an approval; pause while the prompt is in-flight (simulating rate pacing).
-    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    write.send(Ok(Inbound::text("please change it"))).unwrap();
     tokio::time::timeout(Duration::from_secs(3), chat.send_started.notified()).await.unwrap();
 
     // User sends "yes" BEFORE the approval prompt finished sending: must be drained, not accepted!
-    write.send(Ok(Inbound { text: "yes".into() })).unwrap();
+    write.send(Ok(Inbound::text("yes"))).unwrap();
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     chat.allow_send_finish.notify_one();
@@ -444,14 +447,14 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale 'yes' sent while prompt was in-flight must not approve");
 
     // A fresh "yes" AFTER the prompt was delivered approves cleanly.
-    write.send(Ok(Inbound { text: "yes".into() })).unwrap();
+    write.send(Ok(Inbound::text("yes"))).unwrap();
     let done = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(done, "Changed.");
 
     // Second turn: a queued "stop" sent while the prompt is in-flight MUST cancel the turn!
-    write.send(Ok(Inbound { text: "please change it".into() })).unwrap();
+    write.send(Ok(Inbound::text("please change it"))).unwrap();
     tokio::time::timeout(Duration::from_secs(3), chat.send_started.notified()).await.unwrap();
-    write.send(Ok(Inbound { text: "stop".into() })).unwrap();
+    write.send(Ok(Inbound::text("stop"))).unwrap();
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     chat.allow_send_finish.notify_one();
@@ -460,5 +463,172 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
     assert!(prompt2.starts_with("Allow this?"));
     let stopping = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(stopping, "Stopping.");
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn read_only_channel_denies_all_approvals_automatically() {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "ro".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        read_only: true,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    write.send(Ok(Inbound::text("please change it"))).unwrap();
+    let blocked = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(blocked.contains("Blocked (read-only channel)"), "{blocked}");
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Not done.");
+    assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Deny)]);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_and_persists_cursor() {
+    use omakai_channels::telegram::Telegram;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Tiny mock Telegram Bot API HTTP server on 127.0.0.1.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received_paths = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let paths_clone = received_paths.clone();
+    let poll_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_clone = poll_num.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            paths_clone.lock().unwrap().push((path.clone(), body));
+
+            let resp_body = if path.ends_with("/getUpdates") {
+                let idx = poll_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    // Initial backlog probe (`offset: -1, timeout: 0`) — old message must be skipped.
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            { "update_id": 99, "message": { "chat": { "id": 4242 }, "from": { "id": 4242 }, "text": "stale backlog" } }
+                        ]
+                    })
+                    .to_string()
+                } else if idx == 1 {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            // Unauthorized user -> must be ignored!
+                            { "update_id": 100, "message": { "chat": { "id": 99999 }, "from": { "id": 99999 }, "text": "evil command" } },
+                            // Authorized user message -> accepted!
+                            { "update_id": 101, "message": { "chat": { "id": 4242 }, "from": { "id": 4242 }, "text": "check disk" } },
+                            // Authorized inline Allow button tap bound to approval `a1`!
+                            { "update_id": 102, "callback_query": { "id": "cb1", "from": { "id": 4242 }, "message": { "chat": { "id": 4242 }, "message_id": 77 }, "data": "a:a1" } }
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    r#"{"ok":true,"result":[]}"#.to_string()
+                }
+            } else {
+                r#"{"ok":true,"result":true}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cursor = dir.path().join("telegram.cursor");
+    let tg = Telegram::new("TEST_BOT_TOKEN".into(), 4242, &format!("http://{addr}"), cursor.clone());
+
+    let msgs = tg.receive().await.unwrap();
+    assert_eq!(
+        msgs,
+        [
+            Inbound::text("check disk"),
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) },
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&cursor).unwrap().trim(), "103");
+
+    tg.send_approval("a1", "Allow?").await.unwrap();
+    tg.send("All done.").await.unwrap();
+    let _ = tg.receive().await.unwrap();
+    server.abort();
+
+    let log = received_paths.lock().unwrap();
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_BOT_TOKEN/getUpdates" && b.contains("\"offset\":-1")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_BOT_TOKEN/answerCallbackQuery" && b.contains("cb1")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_BOT_TOKEN/editMessageReplyMarkup" && b.contains("\"message_id\":77")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_BOT_TOKEN/sendMessage" && b.contains("\"callback_data\":\"a:a1\"")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_BOT_TOKEN/getUpdates" && b.contains("\"offset\":103")));
+}
+
+#[tokio::test]
+async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt() {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "tg".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        read_only: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    // Orphan button tap when no turn is running must NOT start a turn.
+    write
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)) }))
+        .unwrap();
+    // Start a real turn that asks for approval `a1`.
+    write.send(Ok(Inbound::text("please change it"))).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt.contains("Allow this?"), "{prompt}");
+
+    // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
+    write
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)) }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
+
+    // Tap with matching `a1` answers `a1` cleanly.
+    write
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) }))
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Allow)]);
     stop.cancel();
 }

@@ -2,7 +2,7 @@
 
 use crate::runner::{Live, Runner};
 use crate::store::{self, ChannelFile};
-use crate::{Channel, Host, whatsapp::WhatsApp};
+use crate::{Channel, Host, telegram::Telegram, whatsapp::WhatsApp};
 use omakai_core::CancellationToken;
 use omakai_proto::ChannelInfo;
 use std::collections::BTreeMap;
@@ -61,6 +61,11 @@ impl Manager {
             if !keep
                 && let Some(old) = running.remove(&name)
             {
+                // If approval mode changed (e.g. ask -> read_only), clear the saved session so
+                // previously session-allowed commands cannot carry over into the new mode.
+                if wanted.get(&name).is_some_and(|(new_file, _)| new_file.approvals != old.file.approvals) {
+                    let _ = std::fs::remove_file(self.state_dir.join(format!("{name}.session")));
+                }
                 old.stop.cancel();
                 stopped.insert(name, old.task);
             }
@@ -90,17 +95,18 @@ impl Manager {
                 if run_stop.is_cancelled() {
                     return;
                 }
-                let channel: Arc<dyn Channel> = Arc::new(WhatsApp::new(
-                    run_key,
-                    &run_file.base_url,
-                    state_dir.join(format!("{run_name}.cursor")),
-                ));
+                let cursor = state_dir.join(format!("{run_name}.cursor"));
+                let channel: Arc<dyn Channel> = match run_file.kind.as_str() {
+                    "telegram" => Arc::new(Telegram::new(run_key, run_file.chat_id.unwrap_or(0), &run_file.base_url, cursor)),
+                    _ => Arc::new(WhatsApp::new(run_key, &run_file.base_url, cursor)),
+                };
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let runner = Runner {
                     name: run_name,
                     channel,
                     host,
                     yolo: run_file.yolo(),
+                    read_only: run_file.read_only(),
                     session_file,
                     new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
                     live: run_live,

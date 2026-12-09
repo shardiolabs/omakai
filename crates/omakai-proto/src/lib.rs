@@ -100,6 +100,8 @@ pub enum Asking {
     Always,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
+    /// Refuse every state-changing action without asking, even if allowed earlier in the session.
+    ReadOnly,
 }
 
 /// The rules of a turn that runs with nobody watching.

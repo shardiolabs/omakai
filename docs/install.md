@@ -53,7 +53,7 @@ A file the installer edits only gains a marked block, and is copied to `<file>.b
 ## After installing
 
 - Pick a model: `omakai model`. The one recommended for your machine is marked; see [Models](models.md).
-- Optional: reach it from your phone with a WhatsApp chat, `omakai channel add whatsapp`. See [Channels](channels.md).
+- Optional: reach it from your phone with WhatsApp (`omakai channel add whatsapp`) or Telegram (`omakai channel add telegram --chat-id <ID>`). See [Channels](channels.md).
 
 ## Check
 
