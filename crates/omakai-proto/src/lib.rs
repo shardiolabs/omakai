@@ -468,7 +468,8 @@ pub struct ArtifactInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub bytes: u64,
-    /// Live loopback URL (`http://127.0.0.1:<port>/spaces/<space>/<name>.<format>`) when served by `omakaid`.
+    /// Always `None` now: a preview URL carries the daemon's token, so it is never sent with an
+    /// artifact. Kept so that older clients and daemons still parse each other's messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }

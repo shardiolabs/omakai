@@ -12,6 +12,16 @@ use std::sync::Arc;
 
 const READ_CAP_BYTES: usize = 16_000;
 
+/// Output that echoes text kept in a Space: file contents, titles, instructions.
+///
+/// Any earlier session may have put that text there, including one that had already read
+/// untrusted content, so reading it back must taint the reading session just as the original
+/// source would have. The specs still answer `returns_untrusted() -> Some(false)`: the tool names
+/// and descriptions are ours, so listing them in `find_tools` taints nothing.
+fn stored_text(text: impl Into<String>) -> ToolOutput {
+    ToolOutput::ok(text).with_untrusted(true)
+}
+
 pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SpaceListTool { spaces: spaces.clone() }),
@@ -143,7 +153,8 @@ impl Tool for SpaceReadTool {
                 out.push_str(&format!("\n- {}.{} (v{}, {} bytes) — {}", a.name, a.format, a.version, a.bytes, a.title));
             }
         }
-        ToolOutput::ok(cap_text(&out, READ_CAP_BYTES))
+        // Instructions and artifact titles are stored text.
+        stored_text(cap_text(&out, READ_CAP_BYTES))
     }
 }
 
@@ -192,7 +203,8 @@ impl Tool for ArtifactListTool {
             .into_iter()
             .map(|a| format!("{}.{} (v{}, {} bytes) — {} [{}]", a.name, a.format, a.version, a.bytes, a.title, a.path))
             .collect();
-        ToolOutput::ok(lines.join("\n"))
+        // Titles are free text set by whoever wrote the artifact.
+        stored_text(lines.join("\n"))
     }
 }
 
@@ -259,7 +271,7 @@ impl Tool for ArtifactReadTool {
             art.info.title,
             art.info.path
         );
-        ToolOutput::ok(cap_text(&format!("{header}{}", art.content), READ_CAP_BYTES))
+        stored_text(cap_text(&format!("{header}{}", art.content), READ_CAP_BYTES))
     }
 }
 

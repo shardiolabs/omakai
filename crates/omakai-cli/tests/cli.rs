@@ -816,14 +816,16 @@ fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_st
     assert!(!run.stdout.contains(&token), "stdout leaked master token: {}", run.stdout);
     assert!(!run.stdout.contains("/t/"), "stdout leaked /t/ path: {}", run.stdout);
 
-    let mut argv = String::new();
-    for _ in 0..40 {
-        argv = fake.log();
-        if !argv.is_empty() {
-            break;
+    // The browser is detached, so `omakai` returns before the stub has run. On a loaded machine
+    // the stub can take seconds to start; wait for a whole line, not just a created file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let argv = loop {
+        let log = fake.log();
+        if log.ends_with('\n') || std::time::Instant::now() >= deadline {
+            break log;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    };
     let launched = argv.trim();
     assert!(
         launched.starts_with(&format!("--app=http://{addr}/open/")),

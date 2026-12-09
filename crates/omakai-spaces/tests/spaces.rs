@@ -118,12 +118,13 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     let write_art = tools.iter().find(|t| t.spec().name == "artifact__write").unwrap();
     let open_art = tools.iter().find(|t| t.spec().name == "artifact__open").unwrap();
 
-    // Local Space/Artifact tools opt out of untrusted-session tainting.
+    // The tool names and descriptions are ours, so listing them in `find_tools` taints nothing.
+    // What a call returns is marked per output: see the `untrusted` checks below.
     for tool in &tools {
         assert_eq!(
             tool.returns_untrusted(),
             Some(false),
-            "{} must opt out of untrusted tainting",
+            "{} must not taint a session by being listed",
             tool.spec().name
         );
     }
@@ -157,6 +158,7 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
         .await;
     assert!(!res.is_error, "{}", res.content);
     assert!(res.content.contains("homelab/metrics.json"));
+    assert!(!res.untrusted, "a write returns only a status line");
 
     let ev = rx.recv().await.unwrap();
     assert!(matches!(ev, Event::ArtifactUpdated { ref artifact } if artifact.space == "homelab" && artifact.name == "metrics" && artifact.format == "json" && artifact.version == 1));
@@ -164,14 +166,21 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     let listed = list_arts.call(json!({}), &ctx).await;
     assert!(!listed.is_error);
     assert!(listed.content.contains("metrics.json (v1"));
+    assert!(listed.untrusted, "a listing echoes stored titles");
 
     let read = read_art.call(json!({"name": "metrics"}), &ctx).await;
     assert!(!read.is_error);
     assert!(read.content.contains("{\"nodes\":3}"));
+    assert!(read.untrusted, "stored file contents are untrusted");
 
     let sp_read = read_space.call(json!({}), &ctx).await;
     assert!(!sp_read.is_error);
     assert!(sp_read.content.contains("Space: homelab"));
+    assert!(sp_read.untrusted, "a Space read echoes stored instructions and titles");
+
+    let sp_list = list_spaces.call(json!({}), &ctx).await;
+    assert!(!sp_list.is_error);
+    assert!(!sp_list.untrusted, "a Space listing holds only slugs and what the user set");
 }
 
 async fn http_raw(addr: std::net::SocketAddr, raw: &str) -> String {
