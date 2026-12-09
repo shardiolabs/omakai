@@ -343,17 +343,6 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     say_channels(reply, false)
 }
 
-/// The value kept in the channel file for a mode typed in a command. `on` and `off` are
-/// what `channel yolo` took before `channel approvals` existed.
-fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
-    match mode {
-        "ask" | "off" => Ok("ask"),
-        "yolo" | "on" => Ok("yolo"),
-        "read-only" | "read_only" => Ok("read_only"),
-        other => Err(format!("`omakai channel approvals <name>` takes ask, yolo or read-only, not `{other}`.")),
-    }
-}
-
 fn edit_channel(dir: &std::path::Path, name: &str, change: impl FnOnce(&mut omakai_channels::store::ChannelFile)) -> Result<()> {
     use omakai_channels::store;
     store::check_name(name).map_err(|e| Usage(format!("{e:#}")))?;
@@ -364,6 +353,17 @@ fn edit_channel(dir: &std::path::Path, name: &str, change: impl FnOnce(&mut omak
     let mut file = store::load(&path)?;
     change(&mut file);
     store::save(dir, name, &file)
+}
+
+/// The value kept in the channel file for a mode typed in a command. `on` and `off` are
+/// what `channel yolo` took before `channel approvals` existed.
+fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
+    match mode {
+        "ask" | "off" => Ok("ask"),
+        "yolo" | "on" => Ok("yolo"),
+        "read-only" | "read_only" => Ok("read_only"),
+        other => Err(format!("`omakai channel approvals <name>` takes ask, yolo or read-only, not `{other}`.")),
+    }
 }
 
 fn parse_env(pair: &str) -> Result<(String, String)> {
