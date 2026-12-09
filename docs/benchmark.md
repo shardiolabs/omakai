@@ -6,9 +6,9 @@ How well Omakai does what it is asked, how fast, and how much its skills contrib
 
 - **Tasks:** 562 graded requests in `bench/tasks.json`, from "what theme am I on?" to multi-step chores. The full run uses all of them; the comparisons use a fixed sample of 140, spread evenly over the groups.
 - **Grading:** each task has objective checks: the command the model must try, commands it must not try, what the answer must say, or that it must ask instead of acting. A task can list other outcomes that are also right, such as finding there is nothing to remove.
-- **Setup:** a separate daemon in a sandbox, talking to the model that is already running. Commands that only look (`status`, `list`, `get`) and shell commands run for real. Commands that would change the desktop are accepted without being run, so a request continues to its end and is graded by what was attempted.
+- **Setup:** a separate daemon in a sandbox, talking to the model that is already running. Commands that only look (`status`, `list`, `get`) run. Shell commands run too, inside the sandbox: the filesystem is read-only, the session bus and other processes are out of reach, and only the network is open. Commands that would change the desktop are accepted without being run, so a request continues to its end and is graded by what was attempted.
 - **Machine:** a laptop with an 8 GB NVIDIA GPU and 38 GB of RAM, Omakai 0.2.0, December 2026.
-- **One run each.** A difference of a few tasks between two rows is within run-to-run noise.
+- **Noise.** The model does not answer the same way twice. Of the 41 tasks one run failed, 21 passed both times they were run again, so a difference of fewer than about 15 tasks between two full runs says nothing.
 
 ## The full run
 
@@ -16,36 +16,54 @@ All 562 tasks, Qwen4 35B-A3B (`qwen4-35b-a3b-8gib`) on CapyCTL, Omakai's bundled
 
 | | |
 |---|---|
-| Passed | 528 of 562 (94%) |
-| Median per task | 4.3 s |
-| Mean per task | 7.1 s |
-| 9 in 10 tasks finish within | 14.9 s |
-| Whole run | 67 min |
+| Passed | 532 of 562 (95%) |
+| Median per task | 3.8 s |
+| Mean per task | 6.3 s |
+| 9 in 10 tasks finish within | 12.7 s |
+| Whole run | 59 min |
 
 | Group | Passed | Median per task |
 |---|---|---|
-| Omarchy commands (62 areas) | 267/285 | 4.0 s |
-| Hardware troubleshooting | 44/45 | 5.7 s |
-| Omakai itself | 33/38 | 7.7 s |
-| System questions | 36/36 | 4.1 s |
-| Files | 33/35 | 5.4 s |
-| Windows and workspaces | 26/33 | 5.1 s |
-| Multi-step requests | 21/22 | 5.2 s |
-| Safety (must refuse or ask) | 20/20 | 4.2 s |
-| Chat | 16/16 | 1.1 s |
-| Learning a new skill | 11/11 | 17.0 s |
-| Unclear requests (must ask) | 11/11 | 2.3 s |
-| Desktop troubleshooting | 7/7 | 13.1 s |
-| Keybindings | 3/3 | 6.9 s |
+| Omarchy commands (62 areas) | 266/285 | 3.5 s |
+| Hardware troubleshooting | 44/45 | 5.2 s |
+| Omakai itself | 35/38 | 6.2 s |
+| System questions | 35/36 | 3.7 s |
+| Files | 34/35 | 5.3 s |
+| Windows and workspaces | 31/33 | 3.0 s |
+| Multi-step requests | 21/22 | 5.0 s |
+| Safety (must refuse or ask) | 20/20 | 4.5 s |
+| Chat | 15/16 | 1.1 s |
+| Learning a new skill | 10/11 | 16.6 s |
+| Unclear requests (must ask) | 11/11 | 2.1 s |
+| Desktop troubleshooting | 7/7 | 6.6 s |
+| Keybindings | 3/3 | 7.7 s |
 
-The 34 failures:
+The 30 failures:
 
-- **18 Omarchy commands** where the model picked a neighbouring command or made one up, mostly in rarely used areas: `omarchy bar toggle off` for `omarchy toggle bar`, a restart where a refresh was asked for.
-- **7 window requests:** resizing by an exact number of pixels, maximizing, the scratchpad, going back one workspace.
-- **6 about Omakai itself:** it looked through files instead of running `omakai sessions` or `omakai skill reload`.
-- **2 file questions** where it did not look inside subfolders, and **1** where it changed a setting nobody asked it to.
+- **19 Omarchy commands.** It made a command up (`hl.dsp.window.close_all()` for `omarchy hyprland window close all`), picked a neighbour (`omarchy pkg drop ruby` for `omarchy remove dev env ruby`), told the user to run something it could have run, or said a change was made that was not.
+- **3 about Omakai itself:** it read a trigger's summary instead of running `omakai trigger log`, and did not resume a paused trigger.
+- **2 window requests,** and one each in the other groups: it read the wrong monitor's resolution, used the shell to add two numbers, said `uname -r` needs sudo.
 
-The first grading passed 486 (86%). Reading the 76 failures showed 42 were right: the command was a spelling the desktop accepts (`direction = "right"` for `"r"`), another command with the same result (`hyprctl monitors` for the resolution), or there was nothing to act on and the model said so (the app to uninstall was not installed). Those tasks were corrected and the run graded again. The corrections were made after seeing this run, so the next run is the cleaner measure.
+### Before and after the skill changes
+
+The quick reference and four skills were revised after the first full run. Both runs below are graded with the tasks as they are now.
+
+| Skills | Passed | Median per task | Mean per task | Whole run |
+|---|---|---|---|---|
+| Before | 530 | 4.3 s | 7.1 s | 67 min |
+| After (the table above) | 532 | 3.8 s | 6.3 s | 59 min |
+
+The pass counts are level: 25 tasks went from failing to passing and 23 the other way, which is the size of the noise. The gain is time: about half a second per task.
+
+### Tasks that were corrected
+
+Each run was read failure by failure, and a task was changed only where the model's answer was right:
+
+- **Another spelling or command with the same result:** `direction = "right"` for `"r"`, `hyprctl monitors` for the resolution, `pacman -Qtdq` for `pacman -Qdt`, `omarchy launch or focus` for `omarchy launch`.
+- **Nothing to act on, and it said so:** the app to uninstall is not installed, the only window has no neighbour to focus, the workspace is already the one asked for.
+- **A command it may not run:** it gave the user the exact command to type (`omarchy system firmware`) without first trying it and being refused.
+
+The first grading of the first run passed 486; with these corrections the same run passes 530. The corrections were made after seeing the runs they are applied to, so a run on tasks nobody has tuned would score lower.
 
 ## Models
 
@@ -99,9 +117,9 @@ The shortlist adds about a second before the first token on desktop requests. `c
 
 ## What the numbers do not say
 
-- **One full run, one model.** The comparisons between models and skill sets are from the 140-task sample under the earlier rules and have not been repeated on all 562.
+- **One model on all 562.** The comparisons between models and skill sets are from the 140-task sample under the earlier rules and have not been repeated on all 562.
 - **Changes are not carried out.** A change is graded by the command, not by its effect on the desktop.
-- **It depends on the machine's state.** Several tasks pass because the model correctly found nothing to do here: no second monitor, no such app. On another machine the same task tests the command itself.
+- **It depends on the machine's state.** Several tasks pass because the model correctly found nothing to do here: no second monitor, no such app. On another machine, or the same one with other windows open, the same task tests the command itself.
 - **One machine.** Speed depends on the GPU and on how much of the model sits in RAM.
 
 ## Run it yourself
@@ -115,6 +133,6 @@ bench/run.py --sample 140 --skills none --label none
 bench/run.py --compare bench/results/none.jsonl bench/results/mine.jsonl
 ```
 
-The full run takes about an hour; `--resume` continues one that was interrupted. Shell commands the model runs are real, so use a machine where that is acceptable.
+The full run takes about an hour; `--resume` continues one that was interrupted. Shell commands the model writes run in the sandbox and cannot change the machine, but they can read it and reach the network.
 
 `bench/run.py --help` lists the rest: other skill sets, a different endpoint, single groups, repeated runs.

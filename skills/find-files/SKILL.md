@@ -39,6 +39,9 @@ shell: rg -il '<words>' <folder> | head -40
 
 - `-l` lists only file names. Drop `-l` and add `-n` to see the matching lines.
 - `-i` ignores case. Exact text with symbols: add `-F`.
+- `fd` looks in subfolders too. Keep it that way unless the user says "only this folder"; do not use `ls` or `-maxdepth 1` to count or list.
+- Count: add `| wc -l`, for example `shell: fd -i -e jpg -e jpeg . <folder> | wc -l`.
+- Hidden files in a folder: `shell: fd -HI -t f '^\.' <folder>`
 - Only some files: `-g '*.md'`. Hidden files too: `--hidden`. Ignored files too: `--no-ignore`.
 - PDFs and office files are not plain text: `rg` does not read them. Say so, or search by name instead.
 - Never run `rg` on `/` or on all of `~` without `-l` and `| head`: the output is huge.
