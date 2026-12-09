@@ -303,8 +303,15 @@ struct VaultExecTool {
     config: VaultConfig,
 }
 
+struct ValidatedExec {
+    entry: String,
+    env_var: String,
+    origin: Option<String>,
+    command: String,
+}
+
 impl VaultExecTool {
-    fn validate_request(&self, args: &Value) -> std::result::Result<(String, String, String), (String, String)> {
+    fn validate_request(&self, args: &Value) -> std::result::Result<ValidatedExec, (String, String)> {
         let entry = args.get("entry").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let command = args.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let summary = if entry.is_empty() {
@@ -312,7 +319,7 @@ impl VaultExecTool {
         } else if command.is_empty() {
             format!("vault exec [{entry}]")
         } else {
-            format!("vault exec [{entry}] {}", compact_one_line(command, 160))
+            format!("vault exec [{entry}] {}", single_line(command))
         };
         if entry.is_empty() {
             return Err((summary, "missing `entry`: pass a vault entry name from `vault__list`".into()));
@@ -339,6 +346,15 @@ impl VaultExecTool {
             }
             Err(e) => return Err((summary, format!("cannot read vault metadata: {e:#}"))),
         };
+        if meta.kind == VaultKind::Login {
+            let origin = meta.origin.as_deref().unwrap_or("a web origin");
+            return Err((
+                summary,
+                format!(
+                    "vault entry `{entry}` is a `login` entry bound to `{origin}` and cannot be injected into shell commands via `vault__exec`"
+                ),
+            ));
+        }
         let Some(env_var) = meta.env_var else {
             return Err((
                 summary,
@@ -350,7 +366,12 @@ impl VaultExecTool {
         if let Err(e) = check_env_var(&env_var) {
             return Err((summary, format!("{e:#}")));
         }
-        Ok((entry.to_string(), env_var, command.to_string()))
+        Ok(ValidatedExec {
+            entry: entry.to_string(),
+            env_var,
+            origin: meta.origin,
+            command: command.to_string(),
+        })
     }
 }
 
@@ -380,11 +401,13 @@ impl Tool for VaultExecTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match self.validate_request(args) {
-            Ok((entry, env_var, command)) => {
-                let shown = compact_one_line(&command, 160);
+            Ok(ValidatedExec { entry, env_var, origin, command }) => {
+                // Show the full command (never truncated) so a padded exfiltration tail cannot hide.
+                let shown = single_line(&command);
+                let origin_tag = origin.map(|o| format!(", origin {o}")).unwrap_or_default();
                 RiskDecision::ask_always(
-                    format!("vault exec [{entry} -> ${env_var}] {shown}"),
-                    "it runs a command with a secret injected from your vault (always asks; secret is redacted from output)",
+                    format!("vault exec [{entry} -> ${env_var}{origin_tag}] {shown}"),
+                    "it runs a command with a secret injected from your vault (always asks; secret is redacted from output as a safety net)",
                 )
             }
             Err((summary, why)) => RiskDecision::deny(summary, why),
@@ -396,7 +419,7 @@ impl Tool for VaultExecTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let (entry, _, command) = match self.validate_request(&args) {
+        let ValidatedExec { entry, command, .. } = match self.validate_request(&args) {
             Ok(valid) => valid,
             Err((_, why)) => return ToolOutput::error(why),
         };
@@ -424,8 +447,12 @@ impl Tool for VaultExecTool {
     }
 }
 
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn compact_one_line(text: &str, max_chars: usize) -> String {
-    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let single = single_line(text);
     let mut chars = single.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() { format!("{head}...") } else { head }

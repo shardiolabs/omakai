@@ -6,9 +6,9 @@ Omakai includes an optional local credential vault so API tokens, keys, and web 
 
 - **Off by default.** The model sees no vault tools until you set `[vault] enabled = true` in `~/.config/omakai/config.toml` and restart `omakaid`.
 - **Metadata and secrets are separate.** Entry metadata lives in `~/.config/omakai/vault.toml` (`0600`) and never contains secret values. Secret values live in the system keyring (`secret-tool` on Linux, Keychain via `security -i` on macOS—never passing secrets in command-line arguments), falling back to one `0600` file per entry under `~/.local/state/omakai/vault-secrets/` (`0700`).
-- **Origin-bound.** Entries can be bound to an exact canonical origin (`https://<host>[:port]`, or loopback `http://`). `login` entries always require `--origin`.
-- **Always asks.** `vault__exec` always asks for confirmation—even with `yolo` on, `AllowSession`, channel yolo, or unattended triggers—and refuses commands blocked by the shell policy (`sudo`, `rm -rf /`, `curl ... | sh`, etc.).
-- **Redacted output.** Before command output reaches the model or session database, raw, base64, hex, and URL-encoded forms of the injected secret are replaced with `[REDACTED:vault:<name>]`.
+- **Origin-bound.** Entries can carry a canonical origin (`https://<host>[:port]`, or loopback `http://`). `login` entries always require `--origin` and are refused by `vault__exec` (reserved for origin-checked browser sign-in). For non-login entries (`api_key`, `token`, `password`, `totp`), any configured `--origin` is shown as a label in the `vault__exec` approval prompt; the user reviews the full shell command before allowing it.
+- **Always asks.** `vault__exec` always asks for confirmation—showing the full command without truncation, even with `yolo` on, `AllowSession`, channel yolo, or unattended triggers—and refuses commands blocked by the shell policy (`sudo`, `rm -rf /`, `curl ... | sh`, etc.).
+- **Redacted output (safety net).** Before command output reaches the model or session database, raw, base64, hex, and URL-encoded forms of the injected secret are replaced with `[REDACTED:vault:<name>]`. Redaction is a best-effort safety net rather than a hard guarantee (transformed output such as `rev` or `cut` can bypass it), so always review the command in the approval prompt.
 
 ## Managing entries
 

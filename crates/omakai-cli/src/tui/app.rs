@@ -656,6 +656,19 @@ impl App {
         self.yolo = status.yolo;
         self.keep = status.keep;
         self.asleep = status.asleep;
+        // Surface pending secret requests from other sessions (for example a WhatsApp channel turn)
+        // so opening `omakai` on the desktop lets the user answer them immediately.
+        for req in &status.pending_secrets {
+            if !self.secret_requests.iter().any(|r| r.id == req.id) {
+                self.secret_requests.push_back(req.clone());
+            }
+        }
+        let active_ids: std::collections::HashSet<&str> =
+            status.pending_secrets.iter().map(|r| r.id.as_str()).collect();
+        self.secret_requests.retain(|r| active_ids.contains(r.id.as_str()));
+        if matches!(&self.overlay, Overlay::SecretPrompt(m) if !active_ids.contains(m.request.id.as_str())) {
+            self.overlay = Overlay::None;
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -1619,5 +1632,35 @@ mod tests {
                 ephemeral_secret: Some("one-time-tok".into()),
             }
         );
+    }
+
+    #[test]
+    fn pending_secrets_from_status_surface_in_chat_for_other_sessions() {
+        let mut app = App::new(false, None);
+        app.start();
+        let req = SecretRequest {
+            id: "sec-chan-1".into(),
+            session: "whatsapp-sess".into(),
+            name: "github".into(),
+            kind: "token".into(),
+            origin: Some("https://api.github.com".into()),
+            username: None,
+            env_var: Some("GITHUB_TOKEN".into()),
+            prompt: "GitHub API token".into(),
+        };
+        let mut st = status(State::WaitingApproval);
+        st.pending_secrets = vec![req];
+        app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: st } });
+        assert_eq!(app.secret_requests.len(), 1);
+        assert_eq!(app.secret_requests[0].id, "sec-chan-1");
+
+        // Pressing Enter opens the Secure Store modal for that remote channel's request.
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.overlay, Overlay::SecretPrompt(_)));
+
+        // When another client resolves it and Status clears pending_secrets, the TUI clears it too.
+        app.on_frame(Frame::Event { id: 2, event: Event::Status { status: status(State::Idle) } });
+        assert!(app.secret_requests.is_empty());
+        assert_eq!(app.overlay, Overlay::None);
     }
 }
