@@ -224,13 +224,28 @@ pub fn hyprctl_risk(args: &[String]) -> Verdict {
     let inline_batch = rest
         .first()
         .is_some_and(|w| w.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("[[batch]]")));
-    let trailing_batch = !batch && rest.iter().any(|w| w == "--batch");
+    let trailing_batch = !batch
+        && rest.iter().any(|w| {
+            w.eq_ignore_ascii_case("--batch") || w.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("--batch="))
+        });
     if (inline_batch || trailing_batch) && floor.risk < Risk::Ask {
         // Keep `[[BATCH]]` and trailing `--batch` queries at Ask so nothing runs unasked that used to ask.
         floor = Verdict::ask("a hyprctl batch request");
     }
+    if rest.iter().skip(1).any(|w| w.starts_with('-') && w != "-j") && floor.risk < Risk::Ask {
+        floor = Verdict::ask("hyprctl carries a flag after the request");
+    }
     let verdict = if batch || inline_batch || trailing_batch {
-        let joined = rest.iter().filter(|w| !trailing_batch || w.as_str() != "--batch").cloned().collect::<Vec<_>>().join(" ");
+        let joined = rest
+            .iter()
+            .filter(|w| {
+                !trailing_batch
+                    || (!w.eq_ignore_ascii_case("--batch")
+                        && !w.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("--batch=")))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
         let body = if inline_batch {
             joined.get(9..).unwrap_or("")
         } else {
@@ -302,15 +317,19 @@ fn hyprctl_dispatch_risk(words: &[String]) -> Verdict {
     if words.iter().any(|w| w.to_ascii_lowercase().contains("exec")) {
         return Verdict::deny("blocked: use the shell tool to run a program, so the user sees the command");
     }
-    // Inspect the dispatcher token (first whitespace-delimited token of `first`) so a quoted
-    // dispatch like `dispatch 'movetoworkspace 2,class:[Ff]irefox'` stays `Ask`, while Lua
-    // expressions (`os.execute(...)`, `local x = 1`, `x = 1`, `return ...`) are caught.
-    let mut tokens = first.split_whitespace();
-    let head = tokens.next().unwrap_or(first);
-    let second_tok = tokens.next().or_else(|| words.get(1).map(String::as_str));
+    // Inspect the dispatcher token and any Lua punctuation immediately following the leading
+    // identifier (with optional whitespace, e.g. `hl .dsp.exit()`, `_G ["os"]`, `print (...)`),
+    // while keeping ordinary dispatchers like `focuswindow 'class:^(kitty)$'` and
+    // `movetoworkspace 2,class:[Ff]irefox` at `Ask`.
+    let joined = words.join(" ");
+    let trimmed = joined.trim_start();
+    let ident_len = trimmed.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    let after_ident = trimmed[ident_len..].trim_start();
+    let continues_lua = after_ident.starts_with(['.', '(', '[', '{', ':', '=', '"', '\'']);
+    let head = first.split_whitespace().next().unwrap_or(first);
     let head_lower = head.to_ascii_lowercase();
     let looks_like_lua = head.contains(['(', '.', '{', '"', '\'', '[', '=', ';'])
-        || second_tok.is_some_and(|t| t == "=" || t.starts_with('='))
+        || continues_lua
         || matches!(
             head_lower.as_str(),
             "local"
@@ -329,7 +348,7 @@ fn hyprctl_dispatch_risk(words: &[String]) -> Verdict {
                 | "io"
         );
     if looks_like_lua {
-        return lua_dispatch_risk(&words.join(" "));
+        return lua_dispatch_risk(&joined);
     }
     match head_lower.as_str() {
         "exec" | "execr" => Verdict::deny("blocked: use the shell tool to run a program, so the user sees the command"),
@@ -763,6 +782,9 @@ mod tests {
             "[[BATCH]]j/clients ; j/monitors",
             "[[BATCH]]clients ; reload",
             "clients --batch '; monitors'",
+            "clients -r",
+            "clients --BATCH '; monitors'",
+            "clients --batch=1 '; monitors'",
         ] {
             assert_eq!(hypr(q), Risk::Ask, "{q}");
         }
@@ -802,6 +824,14 @@ mod tests {
             "[[BATCH]]clients ; dispatch exec kitty",
             "'[[BATCH]]clients ; dispatch exec kitty'",
             "clients --batch '; dispatch exec kitty'",
+            // Whitespace before Lua punctuation (`.`, `(`, `[`, etc.), both quoted and unquoted.
+            "dispatch 'hl .dsp.exit()'",
+            "dispatch hl .dsp.exit()",
+            r#"dispatch 'hl .dsp.send_shortcut({ mods = "SUPER", key = "q" })'"#,
+            r#"dispatch '_G ["os"] ["remove"] ("/tmp/x")'"#,
+            r#"dispatch 'print (io.popen("id"))'"#,
+            r#"dispatch 'package .loadlib("/tmp/a.so", "f") ()'"#,
+            "dispatch 'debug .sethook()'",
         ] {
             assert_eq!(hypr(q), Risk::Deny, "{q}");
         }
