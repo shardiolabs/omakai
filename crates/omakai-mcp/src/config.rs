@@ -22,6 +22,10 @@ fn yes() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One `[servers.<name>]` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,12 +47,32 @@ pub struct ServerEntry {
     /// Extra environment for a local server.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox: bool,
+    /// Extra paths mounted read-write inside the `bwrap` sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_rw: Vec<String>,
+    /// Extra paths mounted read-only inside the `bwrap` sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_ro: Vec<String>,
+    /// Drop network access (`--unshare-net`) inside the `bwrap` sandbox.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox_no_net: bool,
 }
 
 /// How to reach a server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
-    Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String> },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        sandbox: bool,
+        sandbox_rw: Vec<String>,
+        sandbox_ro: Vec<String>,
+        sandbox_no_net: bool,
+    },
     Http { url: String, client_id: Option<String> },
 }
 
@@ -57,8 +81,18 @@ impl ServerEntry {
     /// `http(s)://...` is a remote server, anything else is a command line.
     pub fn from_target(target: &str, env: &[(String, String)]) -> Result<Self> {
         let target = target.trim();
-        let mut entry =
-            Self { command: None, args: vec![], url: None, client_id: None, enabled: true, env: BTreeMap::new() };
+        let mut entry = Self {
+            command: None,
+            args: vec![],
+            url: None,
+            client_id: None,
+            enabled: true,
+            env: BTreeMap::new(),
+            sandbox: false,
+            sandbox_rw: vec![],
+            sandbox_ro: vec![],
+            sandbox_no_net: false,
+        };
         if target.starts_with("http://") || target.starts_with("https://") {
             reqwest::Url::parse(target).with_context(|| format!("`{target}` is not a valid URL"))?;
             if !env.is_empty() {
@@ -79,9 +113,15 @@ impl ServerEntry {
 
     pub fn target(&self) -> Result<Target> {
         match (&self.command, &self.url) {
-            (Some(command), None) if !command.trim().is_empty() => {
-                Ok(Target::Stdio { command: command.clone(), args: self.args.clone(), env: self.env.clone() })
-            }
+            (Some(command), None) if !command.trim().is_empty() => Ok(Target::Stdio {
+                command: command.clone(),
+                args: self.args.clone(),
+                env: self.env.clone(),
+                sandbox: self.sandbox,
+                sandbox_rw: self.sandbox_rw.clone(),
+                sandbox_ro: self.sandbox_ro.clone(),
+                sandbox_no_net: self.sandbox_no_net,
+            }),
             (None, Some(url)) => {
                 if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err() {
                     bail!("`url` must be an http(s) URL, got `{url}`");

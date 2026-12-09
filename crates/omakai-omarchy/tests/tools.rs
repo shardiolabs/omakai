@@ -634,3 +634,108 @@ fn suggest_finds_commands_for_requests_in_plain_words_and_nothing_for_small_talk
     assert!(routes("what is the capital of France?").is_empty());
     assert!(routes("").is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shell_child_sets_no_new_privs_on_linux() {
+    let machine = Machine::new();
+    let tools = machine.tools().await;
+    let shell = &tools[2];
+    let out = shell.call(json!({"command": "grep ^NoNewPrivs /proc/self/status"}), &machine.ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("NoNewPrivs:\t1"), "expected NoNewPrivs=1, got: {}", out.content);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_sandbox_wraps_with_bwrap_and_reports_missing_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = Machine::new();
+    let args_log = machine.dir.path().join("shell-bwrap.args");
+    let fake_bwrap = machine.dir.path().join("fake-bwrap");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" > "{log}"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    exec "$@"
+  fi
+  shift
+done
+exit 2
+"#,
+        log = args_log.display()
+    );
+    std::fs::write(&fake_bwrap, script).unwrap();
+    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = Config::default();
+    config.sandbox.shell = true;
+    config.sandbox.unshare_net = true;
+    config.sandbox.bwrap_binary = Some(fake_bwrap);
+
+    let tools = omakai_omarchy::core_tools_with(&config, machine.options()).await;
+    let shell = &tools[2];
+    let out = shell.call(json!({"command": "echo sandboxed-ok"}), &machine.ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content, "sandboxed-ok");
+
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged.contains("--die-with-parent"), "{logged}");
+    assert!(logged.contains("--unshare-pid"), "{logged}");
+    assert!(logged.contains("--ro-bind / /"), "{logged}");
+    assert!(logged.contains("--tmpfs /tmp"), "{logged}");
+    assert!(logged.contains("--unshare-net"), "{logged}");
+    let bind_flag = format!("--bind {} {}", machine.dir.path().display(), machine.dir.path().display());
+    assert!(logged.contains(&bind_flag), "{logged}");
+    if std::path::Path::new("/run/user").is_dir() {
+        let bind_pos = logged.find(&bind_flag).unwrap();
+        let mask_pos = logged.find("--tmpfs /run/user").expect("must mask /run/user");
+        assert!(mask_pos > bind_pos, "masks must come AFTER binds so parent binds cannot uncover them: {logged}");
+    }
+
+    // When cwd is `$HOME` (widget, channel chats, or omakai started from home), chdir only:
+    // never `--bind $HOME $HOME`, and apply all masks after binds.
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        && home.is_dir()
+    {
+        let mut home_ctx = machine.ctx();
+        home_ctx.cwd = home.clone();
+        let out_home = shell.call(json!({"command": "echo home-ok"}), &home_ctx).await;
+        assert!(!out_home.is_error, "{}", out_home.content);
+        let logged_home = std::fs::read_to_string(&args_log).unwrap();
+        let home_bind = format!("--bind {} {}", home.display(), home.display());
+        assert!(!logged_home.contains(&home_bind), "$HOME cwd must not be mounted rw: {logged_home}");
+        assert!(logged_home.contains(&format!("--chdir {}", home.display())), "{logged_home}");
+    }
+
+    // Relative, missing, and `/` rw_paths / ro_paths are refused instead of silently skipped.
+    let mut bad_root = config.clone();
+    bad_root.sandbox.rw_paths = vec![std::path::PathBuf::from("/")];
+    let tools_root = omakai_omarchy::core_tools_with(&bad_root, machine.options()).await;
+    let err_root = tools_root[2].call(json!({"command": "echo nope"}), &machine.ctx()).await;
+    assert!(err_root.is_error && err_root.content.contains("`/`"), "{}", err_root.content);
+
+    let mut bad_rel = config.clone();
+    bad_rel.sandbox.rw_paths = vec![std::path::PathBuf::from("relative/path")];
+    let tools_rel = omakai_omarchy::core_tools_with(&bad_rel, machine.options()).await;
+    let err_rel = tools_rel[2].call(json!({"command": "echo nope"}), &machine.ctx()).await;
+    assert!(err_rel.is_error && err_rel.content.contains("relative/path") && err_rel.content.contains("absolute"), "{}", err_rel.content);
+
+    let mut bad_miss = config.clone();
+    let missing = machine.dir.path().join("no-such-dir");
+    bad_miss.sandbox.ro_paths = vec![missing.clone()];
+    let tools_miss = omakai_omarchy::core_tools_with(&bad_miss, machine.options()).await;
+    let err_miss = tools_miss[2].call(json!({"command": "echo nope"}), &machine.ctx()).await;
+    assert!(err_miss.is_error && err_miss.content.contains(&missing.display().to_string()), "{}", err_miss.content);
+
+    // Missing bwrap binary produces a clear error telling the user what to do.
+    config.sandbox.bwrap_binary = Some(machine.dir.path().join("missing-bwrap"));
+    let tools = omakai_omarchy::core_tools_with(&config, machine.options()).await;
+    let err = tools[2].call(json!({"command": "echo nope"}), &machine.ctx()).await;
+    assert!(err.is_error);
+    assert!(err.content.contains("bwrap"), "{}", err.content);
+}

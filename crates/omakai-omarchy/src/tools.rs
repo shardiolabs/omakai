@@ -5,6 +5,7 @@ use crate::policy::{self, Verdict};
 use crate::run::{self, Env};
 use crate::words;
 use async_trait::async_trait;
+use omakai_core::config::SandboxConfig;
 use omakai_core::{Risk, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -387,11 +388,12 @@ pub struct ShellTool {
     env: Arc<Env>,
     cap: usize,
     timeout: Duration,
+    sandbox: SandboxConfig,
 }
 
 impl ShellTool {
-    pub(crate) fn new(env: Arc<Env>, cap: usize) -> Self {
-        Self { env, cap, timeout: COMMAND_TIMEOUT }
+    pub(crate) fn new(env: Arc<Env>, cap: usize, sandbox: SandboxConfig) -> Self {
+        Self { env, cap, timeout: COMMAND_TIMEOUT, sandbox }
     }
 
     #[cfg(test)]
@@ -443,11 +445,19 @@ impl Tool for ShellTool {
             return ToolOutput::error(format!("The command was not run: {}", verdict.reason));
         }
         let bash = self.env.find("bash").unwrap_or_else(|| "/bin/bash".into());
-        let mut cmd = self.env.command(&bash);
-        cmd.arg("-lc").arg(command);
-        if let Some(cwd) = cwd_of(ctx) {
-            cmd.current_dir(cwd);
-        }
+        let cmd = if self.sandbox.shell {
+            match run::wrap_bwrap(&self.env, &self.sandbox, &bash, &["-lc", command], cwd_of(ctx)) {
+                Ok(cmd) => cmd,
+                Err(why) => return ToolOutput::error(why),
+            }
+        } else {
+            let mut cmd = self.env.command(&bash);
+            cmd.arg("-lc").arg(command);
+            if let Some(cwd) = cwd_of(ctx) {
+                cmd.current_dir(cwd);
+            }
+            cmd
+        };
         finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await)
     }
 }
@@ -459,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_stops_a_command_at_the_timeout() {
-        let tool = ShellTool::new(Arc::new(Env::default()), 4000).with_timeout(Duration::from_secs(3));
+        let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default()).with_timeout(Duration::from_secs(3));
         let ctx = ToolCtx { session: "s".into(), cwd: std::env::temp_dir(), cancel: CancellationToken::new() };
         let started = std::time::Instant::now();
         let out = tool.call(json!({"command": "echo before; sleep 30; echo finished"}), &ctx).await;

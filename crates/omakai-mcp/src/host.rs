@@ -104,6 +104,7 @@ pub struct McpHost {
     options: HostOptions,
     call_timeout: Duration,
     output_bytes: usize,
+    bwrap_binary: Option<PathBuf>,
     /// One change (add, remove, enable, reload, the end of a login) at a time.
     changes: Mutex<()>,
     servers: RwLock<BTreeMap<String, Slot>>,
@@ -126,6 +127,7 @@ impl McpHost {
             options,
             call_timeout: Duration::from_secs(config.mcp.call_timeout_secs.max(1)),
             output_bytes: config.agent.tool_output_bytes,
+            bwrap_binary: config.sandbox.bwrap_binary.clone(),
             changes: Mutex::new(()),
             servers: RwLock::new(BTreeMap::new()),
         });
@@ -164,7 +166,22 @@ impl McpHost {
     pub async fn add(&self, params: McpAddParams) -> Result<()> {
         let name = params.name.trim().to_string();
         validate_new_name(&name)?;
-        let entry = ServerEntry::from_target(&params.target, &params.env)?;
+        let mut entry = ServerEntry::from_target(&params.target, &params.env)?;
+        if params.sandbox || !params.sandbox_rw.is_empty() || !params.sandbox_ro.is_empty() || params.sandbox_no_net {
+            if entry.transport() != "stdio" {
+                bail!("sandbox options only apply to a local command, and `{}` is a remote URL", params.target);
+            }
+            for p in &params.sandbox_rw {
+                validate_sandbox_path(p, true)?;
+            }
+            for p in &params.sandbox_ro {
+                validate_sandbox_path(p, false)?;
+            }
+            entry.sandbox = true;
+            entry.sandbox_rw = params.sandbox_rw;
+            entry.sandbox_ro = params.sandbox_ro;
+            entry.sandbox_no_net = params.sandbox_no_net;
+        }
         let _changing = self.changes.lock().await;
         let mut file = McpFile::load(&self.options.config_path)?;
         if file.servers.contains_key(&name) {
@@ -332,7 +349,12 @@ impl McpHost {
     }
 
     fn connector(&self) -> Connector {
-        Connector { tokens: self.options.tokens.clone(), call_timeout: self.call_timeout, output_bytes: self.output_bytes }
+        Connector {
+            tokens: self.options.tokens.clone(),
+            call_timeout: self.call_timeout,
+            output_bytes: self.output_bytes,
+            bwrap_binary: self.bwrap_binary.clone(),
+        }
     }
 
     async fn connect(&self, name: &str, entry: ServerEntry) -> Slot {
@@ -379,6 +401,7 @@ struct Connector {
     tokens: Arc<dyn TokenStore>,
     call_timeout: Duration,
     output_bytes: usize,
+    bwrap_binary: Option<PathBuf>,
 }
 
 enum ConnectError {
@@ -401,7 +424,9 @@ impl Connector {
             Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}"))),
         };
         let connected = match &target {
-            Target::Stdio { command, args, env } => self.connect_stdio(command, args, env).await,
+            Target::Stdio { command, args, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } => {
+                self.connect_stdio(command, args, env, *sandbox, sandbox_rw, sandbox_ro, *sandbox_no_net).await
+            }
             Target::Http { url, .. } => self.connect_http(name, url).await,
         };
         let client = match connected {
@@ -440,14 +465,68 @@ impl Connector {
         Slot { entry, state: State::Connected, detail: None, challenge: None, tools, client: Some(client) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_stdio(
         &self,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
+        sandbox: bool,
+        sandbox_rw: &[String],
+        sandbox_ro: &[String],
+        sandbox_no_net: bool,
     ) -> Result<Client, ConnectError> {
-        let mut process = tokio::process::Command::new(command);
-        process.args(args).envs(env);
+        let mut process = if sandbox {
+            let bwrap = find_bwrap(self.bwrap_binary.as_deref()).map_err(ConnectError::Failed)?;
+            let mut cmd = tokio::process::Command::new(&bwrap);
+            cmd.args([
+                "--die-with-parent",
+                "--unshare-pid",
+                "--new-session",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+            ]);
+            if sandbox_no_net {
+                cmd.arg("--unshare-net");
+            }
+            for path in sandbox_ro {
+                let p = validate_sandbox_path(path, false).map_err(|e| ConnectError::Failed(format!("{e:#}")))?;
+                cmd.arg("--ro-bind").arg(&p).arg(&p);
+            }
+            for path in sandbox_rw {
+                let p = validate_sandbox_path(path, true).map_err(|e| ConnectError::Failed(format!("{e:#}")))?;
+                cmd.arg("--bind").arg(&p).arg(&p);
+            }
+            // Apply masks AFTER all binds so a parent `--bind` (e.g. `--sandbox-rw ~`) never uncovers them.
+            for mask in sensitive_sandbox_masks() {
+                cmd.arg("--tmpfs").arg(&mask);
+            }
+            cmd.arg("--").arg(command).args(args).envs(env);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new(command);
+            cmd.args(args).envs(env);
+            cmd
+        };
+        #[cfg(unix)]
+        process.process_group(0);
+        #[cfg(target_os = "linux")]
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and takes no pointers.
+        unsafe {
+            process.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let (transport, stderr) = TokioChildProcess::builder(process).stderr(Stdio::piped()).spawn().map_err(|e| {
             ConnectError::Failed(format!("cannot start `{command}`: {e}. Check that it is installed and on PATH."))
         })?;
@@ -552,4 +631,90 @@ impl std::fmt::Debug for McpHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpHost").field("config_path", &self.options.config_path).finish_non_exhaustive()
     }
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_bwrap(override_bin: Option<&std::path::Path>) -> std::result::Result<PathBuf, String> {
+    if let Some(path) = override_bin {
+        if is_executable(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "sandbox enabled, but configured bwrap binary `{}` is missing or not executable",
+            path.display()
+        ));
+    }
+    if let Some(path_var) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&path_var).map(|d| d.join("bwrap")).find(|p| is_executable(p))
+    {
+        return Ok(found);
+    }
+    Err("sandbox enabled, but `bwrap` (bubblewrap) was not found on PATH. Install bubblewrap (`sudo pacman -S bubblewrap`) or disable `sandbox = true` in mcp.toml.".into())
+}
+
+fn validate_sandbox_path(raw: &str, writable: bool) -> Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        bail!("sandbox path `{raw}` must be an absolute path");
+    }
+    if !p.exists() {
+        bail!("sandbox path `{raw}` does not exist");
+    }
+    if writable {
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if p == std::path::Path::new("/") || canon == std::path::Path::new("/") {
+            bail!("sandbox read-write path cannot be `/`");
+        }
+    }
+    Ok(p)
+}
+
+fn push_mask_if_dir(masks: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.is_absolute() || !p.is_dir() {
+        return;
+    }
+    if !masks.contains(&p) {
+        masks.push(p.clone());
+    }
+    if let Ok(canon) = std::fs::canonicalize(&p)
+        && canon != p
+        && canon.is_dir()
+        && !masks.contains(&canon)
+    {
+        masks.push(canon);
+    }
+}
+
+fn sensitive_sandbox_masks() -> Vec<PathBuf> {
+    let mut masks = Vec::new();
+    let run_user = PathBuf::from("/run/user");
+    push_mask_if_dir(&mut masks, run_user.clone());
+    if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && !xdg_rt.starts_with(&run_user)
+    {
+        push_mask_if_dir(&mut masks, xdg_rt);
+    }
+    push_mask_if_dir(&mut masks, omakai_core::paths::config_dir());
+    push_mask_if_dir(&mut masks, omakai_core::paths::state_dir());
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".ssh", ".gnupg", ".aws", ".config/omakai", ".local/state/omakai"] {
+            push_mask_if_dir(&mut masks, home.join(rel));
+        }
+    }
+    masks
 }

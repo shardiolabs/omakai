@@ -45,7 +45,19 @@ include_omarchy = false        # also load the skills Omarchy ships for coding a
 
 [mcp]
 call_timeout_secs = 60
+
+[sandbox]
+shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
+                               # (does not apply to `hyprctl` or `omarchy`)
+# bwrap_binary = "/usr/bin/bwrap"  # unset by default (searches PATH); set an explicit path if needed
+rw_paths = []                  # extra existing absolute paths mounted read-write in the `shell` sandbox (`/` is refused)
+ro_paths = []                  # extra existing absolute paths mounted read-only in the `shell` sandbox
+unshare_net = false            # drop network access inside the `shell` sandbox (network stays on by default)
 ```
+
+On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.
+
+When `[sandbox] shell = true` is set on Linux, `shell` commands run inside `bwrap` with `--die-with-parent`, `--unshare-pid`, read-only `/`, a private `/tmp`, and `--tmpfs` masks applied last over `/run/user` (`XDG_RUNTIME_DIR`), `~/.ssh`, `~/.gnupg`, `~/.aws`, and Omakai's config and state directories (`omakai` config/state overrides included). The session working directory is mounted read-write unless it is `/`, `$HOME`, or a parent of a masked path (for bar widget and channel chats, the working directory is `$HOME`, so `--chdir` is used without making `$HOME` writable). Other files under `/` and `$HOME` remain readable, network access stays enabled unless `unshare_net = true`, system sockets outside `/run/user` (such as `/run/dbus/system_bus_socket` or `/run/docker.sock`) remain reachable, and `shell` commands that need user session sockets (`wl-copy`, `notify-send`, `wpctl`, `systemctl --user`, `hyprctl`, `omakai`) will fail while `/run/user` is masked.
 
 `omakai model keep`, `omakai yolo` and `omakai model use` change their setting at once and remember it; they take precedence over this file.
 

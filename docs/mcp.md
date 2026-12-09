@@ -7,6 +7,7 @@ omakai mcp list
 omakai mcp add docs https://example.com/mcp
 omakai mcp add files -- npx -y files-server
 omakai mcp add files "npx -y files-server" --env ROOT=/srv/files
+omakai mcp add files "node /srv/mcp/files-server.js" --sandbox --sandbox-rw ~/workspace --no-net
 omakai mcp login docs          # sign in to a remote server in the browser
 omakai mcp disable docs
 omakai mcp enable docs
@@ -18,3 +19,11 @@ A URL adds a remote server; a command line adds a local one that Omakai starts i
 MCP tools are not put in the model's prompt. Omakai searches them when a request needs one, so adding servers does not slow down ordinary questions. Calling an MCP tool asks for approval like any other action that can change something.
 
 Remote servers that need it are signed in to with OAuth; tokens are kept on this machine.
+
+## Sandboxing local servers
+
+On Linux, local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` so they cannot escalate privileges via setuid or file-capability binaries (which also means helpers such as rootless `podman run` cannot elevate privileges).
+
+To also wrap a local stdio server with Linux `bwrap` (bubblewrap), pass `--sandbox` (plus optional `--sandbox-rw <path>`, `--sandbox-ro <path>`, and `--no-net`) when adding it, or set `sandbox = true`, `sandbox_rw = ["/abs/path"]`, `sandbox_ro = ["/abs/path"]`, and `sandbox_no_net = true` in `~/.config/omakai/mcp.toml`. The CLI resolves relative and `~` paths against your current directory; paths written directly in `mcp.toml` must be existing absolute paths.
+
+The `bwrap` sandbox runs with `--die-with-parent`, `--unshare-pid`, read-only `/`, a private `/tmp`, and masks `/run/user` (blocking Hyprland, D-Bus, and `omakaid` sockets) plus `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/omakai`, and `~/.local/state/omakai`. Other files under `/` and `$HOME` remain readable, and network access stays enabled unless `--no-net` / `sandbox_no_net = true` is set.

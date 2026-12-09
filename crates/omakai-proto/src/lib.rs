@@ -160,13 +160,25 @@ pub struct EndpointParams {
     pub context_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct McpAddParams {
     pub name: String,
     /// A URL (`https://...`) for a remote server, or a command line for a local one.
     pub target: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Paths mounted read-write inside the `bwrap` sandbox.
+    #[serde(default)]
+    pub sandbox_rw: Vec<String>,
+    /// Paths mounted read-only inside the `bwrap` sandbox.
+    #[serde(default)]
+    pub sandbox_ro: Vec<String>,
+    /// Drop network access (`--unshare-net`) inside the `bwrap` sandbox.
+    #[serde(default)]
+    pub sandbox_no_net: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

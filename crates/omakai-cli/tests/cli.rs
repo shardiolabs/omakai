@@ -404,6 +404,7 @@ fn mcp_add_sends_name_target_and_env() {
             name: "files".into(),
             target: "npx -y files-server".into(),
             env: vec![("TOKEN".into(), "a=b".into()), ("ROOT".into(), "/tmp".into())],
+            ..Default::default()
         })]
     );
     assert!(run.stdout.contains("files"), "{}", run.stdout);
