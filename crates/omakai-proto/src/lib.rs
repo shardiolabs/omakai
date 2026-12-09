@@ -69,6 +69,14 @@ pub enum Call {
     McpLogin { name: String },
     /// -> `Reply::Skills`
     SkillsList,
+    /// Show metadata, companion files and full body of one skill. -> `Reply::Skill`
+    SkillShow { name: String },
+    /// Enable or disable one skill by name. -> `Reply::Skills`
+    SkillSetEnabled { name: String, enabled: bool },
+    /// Remove a user skill from `config_dir()/skills/<name>`. -> `Reply::Skills`
+    SkillRemove { name: String },
+    /// Install a skill from a local file, local directory or raw `SKILL.md` URL. -> `Reply::Skill`
+    SkillInstall(SkillInstallParams),
     /// The channels in `~/.config/omakai/channels` and what each is doing. -> `Reply::Channels`
     ChannelsList,
     /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
@@ -210,6 +218,18 @@ pub struct McpAddParams {
     pub sandbox_no_net: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillInstallParams {
+    /// Local path to a `SKILL.md` file or skill directory, or an `http(s)://` URL to a raw `SKILL.md`.
+    pub source: String,
+    /// Optional skill name override.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Overwrite an existing skill of the same name.
+    #[serde(default)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -265,6 +285,7 @@ pub enum Reply {
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
     Skills { skills: Vec<SkillInfo> },
+    Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
 }
 
@@ -411,11 +432,39 @@ pub struct McpServerInfo {
     pub tools: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Where the skill comes from: `"user"`, `"agents"`, `"bundled"`, or `"omarchy"`.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl Default for SkillInfo {
+    fn default() -> Self {
+        Self { name: String::new(), description: String::new(), path: String::new(), enabled: true, source: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillDetail {
+    #[serde(flatten)]
+    pub info: SkillInfo,
+    /// Companion files inside the skill directory (excluding `SKILL.md`), sorted.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// The `SKILL.md` body (without front matter).
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -492,6 +541,45 @@ mod tests {
             Frame::Error { id: 1, error: ErrorBody { code: "x".into(), message: "y".into() } },
         ] {
             assert_eq!(serde_json::from_str::<Frame>(&encode(&f)).unwrap(), f);
+        }
+    }
+
+    #[test]
+    fn skill_info_without_new_fields_still_parses_and_new_calls_round_trip() {
+        let old = r#"{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}"#;
+        let info: SkillInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(info.name, "themes");
+        assert!(info.enabled, "older daemons omit enabled; default is true");
+        assert_eq!(info.source, "");
+
+        let minimal = r#"{"name":"themes","description":"Change themes"}"#;
+        let info2: SkillInfo = serde_json::from_str(minimal).unwrap();
+        assert_eq!(info2.path, "");
+        assert!(info2.enabled);
+
+        let detail = SkillDetail {
+            info: SkillInfo { name: "demo".into(), description: "Desc".into(), path: "/p/SKILL.md".into(), enabled: false, source: "user".into() },
+            files: vec!["scripts/run.sh".into()],
+            body: "# Demo\n".into(),
+        };
+        let encoded = encode(&Reply::Skill { skill: detail.clone() });
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), Reply::Skill { skill: detail });
+
+        let install_old = r#"{"id":4,"method":"skill_install","params":{"source":"/tmp/SKILL.md"}}"#;
+        let req: Request = serde_json::from_str(install_old).unwrap();
+        assert_eq!(
+            req.call,
+            Call::SkillInstall(SkillInstallParams { source: "/tmp/SKILL.md".into(), name: None, force: false })
+        );
+
+        for call in [
+            Call::SkillShow { name: "demo".into() },
+            Call::SkillSetEnabled { name: "demo".into(), enabled: false },
+            Call::SkillRemove { name: "demo".into() },
+            Call::SkillInstall(SkillInstallParams { source: "https://example.invalid/SKILL.md".into(), name: Some("alt".into()), force: true }),
+        ] {
+            let r = Request { id: 9, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&r)).unwrap(), r);
         }
     }
 

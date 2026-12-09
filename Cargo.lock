@@ -1780,11 +1780,13 @@ dependencies = [
  "async-trait",
  "omakai-core",
  "omakai-proto",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
 ]
 

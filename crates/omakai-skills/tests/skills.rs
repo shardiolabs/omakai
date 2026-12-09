@@ -479,3 +479,335 @@ fn without_omarchy_skips_skills_linked_from_omarchy() {
     filtered.reload().unwrap();
     assert_eq!(filtered.index().len(), 1);
 }
+
+// ---------- enable/disable, show, remove, install, auto-reload ----------
+
+#[tokio::test]
+async fn disable_and_enable_filter_index_and_load_skill_and_persist_config() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let bundled = root.path().join("bundled");
+    let cfg = root.path().join("config.toml");
+    fs::write(&cfg, "# user comment\n[agent]\nmax_steps = 7\n").unwrap();
+
+    write_skill(&user, "deploy", &simple("deploy", "Deploy my app", "Run deploy.\n"));
+    fs::create_dir_all(user.join("deploy/scripts")).unwrap();
+    fs::write(user.join("deploy/scripts/push.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    write_skill(&bundled, "themes", &simple("themes", "Manage themes", "Theme body.\n"));
+
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User), (bundled.clone(), omakai_skills::SkillOrigin::Bundled)],
+        user.clone(),
+        Some(cfg.clone()),
+        vec![],
+        true,
+    )
+    .unwrap();
+
+    // Initially both enabled and sorted deterministically.
+    assert_eq!(names(&skills), ["deploy", "themes"]);
+    let all = skills.list_all();
+    assert_eq!(all.len(), 2);
+    assert_eq!((all[0].name.as_str(), all[0].enabled, all[0].source.as_str()), ("deploy", true, "user"));
+    assert_eq!((all[1].name.as_str(), all[1].enabled, all[1].source.as_str()), ("themes", true, "bundled"));
+
+    // Show returns metadata, companion files and full body.
+    let detail = skills.show("deploy").unwrap();
+    assert_eq!(detail.files, ["scripts/push.sh"]);
+    assert_eq!(detail.body, "Run deploy.\n");
+
+    // Disable `deploy`: excluded from index() and load(), still present in list_all() and show().
+    let after = skills.set_enabled("deploy", false).unwrap();
+    assert!(!after.iter().find(|s| s.name == "deploy").unwrap().enabled);
+    assert_eq!(names(&skills), ["themes"]);
+    assert!(!index_text(&skills.index()).contains("deploy"));
+
+    let load_err = skills.load("deploy").unwrap_err().to_string();
+    assert!(load_err.contains("disabled") && load_err.contains("omakai skill enable deploy"), "{load_err}");
+
+    // `load_skill` tool returns a clear plain-English error with re-enable instructions.
+    let tool = load_skill_tool(skills.clone());
+    let out = tool.call(json!({"name": "deploy"}), &ctx()).await;
+    assert!(out.is_error);
+    assert!(out.content.contains("disabled") && out.content.contains("omakai skill enable deploy"), "{}", out.content);
+
+    // Even when ALL skills are disabled, `load_skill` still reports the disabled error cleanly.
+    skills.set_enabled("themes", false).unwrap();
+    assert!(skills.index().is_empty());
+    let out = tool.call(json!({"name": "Themes"}), &ctx()).await;
+    assert!(out.is_error);
+    assert!(out.content.contains("disabled") && out.content.contains("omakai skill enable themes"), "{}", out.content);
+
+    // Config file kept comments and other sections and persisted sorted disabled list.
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("# user comment"), "{text}");
+    assert!(text.contains("max_steps = 7"), "{text}");
+    let parsed = omakai_core::Config::load_from(&cfg).unwrap();
+    assert_eq!(parsed.agent.max_steps, 7);
+    assert_eq!(parsed.skills.disabled, ["deploy", "themes"]);
+
+    // Re-enable restores index and load_skill.
+    skills.set_enabled("deploy", true).unwrap();
+    assert_eq!(names(&skills), ["deploy"]);
+    let out = tool.call(json!({"name": "deploy"}), &ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content, "Run deploy.\n");
+    let parsed = omakai_core::Config::load_from(&cfg).unwrap();
+    assert_eq!(parsed.skills.disabled, ["themes"]);
+}
+
+#[test]
+fn remove_deletes_only_user_skills_and_rejects_bundled_traversal_and_symlinks() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let agents = root.path().join("agents");
+    let bundled = root.path().join("bundled");
+    let omarchy = root.path().join("omarchy/default/agents/skills");
+    let cfg = root.path().join("config.toml");
+
+    write_skill(&user, "mine", &simple("mine", "User skill", "u"));
+    write_skill(&agents, "shared", &simple("shared", "Agents skill", "a"));
+    write_skill(&bundled, "shipped", &simple("shipped", "Bundled skill", "b"));
+    write_skill(&omarchy, "omarchy-one", &simple("omarchy-one", "Omarchy skill", "o"));
+
+    let skills = Skills::with_sources(
+        vec![
+            (user.clone(), omakai_skills::SkillOrigin::User),
+            (agents.clone(), omakai_skills::SkillOrigin::Agents),
+            (bundled.clone(), omakai_skills::SkillOrigin::Bundled),
+            (omarchy.clone(), omakai_skills::SkillOrigin::Omarchy),
+        ],
+        user.clone(),
+        Some(cfg),
+        vec![],
+        false,
+    )
+    .unwrap();
+
+    // Non-user skills are refused with a helpful message suggesting disable.
+    for non_user in ["shared", "shipped", "omarchy-one"] {
+        let err = skills.remove(non_user).unwrap_err().to_string();
+        assert!(err.contains(&format!("omakai skill disable {non_user}")), "{non_user}: {err}");
+    }
+    assert!(bundled.join("shipped/SKILL.md").exists());
+
+    // Invalid names & path traversal are refused.
+    for bad in ["../bundled", "a/b", ".hidden", "UPPER", ""] {
+        assert!(skills.remove(bad).is_err(), "{bad:?}");
+    }
+
+    // Symlinked user skill dir is refused (Unix).
+    #[cfg(unix)]
+    {
+        let outside = root.path().join("outside-skill");
+        write_skill(root.path(), "outside-skill", &simple("linked", "Outside", "o"));
+        std::os::unix::fs::symlink(&outside, user.join("linked")).unwrap();
+        skills.reload().unwrap();
+        let err = skills.remove("linked").unwrap_err().to_string();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(outside.join("SKILL.md").exists(), "target outside user dir must remain untouched");
+    }
+
+    // Real user skill is removed cleanly.
+    let after = skills.remove("mine").unwrap();
+    assert!(!after.iter().any(|s| s.name == "mine"));
+    assert!(!user.join("mine").exists());
+}
+
+#[tokio::test]
+async fn install_supports_local_file_directory_override_force_and_validation() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let bundled = root.path().join("bundled");
+    write_skill(&bundled, "shipped", &simple("shipped", "Bundled skill", "bundled body"));
+
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User), (bundled.clone(), omakai_skills::SkillOrigin::Bundled)],
+        user.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+
+    // 1. Install from a local directory with companion files, `.git`, and a symlink.
+    let src_dir = root.path().join("src-skill");
+    write_skill(root.path(), "src-skill", &simple("my-tool", "Run my tool", "Step 1: run it.\n"));
+    fs::create_dir_all(src_dir.join("scripts")).unwrap();
+    fs::write(src_dir.join("scripts/run.sh"), "echo hi\n").unwrap();
+    fs::create_dir_all(src_dir.join(".git")).unwrap();
+    fs::write(src_dir.join(".git/config"), "secret").unwrap();
+    #[cfg(unix)]
+    {
+        let secret = root.path().join("secret.txt");
+        fs::write(&secret, "do not copy").unwrap();
+        std::os::unix::fs::symlink(&secret, src_dir.join("leak.txt")).unwrap();
+    }
+
+    let installed = skills
+        .install(omakai_proto::SkillInstallParams { source: src_dir.display().to_string(), name: None, force: false })
+        .await
+        .unwrap();
+    assert_eq!(installed.info.name, "my-tool");
+    assert_eq!(installed.info.source, "user");
+    assert_eq!(installed.files, ["scripts/run.sh"]);
+    assert!(!user.join("my-tool/.git").exists(), ".git must be skipped");
+    assert!(!user.join("my-tool/leak.txt").exists(), "symlinks must be skipped");
+    assert_eq!(skills.load("my-tool").unwrap(), "Step 1: run it.\n");
+
+    // 2. Collision refuses without --force, replaces with --force.
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: src_dir.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--force"), "{err}");
+
+    fs::write(src_dir.join("SKILL.md"), simple("my-tool", "Updated tool", "Step 2: updated.\n")).unwrap();
+    let replaced = skills
+        .install(omakai_proto::SkillInstallParams { source: src_dir.display().to_string(), name: None, force: true })
+        .await
+        .unwrap();
+    assert_eq!(replaced.info.description, "Updated tool");
+    assert_eq!(skills.load("my-tool").unwrap(), "Step 2: updated.\n");
+
+    // 3. Install from a single SKILL.md file with --name override.
+    let single = root.path().join("raw.md");
+    fs::write(&single, simple("shipped", "Custom override", "Custom body.\n")).unwrap();
+    // Collides with bundled skill unless --force or --name.
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: single.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bundled") && err.contains("--force"), "{err}");
+
+    let renamed = skills
+        .install(omakai_proto::SkillInstallParams {
+            source: single.display().to_string(),
+            name: Some("custom-copy".into()),
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.info.name, "custom-copy");
+    assert_eq!(skills.load("custom-copy").unwrap(), "Custom body.\n");
+
+    // 4. Validation rejects too-long description and too-large body.
+    let long_desc = root.path().join("long-desc.md");
+    fs::write(&long_desc, simple("bad-desc", &"a".repeat(161), "ok")).unwrap();
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: long_desc.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("160"), "{err}");
+
+    let long_body = root.path().join("long-body.md");
+    fs::write(&long_body, simple("bad-body", "Short desc", &"x".repeat(6001))).unwrap();
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: long_body.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("6000"), "{err}");
+}
+
+#[tokio::test]
+async fn install_from_loopback_http_url_downloads_validates_and_caps_size() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&req[..n]).lines().next().unwrap_or("").to_string();
+                let (status, body) = if line.contains("GET /ok/SKILL.md ") {
+                    ("200 OK", simple("remote-skill", "Fetched over HTTP", "Remote body.\n"))
+                } else if line.contains("GET /huge/SKILL.md ") {
+                    ("200 OK", "x".repeat(70 * 1024))
+                } else {
+                    ("404 Not Found", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let skills = Skills::with_sources(vec![(user.clone(), omakai_skills::SkillOrigin::User)], user.clone(), None, vec![], true).unwrap();
+
+    let ok_url = format!("http://{addr}/ok/SKILL.md");
+    let detail = skills
+        .install(omakai_proto::SkillInstallParams { source: ok_url, name: None, force: false })
+        .await
+        .unwrap();
+    assert_eq!(detail.info.name, "remote-skill");
+    assert_eq!(skills.load("remote-skill").unwrap(), "Remote body.\n");
+
+    let huge_url = format!("http://{addr}/huge/SKILL.md");
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: huge_url, name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("too large"), "{err}");
+
+    let missing_url = format!("http://{addr}/missing/SKILL.md");
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: missing_url, name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("404"), "{err}");
+}
+
+#[test]
+fn refresh_if_changed_detects_disk_edits_additions_deletions_and_config_changes() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let cfg = root.path().join("config.toml");
+    write_skill(&user, "one", &simple("one", "First", "body v1"));
+
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User)],
+        user.clone(),
+        Some(cfg.clone()),
+        vec![],
+        true,
+    )
+    .unwrap();
+    assert!(!skills.refresh_if_changed().unwrap(), "no changes yet");
+
+    // Drop a new skill on disk.
+    write_skill(&user, "two", &simple("two", "Second", "body two"));
+    assert!(skills.refresh_if_changed().unwrap(), "new skill triggers reload");
+    assert_eq!(names(&skills), ["one", "two"]);
+    assert!(!skills.refresh_if_changed().unwrap(), "subsequent check is clean");
+
+    // Edit existing skill content (different length guarantees fingerprint mismatch even on coarse mtime).
+    write_skill(&user, "one", &simple("one", "First updated", "body version 2 updated"));
+    assert!(skills.refresh_if_changed().unwrap(), "edited skill triggers reload");
+    assert_eq!(skills.load("one").unwrap(), "body version 2 updated");
+
+    // Hand-edit config.toml to disable `two`.
+    fs::write(&cfg, "[skills]\ndisabled = [\"two\"]\n").unwrap();
+    assert!(skills.refresh_if_changed().unwrap(), "config.toml change triggers reload");
+    assert_eq!(names(&skills), ["one"]);
+    assert!(skills.is_disabled("two"));
+
+    // Delete `one` from disk.
+    fs::remove_dir_all(user.join("one")).unwrap();
+    assert!(skills.refresh_if_changed().unwrap(), "deleted skill triggers reload");
+    assert!(skills.index().is_empty());
+}

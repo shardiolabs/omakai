@@ -142,6 +142,7 @@ fn reply_name(reply: &Reply) -> &'static str {
         Reply::Model { .. } => "model",
         Reply::McpServers { .. } => "mcp_servers",
         Reply::Skills { .. } => "skills",
+        Reply::Skill { .. } => "skill",
         Reply::Channels { .. } => "channels",
     }
 }

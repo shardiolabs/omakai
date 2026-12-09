@@ -43,6 +43,7 @@ ask_after_untrusted = true     # keep asking after reading MCP or browser tool o
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
+disabled = []                  # skill names to leave out of new chats (updated by `omakai skill disable`)
 
 [mcp]
 call_timeout_secs = 60

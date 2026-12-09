@@ -465,7 +465,22 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
 
 #[test]
 fn skill_and_session_lists_have_json() {
-    let skills = vec![SkillInfo { name: "omarchy-themes".into(), description: "Change the theme".into(), path: "/x/SKILL.md".into() }];
+    let skills = vec![
+        SkillInfo {
+            name: "omarchy-themes".into(),
+            description: "Change the theme".into(),
+            path: "/x/SKILL.md".into(),
+            enabled: true,
+            source: "bundled".into(),
+        },
+        SkillInfo {
+            name: "my-deploy".into(),
+            description: "Deploy app".into(),
+            path: "/u/SKILL.md".into(),
+            enabled: false,
+            source: "user".into(),
+        },
+    ];
     let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3 }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
@@ -475,9 +490,80 @@ fn skill_and_session_lists_have_json() {
     assert_eq!(lines::<SkillInfo>(&fake.run(&["skill", "list", "--json"]).stdout), skills);
     assert_eq!(lines::<SessionInfo>(&fake.run(&["sessions", "--json"]).stdout), sessions);
     let human = fake.run(&["skill"]);
-    assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("Change the theme"), "{}", human.stdout);
+    assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("enabled") && human.stdout.contains("bundled") && human.stdout.contains("Change the theme"), "{}", human.stdout);
+    assert!(human.stdout.contains("my-deploy") && human.stdout.contains("disabled") && human.stdout.contains("user"), "{}", human.stdout);
     let human = fake.run(&["sessions"]);
     assert!(human.stdout.contains("s1") && human.stdout.contains("Dark theme"), "{}", human.stdout);
+}
+
+#[test]
+fn skill_show_enable_disable_remove_and_install_send_their_calls() {
+    let detail = SkillDetail {
+        info: SkillInfo {
+            name: "demo".into(),
+            description: "Demo skill".into(),
+            path: "/cfg/skills/demo/SKILL.md".into(),
+            enabled: true,
+            source: "user".into(),
+        },
+        files: vec!["scripts/run.sh".into()],
+        body: "# Demo\n\nRun it.\n".into(),
+    };
+    let d = detail.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::SkillShow { .. } | Call::SkillInstall(_) => vec![ok(r.id, Reply::Skill { skill: d.clone() })],
+        Call::SkillSetEnabled { .. } | Call::SkillRemove { .. } => vec![ok(r.id, Reply::Skills { skills: vec![] })],
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+
+    let show = fake.run(&["skill", "show", "demo"]);
+    assert_eq!(show.code, 0, "{}", show.stderr);
+    assert!(show.stdout.contains("demo (enabled, user)"), "{}", show.stdout);
+    assert!(show.stdout.contains("scripts/run.sh"), "{}", show.stdout);
+    assert!(show.stdout.contains("# Demo"), "{}", show.stdout);
+
+    let show_json = fake.run(&["skill", "show", "demo", "--json"]);
+    assert_eq!(show_json.code, 0, "{}", show_json.stderr);
+    assert_eq!(lines::<SkillDetail>(&show_json.stdout), [detail]);
+
+    let disable = fake.run(&["skill", "disable", "demo"]);
+    assert_eq!(disable.code, 0, "{}", disable.stderr);
+    assert!(disable.stdout.contains("demo is disabled"), "{}", disable.stdout);
+
+    let enable = fake.run(&["skill", "enable", "demo"]);
+    assert_eq!(enable.code, 0, "{}", enable.stderr);
+    assert!(enable.stdout.contains("demo is enabled"), "{}", enable.stdout);
+
+    let remove = fake.run(&["skill", "remove", "demo"]);
+    assert_eq!(remove.code, 0, "{}", remove.stderr);
+    assert_eq!(remove.stdout.trim(), "Removed demo.");
+
+    let install_url = fake.run(&["skill", "install", "https://example.invalid/SKILL.md", "--name", "demo", "--force"]);
+    assert_eq!(install_url.code, 0, "{}", install_url.stderr);
+    assert!(install_url.stdout.contains("Installed demo"), "{}", install_url.stdout);
+
+    let install_rel = fake.run(&["skill", "install", "local/SKILL.md"]);
+    assert_eq!(install_rel.code, 0, "{}", install_rel.stderr);
+
+    let calls = fake.calls();
+    assert_eq!(calls[0], Call::SkillShow { name: "demo".into() });
+    assert_eq!(calls[1], Call::SkillShow { name: "demo".into() });
+    assert_eq!(calls[2], Call::SkillSetEnabled { name: "demo".into(), enabled: false });
+    assert_eq!(calls[3], Call::SkillSetEnabled { name: "demo".into(), enabled: true });
+    assert_eq!(calls[4], Call::SkillRemove { name: "demo".into() });
+    assert_eq!(
+        calls[5],
+        Call::SkillInstall(SkillInstallParams {
+            source: "https://example.invalid/SKILL.md".into(),
+            name: Some("demo".into()),
+            force: true,
+        })
+    );
+    let Call::SkillInstall(rel_params) = &calls[6] else { panic!("{:?}", calls[6]) };
+    assert!(Path::new(&rel_params.source).is_absolute(), "relative path must be resolved: {}", rel_params.source);
+    assert!(rel_params.source.ends_with("local/SKILL.md"), "{}", rel_params.source);
+    assert_eq!(rel_params.name, None);
+    assert!(!rel_params.force);
 }
 
 #[test]

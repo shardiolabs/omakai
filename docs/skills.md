@@ -4,7 +4,37 @@ A skill is a short instruction file. Omakai sees only each skill's name and one-
 
 ```
 omakai skill list
+omakai skill show <name>
 ```
+
+Each row shows whether the skill is enabled or disabled and where it comes from (`user`, `agents`, `bundled` or `omarchy`). In the chat, type `/skills` to browse skills, read their instructions, reload or turn them on and off.
+
+## Managing skills
+
+Turn a skill off without deleting it (remembered under `[skills] disabled` in `config.toml`):
+
+```
+omakai skill disable <name>
+omakai skill enable <name>
+```
+
+Disabled skills are left out of new chats and cannot be loaded until re-enabled.
+
+Install a skill from a local `SKILL.md` file, a local skill directory (including companion files), or an `https://` URL to a raw `SKILL.md`:
+
+```
+omakai skill install ./my-skill
+omakai skill install https://example.invalid/my-skill/SKILL.md
+omakai skill install ./my-skill --name other-name --force
+```
+
+Remove a user skill from `~/.config/omakai/skills/<name>`:
+
+```
+omakai skill remove <name>
+```
+
+Bundled, `~/.agents/skills`, and Omarchy skills are never deleted by `remove`; use `omakai skill disable <name>` instead.
 
 ## What ships
 
@@ -34,8 +64,10 @@ Omakai writes `~/.config/omakai/skills/publish-blog/SKILL.md` and uses it in new
 
 ```
 omakai skill new my-skill     # creates the file from a template
-omakai skill reload           # after editing
+omakai skill reload           # optional: force a reload now
 ```
+
+Changes under `~/.config/omakai/skills/` are picked up automatically when a new chat starts or when you list or show skills. Open chats keep the prompt they started with.
 
 ```
 ---
@@ -59,4 +91,4 @@ What makes a skill work:
 
 Your skills live in `~/.config/omakai/skills/`. One with the same name as a bundled skill replaces it.
 
-Omarchy ships its own, much longer skills for coding agents. Omakai leaves them out by default; `include_omarchy = true` under `[skills]` adds them.
+Omarchy ships its own, much longer skills for coding agents. Omakai leaves them out by default; `include_omarchy = true` under `[skills]` adds them. To disable individual skills in `config.toml`, list them in `disabled = ["<name>"]` under `[skills]`.

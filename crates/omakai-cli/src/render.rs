@@ -1,6 +1,6 @@
 //! Text for people: compact rows built from protocol types. No IO here.
 
-use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillInfo, State, Status};
+use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillDetail, SkillInfo, State, Status};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const DIM: &str = "\x1b[2m";
@@ -267,7 +267,45 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
 }
 
 pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
-    table(&skills.iter().map(|s| vec![s.name.clone(), first_line(&s.description).to_string()]).collect::<Vec<_>>())
+    let rows: Vec<Vec<String>> = skills
+        .iter()
+        .map(|s| {
+            let state = if s.enabled { "enabled" } else { "disabled" };
+            let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
+            vec![s.name.clone(), state.to_string(), source.to_string(), first_line(&s.description).to_string()]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn skill_modal_rows(skills: &[SkillInfo]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = skills
+        .iter()
+        .map(|s| {
+            let badge = if s.enabled { "[on]" } else { "[off]" };
+            let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
+            vec![badge.to_string(), s.name.clone(), source.to_string(), first_line(&s.description).to_string()]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn skill_detail_lines(detail: &SkillDetail) -> Vec<String> {
+    let state = if detail.info.enabled { "enabled" } else { "disabled" };
+    let source = if detail.info.source.is_empty() { "-" } else { detail.info.source.as_str() };
+    let mut out = vec![
+        format!("{} ({state}, {source})", detail.info.name),
+        format!("  path: {}", detail.info.path),
+        format!("  description: {}", detail.info.description),
+    ];
+    if !detail.files.is_empty() {
+        out.push(format!("  files: {}", detail.files.join(", ")));
+    }
+    if !detail.body.is_empty() {
+        out.push(String::new());
+        out.extend(detail.body.lines().map(str::to_string));
+    }
+    out
 }
 
 pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {

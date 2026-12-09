@@ -390,6 +390,7 @@ impl Agent {
     }
 
     fn fresh_system_prompt(&self) -> String {
+        let _ = self.deps.skills.refresh_if_changed();
         let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
         let budget = (self.deps.config.agent.fixed_prompt_tokens as usize).saturating_mul(4).saturating_sub(tools_bytes);
         let index = self.deps.skills.index();

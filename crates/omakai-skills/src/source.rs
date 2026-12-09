@@ -1,32 +1,93 @@
-//! Finding skills on disk.
+//! Finding and managing skills on disk.
 
-use crate::frontmatter;
-use anyhow::{Result, anyhow};
-use omakai_core::{SkillMeta, SkillSource, paths};
-use std::collections::BTreeMap;
+use crate::frontmatter::{self, NAME_RULE, valid_name};
+use crate::manage;
+use crate::{MAX_DESCRIPTION_CHARS, MAX_SKILL_BYTES};
+use anyhow::{Result, anyhow, bail};
+use omakai_core::{Config, SkillMeta, SkillSource, paths};
+use omakai_proto::{SkillDetail, SkillInfo, SkillInstallParams};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Where a skill was discovered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOrigin {
+    User,
+    Agents,
+    Bundled,
+    Omarchy,
+}
+
+impl SkillOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agents => "agents",
+            Self::Bundled => "bundled",
+            Self::Omarchy => "omarchy",
+        }
+    }
+}
 
 /// The skills found in a list of directories. Each skill is `<dir>/<any>/SKILL.md`; when a
 /// name appears in more than one directory, the earliest directory wins.
 ///
-/// Names, descriptions and bodies are read once and kept until [`SkillSource::reload`], so
-/// the index stays byte-stable between prompts.
+/// Names, descriptions and bodies are kept in memory until [`SkillSource::reload`] or
+/// [`SkillSource::refresh_if_changed`], so the index stays byte-stable between prompts.
 pub struct Skills {
     dirs: Vec<PathBuf>,
-    state: RwLock<State>,
+    sources: Vec<(PathBuf, SkillOrigin)>,
+    user_dir: PathBuf,
+    config_path: Option<PathBuf>,
     skip_omarchy: bool,
+    state: RwLock<State>,
+    mutate: Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
     skills: BTreeMap<String, Loaded>,
+    disabled: BTreeSet<String>,
     warnings: Vec<String>,
+    fingerprint: Fingerprint,
 }
 
 struct Loaded {
     meta: SkillMeta,
     body: String,
+    origin: SkillOrigin,
+    files: Vec<String>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    config: Option<FileStamp>,
+    dirs: Vec<DirStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirStamp {
+    exists: bool,
+    dir: Option<FileStamp>,
+    entries: Vec<EntryStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EntryStamp {
+    name: String,
+    skill_md: Option<FileStamp>,
+    companions: Vec<(String, FileStamp)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    ino: u64,
 }
 
 impl Skills {
@@ -35,26 +96,76 @@ impl Skills {
     pub fn discover() -> Result<Arc<Self>> {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let omarchy = std::env::var_os("OMARCHY_PATH").filter(|p| !p.is_empty()).map(PathBuf::from);
-        Self::with_dirs(search_dirs(
-            &paths::config_dir(),
+        let config_dir = paths::config_dir();
+        let sources = search_sources(
+            &config_dir,
             home.as_deref(),
             &paths::system_share_dir(),
             omarchy.as_deref(),
-        ))
+            true,
+        );
+        Self::with_sources(sources, config_dir.join("skills"), None, Vec::new(), false)
+    }
+
+    /// Skills configured for a daemon instance, honouring `[skills] include_omarchy` and
+    /// `[skills] disabled` from `config.toml`.
+    pub fn from_config(config: &Config) -> Result<Arc<Self>> {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let omarchy = std::env::var_os("OMARCHY_PATH").filter(|p| !p.is_empty()).map(PathBuf::from);
+        let config_dir = paths::config_dir();
+        let sources = search_sources(
+            &config_dir,
+            home.as_deref(),
+            &paths::system_share_dir(),
+            omarchy.as_deref(),
+            config.skills.include_omarchy,
+        );
+        Self::with_sources(
+            sources,
+            config_dir.join("skills"),
+            Some(Config::path()),
+            config.skills.disabled.clone(),
+            !config.skills.include_omarchy,
+        )
     }
 
     /// Skills from exactly these directories, in priority order. Missing directories are fine.
     pub fn with_dirs(dirs: Vec<PathBuf>) -> Result<Arc<Self>> {
-        let state = scan(&dirs, false);
-        Ok(Arc::new(Self { dirs, skip_omarchy: false, state: RwLock::new(state) }))
+        let user_dir = dirs.first().cloned().unwrap_or_else(|| paths::config_dir().join("skills"));
+        let sources = dirs.into_iter().map(|d| (d, SkillOrigin::User)).collect();
+        Self::with_sources(sources, user_dir, None, Vec::new(), false)
     }
 
     /// Like `with_dirs`, but leaves out the skills Omarchy ships for coding agents, also when
     /// a directory only links to them (Omarchy links them into `~/.agents/skills`). They are
     /// long and written for large models.
     pub fn without_omarchy(dirs: Vec<PathBuf>) -> Result<Arc<Self>> {
-        let state = scan(&dirs, true);
-        Ok(Arc::new(Self { dirs, skip_omarchy: true, state: RwLock::new(state) }))
+        let user_dir = dirs.first().cloned().unwrap_or_else(|| paths::config_dir().join("skills"));
+        let sources = dirs.into_iter().map(|d| (d, SkillOrigin::User)).collect();
+        Self::with_sources(sources, user_dir, None, Vec::new(), true)
+    }
+
+    /// Full constructor with explicit source categories, user skill directory, optional
+    /// `config.toml` path for persisting disabled skills, and initial disabled list.
+    pub fn with_sources(
+        sources: Vec<(PathBuf, SkillOrigin)>,
+        user_dir: PathBuf,
+        config_path: Option<PathBuf>,
+        disabled: Vec<String>,
+        skip_omarchy: bool,
+    ) -> Result<Arc<Self>> {
+        let dirs: Vec<PathBuf> = sources.iter().map(|(p, _)| p.clone()).collect();
+        let disabled: BTreeSet<String> = disabled.into_iter().collect();
+        let state = scan(&sources, disabled, skip_omarchy, config_path.as_deref());
+        Ok(Arc::new(Self {
+            dirs,
+            sources,
+            user_dir,
+            config_path,
+            skip_omarchy,
+            state: RwLock::new(state),
+            mutate: Mutex::new(()),
+        }))
     }
 
     /// The directories searched, in priority order.
@@ -67,29 +178,253 @@ impl Skills {
         self.read().warnings.clone()
     }
 
+    /// All discovered skills (both enabled and disabled), sorted by name.
+    /// Automatically picks up on-disk changes first.
+    pub fn list_all(&self) -> Vec<SkillInfo> {
+        let _ = self.refresh_if_changed();
+        let st = self.read();
+        list_all_from(&st)
+    }
+
+    /// Full metadata, companion files and body of one skill (including disabled skills).
+    /// Automatically picks up on-disk changes first.
+    pub fn show(&self, name: &str) -> Result<SkillDetail> {
+        let _ = self.refresh_if_changed();
+        let st = self.read();
+        detail_from(&st, name)
+    }
+
+    /// Enable or disable a skill, persisting the change to `config.toml` when configured,
+    /// and reload immediately.
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<Vec<SkillInfo>> {
+        let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.refresh_if_changed();
+
+        let next_disabled = {
+            let st = self.read();
+            if !st.skills.contains_key(name) {
+                bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            }
+            let mut set = st.disabled.clone();
+            if enabled {
+                set.remove(name);
+            } else {
+                set.insert(name.to_string());
+            }
+            set
+        };
+
+        if let Some(path) = &self.config_path {
+            let list: Vec<String> = next_disabled.iter().cloned().collect();
+            manage::update_disabled_in_config(path, &list)?;
+        }
+
+        let state = scan(&self.sources, next_disabled, self.skip_omarchy, self.config_path.as_deref());
+        let list = list_all_from(&state);
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
+        Ok(list)
+    }
+
+    /// Safely remove a user skill from `config_dir()/skills/<name>`. Refuses to remove
+    /// bundled, agents or Omarchy skills, suggesting `omakai skill disable <name>`.
+    pub fn remove(&self, name: &str) -> Result<Vec<SkillInfo>> {
+        if !valid_name(name) {
+            bail!("'{name}' cannot be a skill name: {NAME_RULE}.");
+        }
+        let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.refresh_if_changed();
+
+        let current_disabled = {
+            let st = self.read();
+            let Some(loaded) = st.skills.get(name) else {
+                bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            };
+            if loaded.origin != SkillOrigin::User {
+                bail!(
+                    "Cannot remove '{name}': it is a {} skill (not in {}). To turn it off, run: omakai skill disable {name}",
+                    loaded.origin.as_str(),
+                    self.user_dir.display()
+                );
+            }
+            st.disabled.clone()
+        };
+
+        manage::remove_user_skill_dir(&self.user_dir, name)?;
+
+        let mut next_disabled = current_disabled;
+        let mut state = scan(&self.sources, next_disabled.clone(), self.skip_omarchy, self.config_path.as_deref());
+        // If no shadowed skill with the same name remains, drop any stale disabled entry.
+        if !state.skills.contains_key(name) && next_disabled.remove(name) {
+            if let Some(path) = &self.config_path {
+                let list: Vec<String> = next_disabled.iter().cloned().collect();
+                manage::update_disabled_in_config(path, &list)?;
+            }
+            state = scan(&self.sources, next_disabled, self.skip_omarchy, self.config_path.as_deref());
+        }
+        let list = list_all_from(&state);
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
+        Ok(list)
+    }
+
+    /// Install a skill from a local `SKILL.md` file, a local skill directory, or an
+    /// `http(s)://` URL to a raw `SKILL.md`, then reload immediately.
+    pub async fn install(&self, params: SkillInstallParams) -> Result<SkillDetail> {
+        let fetched = manage::fetch_or_read_source(&params.source).await?;
+        let (skill_md, parsed) = if let Some(override_name) = params.name.as_deref() {
+            if !valid_name(override_name) {
+                bail!("'{override_name}' cannot be a skill name: {NAME_RULE}.");
+            }
+            // Validate original frontmatter first so missing description/frontmatter is reported clearly.
+            frontmatter::parse(&fetched.skill_md).map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            let rewritten = frontmatter::rewrite_name(&fetched.skill_md, override_name)
+                .map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            let parsed = frontmatter::parse(&rewritten).map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            (rewritten, parsed)
+        } else {
+            let parsed = frontmatter::parse(&fetched.skill_md)
+                .map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            (fetched.skill_md, parsed)
+        };
+
+        let desc_chars = parsed.description.chars().count();
+        if desc_chars > MAX_DESCRIPTION_CHARS {
+            bail!(
+                "Skill '{}' description is {desc_chars} characters; the limit is {MAX_DESCRIPTION_CHARS}.",
+                parsed.name
+            );
+        }
+        if parsed.body.len() > MAX_SKILL_BYTES {
+            bail!(
+                "Skill '{}' body is {} bytes; the limit is {MAX_SKILL_BYTES} bytes.",
+                parsed.name,
+                parsed.body.len()
+            );
+        }
+
+        let skill_name = parsed.name;
+        let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.refresh_if_changed();
+
+        let dest_dir = self.user_dir.join(&skill_name);
+        if !params.force {
+            if dest_dir.exists() || std::fs::symlink_metadata(&dest_dir).is_ok() {
+                bail!(
+                    "The skill '{skill_name}' already exists at {}. Pass --force to replace it, or use --name to pick another name.",
+                    dest_dir.display()
+                );
+            }
+            let st = self.read();
+            if let Some(existing) = st.skills.get(&skill_name) {
+                bail!(
+                    "A {} skill named '{skill_name}' already exists. Pass --force to override it, or use --name to pick another name.",
+                    existing.origin.as_str()
+                );
+            }
+        }
+
+        manage::write_skill_dir_atomic(&self.user_dir, &skill_name, &skill_md, &fetched.files, params.force)?;
+
+        let disabled = self.read_disabled_for_reload();
+        let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
+        let detail = detail_from(&state, &skill_name)?;
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
+        Ok(detail)
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {
         self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Re-read `[skills] disabled` from `config_path` when set, falling back to the current
+    /// in-memory disabled set if the file is temporarily invalid while being hand-edited.
+    fn read_disabled_for_reload(&self) -> BTreeSet<String> {
+        if let Some(path) = &self.config_path {
+            match Config::load_from(path) {
+                Ok(cfg) => return cfg.skills.disabled.into_iter().collect(),
+                Err(e) => {
+                    tracing::warn!("keeping previous disabled skills; cannot reload {}: {e:#}", path.display());
+                }
+            }
+        }
+        self.read().disabled.clone()
     }
 }
 
 impl SkillSource for Skills {
     fn index(&self) -> Vec<SkillMeta> {
-        self.read().skills.values().map(|s| s.meta.clone()).collect()
+        let st = self.read();
+        st.skills
+            .values()
+            .filter(|s| !st.disabled.contains(&s.meta.name))
+            .map(|s| s.meta.clone())
+            .collect()
     }
 
     fn load(&self, name: &str) -> Result<String> {
-        self.read()
-            .skills
-            .get(name)
-            .map(|s| s.body.clone())
-            .ok_or_else(|| anyhow!("No skill named '{name}'. Run `omakai skill list` to see the installed skills."))
+        let st = self.read();
+        match st.skills.get(name) {
+            Some(_) if st.disabled.contains(name) => {
+                bail!("The skill '{name}' is disabled. Re-enable it with: omakai skill enable {name}")
+            }
+            Some(s) => Ok(s.body.clone()),
+            None => bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills."),
+        }
     }
 
     fn reload(&self) -> Result<()> {
-        let state = scan(&self.dirs, self.skip_omarchy);
+        let disabled = self.read_disabled_for_reload();
+        let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
         *self.state.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
         Ok(())
     }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        let st = self.read();
+        st.skills.contains_key(name) && st.disabled.contains(name)
+    }
+
+    fn refresh_if_changed(&self) -> Result<bool> {
+        let current = fingerprint(&self.sources, self.config_path.as_deref());
+        if self.read().fingerprint == current {
+            return Ok(false);
+        }
+        let disabled = self.read_disabled_for_reload();
+        let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
+        *self.state.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        Ok(true)
+    }
+}
+
+fn list_all_from(state: &State) -> Vec<SkillInfo> {
+    state
+        .skills
+        .values()
+        .map(|loaded| SkillInfo {
+            name: loaded.meta.name.clone(),
+            description: loaded.meta.description.clone(),
+            path: loaded.meta.path.display().to_string(),
+            enabled: !state.disabled.contains(&loaded.meta.name),
+            source: loaded.origin.as_str().to_string(),
+        })
+        .collect()
+}
+
+fn detail_from(state: &State, name: &str) -> Result<SkillDetail> {
+    let loaded = state
+        .skills
+        .get(name)
+        .ok_or_else(|| anyhow!("No skill named '{name}'. Run `omakai skill list` to see the installed skills."))?;
+    Ok(SkillDetail {
+        info: SkillInfo {
+            name: loaded.meta.name.clone(),
+            description: loaded.meta.description.clone(),
+            path: loaded.meta.path.display().to_string(),
+            enabled: !state.disabled.contains(&loaded.meta.name),
+            source: loaded.origin.as_str().to_string(),
+        },
+        files: loaded.files.clone(),
+        body: loaded.body.clone(),
+    })
 }
 
 /// The standard search order. `home` is the user's home directory; `omarchy_path` is
@@ -101,24 +436,40 @@ pub fn search_dirs(
     share_dir: &Path,
     omarchy_path: Option<&Path>,
 ) -> Vec<PathBuf> {
-    const OMARCHY_SKILLS: &str = "default/agents/skills";
-    let mut dirs = vec![config_dir.join("skills")];
-    if let Some(home) = home {
-        dirs.push(home.join(".agents/skills"));
-    }
-    dirs.push(share_dir.join("skills"));
-    if let Some(home) = home {
-        dirs.push(home.join(".local/share/omarchy").join(OMARCHY_SKILLS));
-    }
-    if let Some(omarchy) = omarchy_path {
-        dirs.push(omarchy.join(OMARCHY_SKILLS));
-    }
-    dirs.push(Path::new("/usr/share/omarchy").join(OMARCHY_SKILLS));
+    search_sources(config_dir, home, share_dir, omarchy_path, true)
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .collect()
+}
 
-    let mut unique: Vec<PathBuf> = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        if !unique.contains(&dir) {
-            unique.push(dir);
+/// Like [`search_dirs`], paired with each directory's [`SkillOrigin`].
+pub fn search_sources(
+    config_dir: &Path,
+    home: Option<&Path>,
+    share_dir: &Path,
+    omarchy_path: Option<&Path>,
+    include_omarchy: bool,
+) -> Vec<(PathBuf, SkillOrigin)> {
+    const OMARCHY_SKILLS: &str = "default/agents/skills";
+    let mut dirs = vec![(config_dir.join("skills"), SkillOrigin::User)];
+    if let Some(home) = home {
+        dirs.push((home.join(".agents/skills"), SkillOrigin::Agents));
+    }
+    dirs.push((share_dir.join("skills"), SkillOrigin::Bundled));
+    if include_omarchy {
+        if let Some(home) = home {
+            dirs.push((home.join(".local/share/omarchy").join(OMARCHY_SKILLS), SkillOrigin::Omarchy));
+        }
+        if let Some(omarchy) = omarchy_path {
+            dirs.push((omarchy.join(OMARCHY_SKILLS), SkillOrigin::Omarchy));
+        }
+        dirs.push((Path::new("/usr/share/omarchy").join(OMARCHY_SKILLS), SkillOrigin::Omarchy));
+    }
+
+    let mut unique: Vec<(PathBuf, SkillOrigin)> = Vec::with_capacity(dirs.len());
+    for (dir, origin) in dirs {
+        if !unique.iter().any(|(existing, _)| existing == &dir) {
+            unique.push((dir, origin));
         }
     }
     unique
@@ -130,9 +481,17 @@ fn ships_with_omarchy(path: &Path) -> bool {
     real.to_string_lossy().contains("/omarchy/default/agents/skills/")
 }
 
-fn scan(dirs: &[PathBuf], skip_omarchy: bool) -> State {
-    let mut state = State::default();
-    for dir in dirs {
+fn scan(
+    sources: &[(PathBuf, SkillOrigin)],
+    disabled: BTreeSet<String>,
+    skip_omarchy: bool,
+    config_path: Option<&Path>,
+) -> State {
+    // Capture fingerprint before reading so a change racing the scan is picked up on the next check.
+    let fp = fingerprint(sources, config_path);
+    let mut state = State { disabled, fingerprint: fp, ..State::default() };
+
+    for (dir, base_origin) in sources {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -142,13 +501,20 @@ fn scan(dirs: &[PathBuf], skip_omarchy: bool) -> State {
             }
         };
         // Directory order is not defined by the OS; sort so a scan always gives the same result.
-        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| !e.file_name().to_str().is_some_and(|n| n.starts_with('.')))
+            .map(|e| e.path().join("SKILL.md"))
+            .filter(|p| p.is_file())
+            .collect();
         files.sort();
 
         for path in files {
-            if skip_omarchy && ships_with_omarchy(&path) {
+            let is_omarchy = *base_origin == SkillOrigin::Omarchy || ships_with_omarchy(&path);
+            if skip_omarchy && is_omarchy {
                 continue;
             }
+            let origin = if is_omarchy { SkillOrigin::Omarchy } else { *base_origin };
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -166,14 +532,85 @@ fn scan(dirs: &[PathBuf], skip_omarchy: bool) -> State {
                         tracing::debug!(skill = %parsed.name, hidden = %path.display(), used = %winner.meta.path.display(), "skill shadowed");
                         continue;
                     }
+                    let companions = path.parent().map(manage::collect_companion_files).unwrap_or_default();
                     let meta = SkillMeta { name: parsed.name.clone(), description: parsed.description, path };
-                    state.skills.insert(parsed.name, Loaded { meta, body: parsed.body });
+                    state.skills.insert(parsed.name, Loaded { meta, body: parsed.body, origin, files: companions });
                 }
                 Err(reason) => state.warn(format!("Skipped skill {}: {reason}.", path.display())),
             }
         }
     }
     state
+}
+
+fn fingerprint(sources: &[(PathBuf, SkillOrigin)], config_path: Option<&Path>) -> Fingerprint {
+    let config = config_path.and_then(file_stamp);
+    let dirs = sources.iter().map(|(dir, _)| dir_stamp(dir)).collect();
+    Fingerprint { config, dirs }
+}
+
+fn dir_stamp(dir: &Path) -> DirStamp {
+    let dir_meta = file_stamp(dir);
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return DirStamp { exists: false, dir: dir_meta, entries: Vec::new() };
+    };
+    let mut names: Vec<(String, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, e.path()))
+        })
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let entries = names
+        .into_iter()
+        .map(|(name, path)| {
+            let skill_md = file_stamp(&path.join("SKILL.md"));
+            let companions = if skill_md.is_some() {
+                manage::collect_companion_files(&path)
+                    .into_iter()
+                    .filter_map(|rel| {
+                        let stamp = file_stamp(&path.join(&rel))?;
+                        Some((rel, stamp))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            EntryStamp { name, skill_md, companions }
+        })
+        .collect();
+
+    DirStamp { exists: true, dir: dir_meta, entries }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (i64::try_from(d.as_secs()).unwrap_or(0), i64::from(d.subsec_nanos())));
+        Some(FileStamp { len: meta.len(), mtime_sec, mtime_nsec, ctime_sec: 0, ctime_nsec: 0, ino: 0 })
+    }
 }
 
 impl State {

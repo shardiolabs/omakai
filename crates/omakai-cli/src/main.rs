@@ -71,7 +71,7 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
-    /// List skills or create one
+    /// Manage skills: list, show, enable, disable, install, remove, new, reload
     Skill {
         #[command(subcommand)]
         action: Option<SkillCmd>,
@@ -280,10 +280,35 @@ pub enum ChannelCmd {
 
 #[derive(Subcommand)]
 pub enum SkillCmd {
+    /// List installed skills, their state and where they come from
     List {
         /// One JSON SkillInfo per line
         #[arg(long)]
         json: bool,
+    },
+    /// Show metadata, companion files and full body of one skill
+    Show {
+        name: String,
+        /// Print the protocol SkillDetail as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a disabled skill
+    Enable { name: String },
+    /// Disable a skill without deleting it
+    Disable { name: String },
+    /// Remove a user skill from ~/.config/omakai/skills/<name>
+    Remove { name: String },
+    /// Install a skill from a local SKILL.md file, directory or raw SKILL.md URL
+    Install {
+        /// Path to a SKILL.md file, a skill directory, or an http(s):// URL
+        source: String,
+        /// Install under a different skill name
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite an existing skill of the same name
+        #[arg(long)]
+        force: bool,
     },
     /// Create ~/.config/omakai/skills/<name>/SKILL.md from a template
     New { name: String },
