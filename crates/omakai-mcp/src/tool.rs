@@ -7,11 +7,37 @@ use rmcp::{Peer, RoleClient};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Per-server approval overrides from `mcp.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ToolOverrides {
+    pub(crate) always_ask: Vec<String>,
+    pub(crate) deny: Vec<String>,
+}
+
+impl ToolOverrides {
+    fn matches(patterns: &[String], server: &str, tool: &str) -> bool {
+        let full = format!("{server}__{tool}");
+        patterns.iter().any(|p| {
+            let p = p.trim();
+            p == "*" || p == tool || p == full
+        })
+    }
+
+    pub(crate) fn is_denied(&self, server: &str, tool: &str) -> bool {
+        Self::matches(&self.deny, server, tool)
+    }
+
+    pub(crate) fn is_always_ask(&self, server: &str, tool: &str) -> bool {
+        Self::matches(&self.always_ask, server, tool)
+    }
+}
+
 pub(crate) struct McpTool {
     server: String,
     tool: String,
     spec: ToolSpec,
     read_only: bool,
+    overrides: ToolOverrides,
     peer: Peer<RoleClient>,
     timeout: Duration,
     output_bytes: usize,
@@ -22,6 +48,7 @@ impl McpTool {
         server: &str,
         tool: rmcp::model::Tool,
         peer: Peer<RoleClient>,
+        overrides: ToolOverrides,
         timeout: Duration,
         output_bytes: usize,
     ) -> Self {
@@ -39,7 +66,16 @@ impl McpTool {
             description,
             parameters: Value::Object((*tool.input_schema).clone()),
         };
-        Self { server: server.to_string(), tool: tool.name.to_string(), spec, read_only, peer, timeout, output_bytes }
+        Self {
+            server: server.to_string(),
+            tool: tool.name.to_string(),
+            spec,
+            read_only,
+            overrides,
+            peer,
+            timeout,
+            output_bytes,
+        }
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -55,6 +91,18 @@ impl Tool for McpTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         let summary = format!("{} {} {}", self.server, self.tool, one_line(args, 160));
+        if self.overrides.is_denied(&self.server, &self.tool) {
+            return RiskDecision::deny(
+                summary,
+                format!("MCP tool `{}` on `{}` is denied by mcp.toml.", self.tool, self.server),
+            );
+        }
+        if self.overrides.is_always_ask(&self.server, &self.tool) {
+            return RiskDecision::ask_always(
+                summary,
+                format!("MCP tool `{}` on `{}` requires approval per mcp.toml.", self.tool, self.server),
+            );
+        }
         if self.read_only {
             RiskDecision::read_only(summary)
         } else {
@@ -217,5 +265,25 @@ mod tests {
         assert_eq!(flatten(&CallToolResult::success(vec![])), "(the tool returned nothing)");
         let structured = CallToolResult::structured(serde_json::json!({"n": 1}));
         assert!(flatten(&structured).contains("\"n\":1"), "{}", flatten(&structured));
+    }
+
+    #[test]
+    fn tool_overrides_match_raw_prefixed_and_wildcard() {
+        let overrides = ToolOverrides {
+            always_ask: vec!["echo".into(), "srv__read_file".into()],
+            deny: vec!["delete".into(), "srv__drop".into()],
+        };
+        assert!(overrides.is_always_ask("srv", "echo"));
+        assert!(overrides.is_always_ask("srv", "read_file"));
+        assert!(!overrides.is_always_ask("other", "read_file"));
+        assert!(!overrides.is_always_ask("srv", "other_tool"));
+        assert!(overrides.is_denied("srv", "delete"));
+        assert!(overrides.is_denied("srv", "drop"));
+        assert!(!overrides.is_denied("other", "drop"));
+        assert!(!overrides.is_denied("srv", "echo"));
+
+        let wild = ToolOverrides { always_ask: vec!["*".into()], deny: vec!["*".into()] };
+        assert!(wild.is_always_ask("srv", "anything"));
+        assert!(wild.is_denied("srv", "anything"));
     }
 }

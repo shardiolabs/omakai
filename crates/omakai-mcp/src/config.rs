@@ -47,6 +47,14 @@ pub struct ServerEntry {
     /// Extra environment for a local server.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Tools on this server that always require approval, even if marked read-only or with yolo on.
+    /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_ask: Vec<String>,
+    /// Tools on this server that are always denied, even if marked read-only.
+    /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
     /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sandbox: bool,
@@ -88,6 +96,8 @@ impl ServerEntry {
             client_id: None,
             enabled: true,
             env: BTreeMap::new(),
+            always_ask: vec![],
+            deny: vec![],
             sandbox: false,
             sandbox_rw: vec![],
             sandbox_ro: vec![],
@@ -166,8 +176,9 @@ impl McpFile {
         };
         let file: Self = toml::from_str(&text)
             .with_context(|| format!("{} is not valid; fix it or delete it and add the servers again", path.display()))?;
-        for name in file.servers.keys() {
+        for (name, entry) in &file.servers {
             validate_name(name).with_context(|| format!("in {}", path.display()))?;
+            validate_tool_overrides(name, entry).with_context(|| format!("in {}", path.display()))?;
         }
         Ok(file)
     }
@@ -235,6 +246,17 @@ pub fn validate_new_name(name: &str) -> Result<()> {
         bail!(
             "`{name}` is not a usable server name: start with a letter or digit, then use 1-32 letters, digits, `-` or `_`, without a double underscore"
         );
+    }
+    Ok(())
+}
+
+fn validate_tool_overrides(server: &str, entry: &ServerEntry) -> Result<()> {
+    for (field, patterns) in [("always_ask", &entry.always_ask), ("deny", &entry.deny)] {
+        if patterns.iter().any(|p| p.trim().is_empty()) {
+            bail!(
+                "`{field}` for server `{server}` contains an empty tool pattern; remove it or set a tool name, `{server}__<tool>`, or `*`"
+            );
+        }
     }
     Ok(())
 }
@@ -410,5 +432,38 @@ mod tests {
         }
         let reloaded = McpFile::load(&path).unwrap();
         assert!(reloaded.servers.contains_key("_legacy"));
+    }
+
+    #[test]
+    fn tool_overrides_round_trip_default_empty_and_reject_blank_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+
+        // Existing files without always_ask/deny load cleanly and omit empty lists when saved.
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\n").unwrap();
+        let loaded = McpFile::load(&path).unwrap();
+        assert!(loaded.servers["files"].always_ask.is_empty());
+        assert!(loaded.servers["files"].deny.is_empty());
+        let saved = loaded.to_toml().unwrap();
+        assert!(!saved.contains("always_ask") && !saved.contains("deny"), "{saved}");
+
+        // Populated overrides round-trip intact.
+        let mut with_overrides = loaded;
+        let entry = with_overrides.servers.get_mut("files").unwrap();
+        entry.always_ask = vec!["read_file".into(), "files__list_dir".into()];
+        entry.deny = vec!["delete_file".into(), "*".into()];
+        with_overrides.save(&path).unwrap();
+        let reloaded = McpFile::load(&path).unwrap();
+        assert_eq!(reloaded.servers["files"].always_ask, ["read_file", "files__list_dir"]);
+        assert_eq!(reloaded.servers["files"].deny, ["delete_file", "*"]);
+
+        // Blank entries fail with a plain message telling the user what to fix.
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\nalways_ask = [\"  \"]\n").unwrap();
+        let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+        assert!(err.contains("always_ask") && err.contains("files") && err.contains("files__<tool>"), "{err}");
+
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\ndeny = [\"\"]\n").unwrap();
+        let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+        assert!(err.contains("deny") && err.contains("files") && err.contains("files__<tool>"), "{err}");
     }
 }

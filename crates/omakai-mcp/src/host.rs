@@ -3,7 +3,7 @@
 use crate::config::{McpFile, ServerEntry, Target, validate_new_name};
 use crate::oauth::{self, LoginRequest, ServerCredentials};
 use crate::tokens::{TokenStore, default_token_store};
-use crate::tool::McpTool;
+use crate::tool::{McpTool, ToolOverrides};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use omakai_core::{Config, Tool, ToolProvider};
@@ -453,11 +453,19 @@ impl Connector {
                 return detach(slot).await;
             }
         };
+        let overrides = ToolOverrides { always_ask: entry.always_ask.clone(), deny: entry.deny.clone() };
         let mut tools: Vec<Arc<McpTool>> = Vec::with_capacity(listed.len());
         let mut seen = std::collections::BTreeSet::new();
         for tool in listed {
             if seen.insert(tool.name.to_string()) {
-                tools.push(Arc::new(McpTool::new(name, tool, client.peer().clone(), self.call_timeout, self.output_bytes)));
+                tools.push(Arc::new(McpTool::new(
+                    name,
+                    tool,
+                    client.peer().clone(),
+                    overrides.clone(),
+                    self.call_timeout,
+                    self.output_bytes,
+                )));
             }
         }
         tools.sort_by(|a, b| a.name().cmp(b.name()));
