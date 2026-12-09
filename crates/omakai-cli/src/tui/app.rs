@@ -9,6 +9,7 @@ use omakai_proto::{
     TranscriptEntry,
 };
 
+use super::mcp::{McpModal, McpOutcome};
 use super::picker::{Outcome, Picker};
 use crate::client::LOST;
 use crate::render;
@@ -39,7 +40,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("skills", "list the skills", Runs::Alias(&["skill", "list"])),
     ("trigger", "/trigger list, run, log, show, enable, disable, remove <name>", Runs::Cli),
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
-    ("mcp", "/mcp list, add, remove, enable, disable, login", Runs::Cli),
+    ("mcp", "manage the MCP servers; or: /mcp list, catalog, add, remove, enable, disable, login", Runs::Native),
+    ("connectors", "the same as /mcp", Runs::Native),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
@@ -90,6 +92,7 @@ pub enum Overlay {
     None,
     Models(Picker),
     Sessions(SessionList),
+    Mcp(McpModal),
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +121,8 @@ pub struct App {
     /// Request id of the running turn.
     turn: Option<u64>,
     switch: Option<u64>,
+    /// Request id of a `/mcp` or modal action so its reply updates the modal (unlike startup `McpList`).
+    mcp_req: Option<u64>,
     /// The turn streamed text, so the final reply's text is not shown again.
     streamed: bool,
     /// `-c`: the first session list loads its newest session instead of opening the list.
@@ -210,6 +215,53 @@ impl App {
                     _ => {}
                 }
                 return vec![];
+            }
+            Overlay::Mcp(modal) => {
+                return match modal.on_key(key) {
+                    McpOutcome::Stay => vec![],
+                    McpOutcome::Close => {
+                        self.overlay = Overlay::None;
+                        self.mcp_req = None;
+                        vec![]
+                    }
+                    McpOutcome::SetEnabled { name, enabled } => {
+                        let req = self.request(Call::McpSetEnabled { name, enabled });
+                        self.mcp_req = Some(req.id);
+                        vec![req]
+                    }
+                    McpOutcome::Reconnect(Some(name)) => {
+                        let req = self.request(Call::McpSetEnabled { name, enabled: true });
+                        self.mcp_req = Some(req.id);
+                        vec![req]
+                    }
+                    McpOutcome::Reconnect(None) => {
+                        let reload = self.request(Call::Reload);
+                        let list = self.request(Call::McpList);
+                        self.mcp_req = Some(list.id);
+                        vec![reload, list]
+                    }
+                    McpOutcome::Login(name) => {
+                        let req = self.request(Call::McpLogin { name });
+                        self.mcp_req = Some(req.id);
+                        vec![req]
+                    }
+                    McpOutcome::Remove(name) => {
+                        let req = self.request(Call::McpRemove { name });
+                        self.mcp_req = Some(req.id);
+                        vec![req]
+                    }
+                    McpOutcome::AddPreset(params) => {
+                        let req = self.request(Call::McpAdd(params));
+                        self.mcp_req = Some(req.id);
+                        vec![req]
+                    }
+                    McpOutcome::Prefill(text) => {
+                        self.overlay = Overlay::None;
+                        self.mcp_req = None;
+                        self.input = text;
+                        vec![]
+                    }
+                };
             }
             Overlay::None => {}
         }
@@ -343,6 +395,11 @@ impl App {
                 self.run_cli(command, cli(&["model"]));
                 return vec![];
             }
+            // `/mcp` or `/connectors` alone opens the interactive modal; with args it runs `omakai mcp ...`.
+            ("mcp" | "connectors", _) if !args.is_empty() => {
+                self.run_cli(command, cli(&["mcp"]));
+                return vec![];
+            }
             (_, Some(Runs::Cli)) => {
                 self.run_cli(command, cli(&[name]));
                 return vec![];
@@ -355,6 +412,11 @@ impl App {
         }
         match name {
             "model" | "models" => vec![self.request(Call::ModelList)],
+            "mcp" | "connectors" => {
+                let req = self.request(Call::McpList);
+                self.mcp_req = Some(req.id);
+                vec![req]
+            }
             "sessions" => vec![self.request(Call::SessionsList { limit: 20 })],
             "quit" | "q" | "exit" => {
                 self.quit = true;
@@ -400,6 +462,13 @@ impl App {
                         return vec![];
                     }
                 }
+                if self.mcp_req == Some(id) {
+                    self.mcp_req = None;
+                    if let Overlay::Mcp(modal) = &mut self.overlay {
+                        modal.on_error(error.message);
+                        return vec![];
+                    }
+                }
                 if self.turn == Some(id) {
                     self.end_turn();
                 }
@@ -413,6 +482,11 @@ impl App {
     pub fn on_disconnect(&mut self) {
         self.end_turn();
         self.state = None;
+        if self.mcp_req.take().is_some()
+            && let Overlay::Mcp(modal) = &mut self.overlay
+        {
+            modal.on_error(format!("{LOST} (or /daemon start here)."));
+        }
         // Say it once per outage, not on every key.
         if !self.lost || !matches!(self.entries.last(), Some(Entry::Error(text)) if text.starts_with(LOST)) {
             self.entries.push(Entry::Error(format!("{LOST} (or /daemon start here), then ask again.")));
@@ -485,7 +559,12 @@ impl App {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),
                 _ => self.notice(format!("{stage}: {message}")),
             },
-            Event::AuthUrl { url } => self.notice(format!("Open to sign in: {url}")),
+            Event::AuthUrl { url } => {
+                if let Overlay::Mcp(modal) = &mut self.overlay {
+                    modal.on_auth_url(&url);
+                }
+                self.notice(format!("Open to sign in: {url}"));
+            }
             Event::Status { status } => self.on_status(status),
         }
     }
@@ -551,7 +630,19 @@ impl App {
             Reply::Skills { skills } => self.skills = Some(skills.len()),
             // The chat shows channels through `/channel`, which prints the CLI's own list.
             Reply::Channels { .. } => {}
-            Reply::McpServers { servers } => self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len())),
+            Reply::McpServers { servers } => {
+                self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len()));
+                let open_or_update = self.mcp_req == Some(id) || matches!(self.overlay, Overlay::Mcp(_));
+                if self.mcp_req == Some(id) {
+                    self.mcp_req = None;
+                }
+                if open_or_update {
+                    match &mut self.overlay {
+                        Overlay::Mcp(modal) => modal.set_servers(servers),
+                        _ => self.overlay = Overlay::Mcp(McpModal::new(servers)),
+                    }
+                }
+            }
             Reply::Ok => {}
         }
         vec![]
@@ -1177,5 +1268,84 @@ mod tests {
         let first = app.on_reconnect();
         assert_eq!(first.iter().map(|r| r.call.clone()).collect::<Vec<_>>(), [Call::Status, Call::Subscribe]);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("again")));
+    }
+
+    #[test]
+    fn slash_mcp_and_connectors_open_modal_while_subcommands_run_cli() {
+        let mut app = App::new(false, None);
+        let start = app.start();
+        let startup_mcp_id = start.iter().find(|r| r.call == Call::McpList).unwrap().id;
+        let sample = vec![omakai_proto::McpServerInfo {
+            name: "files".into(),
+            target: "npx -y files-server".into(),
+            transport: "stdio".into(),
+            enabled: true,
+            state: "connected".into(),
+            detail: None,
+            tools: 3,
+        }];
+        // Startup `McpList` updates header counter without opening the modal.
+        app.on_frame(Frame::Result { id: startup_mcp_id, result: Reply::McpServers { servers: sample.clone() } });
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.mcp, Some((1, 1)));
+
+        // `/mcp` and `/connectors` with args run the CLI command instead of opening the modal.
+        assert!(type_text(&mut app, "/mcp list").is_empty());
+        assert!(type_text(&mut app, "/mcp catalog").is_empty());
+        assert!(type_text(&mut app, "/connectors catalog").is_empty());
+        assert_eq!(app.to_run, [vec!["mcp", "list"], vec!["mcp", "catalog"], vec!["mcp", "catalog"]]);
+        assert_eq!(app.overlay, Overlay::None);
+
+        // `/connectors` (or `/mcp` with no args) opens the modal.
+        let sent = type_text(&mut app, "/connectors");
+        assert_eq!(sent[0].call, Call::McpList);
+        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::McpServers { servers: sample.clone() } });
+        assert!(matches!(app.overlay, Overlay::Mcp(_)));
+
+        // Space toggles enabled -> false.
+        let sent = app.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(sent[0].call, Call::McpSetEnabled { name: "files".into(), enabled: false });
+        // Error on modal action stays inside the modal.
+        app.on_frame(Frame::Error { id: sent[0].id, error: ErrorBody { code: "internal".into(), message: "failed".into() } });
+        let Overlay::Mcp(modal) = &app.overlay else { panic!() };
+        assert_eq!(modal.footer(), "failed");
+
+        // Tab to Catalog, Enter on `filesystem` closes modal and prefills input.
+        app.on_key(key(KeyCode::Tab));
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert!(sent.is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.input, "/mcp add --preset filesystem ");
+    }
+
+    #[test]
+    fn mcp_modal_direct_add_sends_mcp_add_and_updates_on_reply() {
+        let mut app = App::new(false, None);
+        let sent = type_text(&mut app, "/mcp");
+        assert_eq!(sent[0].call, Call::McpList);
+        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::McpServers { servers: vec![] } });
+        app.on_key(key(KeyCode::Tab));
+        // Select `linear` (no extra args required).
+        let linear_idx = omakai_mcp::catalog().iter().position(|p| p.id == "linear").unwrap();
+        for _ in 0..linear_idx {
+            app.on_key(key(KeyCode::Down));
+        }
+        let sent = app.on_key(key(KeyCode::Enter));
+        let [req] = sent.as_slice() else { panic!("{sent:?}") };
+        assert!(matches!(&req.call, Call::McpAdd(p) if p.name == "linear" && p.target == "https://mcp.linear.app/mcp"));
+
+        let added = vec![omakai_proto::McpServerInfo {
+            name: "linear".into(),
+            target: "https://mcp.linear.app/mcp".into(),
+            transport: "http".into(),
+            enabled: true,
+            state: "needs_login".into(),
+            detail: Some("log in with: omakai mcp login linear".into()),
+            tools: 0,
+        }];
+        app.on_frame(Frame::Result { id: req.id, result: Reply::McpServers { servers: added } });
+        let Overlay::Mcp(modal) = &app.overlay else { panic!() };
+        assert_eq!(modal.tab, super::super::mcp::McpTab::Configured);
+        assert!(modal.footer().contains("omakai mcp login linear"), "{}", modal.footer());
     }
 }

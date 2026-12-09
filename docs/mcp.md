@@ -4,6 +4,8 @@ Omakai can use tools from MCP servers, local or remote. You choose which.
 
 ```
 omakai mcp list
+omakai mcp catalog             # ready-made servers
+omakai mcp add --preset linear
 omakai mcp add docs https://example.com/mcp
 omakai mcp add files -- npx -y files-server
 omakai mcp add files "npx -y files-server" --env ROOT=/srv/files
@@ -35,6 +37,52 @@ deny = ["delete_file"]
 ```
 
 `deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai daemon restart` to apply the change.
+
+## The catalog
+
+`omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it:
+
+```
+filesystem    none     Read and edit files inside the directories you allow
+    omakai mcp add --preset filesystem <directory>
+fetch         none     Fetch a web page as readable text
+    omakai mcp add --preset fetch
+memory        none     Notes that last across sessions, kept as a knowledge graph
+    omakai mcp add --preset memory
+playwright    none     Open and drive web pages in a browser
+    omakai mcp add --preset playwright
+context7      none     Current documentation for programming libraries
+    omakai mcp add --preset context7
+linear        sign-in  Issues, projects and cycles in Linear
+    omakai mcp add --preset linear
+notion        sign-in  Search and edit Notion pages and databases
+    omakai mcp add --preset notion
+github        key      Issues, pull requests, repositories and code search
+    omakai mcp add --preset github --env GITHUB_PERSONAL_ACCESS_TOKEN=<your key>
+brave-search  key      Web search through the Brave Search API
+    omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>
+```
+
+The second column says what the server needs before it works:
+
+- `none`: nothing. `filesystem` takes the directories it may touch: `omakai mcp add --preset filesystem ~/Documents`.
+- `sign-in`: add it, then run `omakai mcp login <name>` and finish in the browser.
+- `key`: a key you get from the vendor, given when adding: `omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>`. The value is stored in `~/.config/omakai/mcp.toml`, which only your user can read (mode 0600). It is also in your shell history, like anything typed on a command line. A preset that needs a key is not added without it; the error shows the command to run.
+
+A preset is added under its own name. `--name` gives it another, for a second copy or when the name is taken: `omakai mcp add --preset filesystem --name notes ~/Notes`. Words after the preset are added to a local server's command line, and `--sandbox` works as below.
+
+Local presets start a program that must be installed: Node.js (`npx`) for `filesystem`, `memory`, `playwright` and `brave-search`, uv (`uvx`) for `fetch`, Docker for `github`. `omakai mcp list` shows the error when it is missing. `omakai mcp catalog --json` prints one object per preset.
+
+## In the chat
+
+`/mcp`, or `/connectors`, opens a window with two tabs. `Tab` switches between them and `Esc` closes it.
+
+- **Configured** lists your servers with their state, transport and tool count. `↑` `↓` move, `Space` turns the selected server on or off, `r` connects it again, `l` signs in to a remote one in the browser, and `d` removes it after asking.
+- **Catalog** lists the presets. `Enter` adds the selected one. For `filesystem` it puts `/mcp add --preset filesystem ` in the input for you to finish with a directory. For a preset that needs a key it shows the command to run in a terminal, so the key is never typed into the chat.
+
+The window shows no environment values, and hides the password and the query string of a URL in a server's target. With words after it the command runs as in a terminal: `/mcp list`, `/mcp catalog`, `/mcp add --preset linear`.
+
+The bar widget has no such window: there `/mcp` and `/connectors` print the list of servers, and `/mcp catalog` and `/mcp add --preset <id>` work as above.
 
 ## Sandboxing local servers
 

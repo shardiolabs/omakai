@@ -461,6 +461,97 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
     assert_eq!(fake.calls(), [Call::McpLogin { name: "files".into() }]);
 }
 
+#[test]
+fn mcp_catalog_lists_every_preset_with_its_command_without_a_daemon() {
+    let down = Fake::down();
+    let run = down.run(&["mcp", "catalog"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    for id in ["filesystem", "fetch", "memory", "playwright", "context7", "linear", "notion", "github", "brave-search"] {
+        assert!(run.stdout.contains(&format!("omakai mcp add --preset {id}")), "missing preset `{id}`:\n{}", run.stdout);
+    }
+    assert!(run.stdout.contains("--env BRAVE_API_KEY=<your key>"), "{}", run.stdout);
+    assert!(run.stdout.contains("mcp.toml (mode 0600)"), "{}", run.stdout);
+    assert!(run.stdout.contains("omakai mcp login <name>"), "{}", run.stdout);
+
+    let json = down.run(&["mcp", "catalog", "--json"]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let entries: Vec<serde_json::Value> = lines(&json.stdout);
+    assert_eq!(entries.len(), 9);
+    assert!(entries.iter().any(|e| e["id"] == "linear" && e["transport"] == "http" && e["auth"] == "sign-in"));
+    assert!(entries.iter().any(|e| e["id"] == "github" && e["transport"] == "stdio" && e["auth"] == "key"));
+}
+
+#[test]
+fn mcp_add_preset_sends_the_preset_and_says_what_comes_next() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+
+    let run = fake.run(&["mcp", "add", "--preset", "linear"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Sign in with: omakai mcp login linear"), "{}", run.stdout);
+
+    let run = fake.run(&["mcp", "add", "--preset", "filesystem", "--name", "docs", "/srv/my docs"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+
+    let run = fake.run(&["mcp", "add", "--preset", "brave-search", "--env", "BRAVE_API_KEY=example"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("mcp.toml (mode 0600)"), "{}", run.stdout);
+    // Where the key went is said; the key is not.
+    assert!(!run.stdout.contains("example"), "{}", run.stdout);
+
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::McpAdd(McpAddParams {
+                name: "linear".into(),
+                target: "https://mcp.linear.app/mcp".into(),
+                ..Default::default()
+            }),
+            Call::McpAdd(McpAddParams {
+                name: "docs".into(),
+                target: "npx -y @modelcontextprotocol/server-filesystem '/srv/my docs'".into(),
+                ..Default::default()
+            }),
+            Call::McpAdd(McpAddParams {
+                name: "brave-search".into(),
+                target: "npx -y @brave/brave-search-mcp-server --transport stdio".into(),
+                env: vec![("BRAVE_API_KEY".into(), "example".into())],
+                ..Default::default()
+            }),
+        ]
+    );
+}
+
+#[test]
+fn mcp_add_refuses_an_incomplete_request_with_the_command_to_run() {
+    // Each is refused before the daemon is asked, so nothing half set up is ever stored.
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    for (args, next) in [
+        (&["mcp", "add", "--preset", "does-not-exist"][..], "omakai mcp catalog"),
+        (&["mcp", "add", "--preset", "github"], "Run: omakai mcp add --preset github --env GITHUB_PERSONAL_ACCESS_TOKEN=<your key>"),
+        (&["mcp", "add", "--preset", "github", "--name", "gh"], "Run: omakai mcp add --preset github --name gh --env"),
+        (&["mcp", "add", "--preset", "filesystem"], "Run: omakai mcp add --preset filesystem <directory>"),
+        (&["mcp", "add", "--preset", "linear", "extra"], "Run: omakai mcp add --preset linear"),
+        (&["mcp", "add"], "omakai mcp add <name> <command-or-url>"),
+        (&["mcp", "add", "docs"], "omakai mcp add <name> <command-or-url>"),
+    ] {
+        let run = fake.run(args);
+        assert_eq!(run.code, 2, "{args:?}: {}", run.stderr);
+        assert!(run.stderr.contains(next), "{args:?}: {}", run.stderr);
+    }
+    assert_eq!(fake.calls(), []);
+}
+
+#[test]
+fn mcp_add_shows_the_daemons_refusal_of_a_taken_name() {
+    let taken = "an MCP server named `linear` already exists. Remove it first with: omakai mcp remove linear, or add this one under another name (with a preset: --name <other>)";
+    let fake = Fake::start(move |r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: taken.into() } }]);
+    let run = fake.run(&["mcp", "add", "--preset", "linear"]);
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("omakai mcp remove linear") && run.stderr.contains("--name <other>"), "{}", run.stderr);
+    // No "sign in" after a failure.
+    assert!(!run.stdout.contains("omakai mcp login"), "{}", run.stdout);
+}
+
 // ---- skills and sessions ----
 
 #[test]

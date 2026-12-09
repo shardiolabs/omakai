@@ -168,7 +168,12 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
 fn say_servers(reply: Reply, json: bool) -> Result<()> {
     let Reply::McpServers { servers } = reply else { return Err(unexpected(&reply)) };
     let rows = |s: &[McpServerInfo]| render::mcp_rows(s);
-    say_rows(&servers, json, rows, "No MCP servers. Add one with: omakai mcp add <name> <command-or-url>");
+    say_rows(
+        &servers,
+        json,
+        rows,
+        "No MCP servers. See ready-made ones with: omakai mcp catalog, or add your own with: omakai mcp add <name> <command-or-url>",
+    );
     Ok(())
 }
 
@@ -200,21 +205,98 @@ fn resolve_sandbox_path(raw: &str) -> Result<String> {
     Ok(expanded.display().to_string())
 }
 
+/// `~` and `~/x` as a shell would have written them; anything else unchanged.
+fn expand_home(arg: &str, home: Option<&str>) -> String {
+    match (arg.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("{home}{rest}"),
+        _ => arg.to_string(),
+    }
+}
+
 pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
-    // Check arguments before talking to the daemon, so usage errors never depend on it.
+    // The catalog is built in, and arguments are checked before talking to the daemon, so
+    // neither depends on it running.
+    if let Some(McpCmd::Catalog { json }) = action {
+        for preset in omakai_mcp::catalog() {
+            if json {
+                say_json(&serde_json::json!({
+                    "id": preset.id,
+                    "description": preset.description,
+                    "transport": preset.transport(),
+                    "target": preset.target,
+                    "auth": preset.auth_label(),
+                    "add": preset.add_command(None),
+                    "hint": preset.setup_hint(),
+                }));
+            }
+        }
+        if !json {
+            // The whole command under each row, so a preset that needs a key or a directory
+            // is added right the first time.
+            for (row, preset) in render::mcp_catalog_rows(omakai_mcp::catalog()).iter().zip(omakai_mcp::catalog()) {
+                say(row);
+                say(&format!("    {}", preset.add_command(None)));
+            }
+            say("");
+            say("A key given with --env is stored in ~/.config/omakai/mcp.toml (mode 0600). Sign in to a `sign-in` one with: omakai mcp login <name>");
+        }
+        return Ok(());
+    }
+
     let action = match action {
-        Some(McpCmd::Add { name, target, env, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
+        Some(McpCmd::Add { preset, preset_name, args, env, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
             let sandbox_rw = sandbox_rw.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox_ro = sandbox_ro.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox = sandbox || !sandbox_rw.is_empty() || !sandbox_ro.is_empty() || no_net;
-            Ok(McpAddParams { name, target: target.join(" "), env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net: no_net })
+            if let Some(id) = preset {
+                let Some(found) = omakai_mcp::find_preset(&id) else {
+                    return Err(Usage(format!("There is no preset named `{id}`. See the list with: omakai mcp catalog")).into());
+                };
+                let home = std::env::var("HOME").ok();
+                let options = omakai_mcp::PresetOptions {
+                    name: preset_name,
+                    // Typed in the chat or the widget, no shell has expanded `~`.
+                    args: args.iter().map(|arg| expand_home(arg, home.as_deref())).collect(),
+                    env,
+                    sandbox,
+                    sandbox_rw,
+                    sandbox_ro,
+                    sandbox_no_net: no_net,
+                };
+                let params = found.build_params(options).map_err(|e| Usage(format!("{e:#}")))?;
+                let hint = found.added_hint(&params.name);
+                Ok((params, hint))
+            } else {
+                let Some((name, target)) = args.split_first().filter(|(_, target)| !target.is_empty()) else {
+                    return Err(Usage(
+                        "`omakai mcp add` needs a name and a URL or command line: omakai mcp add <name> <command-or-url>. For a ready-made one: omakai mcp catalog".into(),
+                    )
+                    .into());
+                };
+                let params = McpAddParams {
+                    name: name.clone(),
+                    target: target.join(" "),
+                    env,
+                    sandbox,
+                    sandbox_rw,
+                    sandbox_ro,
+                    sandbox_no_net: no_net,
+                };
+                Ok((params, None))
+            }
         }
         other => Err(other),
     };
     let mut client = Client::connect().await?;
     match action {
-        Ok(params) => say_servers(client.call(Call::McpAdd(params)).await?, false),
+        Ok((params, hint)) => {
+            say_servers(client.call(Call::McpAdd(params)).await?, false)?;
+            if let Some(hint) = hint {
+                say(&hint);
+            }
+            Ok(())
+        }
         Err(None) => say_servers(client.call(Call::McpList).await?, false),
         Err(Some(McpCmd::List { json })) => say_servers(client.call(Call::McpList).await?, json),
         Err(Some(McpCmd::Remove { name })) => say_servers(client.call(Call::McpRemove { name }).await?, false),
@@ -232,7 +314,7 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
                 .await?;
             say_servers(reply, false)
         }
-        Err(Some(McpCmd::Add { .. })) => unreachable!("handled above"),
+        Err(Some(McpCmd::Add { .. } | McpCmd::Catalog { .. })) => unreachable!("handled above"),
     }
 }
 
@@ -395,7 +477,7 @@ fn parse_env(pair: &str) -> Result<(String, String)> {
 }
 
 /// Best effort; the URL is printed either way.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     if let Some(opener) = find_in_path("xdg-open") {
         let _ = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
@@ -813,7 +895,18 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::approvals_mode;
+    use super::{approvals_mode, expand_home};
+
+    #[test]
+    fn only_a_leading_tilde_of_your_own_home_is_expanded() {
+        let home = Some("/srv/home");
+        assert_eq!(expand_home("~/notes", home), "/srv/home/notes");
+        assert_eq!(expand_home("~", home), "/srv/home");
+        for same in ["~other/notes", "/srv/~/notes", "notes", "--flag=~/x"] {
+            assert_eq!(expand_home(same, home), same);
+        }
+        assert_eq!(expand_home("~/notes", None), "~/notes");
+    }
 
     #[test]
     fn a_channel_mode_is_stored_the_same_whichever_spelling_was_typed() {

@@ -262,7 +262,7 @@ BarWidget {
     "/skills               what Omakai knows how to do",
     "/triggers             what runs on a schedule",
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
-    "/mcp list             MCP servers",
+    "/mcp                  MCP servers (also: /connectors, /mcp catalog, /mcp add --preset <id>)",
     "/channel list         chats that reach Omakai, such as WhatsApp",
     "/doctor               check the setup"
   ]
@@ -279,6 +279,7 @@ BarWidget {
     var argv = name === "keep" ? ["model", "keep"].concat(args)
       : name === "skills" ? ["skill", "list"]
       : name === "triggers" ? ["trigger", "list"]
+      : name === "connectors" ? ["mcp"].concat(args)
       : cliCommands.indexOf(name) >= 0 ? [name].concat(args)
       : null
     if (argv === null) { showOutput("/" + line, "Unknown command /" + name + ". Type /help for the list."); return false }
