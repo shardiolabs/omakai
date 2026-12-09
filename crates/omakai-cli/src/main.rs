@@ -297,11 +297,11 @@ pub enum SkillCmd {
     Enable { name: String },
     /// Disable a skill without deleting it
     Disable { name: String },
-    /// Remove a user skill from ~/.config/omakai/skills/<name>
+    /// Remove a user skill from ~/.config/omakai/skills/
     Remove { name: String },
-    /// Install a skill from a local SKILL.md file, directory or raw SKILL.md URL
+    /// Install a skill from a local SKILL.md file, directory or raw SKILL.md https:// URL
     Install {
-        /// Path to a SKILL.md file, a skill directory, or an http(s):// URL
+        /// Path to a SKILL.md file, a skill directory, or an https:// URL
         source: String,
         /// Install under a different skill name
         #[arg(long)]

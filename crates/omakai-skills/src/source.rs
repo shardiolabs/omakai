@@ -225,16 +225,16 @@ impl Skills {
         Ok(list)
     }
 
-    /// Safely remove a user skill from `config_dir()/skills/<name>`. Refuses to remove
-    /// bundled, agents or Omarchy skills, suggesting `omakai skill disable <name>`.
+    /// Safely remove the user skill directory the loaded skill came from under `config_dir()/skills/`.
+    /// Refuses to remove bundled, agents or Omarchy skills, suggesting `omakai skill disable <name>`.
     pub fn remove(&self, name: &str) -> Result<Vec<SkillInfo>> {
         if !valid_name(name) {
-            bail!("'{name}' cannot be a skill name: {NAME_RULE}.");
+            bail!("'{name}' cannot be a skill name: {NAME_RULE}. Run `omakai skill list` to see the installed skills.");
         }
         let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
         let _ = self.refresh_if_changed();
 
-        let current_disabled = {
+        let (skill_dir, current_disabled) = {
             let st = self.read();
             let Some(loaded) = st.skills.get(name) else {
                 bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
@@ -246,10 +246,17 @@ impl Skills {
                     self.user_dir.display()
                 );
             }
-            st.disabled.clone()
+            let Some(dir) = loaded.meta.path.parent() else {
+                bail!(
+                    "Cannot determine the directory for skill '{name}' (recorded at {}). Remove it manually from {} and run: omakai skill reload",
+                    loaded.meta.path.display(),
+                    self.user_dir.display()
+                );
+            };
+            (dir.to_path_buf(), st.disabled.clone())
         };
 
-        manage::remove_user_skill_dir(&self.user_dir, name)?;
+        manage::remove_user_skill_dir(&self.user_dir, &skill_dir, name)?;
 
         let mut next_disabled = current_disabled;
         let mut state = scan(&self.sources, next_disabled.clone(), self.skip_omarchy, self.config_path.as_deref());
@@ -267,35 +274,41 @@ impl Skills {
     }
 
     /// Install a skill from a local `SKILL.md` file, a local skill directory, or an
-    /// `http(s)://` URL to a raw `SKILL.md`, then reload immediately.
+    /// `https://` URL to a raw `SKILL.md`, then reload immediately.
     pub async fn install(&self, params: SkillInstallParams) -> Result<SkillDetail> {
         let fetched = manage::fetch_or_read_source(&params.source).await?;
         let (skill_md, parsed) = if let Some(override_name) = params.name.as_deref() {
             if !valid_name(override_name) {
-                bail!("'{override_name}' cannot be a skill name: {NAME_RULE}.");
+                bail!("'{override_name}' cannot be a skill name: {NAME_RULE}. Pass a valid name with --name <name>.");
             }
             // Validate original frontmatter first so missing description/frontmatter is reported clearly.
-            frontmatter::parse(&fetched.skill_md).map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
-            let rewritten = frontmatter::rewrite_name(&fetched.skill_md, override_name)
-                .map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
-            let parsed = frontmatter::parse(&rewritten).map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            frontmatter::parse(&fetched.skill_md).map_err(|reason| {
+                anyhow!("Invalid SKILL.md: {reason}. Fix the front matter in SKILL.md and run `omakai skill install` again.")
+            })?;
+            let rewritten = frontmatter::rewrite_name(&fetched.skill_md, override_name).map_err(|reason| {
+                anyhow!("Invalid SKILL.md: {reason}. Fix the front matter in SKILL.md and run `omakai skill install` again.")
+            })?;
+            let parsed = frontmatter::parse(&rewritten).map_err(|reason| {
+                anyhow!("Invalid SKILL.md: {reason}. Fix the front matter in SKILL.md and run `omakai skill install` again.")
+            })?;
             (rewritten, parsed)
         } else {
-            let parsed = frontmatter::parse(&fetched.skill_md)
-                .map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+            let parsed = frontmatter::parse(&fetched.skill_md).map_err(|reason| {
+                anyhow!("Invalid SKILL.md: {reason}. Fix the front matter in SKILL.md and run `omakai skill install` again.")
+            })?;
             (fetched.skill_md, parsed)
         };
 
         let desc_chars = parsed.description.chars().count();
         if desc_chars > MAX_DESCRIPTION_CHARS {
             bail!(
-                "Skill '{}' description is {desc_chars} characters; the limit is {MAX_DESCRIPTION_CHARS}.",
+                "Skill '{}' description is {desc_chars} characters; the limit is {MAX_DESCRIPTION_CHARS}. Shorten `description:` in SKILL.md and run `omakai skill install` again.",
                 parsed.name
             );
         }
         if parsed.body.len() > MAX_SKILL_BYTES {
             bail!(
-                "Skill '{}' body is {} bytes; the limit is {MAX_SKILL_BYTES} bytes.",
+                "Skill '{}' body is {} bytes; the limit is {MAX_SKILL_BYTES} bytes. Shorten the body in SKILL.md to at most {MAX_SKILL_BYTES} bytes and run `omakai skill install` again.",
                 parsed.name,
                 parsed.body.len()
             );

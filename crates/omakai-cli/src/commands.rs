@@ -474,29 +474,33 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
     Ok(())
 }
 
-/// Keep `http(s)://` URLs as-is; expand `~` and relative local paths against cwd so the
-/// daemon receives an unambiguous absolute path.
+/// Keep URLs as-is so the daemon validates the scheme; expand `~` and relative local paths
+/// against cwd so the daemon receives an unambiguous absolute path.
 fn resolve_skill_source(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Usage("Skill source cannot be empty. Pass a path or URL.".into()).into());
+        return Err(Usage("Skill source cannot be empty. Pass a path to SKILL.md, a skill directory, or an https:// URL.".into()).into());
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(trimmed.to_string());
     }
     let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
         let home = std::env::var_os("HOME")
-            .ok_or_else(|| Usage(format!("Cannot expand `{trimmed}`: HOME is not set.")))?;
+            .ok_or_else(|| Usage(format!("Cannot expand `{trimmed}`: HOME is not set. Pass an absolute path instead.")))?;
         PathBuf::from(home).join(rest)
     } else if trimmed == "~" {
-        let home = std::env::var_os("HOME").ok_or_else(|| Usage("Cannot expand `~`: HOME is not set.".into()))?;
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage("Cannot expand `~`: HOME is not set. Pass an absolute path instead.".into()))?;
         PathBuf::from(home)
     } else {
         let p = PathBuf::from(trimmed);
         if p.is_absolute() {
             p
         } else {
-            std::env::current_dir().context("cannot determine current directory")?.join(p)
+            std::env::current_dir()
+                .context("Cannot determine the current directory. Pass an absolute path to `omakai skill install`.")?
+                .join(p)
         }
     };
     Ok(expanded.display().to_string())

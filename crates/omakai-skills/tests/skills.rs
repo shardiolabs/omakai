@@ -811,3 +811,127 @@ fn refresh_if_changed_detects_disk_edits_additions_deletions_and_config_changes(
     assert!(skills.refresh_if_changed().unwrap(), "deleted skill triggers reload");
     assert!(skills.index().is_empty());
 }
+
+#[test]
+fn remove_deletes_loaded_directory_when_dir_name_differs_from_skill_name() {
+    // Case 1: skills/bar declares `name: baz`, skills/xyz declares `name: bar`.
+    // Removing `bar` must delete skills/xyz/ and keep skills/bar/ (`baz`) intact and listed.
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("skills");
+    write_skill(&user, "bar", &simple("baz", "Skill baz inside bar dir", "baz body"));
+    write_skill(&user, "xyz", &simple("bar", "Skill bar inside xyz dir", "bar body"));
+
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User)],
+        user.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    assert_eq!(names(&skills), ["bar", "baz"]);
+
+    let after = skills.remove("bar").unwrap();
+    assert!(!user.join("xyz").exists(), "skills/xyz/ (where `bar` lived) must be deleted");
+    assert!(user.join("bar/SKILL.md").exists(), "skills/bar/ (where `baz` lives) must stay intact");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].name, "baz");
+    assert_eq!(names(&skills), ["baz"]);
+    assert_eq!(skills.load("baz").unwrap(), "baz body");
+
+    // Case 2: skills/foo declares `name: bar` (no skills/bar/ directory exists).
+    // Removing `bar` must succeed and delete skills/foo/.
+    let root2 = TempDir::new().unwrap();
+    let user2 = root2.path().join("skills");
+    write_skill(&user2, "foo", &simple("bar", "Skill bar inside foo dir", "bar body"));
+
+    let skills2 = Skills::with_sources(
+        vec![(user2.clone(), omakai_skills::SkillOrigin::User)],
+        user2.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    assert_eq!(names(&skills2), ["bar"]);
+
+    let after2 = skills2.remove("bar").unwrap();
+    assert!(!user2.join("foo").exists(), "skills/foo/ must be deleted");
+    assert!(after2.is_empty());
+    assert!(skills2.index().is_empty());
+}
+
+#[tokio::test]
+async fn install_refuses_non_loopback_http_urls_with_guidance() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User)],
+        user.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+
+    for url in [
+        "http://example.com/my-skill/SKILL.md",
+        "HTTP://example.com/my-skill/SKILL.md",
+        "http://localhost.example.com/my-skill/SKILL.md",
+        "http://127.0.0.1.example.com/my-skill/SKILL.md",
+    ] {
+        let err = skills
+            .install(omakai_proto::SkillInstallParams { source: url.into(), name: None, force: false })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("https://"), "{url}: {err}");
+        assert!(err.contains("omakai skill install"), "{url}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn install_errors_include_actionable_next_steps() {
+    let root = TempDir::new().unwrap();
+    let user = root.path().join("user");
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User)],
+        user.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+
+    // More than 64 companion files: states the cap and tells the user what to do next.
+    let many = root.path().join("many-files");
+    write_skill(root.path(), "many-files", &simple("many-files", "Has too many files", "body"));
+    for i in 0..65 {
+        fs::write(many.join(format!("f{i:02}.txt")), "x").unwrap();
+    }
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: many.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("64") && err.contains("omakai skill install"), "{err}");
+
+    // Description over 160 chars and body over 6000 bytes both explain what to do next.
+    let long_desc = root.path().join("long-desc.md");
+    fs::write(&long_desc, simple("bad-desc", &"a".repeat(161), "ok")).unwrap();
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: long_desc.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("160") && err.contains("omakai skill install"), "{err}");
+
+    let long_body = root.path().join("long-body.md");
+    fs::write(&long_body, simple("bad-body", "Short desc", &"x".repeat(6001))).unwrap();
+    let err = skills
+        .install(omakai_proto::SkillInstallParams { source: long_body.display().to_string(), name: None, force: false })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("6000") && err.contains("omakai skill install"), "{err}");
+}

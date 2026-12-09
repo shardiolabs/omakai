@@ -2,7 +2,6 @@
 
 use crate::frontmatter::{NAME_RULE, valid_name};
 use anyhow::{Context, Result, anyhow, bail};
-use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,20 +81,27 @@ fn is_skipped_entry(name: &str, at_root: bool) -> bool {
     name.starts_with('.')
 }
 
-/// Read a skill from a local `SKILL.md` file, a local skill directory, or an `http(s)://` URL.
+/// Read a skill from a local `SKILL.md` file, a local skill directory, or an `https://` URL
+/// (plain `http://` is only accepted for loopback hosts, for local tests).
 pub(crate) async fn fetch_or_read_source(source: &str) -> Result<FetchedSkill> {
     let source = source.trim();
     if source.is_empty() {
         bail!("No skill source given. Pass a path to SKILL.md, a skill directory, or an https:// URL.");
     }
-    if source.starts_with("http://") || source.starts_with("https://") {
-        let skill_md = fetch_url(source).await?;
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let url = validate_skill_url(source)?;
+        let skill_md = fetch_url(url).await?;
         return Ok(FetchedSkill { skill_md, files: Vec::new() });
     }
 
     let path = PathBuf::from(source);
-    let meta = std::fs::metadata(&path)
-        .with_context(|| format!("Cannot find skill source '{}'. Check the path or URL.", path.display()))?;
+    let meta = std::fs::metadata(&path).with_context(|| {
+        format!(
+            "Cannot find skill source '{}'. Check the path or https:// URL and run `omakai skill install` again.",
+            path.display()
+        )
+    })?;
     if meta.is_file() {
         let skill_md = read_local_skill_md(&path)?;
         return Ok(FetchedSkill { skill_md, files: Vec::new() });
@@ -106,7 +112,10 @@ pub(crate) async fn fetch_or_read_source(source: &str) -> Result<FetchedSkill> {
             format!("No SKILL.md found in {}. Pass a skill directory containing SKILL.md or a path to SKILL.md.", path.display())
         })?;
         if skill_meta.file_type().is_symlink() || !skill_meta.file_type().is_file() {
-            bail!("{} must be a regular file, not a symbolic link or directory.", skill_path.display());
+            bail!(
+                "{} is not a regular file (it is a symbolic link or directory). Replace it with a regular SKILL.md file and run `omakai skill install` again.",
+                skill_path.display()
+            );
         }
         let skill_md = read_local_skill_md(&skill_path)?;
         let mut files = Vec::new();
@@ -114,16 +123,54 @@ pub(crate) async fn fetch_or_read_source(source: &str) -> Result<FetchedSkill> {
         collect_install_files(&path, Path::new(""), 0, &mut files, &mut total_bytes)?;
         return Ok(FetchedSkill { skill_md, files });
     }
-    bail!("'{}' is neither a file nor a directory.", path.display());
+    bail!(
+        "'{}' is neither a regular file nor a directory. Pass a path to SKILL.md, a skill directory, or an https:// URL.",
+        path.display()
+    );
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some(host) => host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]",
+        None => false,
+    }
+}
+
+fn validate_skill_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw).with_context(|| {
+        format!(
+            "'{raw}' is not a valid URL. Pass an https:// URL to a raw SKILL.md or a local path, then run `omakai skill install` again."
+        )
+    })?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(&parsed) => Ok(parsed),
+        "http" => bail!(
+            "Plain http:// URLs are not allowed ({raw}). Use an https:// URL or a local file or directory path instead, then run `omakai skill install` again."
+        ),
+        other => bail!(
+            "Unsupported URL scheme '{other}://' ({raw}). Use an https:// URL or a local file or directory path instead, then run `omakai skill install` again."
+        ),
+    }
 }
 
 fn read_local_skill_md(path: &Path) -> Result<String> {
-    let meta = std::fs::metadata(path).with_context(|| format!("Cannot read {}.", path.display()))?;
+    let meta = std::fs::metadata(path).with_context(|| {
+        format!("Cannot read {}. Check that the file exists and is readable, then run `omakai skill install` again.", path.display())
+    })?;
     if meta.len() > MAX_LOCAL_SKILL_MD_BYTES {
-        bail!("{} is {} bytes, which is too large for a skill file.", path.display(), meta.len());
+        bail!(
+            "{} is {} bytes, which exceeds the {MAX_LOCAL_SKILL_MD_BYTES}-byte limit. Shorten SKILL.md and run `omakai skill install` again.",
+            path.display(),
+            meta.len()
+        );
     }
-    let bytes = std::fs::read(path).with_context(|| format!("Cannot read {}.", path.display()))?;
-    String::from_utf8(bytes).map_err(|_| anyhow!("{} is not valid UTF-8 text. Save it as UTF-8.", path.display()))
+    let bytes = std::fs::read(path).with_context(|| {
+        format!("Cannot read {}. Check its permissions and run `omakai skill install` again.", path.display())
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow!("{} is not valid UTF-8 text. Save it as UTF-8 and run `omakai skill install` again.", path.display())
+    })
 }
 
 fn collect_install_files(
@@ -134,10 +181,14 @@ fn collect_install_files(
     total_bytes: &mut usize,
 ) -> Result<()> {
     if depth > MAX_WALK_DEPTH {
-        bail!("Skill directory {} is nested more than {MAX_WALK_DEPTH} levels deep.", root.display());
+        bail!(
+            "Skill directory {} is nested more than {MAX_WALK_DEPTH} levels deep. Flatten its subdirectories to at most {MAX_WALK_DEPTH} levels and run `omakai skill install` again.",
+            root.display()
+        );
     }
-    let entries = std::fs::read_dir(root.join(rel))
-        .with_context(|| format!("Cannot read directory {}.", root.join(rel).display()))?;
+    let entries = std::fs::read_dir(root.join(rel)).with_context(|| {
+        format!("Cannot read directory {}. Check its permissions and run `omakai skill install` again.", root.join(rel).display())
+    })?;
     let mut items: Vec<_> = entries.flatten().collect();
     items.sort_by_key(|e| e.file_name());
 
@@ -147,7 +198,9 @@ fn collect_install_files(
         if is_skipped_entry(name_str, depth == 0) {
             continue;
         }
-        let ft = entry.file_type().with_context(|| format!("Cannot inspect {}.", entry.path().display()))?;
+        let ft = entry.file_type().with_context(|| {
+            format!("Cannot inspect {}. Check its permissions and run `omakai skill install` again.", entry.path().display())
+        })?;
         if ft.is_symlink() {
             // Never copy symlinks out of untrusted skill directories.
             continue;
@@ -160,19 +213,30 @@ fn collect_install_files(
             collect_install_files(root, &next_rel, depth + 1, out, total_bytes)?;
         } else if ft.is_file() {
             if out.len() >= MAX_COMPANION_FILES {
-                bail!("Skill directory {} has more than {MAX_COMPANION_FILES} companion files.", root.display());
+                bail!(
+                    "Skill directory {} has more than {MAX_COMPANION_FILES} companion files. Remove extra files so at most {MAX_COMPANION_FILES} remain, then run `omakai skill install` again.",
+                    root.display()
+                );
             }
             let file_path = entry.path();
-            let meta = std::fs::metadata(&file_path)
-                .with_context(|| format!("Cannot read {}.", file_path.display()))?;
+            let meta = std::fs::metadata(&file_path).with_context(|| {
+                format!("Cannot read {}. Check its permissions and run `omakai skill install` again.", file_path.display())
+            })?;
             let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
             if total_bytes.saturating_add(len) > MAX_COMPANION_BYTES {
-                bail!("Companion files in {} exceed the 2 MB size limit.", root.display());
+                bail!(
+                    "Companion files in {} exceed the 2 MB size limit. Remove or shrink large files in the skill directory, then run `omakai skill install` again.",
+                    root.display()
+                );
             }
-            let bytes = std::fs::read(&file_path)
-                .with_context(|| format!("Cannot read {}.", file_path.display()))?;
+            let bytes = std::fs::read(&file_path).with_context(|| {
+                format!("Cannot read {}. Check its permissions and run `omakai skill install` again.", file_path.display())
+            })?;
             if total_bytes.saturating_add(bytes.len()) > MAX_COMPANION_BYTES {
-                bail!("Companion files in {} exceed the 2 MB size limit.", root.display());
+                bail!(
+                    "Companion files in {} exceed the 2 MB size limit. Remove or shrink large files in the skill directory, then run `omakai skill install` again.",
+                    root.display()
+                );
             }
             *total_bytes += bytes.len();
             out.push((next_rel, bytes));
@@ -181,37 +245,58 @@ fn collect_install_files(
     Ok(())
 }
 
-async fn fetch_url(url: &str) -> Result<String> {
+async fn fetch_url(url: reqwest::Url) -> Result<String> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() == "https"
+            || (attempt.url().scheme() == "http" && is_loopback_host(attempt.url()))
+        {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to a plain http:// URL is not allowed; use an https:// URL")
+        }
+    });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(redirect)
         .user_agent("omakai")
         .build()
-        .context("Could not initialize HTTP client")?;
+        .context("Could not initialize HTTP client. Check your system network/TLS setup or install from a local path with: omakai skill install <path>")?;
 
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("Could not download skill from {url}"))?;
+    let url_str = url.to_string();
+    let mut resp = client.get(url).send().await.with_context(|| {
+        format!("Could not download skill from {url_str}. Check the URL and your network connection, or download SKILL.md and install it from a local path.")
+    })?;
     if !resp.status().is_success() {
-        bail!("Could not download skill from {url}: HTTP {}.", resp.status());
+        bail!(
+            "Could not download skill from {url_str}: HTTP {}. Check that the URL points to a reachable raw SKILL.md file and run `omakai skill install` again.",
+            resp.status()
+        );
     }
     if let Some(len) = resp.content_length()
         && len > MAX_HTTP_SKILL_BYTES as u64
     {
-        bail!("The file at {url} is too large ({len} bytes; limit is {MAX_HTTP_SKILL_BYTES} bytes).");
+        bail!(
+            "The file at {url_str} is too large ({len} bytes; limit is {MAX_HTTP_SKILL_BYTES} bytes). Point to a raw SKILL.md file or shorten it, then run `omakai skill install` again."
+        );
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.with_context(|| format!("Error reading {url}"))? {
+    while let Some(chunk) = resp.chunk().await.with_context(|| {
+        format!("Error reading {url_str}. Check your network connection and run `omakai skill install` again.")
+    })? {
         if buf.len().saturating_add(chunk.len()) > MAX_HTTP_SKILL_BYTES {
-            bail!("The file at {url} is too large (over {MAX_HTTP_SKILL_BYTES} bytes).");
+            bail!(
+                "The file at {url_str} is too large (over {MAX_HTTP_SKILL_BYTES} bytes). Point to a raw SKILL.md file or shorten it, then run `omakai skill install` again."
+            );
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|_| anyhow!("The file at {url} is not valid UTF-8 text."))
+    String::from_utf8(buf).map_err(|_| {
+        anyhow!("The file at {url_str} is not valid UTF-8 text. Check that the URL points to a plain-text raw SKILL.md file.")
+    })
 }
 
 /// Write `SKILL.md` and companion files into `user_dir/<skill_name>/` atomically via a staging
@@ -224,7 +309,7 @@ pub(crate) fn write_skill_dir_atomic(
     replace: bool,
 ) -> Result<PathBuf> {
     if !valid_name(skill_name) {
-        bail!("'{skill_name}' cannot be a skill name: {NAME_RULE}.");
+        bail!("'{skill_name}' cannot be a skill name: {NAME_RULE}. Pass --name <valid-name> or fix `name:` in SKILL.md.");
     }
     std::fs::create_dir_all(user_dir)
         .with_context(|| format!("Could not create {}. Check that you can write to it.", user_dir.display()))?;
@@ -232,7 +317,10 @@ pub(crate) fn write_skill_dir_atomic(
     let dest = user_dir.join(skill_name);
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() {
-            bail!("Refusing to overwrite {}: it is a symbolic link.", dest.display());
+            bail!(
+                "Refusing to overwrite {}: it is a symbolic link. Remove the symlink manually or pass --name <other-name> to install under a different name.",
+                dest.display()
+            );
         }
         if !replace {
             bail!(
@@ -245,19 +333,24 @@ pub(crate) fn write_skill_dir_atomic(
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let staging = user_dir.join(format!(".{skill_name}.{pid}.{seq}.staging"));
-    std::fs::create_dir(&staging)
-        .with_context(|| format!("Could not create staging directory {}.", staging.display()))?;
+    std::fs::create_dir(&staging).with_context(|| {
+        format!("Could not create staging directory {}. Check permissions and free disk space in {}.", staging.display(), user_dir.display())
+    })?;
 
     let populate = || -> Result<()> {
         write_and_sync(&staging.join("SKILL.md"), skill_md.as_bytes())?;
         for (rel, bytes) in files {
             if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-                bail!("Refusing unsafe companion file path {}.", rel.display());
+                bail!(
+                    "Refusing unsafe companion file path {}. Remove or rename that entry in the skill directory and run `omakai skill install` again.",
+                    rel.display()
+                );
             }
             let dst = staging.join(rel);
             if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("Could not create {}.", parent.display()))?;
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Could not create {}. Check directory permissions and free disk space.", parent.display())
+                })?;
             }
             write_and_sync(&dst, bytes)?;
         }
@@ -272,17 +365,23 @@ pub(crate) fn write_skill_dir_atomic(
         let backup = user_dir.join(format!(".{skill_name}.{pid}.{seq}.old"));
         if let Err(e) = std::fs::rename(&dest, &backup) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(e).with_context(|| format!("Could not replace {}.", dest.display()));
+            return Err(e).with_context(|| {
+                format!("Could not replace {}. Check permissions on {} and try again.", dest.display(), user_dir.display())
+            });
         }
         if let Err(e) = std::fs::rename(&staging, &dest) {
             let _ = std::fs::rename(&backup, &dest);
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(e).with_context(|| format!("Could not install skill at {}.", dest.display()));
+            return Err(e).with_context(|| {
+                format!("Could not install skill at {}. Check permissions on {} and try again.", dest.display(), user_dir.display())
+            });
         }
         let _ = std::fs::remove_dir_all(&backup);
     } else if let Err(e) = std::fs::rename(&staging, &dest) {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(e).with_context(|| format!("Could not install skill at {}.", dest.display()));
+        return Err(e).with_context(|| {
+            format!("Could not install skill at {}. Check permissions on {} and try again.", dest.display(), user_dir.display())
+        });
     }
 
     Ok(dest.join("SKILL.md"))
@@ -293,42 +392,58 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(path)
-        .with_context(|| format!("Could not create {}.", path.display()))?;
+        .with_context(|| format!("Could not create {}. Check permissions and free disk space.", path.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .with_context(|| format!("Could not write {}.", path.display()))?;
+        .with_context(|| format!("Could not write {}. Check permissions and free disk space.", path.display()))?;
     Ok(())
 }
 
-/// Safely remove `user_dir/<name>`, rejecting invalid names, path traversal and symlinks.
-pub(crate) fn remove_user_skill_dir(user_dir: &Path, name: &str) -> Result<()> {
-    if !valid_name(name) {
-        bail!("'{name}' cannot be a skill name: {NAME_RULE}.");
-    }
-    let canon_user = std::fs::canonicalize(user_dir)
-        .with_context(|| format!("No user skills directory at {}.", user_dir.display()))?;
-    let target = user_dir.join(name);
-    let target_meta = std::fs::symlink_metadata(&target)
-        .with_context(|| format!("No user skill directory at {}.", target.display()))?;
+/// Safely remove `target` (the directory a loaded user skill came from), verifying it is not a
+/// symlink, is directly inside `user_dir`, and contains a regular `SKILL.md`.
+pub(crate) fn remove_user_skill_dir(user_dir: &Path, target: &Path, name: &str) -> Result<()> {
+    let canon_user = std::fs::canonicalize(user_dir).with_context(|| {
+        format!("No user skills directory at {}. Run `omakai skill list` to check where '{name}' is installed.", user_dir.display())
+    })?;
+    let target_meta = std::fs::symlink_metadata(target).with_context(|| {
+        format!("No user skill directory at {}. Run `omakai skill reload` to refresh the skill list.", target.display())
+    })?;
     if target_meta.file_type().is_symlink() {
-        bail!("Refusing to remove {}: it is a symbolic link.", target.display());
+        bail!(
+            "Refusing to remove {}: it is a symbolic link. Remove the symlink manually, or run: omakai skill disable {name}",
+            target.display()
+        );
     }
     if !target_meta.file_type().is_dir() {
-        bail!("Refusing to remove {}: it is not a directory.", target.display());
+        bail!(
+            "Refusing to remove {}: it is not a directory. Check {} manually, then run: omakai skill reload",
+            target.display(),
+            user_dir.display()
+        );
     }
-    let canon_target = std::fs::canonicalize(&target)
-        .with_context(|| format!("Could not inspect {}.", target.display()))?;
-    if canon_target.parent() != Some(canon_user.as_path()) || canon_target.file_name() != Some(OsStr::new(name)) {
-        bail!("Refusing to remove {}: path escapes {}.", target.display(), user_dir.display());
+    let canon_target = std::fs::canonicalize(target).with_context(|| {
+        format!("Could not inspect {}. Check its permissions and try again.", target.display())
+    })?;
+    if canon_target == canon_user || canon_target.parent() != Some(canon_user.as_path()) {
+        bail!(
+            "Refusing to remove {}: it is outside {}. Remove it manually, or run: omakai skill disable {name}",
+            target.display(),
+            user_dir.display()
+        );
     }
     let skill_file = target.join("SKILL.md");
-    let skill_meta = std::fs::symlink_metadata(&skill_file)
-        .with_context(|| format!("Refusing to remove {}: it does not contain SKILL.md.", target.display()))?;
+    let skill_meta = std::fs::symlink_metadata(&skill_file).with_context(|| {
+        format!("Refusing to remove {}: it does not contain SKILL.md. Check the directory manually, then run: omakai skill reload", target.display())
+    })?;
     if skill_meta.file_type().is_symlink() || !skill_meta.file_type().is_file() {
-        bail!("Refusing to remove {}: SKILL.md is not a regular file.", target.display());
+        bail!(
+            "Refusing to remove {}: SKILL.md is not a regular file. Check or remove it manually, then run: omakai skill reload",
+            target.display()
+        );
     }
-    std::fs::remove_dir_all(&target)
-        .with_context(|| format!("Could not remove {}.", target.display()))?;
+    std::fs::remove_dir_all(target).with_context(|| {
+        format!("Could not remove {}. Check permissions on {} and try again.", target.display(), user_dir.display())
+    })?;
     Ok(())
 }
 
@@ -338,14 +453,17 @@ pub(crate) fn update_disabled_in_config(path: &Path, disabled: &[String]) -> Res
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("Cannot read {}.", path.display())),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Cannot read {}. Check its permissions and try again.", path.display()));
+        }
     };
 
     let candidate = edit_skills_disabled_text(&existing, disabled);
     let updated = match toml::from_str::<omakai_core::Config>(&candidate) {
         Ok(parsed) if parsed.skills.disabled == disabled => candidate,
-        _ => update_disabled_via_table(&existing, disabled)
-            .with_context(|| format!("Cannot update [skills] disabled in {}.", path.display()))?,
+        _ => update_disabled_via_table(&existing, disabled).with_context(|| {
+            format!("Cannot update [skills] disabled in {}. Fix the syntax in {} and try again.", path.display(), path.display())
+        })?,
     };
 
     write_file_atomic(path, updated.as_bytes())
@@ -504,29 +622,32 @@ fn update_disabled_via_table(existing: &str, disabled: &[String]) -> Result<Stri
     let mut table: toml::Table = if existing.trim().is_empty() {
         toml::Table::new()
     } else {
-        toml::from_str(existing).context("config.toml is not valid TOML")?
+        toml::from_str(existing).context("config.toml is not valid TOML. Fix the syntax error and try again.")?
     };
     let skills = table
         .entry("skills".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let Some(skills_table) = skills.as_table_mut() else {
-        bail!("[skills] in config.toml is not a table");
+        bail!("[skills] in config.toml is not a table. Fix the [skills] section in config.toml and try again.");
     };
     skills_table.insert(
         "disabled".to_string(),
         toml::Value::Array(disabled.iter().cloned().map(toml::Value::String).collect()),
     );
-    let text = toml::to_string_pretty(&table).context("cannot serialize config.toml")?;
-    let parsed: omakai_core::Config = toml::from_str(&text).context("updated config.toml failed validation")?;
+    let text = toml::to_string_pretty(&table)
+        .context("Could not serialize config.toml. Check config.toml for unsupported values.")?;
+    let parsed: omakai_core::Config = toml::from_str(&text)
+        .context("Updated config.toml failed validation. Check [skills] in config.toml and try again.")?;
     if parsed.skills.disabled != disabled {
-        bail!("updated config.toml did not preserve disabled skills");
+        bail!("Updated config.toml did not preserve disabled skills. Check [skills] in config.toml and try again.");
     }
     Ok(text)
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}.", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Cannot create {}. Check directory permissions and try again.", dir.display()))?;
     }
     let existing_mode = {
         #[cfg(unix)]
@@ -549,16 +670,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(existing_mode.unwrap_or(0o600));
     }
-    let mut file = options.open(&tmp).with_context(|| format!("Cannot write {}.", tmp.display()))?;
+    let mut file = options.open(&tmp).with_context(|| {
+        format!("Cannot write {}. Check permissions and free disk space, then try again.", tmp.display())
+    })?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("Cannot write {}.", tmp.display()));
+        return Err(e).with_context(|| {
+            format!("Cannot write {}. Check permissions and free disk space, then try again.", tmp.display())
+        });
     }
     drop(file);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("Cannot replace {}.", path.display()));
+        return Err(e).with_context(|| {
+            format!("Cannot replace {}. Check permissions and try again.", path.display())
+        });
     }
     Ok(())
 }

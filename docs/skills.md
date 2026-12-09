@@ -28,7 +28,7 @@ omakai skill install https://example.invalid/my-skill/SKILL.md
 omakai skill install ./my-skill --name other-name --force
 ```
 
-Remove a user skill from `~/.config/omakai/skills/<name>`:
+Remove a user skill from `~/.config/omakai/skills/`:
 
 ```
 omakai skill remove <name>
