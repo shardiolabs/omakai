@@ -1,10 +1,12 @@
-use omakai_core::{CancellationToken, Config, Risk, ToolCtx, ToolProvider};
+use async_trait::async_trait;
+use omakai_core::{CancellationToken, Config, Risk, SecretOutcome, SecretRequester, ToolCtx, ToolProvider};
+use omakai_proto::{Event, SecretRequest};
 use omakai_vault::{
     FileSecretStore, KeyringOrFile, MemorySecretStore, SecretStore, SecretToolStore, Vault, VaultEntry, VaultHost,
     VaultKind, canonicalize_origin, check_env_var, check_name,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[tokio::test]
 async fn disabled_host_and_default_config_are_opt_in() {
@@ -242,11 +244,7 @@ async fn vault_exec_always_asks_denies_dangerous_commands_and_redacts_secret_exf
     let list_tool = tools.iter().find(|t| t.spec().name == "vault__list").unwrap();
     let exec_tool = tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
 
-    let ctx = ToolCtx {
-        session: "test".into(),
-        cwd: dir.path().to_path_buf(),
-        cancel: CancellationToken::new(),
-    };
+    let ctx = ToolCtx::new("test", dir.path().to_path_buf(), CancellationToken::new());
 
     // vault__list is ReadOnly, trusted local metadata, and never returns secrets.
     assert_eq!(list_tool.risk(&json!({})).risk, Risk::ReadOnly);
@@ -282,4 +280,106 @@ async fn vault_exec_always_asks_denies_dangerous_commands_and_redacts_secret_exf
     assert!(!out.content.contains(secret), "raw secret leaked: {}", out.content);
     // Verify base64 of the secret did not leak either.
     assert!(!out.content.contains("dG9rX0xpdmVTZWNyZXRfNDgyOTEwX1hZWg"), "base64 secret leaked: {}", out.content);
+}
+
+struct FakeRequester {
+    outcomes: Mutex<std::collections::VecDeque<SecretOutcome>>,
+    seen: Mutex<Vec<SecretRequest>>,
+}
+
+impl FakeRequester {
+    fn new(outcomes: Vec<SecretOutcome>) -> Arc<Self> {
+        Arc::new(Self { outcomes: Mutex::new(outcomes.into()), seen: Mutex::new(vec![]) })
+    }
+}
+
+#[async_trait]
+impl SecretRequester for FakeRequester {
+    async fn request_secret(&self, request: SecretRequest, _cancel: CancellationToken) -> SecretOutcome {
+        self.seen.lock().unwrap().push(request);
+        self.outcomes.lock().unwrap().pop_front().unwrap_or(SecretOutcome::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn vault_request_emits_events_supports_session_only_and_refuses_unattended() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new())));
+    let ephemeral_secret = "ephem_OneTimeSecret_773311";
+    let requester = FakeRequester::new(vec![
+        SecretOutcome::Submitted {
+            entry_name: "github".into(),
+            saved: false,
+            username: Some("octocat".into()),
+            ephemeral_secret: Some(ephemeral_secret.into()),
+        },
+        SecretOutcome::Cancelled,
+    ]);
+
+    let mut config = Config::default();
+    config.vault.enabled = true;
+    let host = VaultHost::with_vault_and_requester(&config, vault.clone(), Some(requester.clone()));
+    let tools = host.tools().await;
+    assert_eq!(tools.len(), 3);
+
+    let req_tool = tools.iter().find(|t| t.spec().name == "vault__request").unwrap();
+    let exec_tool = tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
+
+    // Unattended turns cannot prompt the user for secrets.
+    let mut unattended_ctx = ToolCtx::new("s-unattended", dir.path().to_path_buf(), CancellationToken::new());
+    unattended_ctx.unattended = true;
+    let denied = req_tool
+        .call(json!({"name": "github", "prompt": "GitHub token", "env_var": "GITHUB_TOKEN"}), &unattended_ctx)
+        .await;
+    assert!(denied.is_error);
+    assert!(denied.content.contains("unattended"));
+
+    // Interactive session: vault__request emits SecretRequested + SecretResolved, stages ephemeral secret.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut ctx = ToolCtx::new("s-chat", dir.path().to_path_buf(), CancellationToken::new());
+    ctx.events = Some(tx);
+
+    let res = req_tool
+        .call(
+            json!({
+                "name": "github",
+                "kind": "token",
+                "origin": "https://api.github.com",
+                "env_var": "GITHUB_TOKEN",
+                "prompt": "GitHub personal access token"
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!res.is_error, "{}", res.content);
+    assert!(res.content.contains("this session only"));
+    assert!(!res.content.contains(ephemeral_secret));
+    // Nothing written to disk for session-only secret.
+    assert!(vault.list().unwrap().is_empty());
+
+    let ev1 = rx.recv().await.unwrap();
+    let ev2 = rx.recv().await.unwrap();
+    assert!(matches!(ev1, Event::SecretRequested { ref request } if request.name == "github" && request.origin.as_deref() == Some("https://api.github.com")));
+    assert!(matches!(ev2, Event::SecretResolved { submitted: true, saved: false, .. }));
+
+    // Immediately usable by vault__exec in the same session, still always_ask + redacted!
+    let risk = exec_tool.risk(&json!({"entry": "github", "command": "echo $GITHUB_TOKEN"}));
+    assert_eq!(risk.risk, Risk::Ask);
+    assert!(risk.always_ask);
+    let exec_out = exec_tool.call(json!({"entry": "github", "command": "printf 'ok:%s' \"$GITHUB_TOKEN\""}), &ctx).await;
+    assert!(!exec_out.is_error, "{}", exec_out.content);
+    assert!(exec_out.content.contains("ok:[REDACTED:vault:github]"));
+    assert!(!exec_out.content.contains(ephemeral_secret));
+
+    // Requesting the same entry again in this session reuses it without prompting again.
+    let before = requester.seen.lock().unwrap().len();
+    let again = req_tool.call(json!({"name": "github", "prompt": "GitHub token"}), &ctx).await;
+    assert!(!again.is_error);
+    assert!(again.content.contains("already has a secret"));
+    assert_eq!(requester.seen.lock().unwrap().len(), before);
+
+    // Cancelled request returns an error instructing the model not to retry automatically.
+    let cancelled = req_tool.call(json!({"name": "other", "prompt": "Other key"}), &ctx).await;
+    assert!(cancelled.is_error);
+    assert!(cancelled.content.contains("cancelled"));
 }

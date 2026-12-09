@@ -470,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn shell_stops_a_command_at_the_timeout() {
         let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default()).with_timeout(Duration::from_secs(3));
-        let ctx = ToolCtx { session: "s".into(), cwd: std::env::temp_dir(), cancel: CancellationToken::new() };
+        let ctx = ToolCtx::new("s", std::env::temp_dir(), CancellationToken::new());
         let started = std::time::Instant::now();
         let out = tool.call(json!({"command": "echo before; sleep 30; echo finished"}), &ctx).await;
         assert!(started.elapsed() < Duration::from_secs(15));

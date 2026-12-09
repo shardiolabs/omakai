@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Kind, Overlay, SessionList};
 use super::picker::Picker;
-use super::vault::{self, AddField, VaultMode, VaultOverlay};
+use super::vault::{self, AddField, SecretPromptField, SecretPromptModal, VaultMode, VaultOverlay};
 use crate::render;
 
 fn dim() -> Style {
@@ -56,9 +56,17 @@ fn logo_lines() -> Vec<Line<'static>> {
 pub fn chat(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let approval = app.approval_prompt();
+    let secret_card = if approval.is_none() { app.secret_card() } else { None };
     // The whole command must be readable before it is approved: wrap it, up to a few rows.
     let question_rows: Vec<String> =
         approval.as_ref().map(|(question, _)| render::wrap(question, usize::from(area.width.max(1)))).unwrap_or_default().into_iter().take(6).collect();
+    let prompt_rows: u16 = if approval.is_some() {
+        u16::try_from(question_rows.len()).unwrap_or(1) + 1
+    } else if secret_card.is_some() {
+        4
+    } else {
+        0
+    };
     // The header shrinks with the window: the cube goes first, then the text.
     let header_rows = if area.height >= 20 && area.width >= 40 { 6 } else if area.height >= 10 { 2 } else { 0 };
     let roomy = header_rows > 0;
@@ -66,7 +74,7 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         Constraint::Length(header_rows),
         Constraint::Length(if roomy { 1 } else { 0 }),
         Constraint::Min(1),
-        Constraint::Length(if approval.is_some() { u16::try_from(question_rows.len()).unwrap_or(1) + 1 } else { 0 }),
+        Constraint::Length(prompt_rows),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -113,6 +121,17 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         let mut lines: Vec<Line> = question_rows.iter().map(|row| Line::styled(row.clone(), Style::new().fg(Color::Yellow))).collect();
         lines.push(Line::styled(keys, Style::new().add_modifier(Modifier::BOLD)));
         frame.render_widget(Paragraph::new(lines), approval_area);
+    } else if let Some((detail, keys)) = secret_card {
+        let block = Block::bordered()
+            .title(" Secure Store ")
+            .border_style(Style::new().fg(Color::Cyan));
+        let inner = block.inner(approval_area);
+        frame.render_widget(block, approval_area);
+        let lines = vec![
+            Line::styled(render::truncate(&detail, usize::from(inner.width)), Style::new().add_modifier(Modifier::BOLD)),
+            Line::styled(render::truncate(&keys, usize::from(inner.width)), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), rule);
@@ -151,6 +170,10 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             };
             let inner = popup(frame, transcript, title, rows);
             vault_popup(frame, inner, v);
+        }
+        Overlay::SecretPrompt(modal) => {
+            let inner = popup(frame, transcript, " Secure credentials store ", SecretPromptField::ALL.len() + 4);
+            secret_prompt_popup(frame, inner, modal);
         }
     }
 }
@@ -286,6 +309,80 @@ fn vault_popup(frame: &mut Frame, area: Rect, overlay: &VaultOverlay) {
     }
 }
 
+fn secret_prompt_popup(frame: &mut Frame, area: Rect, modal: &SecretPromptModal) {
+    let [subtitle, _, body, _, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let sub = match &modal.request.env_var {
+        Some(var) => format!("{}  (${var})", modal.request.prompt),
+        None => modal.request.prompt.clone(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            render::truncate(&sub, usize::from(subtitle.width)),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        subtitle,
+    );
+
+    let mut lines = Vec::with_capacity(SecretPromptField::ALL.len());
+    let mut cursor: Option<(u16, u16)> = None;
+    let width = usize::from(body.width);
+    for (i, field) in SecretPromptField::ALL.iter().copied().enumerate() {
+        let active = modal.focus == field;
+        let marker = if active { "› " } else { "  " };
+        let label = format!("{marker}{:<9} ", field.label(modal.kind));
+        let label_w = label.width();
+        let val = modal.value(field);
+        let room = width.saturating_sub(label_w + 1);
+        let line = if val.is_empty() {
+            let ph = render::truncate(field.placeholder(modal.kind), room);
+            if active && field != SecretPromptField::Save && i < usize::from(body.height) {
+                cursor = Some((body.x + u16::try_from(label_w).unwrap_or(0), body.y + u16::try_from(i).unwrap_or(0)));
+            }
+            Line::from(vec![
+                Span::styled(label, if active { Style::new().add_modifier(Modifier::BOLD) } else { dim() }),
+                Span::styled(ph, dim()),
+            ])
+        } else {
+            let mut shown = val.as_str();
+            while shown.width() > room {
+                let mut chars = shown.chars();
+                chars.next();
+                shown = chars.as_str();
+            }
+            if active && field != SecretPromptField::Save && i < usize::from(body.height) {
+                let x = body.x + u16::try_from(label_w + shown.width()).unwrap_or(0);
+                cursor = Some((x.min(body.x + body.width.saturating_sub(1)), body.y + u16::try_from(i).unwrap_or(0)));
+            }
+            let val_style = if field == SecretPromptField::Save && modal.save {
+                Style::new().fg(Color::Green).add_modifier(if active { Modifier::BOLD } else { Modifier::empty() })
+            } else if active {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            Line::from(vec![
+                Span::styled(label, if active { Style::new().add_modifier(Modifier::BOLD) } else { dim() }),
+                Span::styled(shown.to_string(), val_style),
+            ])
+        };
+        lines.push(line);
+    }
+    frame.render_widget(Paragraph::new(lines), body);
+    if let Some(pos) = cursor {
+        frame.set_cursor_position(pos);
+    }
+    let style = if modal.error.is_some() { Style::new().fg(Color::Red) } else { dim() };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&modal.footer(), usize::from(footer.width)), style)), footer);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +491,35 @@ mod tests {
         assert!(joined.contains("Vault · Add Entry"), "{joined}");
         assert!(joined.contains("••••••"), "{joined}");
         assert!(!joined.contains("ghp_"), "{joined}");
+    }
+
+    #[test]
+    fn secret_request_card_and_modal_render_masked() {
+        let mut app = App::new(false, None);
+        let req = omakai_proto::SecretRequest {
+            id: "sec-draw".into(),
+            session: "s".into(),
+            name: "hotmail".into(),
+            kind: "login".into(),
+            origin: Some("https://login.live.com".into()),
+            username: Some("alice@example.com".into()),
+            env_var: None,
+            prompt: "Sign in to login.live.com".into(),
+        };
+        app.on_frame(ProtoFrame::Event { id: 1, event: Event::SecretRequested { request: req } });
+        let card = screen(&mut app, 90, 20).join("\n");
+        assert!(card.contains("Secure Store"), "{card}");
+        assert!(card.contains("Sign in to login.live.com"), "{card}");
+        assert!(card.contains("[Enter] Add secret"), "{card}");
+
+        app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE));
+        let pw = "HiddenPassword99!";
+        app.on_paste(pw);
+        let modal = screen(&mut app, 90, 24).join("\n");
+        assert!(modal.contains("Secure credentials store"), "{modal}");
+        assert!(modal.contains("https://login.live.com"), "{modal}");
+        assert!(modal.contains("[x] Save to secure credentials store"), "{modal}");
+        assert!(modal.contains("••••••••"), "{modal}");
+        assert!(!modal.contains(pw), "password must never render unmasked");
     }
 }

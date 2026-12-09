@@ -379,10 +379,12 @@ pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
     file
 }
 
-/// High-level vault combining non-secret metadata (`vault.toml`) and private secret storage.
+/// High-level vault combining non-secret metadata (`vault.toml`), private secret storage,
+/// and optional session-scoped in-memory ephemeral secrets (never written to disk).
 pub struct Vault {
     meta_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    ephemeral: Mutex<HashMap<(String, String), (VaultEntry, String)>>,
 }
 
 impl Vault {
@@ -393,7 +395,7 @@ impl Vault {
     }
 
     pub fn new(meta_path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
-        Self { meta_path, secrets }
+        Self { meta_path, secrets, ephemeral: Mutex::new(HashMap::new()) }
     }
 
     fn read_file(&self) -> Result<VaultFile> {
@@ -495,6 +497,96 @@ impl Vault {
             .await?
             .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
         Ok((entry, secret))
+    }
+
+    /// Store a session-only secret in memory (never written to disk).
+    pub fn set_ephemeral(&self, session: &str, name: &str, mut entry: VaultEntry, secret: String) -> Result<()> {
+        check_name(name)?;
+        if secret.is_empty() {
+            bail!("secret value is empty; nothing was stored");
+        }
+        if let Some(raw_origin) = entry.origin.take() {
+            entry.origin = Some(canonicalize_origin(&raw_origin, true)?);
+        }
+        if entry.kind == VaultKind::Login && entry.origin.is_none() {
+            bail!("a `login` vault entry requires `--origin https://<host>` so it can never be filled on another site");
+        }
+        if let Some(ref var) = entry.env_var {
+            check_env_var(var)?;
+        }
+        self.ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((session.to_string(), name.to_string()), (entry, secret));
+        Ok(())
+    }
+
+    /// List ephemeral entries for a session (metadata only; never returns secrets).
+    pub fn list_ephemeral(&self, session: &str) -> Vec<(String, VaultEntry)> {
+        let mut out: Vec<(String, VaultEntry)> = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|((s, _), _)| s == session)
+            .map(|((_, name), (meta, _))| (name.clone(), meta.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Look up metadata from persistent `vault.toml`, falling back to any in-memory session entry.
+    pub fn get_meta_any(&self, name: &str) -> Result<Option<VaultEntry>> {
+        if let Some(meta) = self.get_meta(name)? {
+            return Ok(Some(meta));
+        }
+        Ok(self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|((_, n), _)| n == name)
+            .map(|(_, (meta, _))| meta.clone()))
+    }
+
+    /// True when `name` already has a stored or session-only secret available.
+    pub async fn has_secret_in_session(&self, session: &str, name: &str) -> bool {
+        if check_name(name).is_err() {
+            return false;
+        }
+        if self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&(session.to_string(), name.to_string()))
+        {
+            return true;
+        }
+        if let Ok(Some(_)) = self.get_meta(name)
+            && let Ok(Some(val)) = self.secrets.load(name).await
+        {
+            return !val.is_empty();
+        }
+        false
+    }
+
+    /// Retrieve `(env_var, secret)` for `session`, checking persistent storage then session-only memory.
+    pub async fn secret_for_env_in_session(&self, session: &str, name: &str) -> Result<(String, String)> {
+        check_name(name)?;
+        if let Some((meta, secret)) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_string(), name.to_string()))
+            .cloned()
+        {
+            let env_var = meta.env_var.ok_or_else(|| {
+                anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
+            })?;
+            check_env_var(&env_var)?;
+            return Ok((env_var, secret));
+        }
+        self.secret_for_env(name).await
     }
 
     /// Retrieve `(env_var, secret)` for an entry that has an `env_var` configured.

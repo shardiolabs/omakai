@@ -630,7 +630,13 @@ impl Agent {
             }
         }
 
-        let ctx = ToolCtx { session: turn.session.to_string(), cwd: turn.cwd.clone(), cancel: turn.cancel.clone() };
+        let ctx = ToolCtx {
+            session: turn.session.to_string(),
+            cwd: turn.cwd.clone(),
+            cancel: turn.cancel.clone(),
+            events: Some(turn.events.clone()),
+            unattended: turn.unattended.is_some(),
+        };
         let output = tokio::select! {
             output = tool.call(args, &ctx) => output,
             _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),

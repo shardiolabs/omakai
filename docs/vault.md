@@ -10,11 +10,14 @@ Omakai includes an optional local credential vault so API tokens, keys, and web 
 
 ## Managing entries
 
-### In the TUI chat (`/vault`)
+### In the TUI chat (on-demand Secure Store & `/vault`)
 
-Inside `omakai`, you can manage and use credentials without leaving the chat or exposing secrets in the transcript:
+Inside `omakai`, secrets are requested and stored fluidly during a conversation without ever exposing secret values to the model or transcript:
 
-- **`/vault`** opens the interactive Vault overlay: browse entries (`↑`/`↓`), press **`Enter`** (or `u`) to insert a safe non-secret reference (like `` Use vault entry `github` ($GITHUB_TOKEN) ``) into your prompt, press **`a`** to add an entry with a masked (`••••••`) secret input, or press **`d`** to remove one.
+- **Automatic Secure Store prompt (`vault__request`):** when Omakai needs a credential that isn't in your vault yet, an inline **Secure Store** card appears right in the chat (`[Enter] Add secret   [Esc] Cancel`). Pressing `Enter` opens the pre-filled **Secure credentials store** sheet focused directly on the masked (`••••••`) secret/password field with a **`[x] Save to secure credentials store`** toggle (`Ctrl+T`).
+  - When checked (default), the TUI stores the secret directly into your local vault (so it never even crosses the daemon socket) and resumes the task automatically.
+  - When unchecked, the secret is used for that session only in memory (never written to disk) and still redacted from all command output.
+- **`/vault`** opens the interactive Vault overlay anytime: browse entries (`↑`/`↓`), press **`Enter`** (or `u`) to insert a safe non-secret reference (like `` Use vault entry `github` ($GITHUB_TOKEN) ``) into your prompt, press **`a`** to add an entry with a masked (`••••••`) secret input, or press **`d`** to remove one.
 - **`/vault add [name]`** opens the masked Add form directly.
 - **Secret-paste guard:** if you accidentally paste a standalone API key or private key (such as `ghp_...`, `sk-ant-...`, `sk-proj-...`, `AKIA...`, or a PEM private key) into the chat box, the TUI intercepts it into the masked Vault overlay instead of placing it in the chat input.
 - **Vault approvals:** `vault__exec` approvals are tagged `[VAULT · always asks]` and only offer `[y]es (once)` / `[n]o` (never `[s]ession`).
@@ -44,7 +47,8 @@ timeout_secs = 60
 output_bytes = 8000
 ```
 
-When enabled, two deferred tools become discoverable via `find_tools` and `call_tool` (without changing the fixed six-tool prompt):
+When enabled, three deferred tools become discoverable via `find_tools` and `call_tool` (without changing the fixed six-tool prompt):
 
 - `vault__list` (`ReadOnly`): lists entry names, kinds, origins, usernames, and environment variable names—never secret values.
+- `vault__request`: pauses the turn and opens an inline **Secure Store** card so the user can enter a missing credential privately (saved to the vault or session-only) and automatically resume the task. Refused during unattended runs.
 - `vault__exec` (`Ask`, always asks): runs a shell command with one entry's secret injected into its configured environment variable, redacts the secret from stdout/stderr, and marks the output as untrusted external content.

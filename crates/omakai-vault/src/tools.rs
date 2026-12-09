@@ -1,16 +1,31 @@
-//! Deferred tools exposed by [`crate::VaultHost`]: `vault__list` and `vault__exec`.
+//! Deferred tools exposed by [`crate::VaultHost`]: `vault__list`, `vault__request`, and `vault__exec`.
 
 use crate::redact::redact_secret;
-use crate::store::{Vault, check_env_var, check_name};
+use crate::store::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name};
 use async_trait::async_trait;
 use omakai_core::config::VaultConfig;
-use omakai_core::{Risk, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+use omakai_core::{Risk, RiskDecision, SecretOutcome, SecretRequester, Tool, ToolCtx, ToolOutput, ToolSpec};
+use omakai_proto::{Event, SecretRequest};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub fn all_tools(vault: Arc<Vault>, config: VaultConfig) -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(VaultListTool { vault: vault.clone() }), Arc::new(VaultExecTool { vault, config })]
+static NEXT_SECRET_REQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn all_tools(
+    vault: Arc<Vault>,
+    config: VaultConfig,
+    requester: Option<Arc<dyn SecretRequester>>,
+) -> Vec<Arc<dyn Tool>> {
+    let mut out: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(VaultListTool { vault: vault.clone() }),
+        Arc::new(VaultExecTool { vault: vault.clone(), config }),
+    ];
+    if let Some(requester) = requester {
+        out.push(Arc::new(VaultRequestTool { vault, requester }));
+    }
+    out
 }
 
 struct VaultListTool {
@@ -39,19 +54,30 @@ impl Tool for VaultListTool {
         Some(false)
     }
 
-    async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
-        let entries = match self.vault.list() {
+    async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let mut entries = match self.vault.list() {
             Ok(entries) => entries,
             Err(e) => return ToolOutput::error(format!("cannot read vault metadata: {e:#}")),
         };
+        let ephemeral = self.vault.list_ephemeral(&ctx.session);
+        let mut ephemeral_names = std::collections::HashSet::new();
+        for (name, meta) in ephemeral {
+            if !entries.iter().any(|(n, _)| *n == name) {
+                ephemeral_names.insert(name.clone());
+                entries.push((name, meta));
+            }
+        }
         if entries.is_empty() {
             return ToolOutput::ok(
-                "No vault entries configured. Add one in a terminal with: omakai vault add <name> --env <VAR>",
+                "No vault entries configured yet. Call `vault__request` to ask the user for a credential through the secure store prompt, or ask them to run `/vault` in chat.",
             );
         }
         let mut lines = Vec::with_capacity(entries.len());
         for (name, meta) in entries {
             let mut parts = vec![format!("{name} ({})", meta.kind.as_str())];
+            if ephemeral_names.contains(&name) {
+                parts.push("[session-only]".into());
+            }
             if let Some(origin) = meta.origin {
                 parts.push(format!("origin={origin}"));
             }
@@ -67,6 +93,207 @@ impl Tool for VaultListTool {
             lines.push(parts.join(" "));
         }
         ToolOutput::ok(lines.join("\n"))
+    }
+}
+
+struct VaultRequestTool {
+    vault: Arc<Vault>,
+    requester: Arc<dyn SecretRequester>,
+}
+
+struct ParsedSecretRequest {
+    name: String,
+    kind: VaultKind,
+    origin: Option<String>,
+    username: Option<String>,
+    env_var: Option<String>,
+    prompt: String,
+}
+
+impl VaultRequestTool {
+    fn parse_args(&self, args: &Value) -> std::result::Result<ParsedSecretRequest, (String, String)> {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let prompt = args.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let summary = if name.is_empty() {
+            "vault request".to_string()
+        } else {
+            format!("vault request [{name}]")
+        };
+        if name.is_empty() {
+            return Err((summary, "missing `name`: choose a short lowercase vault entry name (e.g. `github`)".into()));
+        }
+        if let Err(e) = check_name(name) {
+            return Err((summary, format!("{e:#}")));
+        }
+        if prompt.is_empty() {
+            return Err((summary, "missing `prompt`: explain in one short line what secret is needed".into()));
+        }
+        let kind_str = args.get("kind").and_then(Value::as_str).map(str::trim).unwrap_or("token");
+        let kind = match kind_str {
+            "" | "token" => VaultKind::Token,
+            "api_key" | "api-key" => VaultKind::ApiKey,
+            "login" => VaultKind::Login,
+            other => return Err((summary, format!("invalid `kind` `{other}`: use `token`, `api_key`, or `login`"))),
+        };
+        let origin = match args.get("origin").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match canonicalize_origin(raw, true) {
+                Ok(o) => Some(o),
+                Err(e) => return Err((summary, format!("{e:#}"))),
+            },
+            None => None,
+        };
+        if kind == VaultKind::Login && origin.is_none() {
+            return Err((summary, "a `login` secret request requires `origin` (https://<host>)".into()));
+        }
+        let env_var = match args.get("env_var").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(var) => {
+                if let Err(e) = check_env_var(var) {
+                    return Err((summary, format!("{e:#}")));
+                }
+                Some(var.to_string())
+            }
+            None => None,
+        };
+        let username = args
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok(ParsedSecretRequest {
+            name: name.to_string(),
+            kind,
+            origin,
+            username,
+            env_var,
+            prompt: compact_one_line(prompt, 140),
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for VaultRequestTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "vault__request".into(),
+            description: "Ask the user for a missing credential (password, API key, or token) via a masked in-chat Secure Store prompt. The user enters it privately and chooses whether to save it to the vault; the model never sees the secret value.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short lowercase vault entry name (e.g. github, hotmail, openai)"
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "One short sentence telling the user what credential is needed (e.g. Sign in to login.live.com)"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["token", "api_key", "login"],
+                        "description": "Credential kind (default: token)"
+                    },
+                    "origin": {
+                        "type": "string",
+                        "description": "Exact canonical origin (https://<host>[:port]); required for login"
+                    },
+                    "username": {
+                        "type": "string",
+                        "description": "Optional non-secret username or email to pre-fill"
+                    },
+                    "env_var": {
+                        "type": "string",
+                        "description": "Optional environment variable name for vault__exec (e.g. GITHUB_TOKEN)"
+                    }
+                },
+                "required": ["name", "prompt"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        match self.parse_args(args) {
+            Ok(req) => RiskDecision::read_only(format!("vault request [{}] {}", req.name, req.prompt)),
+            Err((summary, why)) => RiskDecision::deny(summary, why),
+        }
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.unattended {
+            return ToolOutput::error(
+                "Cannot ask for a secret during an unattended run because nobody is at the terminal.",
+            );
+        }
+        let parsed = match self.parse_args(&args) {
+            Ok(p) => p,
+            Err((_, why)) => return ToolOutput::error(why),
+        };
+        if self.vault.has_secret_in_session(&ctx.session, &parsed.name).await {
+            return ToolOutput::ok(format!(
+                "Vault entry `{}` already has a secret stored. Use `vault__exec` with entry `{}` directly.",
+                parsed.name, parsed.name
+            ));
+        }
+
+        let request_id = format!("sec-{}-{}", ctx.session, NEXT_SECRET_REQ.fetch_add(1, Ordering::Relaxed));
+        let request = SecretRequest {
+            id: request_id.clone(),
+            session: ctx.session.clone(),
+            name: parsed.name.clone(),
+            kind: parsed.kind.as_str().to_string(),
+            origin: parsed.origin.clone(),
+            username: parsed.username.clone(),
+            env_var: parsed.env_var.clone(),
+            prompt: parsed.prompt.clone(),
+        };
+
+        if let Some(events) = &ctx.events {
+            let _ = events.send(Event::SecretRequested { request: request.clone() }).await;
+        }
+        let outcome = self.requester.request_secret(request, ctx.cancel.clone()).await;
+        let (submitted, saved) = match &outcome {
+            SecretOutcome::Submitted { saved, .. } => (true, *saved),
+            SecretOutcome::Cancelled => (false, false),
+        };
+        if let Some(events) = &ctx.events {
+            let _ = events.send(Event::SecretResolved { request_id, submitted, saved }).await;
+        }
+
+        match outcome {
+            SecretOutcome::Submitted { entry_name, saved: true, .. } => {
+                let name = if entry_name.is_empty() { parsed.name } else { entry_name };
+                ToolOutput::ok(format!(
+                    "Secret for `{name}` was saved securely in the vault (never shown to the model). You can now use `vault__exec` with entry `{name}`."
+                ))
+            }
+            SecretOutcome::Submitted { entry_name, saved: false, username, ephemeral_secret } => {
+                let name = if entry_name.is_empty() { parsed.name.clone() } else { entry_name };
+                let Some(secret) = ephemeral_secret.filter(|s| !s.is_empty()) else {
+                    return ToolOutput::error("No secret was provided.");
+                };
+                let entry = VaultEntry {
+                    kind: parsed.kind,
+                    origin: parsed.origin,
+                    username: username.or(parsed.username),
+                    env_var: parsed.env_var,
+                    description: parsed.prompt,
+                };
+                if let Err(e) = self.vault.set_ephemeral(&ctx.session, &name, entry, secret) {
+                    return ToolOutput::error(format!("could not stage session secret: {e:#}"));
+                }
+                ToolOutput::ok(format!(
+                    "Secret for `{name}` was provided for this session only (not saved to disk; never shown to the model). You can now use `vault__exec` with entry `{name}`."
+                ))
+            }
+            SecretOutcome::Cancelled => ToolOutput::error(
+                "The user cancelled the secure secret prompt. Do not retry automatically; ask how they want to proceed.",
+            ),
+        }
     }
 }
 
@@ -99,9 +326,16 @@ impl VaultExecTool {
         if verdict.risk == Risk::Deny {
             return Err((summary, verdict.reason));
         }
-        let meta = match self.vault.get_meta(entry) {
+        let meta = match self.vault.get_meta_any(entry) {
             Ok(Some(meta)) => meta,
-            Ok(None) => return Err((summary, format!("no vault entry named `{entry}`. List entries with: omakai vault list"))),
+            Ok(None) => {
+                return Err((
+                    summary,
+                    format!(
+                        "no vault entry named `{entry}`. Call `vault__request` to ask the user for it securely, or list entries with `vault__list`."
+                    ),
+                ));
+            }
             Err(e) => return Err((summary, format!("cannot read vault metadata: {e:#}"))),
         };
         let Some(env_var) = meta.env_var else {
@@ -130,7 +364,7 @@ impl Tool for VaultExecTool {
                 "properties": {
                     "entry": {
                         "type": "string",
-                        "description": "Vault entry name from vault__list"
+                        "description": "Vault entry name from vault__list or vault__request"
                     },
                     "command": {
                         "type": "string",
@@ -165,7 +399,7 @@ impl Tool for VaultExecTool {
             Ok(valid) => valid,
             Err((_, why)) => return ToolOutput::error(why),
         };
-        let (env_var, secret) = match self.vault.secret_for_env(&entry).await {
+        let (env_var, secret) = match self.vault.secret_for_env_in_session(&ctx.session, &entry).await {
             Ok(pair) => pair,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };

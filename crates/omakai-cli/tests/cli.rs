@@ -125,6 +125,7 @@ fn status(state: State) -> Status {
         state,
         model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
         pending_approvals: vec![],
+        pending_secrets: vec![],
         busy_sessions: vec![],
         keep: Default::default(),
         yolo: false,

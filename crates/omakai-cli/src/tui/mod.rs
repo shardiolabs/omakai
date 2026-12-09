@@ -59,10 +59,7 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 app.on_command_output(output);
                 vec![]
             }
-            Some(event) = vault_rx.recv() => {
-                app.on_vault_event(event);
-                vec![]
-            }
+            Some(event) = vault_rx.recv() => app.on_vault_event(event),
             event = keys.next() => match event {
                 Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.on_key(key),
                 Some(Ok(TermEvent::Paste(text))) => {
@@ -130,6 +127,16 @@ async fn run_vault_action(action: VaultAction) -> VaultEvent {
             },
             Err(e) => VaultEvent::Error(format!("{e:#}")),
         },
+        VaultAction::SaveForRequest { request_id, name, entry, secret } => {
+            let username = entry.username.clone();
+            match vault.add(&name, entry, &secret).await {
+                Ok(()) => match vault.list() {
+                    Ok(entries) => VaultEvent::SavedForRequest { request_id, name, username, entries, enabled },
+                    Err(e) => VaultEvent::Error(format!("Saved `{name}`, but could not reload list: {e:#}")),
+                },
+                Err(e) => VaultEvent::Error(format!("{e:#}")),
+            }
+        }
         VaultAction::Remove { name } => match vault.remove(&name).await {
             Ok(_) => match vault.list() {
                 Ok(entries) => VaultEvent::Removed { name, entries, enabled },

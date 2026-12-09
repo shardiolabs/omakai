@@ -19,7 +19,7 @@ pub use store::{
 };
 
 use async_trait::async_trait;
-use omakai_core::{Config, Tool, ToolProvider};
+use omakai_core::{Config, SecretRequester, Tool, ToolProvider};
 use std::sync::Arc;
 
 pub struct VaultHost {
@@ -30,12 +30,25 @@ pub struct VaultHost {
 impl VaultHost {
     pub fn new(config: &Config) -> Arc<Self> {
         let vault = Arc::new(Vault::default_paths());
-        Self::with_vault(config, vault)
+        Self::with_vault_and_requester(config, vault, None)
+    }
+
+    pub fn with_requester(config: &Config, requester: Arc<dyn SecretRequester>) -> Arc<Self> {
+        let vault = Arc::new(Vault::default_paths());
+        Self::with_vault_and_requester(config, vault, Some(requester))
     }
 
     pub fn with_vault(config: &Config, vault: Arc<Vault>) -> Arc<Self> {
+        Self::with_vault_and_requester(config, vault, None)
+    }
+
+    pub fn with_vault_and_requester(
+        config: &Config,
+        vault: Arc<Vault>,
+        requester: Option<Arc<dyn SecretRequester>>,
+    ) -> Arc<Self> {
         let tools = if config.vault.enabled {
-            tools::all_tools(vault, config.vault.clone())
+            tools::all_tools(vault, config.vault.clone(), requester)
         } else {
             vec![]
         };

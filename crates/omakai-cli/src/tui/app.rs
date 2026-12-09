@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SessionInfo, State, Status, StopReason,
-    TranscriptEntry,
+    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SecretRequest, SessionInfo, State,
+    Status, StopReason, TranscriptEntry,
 };
 
 use super::picker::{Outcome, Picker};
-use super::vault::{AddForm, VaultOutcome, VaultOverlay, detect_pasted_secret};
+use super::vault::{AddForm, SecretPromptModal, SecretPromptOutcome, VaultOutcome, VaultOverlay, detect_pasted_secret};
 use crate::client::LOST;
 use crate::render;
 
@@ -91,6 +91,7 @@ pub enum VaultAction {
     Open { add_name: Option<String> },
     Refresh,
     Save { name: String, entry: omakai_vault::VaultEntry, secret: String },
+    SaveForRequest { request_id: String, name: String, entry: omakai_vault::VaultEntry, secret: String },
     Remove { name: String },
 }
 
@@ -99,6 +100,13 @@ pub enum VaultEvent {
     Loaded { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool, add_name: Option<String> },
     Refreshed { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
     Saved { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    SavedForRequest {
+        request_id: String,
+        name: String,
+        username: Option<String>,
+        entries: Vec<(String, omakai_vault::VaultEntry)>,
+        enabled: bool,
+    },
     Removed { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
     Error(String),
 }
@@ -110,6 +118,7 @@ pub enum Overlay {
     Models(Picker),
     Sessions(SessionList),
     Vault(VaultOverlay),
+    SecretPrompt(SecretPromptModal),
 }
 
 #[derive(Debug, Default)]
@@ -119,6 +128,7 @@ pub struct App {
     pub input: String,
     pub overlay: Overlay,
     pub approvals: VecDeque<Approval>,
+    pub secret_requests: VecDeque<SecretRequest>,
     /// Rows scrolled up from the bottom; 0 follows the newest text.
     pub scroll: usize,
     pub quit: bool,
@@ -189,7 +199,7 @@ impl App {
         self.vault_status = Some((count, enabled));
     }
 
-    pub fn on_vault_event(&mut self, event: VaultEvent) {
+    pub fn on_vault_event(&mut self, event: VaultEvent) -> Vec<Request> {
         match event {
             VaultEvent::Loaded { entries, enabled, add_name } => {
                 self.set_vault_status(entries.len(), enabled);
@@ -214,6 +224,22 @@ impl App {
                     self.notice(format!("Stored `{name}` in the vault."));
                 }
             }
+            VaultEvent::SavedForRequest { request_id, name, username, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                self.secret_requests.retain(|r| r.id != request_id);
+                if matches!(self.overlay, Overlay::SecretPrompt(_)) {
+                    self.overlay = Overlay::None;
+                }
+                self.notice(format!("Stored `{name}` in the secure vault (hidden from the model). Resuming…"));
+                return vec![self.request(Call::SecretRespond {
+                    request_id,
+                    submitted: true,
+                    saved: true,
+                    entry_name: Some(name),
+                    username,
+                    ephemeral_secret: None,
+                })];
+            }
             VaultEvent::Removed { name, entries, enabled } => {
                 self.set_vault_status(entries.len(), enabled);
                 if let Overlay::Vault(overlay) = &mut self.overlay {
@@ -223,14 +249,16 @@ impl App {
                     self.notice(format!("Removed `{name}` from the vault."));
                 }
             }
-            VaultEvent::Error(msg) => {
-                if let Overlay::Vault(overlay) = &mut self.overlay {
-                    overlay.on_error(msg);
-                } else {
-                    self.entries.push(Entry::Error(msg));
+            VaultEvent::Error(msg) => match &mut self.overlay {
+                Overlay::Vault(overlay) => overlay.on_error(msg),
+                Overlay::SecretPrompt(modal) => {
+                    modal.saving = false;
+                    modal.error = Some(msg);
                 }
-            }
+                _ => self.entries.push(Entry::Error(msg)),
+            },
         }
+        vec![]
     }
 
     fn request(&mut self, call: Call) -> Request {
@@ -303,7 +331,62 @@ impl App {
                 }
                 return vec![];
             }
+            Overlay::SecretPrompt(modal) => {
+                return match modal.on_key(key) {
+                    SecretPromptOutcome::Stay => vec![],
+                    SecretPromptOutcome::Cancel { request_id } => {
+                        self.overlay = Overlay::None;
+                        self.secret_requests.retain(|r| r.id != request_id);
+                        vec![self.request(Call::SecretRespond {
+                            request_id,
+                            submitted: false,
+                            saved: false,
+                            entry_name: None,
+                            username: None,
+                            ephemeral_secret: None,
+                        })]
+                    }
+                    SecretPromptOutcome::SaveAndRespond { request_id, name, entry, secret } => {
+                        self.vault_actions.push(VaultAction::SaveForRequest { request_id, name, entry, secret });
+                        vec![]
+                    }
+                    SecretPromptOutcome::UseOnce { request_id, name, username, secret } => {
+                        self.overlay = Overlay::None;
+                        self.secret_requests.retain(|r| r.id != request_id);
+                        self.notice(format!("Provided `{name}` for this session only (not saved to disk). Resuming…"));
+                        vec![self.request(Call::SecretRespond {
+                            request_id,
+                            submitted: true,
+                            saved: false,
+                            entry_name: Some(name),
+                            username,
+                            ephemeral_secret: Some(secret),
+                        })]
+                    }
+                };
+            }
             Overlay::None => {}
+        }
+        // Inline Secure Store card: Enter/a opens the masked modal; Esc/n cancels the request.
+        if let Some(req) = self.secret_requests.front().filter(|_| self.input.is_empty() && self.approvals.is_empty()).cloned() {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('a' | 'A' | 'y' | 'Y') => {
+                    self.overlay = Overlay::SecretPrompt(SecretPromptModal::new(req));
+                    return vec![];
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    self.secret_requests.pop_front();
+                    return vec![self.request(Call::SecretRespond {
+                        request_id: req.id,
+                        submitted: false,
+                        saved: false,
+                        entry_name: None,
+                        username: None,
+                        ephemeral_secret: None,
+                    })];
+                }
+                _ => {}
+            }
         }
         // Only with an empty input, and not in the instant it appears: a letter typed ahead
         // must never answer an approval.
@@ -333,8 +416,13 @@ impl App {
             KeyCode::PageUp => self.scroll += SCROLL_STEP,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(SCROLL_STEP),
             KeyCode::Char('u') if ctrl => self.input.clear(),
-            // While an approval waits, the keyboard answers it; do not type into the box.
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && self.approvals.is_empty() => {
+            // While an approval or secret card waits, the keyboard answers it; do not type into the box.
+            KeyCode::Char(c)
+                if !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && self.approvals.is_empty()
+                    && self.secret_requests.is_empty() =>
+            {
                 self.input.push(c);
             }
             _ => {}
@@ -350,7 +438,11 @@ impl App {
             vault.on_paste(text);
             return;
         }
-        if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() {
+        if let Overlay::SecretPrompt(modal) = &mut self.overlay {
+            modal.on_paste(text);
+            return;
+        }
+        if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() && self.secret_requests.is_empty() {
             if let Some((suggested_name, suggested_env)) = detect_pasted_secret(text) {
                 let enabled = self.vault_status.map(|(_, on)| on).unwrap_or(false);
                 let form = AddForm::with_intercepted_secret(text.trim().to_string(), suggested_name, suggested_env);
@@ -547,6 +639,10 @@ impl App {
     fn end_turn(&mut self) {
         self.turn = None;
         self.approvals.clear();
+        self.secret_requests.clear();
+        if matches!(self.overlay, Overlay::SecretPrompt(_)) {
+            self.overlay = Overlay::None;
+        }
         for entry in &mut self.entries {
             if let Entry::Tool { done: done @ None, .. } = entry {
                 *done = Some(false);
@@ -597,6 +693,17 @@ impl App {
                 }
             }
             Event::ApprovalResolved { approval_id, .. } => self.approvals.retain(|a| a.id != approval_id),
+            Event::SecretRequested { request } => {
+                if !self.secret_requests.iter().any(|r| r.id == request.id) {
+                    self.secret_requests.push_back(request);
+                }
+            }
+            Event::SecretResolved { request_id, .. } => {
+                self.secret_requests.retain(|r| r.id != request_id);
+                if matches!(&self.overlay, Overlay::SecretPrompt(m) if m.request.id == request_id) {
+                    self.overlay = Overlay::None;
+                }
+            }
             Event::Metrics { metrics } => self.cache = Some((metrics.cached_tokens, metrics.prompt_tokens)),
             Event::Progress { stage, message } => match &mut self.overlay {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),
@@ -787,7 +894,7 @@ impl App {
                 (_, Some(State::ModelDown)) => render::state(State::ModelDown),
                 (false, Some(State::Asleep)) => render::state(State::Asleep),
                 (_, Some(State::Loading)) => render::state(State::Loading),
-                (true, _) if !self.approvals.is_empty() => render::state(State::WaitingApproval),
+                (true, _) if !self.approvals.is_empty() || !self.secret_requests.is_empty() => render::state(State::WaitingApproval),
                 (true, _) => render::state(State::Thinking),
                 // Another client's turn may be running; this chat itself is idle.
                 (false, Some(_)) => render::state(State::Idle),
@@ -809,6 +916,35 @@ impl App {
             HELP.into()
         });
         parts.join(" · ")
+    }
+
+    /// The inline Secure Store card, when a running tool asks for a secret.
+    pub fn secret_card(&self) -> Option<(String, String)> {
+        if !self.approvals.is_empty() {
+            return None;
+        }
+        let req = self.secret_requests.front()?;
+        let mut meta = Vec::new();
+        if let Some(origin) = &req.origin {
+            meta.push(origin.clone());
+        }
+        if let Some(var) = &req.env_var {
+            meta.push(format!("${var}"));
+        }
+        if let Some(user) = &req.username {
+            meta.push(user.clone());
+        }
+        let detail = if meta.is_empty() {
+            req.prompt.clone()
+        } else {
+            format!("{}  ·  {}", req.prompt, meta.join(" · "))
+        };
+        let keys = if self.input.is_empty() {
+            "[Enter] Add secret   [Esc] Cancel".to_string()
+        } else {
+            "Clear what you typed (Ctrl+U), then: [Enter] Add secret   [Esc] Cancel".to_string()
+        };
+        Some((detail, keys))
     }
 
     /// The inline approval prompt, when one is waiting.
@@ -876,6 +1012,7 @@ mod tests {
             state,
             model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
             pending_approvals: vec![],
+            pending_secrets: vec![],
             busy_sessions: vec![],
             keep: Default::default(),
             yolo: false,
@@ -1387,5 +1524,100 @@ mod tests {
         assert_eq!(form.name, "github");
         assert_eq!(form.env_var, "GITHUB_TOKEN");
         assert_eq!(form.value(super::super::vault::AddField::Secret), "•".repeat(secret.len()));
+    }
+
+    #[test]
+    fn secret_request_card_opens_masked_modal_saves_locally_and_resumes_turn() {
+        let (mut app, id) = running();
+        let req = SecretRequest {
+            id: "sec-1".into(),
+            session: "s1".into(),
+            name: "hotmail".into(),
+            kind: "login".into(),
+            origin: Some("https://login.live.com".into()),
+            username: Some("alice@example.com".into()),
+            env_var: None,
+            prompt: "Sign in to login.live.com".into(),
+        };
+        event(&mut app, id, Event::SecretRequested { request: req });
+        let (detail, keys) = app.secret_card().unwrap();
+        assert!(detail.contains("Sign in to login.live.com"));
+        assert!(detail.contains("https://login.live.com"));
+        assert!(keys.contains("[Enter] Add secret"));
+
+        // Press Enter on the card -> opens SecretPrompt modal focused immediately on Password.
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(app.overlay, Overlay::SecretPrompt(_)));
+
+        // Type password directly and hit Enter (default: Save checked -> stored locally, never sent over socket).
+        for c in "MySecretPass123!".chars() {
+            assert!(app.on_key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.vault_actions.len(), 1);
+        let VaultAction::SaveForRequest { request_id, name, entry, secret } = app.vault_actions.pop().unwrap() else {
+            panic!("expected SaveForRequest");
+        };
+        assert_eq!(request_id, "sec-1");
+        assert_eq!(name, "hotmail");
+        assert_eq!(entry.origin.as_deref(), Some("https://login.live.com"));
+        assert_eq!(secret, "MySecretPass123!");
+
+        // Once saved locally, TUI sends SecretRespond with ephemeral_secret = None.
+        let sent = app.on_vault_event(VaultEvent::SavedForRequest {
+            request_id: "sec-1".into(),
+            name: "hotmail".into(),
+            username: Some("alice@example.com".into()),
+            entries: vec![("hotmail".into(), entry)],
+            enabled: true,
+        });
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.secret_requests.is_empty());
+        assert_eq!(
+            sent[0].call,
+            Call::SecretRespond {
+                request_id: "sec-1".into(),
+                submitted: true,
+                saved: true,
+                entry_name: Some("hotmail".into()),
+                username: Some("alice@example.com".into()),
+                ephemeral_secret: None,
+            }
+        );
+    }
+
+    #[test]
+    fn secret_request_can_be_used_once_without_saving_or_cancelled() {
+        let (mut app, id) = running();
+        let req = SecretRequest {
+            id: "sec-2".into(),
+            session: "s1".into(),
+            name: "api".into(),
+            kind: "token".into(),
+            origin: Some("https://api.example.com".into()),
+            username: None,
+            env_var: Some("API_TOKEN".into()),
+            prompt: "API token".into(),
+        };
+        event(&mut app, id, Event::SecretRequested { request: req });
+        app.on_key(key(KeyCode::Enter));
+        // Toggle save off with Ctrl+T, type token, press Enter.
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        for c in "one-time-tok".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(
+            sent[0].call,
+            Call::SecretRespond {
+                request_id: "sec-2".into(),
+                submitted: true,
+                saved: false,
+                entry_name: Some("api".into()),
+                username: None,
+                ephemeral_secret: Some("one-time-tok".into()),
+            }
+        );
     }
 }

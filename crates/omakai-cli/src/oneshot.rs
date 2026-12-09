@@ -3,7 +3,7 @@
 use std::io::{IsTerminal, Write};
 
 use anyhow::Result;
-use omakai_proto::{Approval, Call, Decision, Event, Frame, PromptParams, Reply, StopReason, encode};
+use omakai_proto::{Approval, Call, Decision, Event, Frame, PromptParams, Reply, SecretRequest, StopReason, encode};
 use tokio::sync::mpsc;
 
 use crate::client::{Client, DaemonError, LOST, unexpected};
@@ -99,6 +99,26 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                             });
                         }
                     }
+                    Event::SecretRequested { request } if interactive => {
+                        out.end_line();
+                        handle_secret_request_interactive(client, request, &mut out).await?;
+                    }
+                    Event::SecretRequested { request } => {
+                        out.note(&format!(
+                            "Cancelled secret prompt `{}`: entering a secret needs an interactive terminal.",
+                            request.name
+                        ));
+                        client
+                            .send(Call::SecretRespond {
+                                request_id: request.id,
+                                submitted: false,
+                                saved: false,
+                                entry_name: None,
+                                username: None,
+                                ephemeral_secret: None,
+                            })
+                            .await?;
+                    }
                     other => out.event(other),
                 }
             }
@@ -141,6 +161,84 @@ fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
         }
     });
     rx
+}
+
+async fn handle_secret_request_interactive(client: &mut Client, request: SecretRequest, out: &mut Output) -> Result<()> {
+    let mut header = format!("Secure Store — {}", request.prompt);
+    if let Some(ref origin) = request.origin {
+        header.push_str(&format!(" ({origin})"));
+    }
+    eprintln!("{header}");
+    let prompt = format!("Enter secret for `{}` (hidden; press Enter empty to cancel): ", request.name);
+    let secret = tokio::task::spawn_blocking(move || read_hidden_line(&prompt)).await.unwrap_or_default();
+    if secret.is_empty() {
+        out.note("Cancelled secret prompt.");
+        client
+            .send(Call::SecretRespond {
+                request_id: request.id,
+                submitted: false,
+                saved: false,
+                entry_name: None,
+                username: None,
+                ephemeral_secret: None,
+            })
+            .await?;
+        return Ok(());
+    }
+    let kind = match request.kind.as_str() {
+        "login" => omakai_vault::VaultKind::Login,
+        "api_key" | "api-key" => omakai_vault::VaultKind::ApiKey,
+        _ => omakai_vault::VaultKind::Token,
+    };
+    let entry = omakai_vault::VaultEntry {
+        kind,
+        origin: request.origin.clone(),
+        username: request.username.clone(),
+        env_var: request.env_var.clone(),
+        description: request.prompt.clone(),
+    };
+    let vault = omakai_vault::Vault::default_paths();
+    match vault.add(&request.name, entry, &secret).await {
+        Ok(()) => {
+            out.note(&format!("Stored `{}` in the secure vault (hidden from the model).", request.name));
+            client
+                .send(Call::SecretRespond {
+                    request_id: request.id,
+                    submitted: true,
+                    saved: true,
+                    entry_name: Some(request.name),
+                    username: request.username,
+                    ephemeral_secret: None,
+                })
+                .await?;
+        }
+        Err(e) => {
+            out.note(&format!("Could not save secret: {e:#}"));
+            client
+                .send(Call::SecretRespond {
+                    request_id: request.id,
+                    submitted: false,
+                    saved: false,
+                    entry_name: None,
+                    username: None,
+                    ephemeral_secret: None,
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn read_hidden_line(prompt: &str) -> String {
+    use std::io::BufRead;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let _ = std::process::Command::new("stty").arg("-echo").status();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let _ = std::process::Command::new("stty").arg("echo").status();
+    eprintln!();
+    line.trim().to_string()
 }
 
 fn parse_answer(line: &str, always_ask: bool) -> Option<Decision> {

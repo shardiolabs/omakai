@@ -373,6 +373,12 @@ BarWidget {
     case "approval_resolved":
       activity = ""
       break
+    case "secret_requested":
+      activity = "Waiting for secret in secure store"
+      break
+    case "secret_resolved":
+      activity = ""
+      break
     case "progress":
       activity = String(value.message || value.stage || "")
       break

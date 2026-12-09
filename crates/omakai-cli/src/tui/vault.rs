@@ -5,6 +5,7 @@
 //! transcript, input box, or daemon socket.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use omakai_proto::SecretRequest;
 use omakai_vault::{VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -544,6 +545,285 @@ pub fn entry_rows(entries: &[(String, VaultEntry)]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// In-chat Secure Credentials Store prompt (triggered by `Event::SecretRequested`)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPromptField {
+    Origin,
+    Username,
+    Secret,
+    Save,
+}
+
+impl SecretPromptField {
+    pub const ALL: [Self; 4] = [Self::Origin, Self::Username, Self::Secret, Self::Save];
+
+    pub fn label(self, kind: VaultKind) -> &'static str {
+        match self {
+            Self::Origin => "Origin",
+            Self::Username => "Username",
+            Self::Secret => {
+                if kind == VaultKind::Login {
+                    "Password"
+                } else {
+                    "Secret"
+                }
+            }
+            Self::Save => "Store",
+        }
+    }
+
+    pub fn placeholder(self, kind: VaultKind) -> &'static str {
+        match self {
+            Self::Origin => {
+                if kind == VaultKind::Login {
+                    "required: https://example.com"
+                } else {
+                    "optional: https://api.example.com"
+                }
+            }
+            Self::Username => "Username or email (optional)",
+            Self::Secret => {
+                if kind == VaultKind::Login {
+                    "Enter password (masked)"
+                } else {
+                    "Paste or type secret (masked)"
+                }
+            }
+            Self::Save => "",
+        }
+    }
+
+    fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SecretPromptOutcome {
+    Stay,
+    Cancel {
+        request_id: String,
+    },
+    /// Save locally in the vault (so the secret never crosses the socket), then notify `omakaid`.
+    SaveAndRespond {
+        request_id: String,
+        name: String,
+        entry: VaultEntry,
+        secret: String,
+    },
+    /// Use once for this session without writing to disk.
+    UseOnce {
+        request_id: String,
+        name: String,
+        username: Option<String>,
+        secret: String,
+    },
+}
+
+/// Modal sheet shown when a running tool asks for a credential via `vault__request`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretPromptModal {
+    pub request: SecretRequest,
+    pub kind: VaultKind,
+    pub focus: SecretPromptField,
+    pub origin: String,
+    pub username: String,
+    pub secret: String,
+    pub save: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl SecretPromptModal {
+    pub fn new(request: SecretRequest) -> Self {
+        let kind = match request.kind.as_str() {
+            "login" => VaultKind::Login,
+            "api_key" | "api-key" => VaultKind::ApiKey,
+            _ => VaultKind::Token,
+        };
+        let origin = request.origin.clone().unwrap_or_default();
+        let username = request.username.clone().unwrap_or_default();
+        Self {
+            request,
+            kind,
+            // Focus the masked Secret/Password field immediately so the user can type/paste and press Enter.
+            focus: SecretPromptField::Secret,
+            origin,
+            username,
+            secret: String::new(),
+            save: true,
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn value(&self, field: SecretPromptField) -> String {
+        match field {
+            SecretPromptField::Origin => self.origin.clone(),
+            SecretPromptField::Username => self.username.clone(),
+            SecretPromptField::Secret => "•".repeat(self.secret.chars().count()),
+            SecretPromptField::Save => {
+                if self.save {
+                    "[x] Save to secure credentials store".into()
+                } else {
+                    "[ ] Save to secure credentials store (session only)".into()
+                }
+            }
+        }
+    }
+
+    fn active_buf_mut(&mut self) -> Option<&mut String> {
+        match self.focus {
+            SecretPromptField::Origin => Some(&mut self.origin),
+            SecretPromptField::Username => Some(&mut self.username),
+            SecretPromptField::Secret => Some(&mut self.secret),
+            SecretPromptField::Save => None,
+        }
+    }
+
+    pub fn clear_secret(&mut self) {
+        self.secret.clear();
+    }
+
+    pub fn on_paste(&mut self, text: &str) {
+        if self.saving {
+            return;
+        }
+        self.error = None;
+        let cleaned: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if let Some(buf) = self.active_buf_mut() {
+            buf.push_str(&cleaned);
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> SecretPromptOutcome {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if (ctrl && key.code == KeyCode::Char('c')) || key.code == KeyCode::Esc {
+            self.clear_secret();
+            return SecretPromptOutcome::Cancel { request_id: self.request.id.clone() };
+        }
+        if self.saving {
+            return SecretPromptOutcome::Stay;
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => self.focus = self.focus.next(),
+            KeyCode::BackTab | KeyCode::Up => self.focus = self.focus.prev(),
+            KeyCode::Char('t') if ctrl => self.save = !self.save,
+            KeyCode::Char(' ') if self.focus == SecretPromptField::Save => self.save = !self.save,
+            KeyCode::Char('s') if ctrl => return self.try_submit(),
+            KeyCode::Enter => {
+                if matches!(self.focus, SecretPromptField::Secret | SecretPromptField::Save) {
+                    return self.try_submit();
+                }
+                self.focus = self.focus.next();
+            }
+            KeyCode::Backspace => {
+                self.error = None;
+                if let Some(buf) = self.active_buf_mut() {
+                    buf.pop();
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.error = None;
+                if let Some(buf) = self.active_buf_mut() {
+                    buf.clear();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.error = None;
+                if let Some(buf) = self.active_buf_mut() {
+                    buf.push(c);
+                }
+            }
+            _ => {}
+        }
+        SecretPromptOutcome::Stay
+    }
+
+    fn try_submit(&mut self) -> SecretPromptOutcome {
+        let secret = self.secret.trim().to_string();
+        if secret.is_empty() {
+            self.error = Some("Enter a secret or press Esc to cancel.".into());
+            return SecretPromptOutcome::Stay;
+        }
+        let name = self.request.name.trim().to_string();
+        if let Err(e) = check_name(&name) {
+            self.error = Some(format!("{e:#}"));
+            return SecretPromptOutcome::Stay;
+        }
+        let origin = if self.origin.trim().is_empty() {
+            None
+        } else {
+            match canonicalize_origin(self.origin.trim(), true) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    self.error = Some(format!("{e:#}"));
+                    return SecretPromptOutcome::Stay;
+                }
+            }
+        };
+        if self.kind == VaultKind::Login && origin.is_none() {
+            self.error = Some("A `login` credential requires an origin (https://<host>).".into());
+            return SecretPromptOutcome::Stay;
+        }
+        let username = {
+            let u = self.username.trim();
+            (!u.is_empty()).then(|| u.to_string())
+        };
+        if let Some(ref var) = self.request.env_var
+            && let Err(e) = check_env_var(var)
+        {
+            self.error = Some(format!("{e:#}"));
+            return SecretPromptOutcome::Stay;
+        }
+
+        self.clear_secret();
+        self.error = None;
+        if self.save {
+            self.saving = true;
+            let entry = VaultEntry {
+                kind: self.kind,
+                origin,
+                username,
+                env_var: self.request.env_var.clone(),
+                description: self.request.prompt.clone(),
+            };
+            SecretPromptOutcome::SaveAndRespond {
+                request_id: self.request.id.clone(),
+                name,
+                entry,
+                secret,
+            }
+        } else {
+            SecretPromptOutcome::UseOnce {
+                request_id: self.request.id.clone(),
+                name,
+                username,
+                secret,
+            }
+        }
+    }
+
+    pub fn footer(&self) -> String {
+        if self.saving {
+            return "Saving securely to vault…".into();
+        }
+        if let Some(err) = &self.error {
+            return err.clone();
+        }
+        "Enter submit · Tab field · Ctrl+T toggle save · Esc cancel".into()
+    }
 }
 
 #[cfg(test)]

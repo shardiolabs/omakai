@@ -48,6 +48,17 @@ pub struct ToolCtx {
     /// Working directory of the client that sent the prompt.
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
+    /// Turn event channel, allowing interactive tools (such as `vault__request`) to emit
+    /// structured prompts to the active client without breaking the 6-tool prompt.
+    pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
+    /// True when the turn is running unattended (e.g. a scheduled trigger) with nobody to prompt.
+    pub unattended: bool,
+}
+
+impl ToolCtx {
+    pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
+        Self { session: session.into(), cwd, cancel, events: None, unattended: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,4 +121,27 @@ pub trait Approver: Send + Sync {
     fn allows_everything(&self) -> bool {
         false
     }
+}
+
+/// Outcome of an interactive [`SecretRequester`] prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretOutcome {
+    Submitted {
+        entry_name: String,
+        saved: bool,
+        username: Option<String>,
+        /// Only populated when `saved == false` (session-only ephemeral use).
+        ephemeral_secret: Option<String>,
+    },
+    Cancelled,
+}
+
+/// Asks the user to enter a secret via a masked client prompt and waits for completion.
+#[async_trait]
+pub trait SecretRequester: Send + Sync {
+    async fn request_secret(
+        &self,
+        request: omakai_proto::SecretRequest,
+        cancel: CancellationToken,
+    ) -> SecretOutcome;
 }

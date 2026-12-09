@@ -77,7 +77,7 @@ pub async fn build(config: Config) -> Result<Built> {
     core_tools.push(omakai_skills::load_skill_tool(skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
-    let vault = omakai_vault::VaultHost::new(&config);
+    let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
