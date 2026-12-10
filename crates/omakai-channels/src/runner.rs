@@ -160,7 +160,7 @@ impl Runner {
             } else if self.yolo {
                 Asking::Never
             } else {
-                Asking::Always
+                Asking::Ask
             }),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);

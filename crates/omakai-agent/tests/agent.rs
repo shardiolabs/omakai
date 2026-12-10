@@ -132,21 +132,35 @@ async fn approval_allow_runs_the_tool() {
 }
 
 #[tokio::test]
-async fn a_channel_that_asks_still_asks_with_yolo_on() {
+async fn a_channel_that_asks_follows_yolo() {
     use omakai_core::proto::Asking;
     let h = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
-    *h.approver.everything.lock().unwrap() = true;
+
+    // Yolo off: the chat is asked, and the daemon does not wave it through either.
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
-    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::Always)).await.unwrap();
+    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
     let seen = h.approver.seen();
-    assert_eq!(seen.len(), 1, "yolo is a choice made at the desktop, not for a chat");
-    assert!(seen[0].always_ask, "so the daemon does not wave it through either");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].always_ask);
     assert_eq!(h.omarchy.calls().len(), 1);
 
-    // The desktop itself is still not asked.
+    // Yolo on: the chat is not asked, like the desktop.
+    *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]), Step::Say("Done.")]);
-    h.turn(None, "use gruvbox").await;
-    assert_eq!(h.approver.seen().len(), 1);
+    h.turn_asking(None, "use gruvbox", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
+    assert_eq!(h.approver.seen().len(), 1, "yolo reaches a channel that asks");
+    assert_eq!(h.omarchy.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_only_channel_stays_read_only_with_yolo_on() {
+    use omakai_core::proto::Asking;
+    let h = harness(Opts::default());
+    *h.approver.everything.lock().unwrap() = true;
+    h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
+    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::ReadOnly)).await.unwrap();
+    assert!(h.approver.seen().is_empty());
+    assert!(h.omarchy.calls().is_empty(), "read-only refuses the change, yolo or not");
 }
 
 #[tokio::test]
@@ -1341,7 +1355,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 text: "nord".into(),
                 cwd: None,
                 unattended: None,
-                asking: Some(omakai_core::proto::Asking::Always),
+                asking: Some(omakai_core::proto::Asking::Ask),
             },
             tx1,
             CancellationToken::new(),
