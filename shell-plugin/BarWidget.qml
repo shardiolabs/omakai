@@ -23,6 +23,9 @@ import qs.Ui
 //   /command  omakai <command> <words>     a line typed with a leading slash; its
 //                                          output is shown as plain text
 //   triggers  omakai trigger list --json   one object per line
+//   secret    omakai vault respond <id> [--cancel | --name <n> --kind <k> ...]
+//                                          answers a Secure Store request; the secret
+//                                          goes to the command's stdin, never its argv
 //
 // Everything the CLI prints is untrusted text: it is only ever bound to
 // Text.PlainText, and it reaches a command line only as an argv entry.
