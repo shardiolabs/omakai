@@ -421,6 +421,17 @@ impl Daemon {
                 Ok(Reply::Skill { skill })
             }
 
+            Call::SitesList => Ok(Reply::Sites { sites: p.agent.allowed_sites()? }),
+            Call::SiteRemove { site } => {
+                if !p.agent.forget_site(site.trim())? {
+                    return Err(Failure::new(
+                        "not_found",
+                        format!("`{}` is not an allowed site. See the allowed ones with: omakai site list", site.trim()),
+                    ));
+                }
+                Ok(Reply::Sites { sites: p.agent.allowed_sites()? })
+            }
+
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),
 
             Call::Reload => {

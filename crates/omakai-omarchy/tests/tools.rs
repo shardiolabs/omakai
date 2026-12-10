@@ -543,6 +543,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "this Omarchy command can change the desktop or system".into(),
         always_ask: false,
+        site: None,
     }
 }
 
@@ -581,6 +582,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
         ),
         reason: "it runs a command with a secret injected from your vault".into(),
         always_ask: true,
+        site: None,
     };
     for (label, want) in [("Allow", None), ("Allow for session", None), ("Deny", Some(Decision::Deny))] {
         let machine = Machine::new();

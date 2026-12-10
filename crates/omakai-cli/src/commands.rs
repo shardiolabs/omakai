@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, VaultCmd, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SiteCmd, SkillCmd, Usage, VaultCmd, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -997,6 +997,28 @@ pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// The web sites allowed with "always" in an approval, and taking one back.
+pub async fn site(action: Option<SiteCmd>) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let (call, json, removed) = match action {
+        None => (Call::SitesList, false, None),
+        Some(SiteCmd::List { json }) => (Call::SitesList, json, None),
+        Some(SiteCmd::Remove { site }) => (Call::SiteRemove { site: site.clone() }, false, Some(site)),
+    };
+    let reply = client.call(call).await?;
+    let Reply::Sites { sites } = reply else { return Err(unexpected(&reply)) };
+    match removed {
+        Some(site) => say(&format!("Removed {}. Omakai asks again before each step there.", site.trim())),
+        None => say_rows(
+            &sites,
+            json,
+            |sites| render::site_rows(sites, now()),
+            "No site is allowed. Answering \"always\" to a question about a web site adds it here.",
+        ),
+    }
+    Ok(())
+}
+
 pub async fn yolo(mode: Option<String>) -> Result<()> {
     let mut client = Client::connect().await?;
     let reply = match mode.as_deref() {
@@ -1043,7 +1065,7 @@ pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Client::connect().await?.call(Call::Approve { approval_id, decision }).await?;
     say(match decision {
         Decision::Allow => "Allowed.",
-        Decision::AllowSession => "Allowed for the rest of the session.",
+        Decision::AllowSession => "Allowed for the rest of the session. If the question was about a web site, the site stays allowed: see omakai site list.",
         Decision::Deny => "Denied.",
     });
     Ok(())

@@ -105,6 +105,10 @@ pub enum Call {
     SkillInstall(SkillInstallParams),
     /// The channels in `~/.config/omakai/channels` and what each is doing. -> `Reply::Channels`
     ChannelsList,
+    /// The web sites the person allowed with "always". -> `Reply::Sites`
+    SitesList,
+    /// Stop allowing a web site. -> `Reply::Sites`, the ones still allowed
+    SiteRemove { site: String },
     /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
     Reload,
     /// -> `Reply::Ok`
@@ -327,6 +331,18 @@ pub enum Reply {
     },
     Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
+    Sites { sites: Vec<SiteInfo> },
+}
+
+/// A web site the person allowed with "always": the agent works inside it without asking.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SiteInfo {
+    /// What was allowed, as the question named it: `shop.example`, or `http://shop.example`
+    /// and `shop.example:8443` for a page that is not encrypted or on another port.
+    pub site: String,
+    /// Unix seconds.
+    pub allowed_at: i64,
 }
 
 /// One channel: a way to reach Omakai from outside the desktop.
@@ -414,6 +430,11 @@ pub struct Approval {
     /// Asked even while yolo is on (a turn from a channel set to ask).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
+    /// Set when the question is about a whole web site: allowing covers the agent's later
+    /// steps inside it for this request, and `Decision::AllowSession` covers them in every
+    /// conversation until the site is removed (`Call::SiteRemove`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// A running tool needs a credential from the user (password, API key, or token).

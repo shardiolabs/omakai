@@ -175,6 +175,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "changes the desktop".into(),
         always_ask: false,
+        site: None,
     }
 }
 
@@ -728,6 +729,45 @@ fn daemon_with_every_origin() -> Fake {
         }
         _ => turn(r.id),
     })
+}
+
+#[test]
+fn site_lists_what_was_allowed_and_remove_takes_one_back() {
+    use omakai_proto::SiteInfo;
+    let fake = Fake::start(|r| match r.call {
+        Call::SitesList => vec![ok(
+            r.id,
+            Reply::Sites {
+                sites: vec![SiteInfo { site: "shop.example".into(), allowed_at: 0 }, SiteInfo { site: "http://old.example:8080".into(), allowed_at: 0 }],
+            },
+        )],
+        Call::SiteRemove { ref site } if site == "shop.example" => vec![ok(r.id, Reply::Sites { sites: vec![] })],
+        Call::SiteRemove { .. } => vec![Frame::Error {
+            id: r.id,
+            error: ErrorBody { code: "not_found".into(), message: "`nope.example` is not an allowed site. See the allowed ones with: omakai site list".into() },
+        }],
+        _ => turn(r.id),
+    });
+    let list = fake.run(&["site", "list"]);
+    let rows: Vec<&str> = list.stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{}", list.stdout);
+    assert!(rows[0].starts_with("shop.example ") && rows[0].contains("allowed "), "{}", rows[0]);
+    assert!(rows[1].starts_with("http://old.example:8080 "), "{}", rows[1]);
+    assert_eq!(fake.run(&["site"]).stdout, list.stdout, "without a word it lists");
+    let json = fake.run(&["site", "list", "--json"]);
+    assert_eq!(json.stdout.lines().next(), Some(r#"{"site":"shop.example","allowed_at":0}"#));
+
+    let removed = fake.run(&["site", "remove", "shop.example"]);
+    assert_eq!(removed.stdout.trim(), "Removed shop.example. Omakai asks again before each step there.");
+    let missing = fake.run(&["site", "remove", "nope.example"]);
+    assert_eq!(missing.code, 1);
+    assert_eq!(missing.stderr.trim(), "`nope.example` is not an allowed site. See the allowed ones with: omakai site list");
+
+    let none = Fake::start(|r| match r.call {
+        Call::SitesList => vec![ok(r.id, Reply::Sites { sites: vec![] })],
+        _ => turn(r.id),
+    });
+    assert_eq!(none.run(&["site", "list"]).stdout.trim(), "No site is allowed. Answering \"always\" to a question about a web site adds it here.");
 }
 
 #[test]

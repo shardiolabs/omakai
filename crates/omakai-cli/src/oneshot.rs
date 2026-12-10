@@ -33,12 +33,14 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             frame = client.next_frame() => frame?,
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line, approval.always_ask) {
+                    // A question about a web site can be answered for good, although it always asks.
+                    let once_only = approval.always_ask && approval.site.is_none();
+                    match parse_answer(&line, once_only) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
                         }
                         None => {
-                            if approval.always_ask {
+                            if once_only {
                                 eprint!("Please answer y or n (this action always asks): ");
                             } else {
                                 eprint!("Please answer y, s or n: ");
@@ -74,11 +76,14 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        if approval.always_ask {
-                            eprint!("Allow {}? ({})  [y]es (once) / [n]o: ", approval.summary, approval.reason);
-                        } else {
-                            eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
-                        }
+                        // A question about a web site can be answered for good; any other
+                        // question that always asks is for this once.
+                        let choices = match (&approval.site, approval.always_ask) {
+                            (Some(_), _) => "[y]es / [s] always / [n]o",
+                            (None, true) => "[y]es (once) / [n]o",
+                            (None, false) => "[y]es / [s]ession / [n]o",
+                        };
+                        eprint!("Allow {}? ({})  {choices}: ", approval.summary, approval.reason);
                         answers.get_or_insert_with(stdin_lines);
                         waiting = Some(approval);
                     }

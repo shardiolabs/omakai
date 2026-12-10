@@ -7,7 +7,7 @@
 
 use crate::prompt;
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::proto::{SessionInfo, TranscriptEntry};
+use omakai_core::proto::{SessionInfo, SiteInfo, TranscriptEntry};
 use omakai_core::{Message, Role, ToolSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS messages(
     failed  INTEGER NOT NULL DEFAULT 0, -- a tool result that was an error or a refusal
     PRIMARY KEY(session, seq)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS allowed_sites(
+    site       TEXT PRIMARY KEY,
+    granted_at INTEGER NOT NULL        -- unix milliseconds
+);
 ";
 
 const TITLE_CHARS: usize = 60;
@@ -270,6 +274,44 @@ impl Store {
     pub fn mark_tainted(&self, session: &str) -> Result<()> {
         self.conn().execute("UPDATE sessions SET tainted = 1 WHERE id = ?1", params![session])?;
         Ok(())
+    }
+
+    /// Remember a browser domain that the user allowed with "Always".
+    pub fn allow_site(&self, site: &str) -> Result<()> {
+        let site = site.trim();
+        if site.is_empty() {
+            return Ok(());
+        }
+        self.conn().execute(
+            "INSERT OR REPLACE INTO allowed_sites(site, granted_at) VALUES (?1, ?2)",
+            params![site, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// True when the user previously granted "Always" for this browser site. A store that
+    /// cannot be read answers no, so the step is asked about.
+    pub fn is_site_allowed(&self, site: &str) -> bool {
+        self.conn()
+            .query_row("SELECT 1 FROM allowed_sites WHERE site = ?1", params![site], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// The allowed browser sites, most recently allowed first.
+    pub fn list_allowed_sites(&self) -> Result<Vec<SiteInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT site, granted_at FROM allowed_sites ORDER BY granted_at DESC, site ASC")?;
+        let rows = stmt.query_map([], |r| Ok(SiteInfo { site: r.get(0)?, allowed_at: r.get::<_, i64>(1)? / 1000 }))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Remove a persistently allowed browser domain. Returns true if it was present.
+    pub fn revoke_site(&self, site: &str) -> Result<bool> {
+        let changed = self.conn().execute("DELETE FROM allowed_sites WHERE site = ?1", params![site])?;
+        Ok(changed > 0)
     }
 
     /// Append one message and return its sequence number (1 for the first).
