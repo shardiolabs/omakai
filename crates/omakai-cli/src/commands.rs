@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow};
-use omakai_proto::{Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply, State, encode, paths};
+use omakai_proto::{
+    Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply,
+    SkillInstallParams, State, encode, paths,
+};
 use serde::Serialize;
 
-use crate::client::{Client, DaemonError, unexpected};
+use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, ModelCmd, SkillCmd, Usage, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -202,13 +205,26 @@ fn resolve_sandbox_path(raw: &str) -> Result<String> {
 
 pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
     // Check arguments before talking to the daemon, so usage errors never depend on it.
+    if let Some(McpCmd::Secret { action }) = action {
+        return mcp_secret(action).await;
+    }
     let action = match action {
-        Some(McpCmd::Add { name, target, env, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
+        Some(McpCmd::Add { name, target, env, header, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
+            let headers = header.iter().map(|pair| parse_header(pair)).collect::<Result<Vec<_>>>()?;
             let sandbox_rw = sandbox_rw.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox_ro = sandbox_ro.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox = sandbox || !sandbox_rw.is_empty() || !sandbox_ro.is_empty() || no_net;
-            Ok(McpAddParams { name, target: target.join(" "), env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net: no_net })
+            Ok(McpAddParams {
+                name,
+                target: target.join(" "),
+                env,
+                headers,
+                sandbox,
+                sandbox_rw,
+                sandbox_ro,
+                sandbox_no_net: no_net,
+            })
         }
         other => Err(other),
     };
@@ -232,8 +248,96 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
                 .await?;
             say_servers(reply, false)
         }
-        Err(Some(McpCmd::Add { .. })) => unreachable!("handled above"),
+        Err(Some(McpCmd::Add { .. } | McpCmd::Secret { .. })) => unreachable!("handled above"),
     }
+}
+
+fn validate_mcp_server_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !name.contains("__");
+    if !valid {
+        return Err(Usage(format!(
+            "`{name}` is not a usable MCP server name: use 1-32 letters, digits, `-` or `_`, without a double underscore. See configured servers with: omakai mcp list"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_mcp_secret_key(server: &str, key: &str) -> Result<()> {
+    let valid = !key.is_empty()
+        && key.len() <= 64
+        && key.as_bytes()[0].is_ascii_alphanumeric()
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !key.contains("__");
+    if !valid {
+        return Err(Usage(format!(
+            "`{key}` is not a valid secret key: start with a letter or digit, then use 1-64 letters, digits, `-` or `_`, without a double underscore. Retry with a plain key name, for example: omakai mcp secret set {server} api_key"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn mcp_secret(action: McpSecretCmd) -> Result<()> {
+    // Validate names before connecting or prompting so usage errors fail immediately with exit 2.
+    match &action {
+        McpSecretCmd::Set { server, key } | McpSecretCmd::Clear { server, key } => {
+            validate_mcp_server_name(server)?;
+            validate_mcp_secret_key(server, key)?;
+        }
+        McpSecretCmd::List { server } => {
+            validate_mcp_server_name(server)?;
+        }
+    }
+    let mut client = Client::connect().await?;
+    match action {
+        McpSecretCmd::Set { server, key } => {
+            let value = ask_key(&format!("Enter secret `{key}` for `{server}` (not shown): "))?;
+            if value.is_empty() {
+                return Err(Usage(format!(
+                    "secret `{key}` for `{server}` cannot be empty. Run `omakai mcp secret set {server} {key}` in a terminal or pipe a non-empty value on stdin."
+                ))
+                .into());
+            }
+            let reply = client.call(Call::McpSecretSet { server: server.clone(), key: key.clone(), value }).await?;
+            let Reply::Ok = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Saved secret `{key}` for `{server}`. Reference it as ${{secret:{key}}}."));
+            // A secret may be stored before its server is added, but a mistyped name should not pass unseen.
+            if let Reply::McpServers { servers } = client.call(Call::McpList).await?
+                && !servers.iter().any(|s| s.name == *server)
+            {
+                say(&format!(
+                    "There is no MCP server named `{server}` yet. Add it with: omakai mcp add {server} <url>, or forget the secret with: omakai mcp secret clear {server} {key}"
+                ));
+            }
+        }
+        McpSecretCmd::List { server } => {
+            let reply = client.call(Call::McpSecretList { server: server.clone() }).await?;
+            let Reply::McpSecrets { keys } = reply else { return Err(unexpected(&reply)) };
+            if keys.is_empty() {
+                say(&format!("No secrets stored for `{server}`. Store one with: omakai mcp secret set {server} <key>"));
+            } else {
+                for key in keys {
+                    say(&key);
+                }
+            }
+        }
+        McpSecretCmd::Clear { server, key } => {
+            let reply = client.call(Call::McpSecretClear { server: server.clone(), key: key.clone() }).await?;
+            let Reply::McpSecretCleared { removed } = reply else { return Err(unexpected(&reply)) };
+            if removed {
+                say(&format!("Removed secret `{key}` for `{server}`."));
+            } else {
+                say(&format!(
+                    "No secret `{key}` stored for `{server}`. See stored keys with: omakai mcp secret list {server}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 const NO_CHANNELS: &str = "No channels. Connect one with: omakai channel add whatsapp, or: omakai channel add telegram --chat-id <ID>";
@@ -267,6 +371,9 @@ fn ask_key(prompt: &str) -> Result<String> {
 pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     use omakai_channels::store;
     let dir = store::dir();
+    // What to say once the daemon has read the files again.
+    let mut connects = false;
+    let mut note = None;
     // Files first, then the daemon is told to read them again.
     match action {
         None => {
@@ -302,7 +409,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else {
-                "Before anything changes this computer, Omakai asks in the chat and waits for your yes."
+                "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
             let key = match key_file {
                 Some(path) => std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,
@@ -311,6 +418,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             store::save_key(&dir, &name, &key).map_err(|e| Usage(format!("{e:#} Nothing was saved.")))?;
             store::save(&dir, &name, &file)?;
             say(&format!("Saved. The key is in {}, readable only by you.", store::key_path(&dir, &name).display()));
+            connects = true;
         }
         Some(ChannelCmd::Remove { name }) => {
             // Read before removing: what to do at the service depends on the kind.
@@ -320,11 +428,20 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             }
             say(&format!("Removed `{name}` and its key. {}", service(&kind).after_remove));
         }
-        Some(ChannelCmd::Enable { name }) => edit_channel(&dir, &name, |f| f.enabled = true)?,
+        Some(ChannelCmd::Enable { name }) => {
+            edit_channel(&dir, &name, |f| f.enabled = true)?;
+            connects = true;
+        }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
         Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
             let approvals = approvals_mode(&mode).map_err(Usage)?;
-            edit_channel(&dir, &name, |f| f.approvals = approvals.into())?;
+            let mut before = String::new();
+            edit_channel(&dir, &name, |f| before = std::mem::replace(&mut f.approvals, approvals.into()))?;
+            // The daemon drops the channel's conversation with the mode, so nothing allowed
+            // for the session under the old mode carries over.
+            if before != approvals {
+                note = Some(format!("The next message to `{name}` starts a new conversation."));
+            }
         }
     }
     let mut client = Client::connect().await?;
@@ -332,8 +449,11 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     // Give a new connection a moment, so the list shows whether the key was accepted.
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let reply = client.call(Call::ChannelsList).await?;
-    if matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
+    if connects && matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
         say("Connected. Send a message to your bot or agent chat to start talking.");
+    }
+    if let Some(note) = note {
+        say(&note);
     }
     say_channels(reply, false)
 }
@@ -390,8 +510,37 @@ fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
 fn parse_env(pair: &str) -> Result<(String, String)> {
     match pair.split_once('=') {
         Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
-        _ => Err(Usage(format!("--env takes KEY=VALUE, got `{pair}`.")).into()),
+        _ => Err(Usage("--env takes KEY=VALUE with a non-empty variable name, for example: --env ROOT=/srv/files".into()).into()),
     }
+}
+
+fn is_header_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+fn parse_header(pair: &str) -> Result<(String, String)> {
+    let Some((key, value)) = pair.split_once('=') else {
+        return Err(Usage(
+            "--header takes KEY=VALUE with a non-empty header name, for example: --header 'X-Api-Key=${secret:api_key}'"
+                .into(),
+        )
+        .into());
+    };
+    // The name is not quoted back: `--header 'Name: value=x'` would put part of the value in it.
+    if key.is_empty() || !key.bytes().all(is_header_tchar) {
+        return Err(Usage(
+            "--header takes KEY=VALUE, and the name before `=` is not a valid HTTP header name. Use letters, digits or `-`, for example: --header 'X-Api-Key=${secret:api_key}'"
+                .into(),
+        )
+        .into());
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(Usage(format!(
+            "HTTP header `{key}` contains an invalid control character. Remove line breaks or control characters from its value, or store it with: omakai mcp secret set <server> <key>"
+        ))
+        .into());
+    }
+    Ok((key.to_string(), value.to_string()))
 }
 
 /// Best effort; the URL is printed either way.
@@ -406,15 +555,60 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         None | Some(SkillCmd::List { .. }) => {
             let json = matches!(action, Some(SkillCmd::List { json: true }));
             let reply = Client::connect().await?.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
             say_rows(&skills, json, render::skill_rows, "No skills found. Create one with: omakai skill new <name>");
+        }
+        Some(SkillCmd::Show { name, json }) => {
+            let reply = Client::connect().await?.call(Call::SkillShow { name }).await?;
+            let Reply::Skill { skill } = reply else { return Err(unexpected(&reply)) };
+            if json {
+                say_json(&skill);
+            } else {
+                for line in render::skill_detail_lines(&skill) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SkillCmd::Enable { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillSetEnabled { name: name.clone(), enabled: true }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("{name} is enabled. New chats use it."));
+        }
+        Some(SkillCmd::Disable { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillSetEnabled { name: name.clone(), enabled: false }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("{name} is disabled. New chats leave it out."));
+        }
+        Some(SkillCmd::Remove { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillRemove { name: name.clone() }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Removed {name}."));
+        }
+        Some(SkillCmd::Install { source, name, force }) => {
+            let source = resolve_skill_source(&source)?;
+            let params_source = source.clone();
+            let params = SkillInstallParams { source, name, force };
+            let reply = Client::connect().await?.call(Call::SkillInstall(params)).await?;
+            let Reply::Skill { skill } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Installed {} ({}). New chats use it.", skill.info.name, skill.info.path));
+            let links = symlinks_in(std::path::Path::new(&params_source));
+            if !links.is_empty() {
+                say(&format!("Left out, because a skill cannot carry symbolic links: {}", links.join(", ")));
+            }
         }
         Some(SkillCmd::Reload) => {
             let mut client = Client::connect().await?;
             client.call(Call::Reload).await?;
             let reply = client.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
-            say(&format!("Read {} skills. New chats use them.", skills.len()));
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
+            let enabled = skills.iter().filter(|s| s.enabled).count();
+            if enabled == skills.len() {
+                say(&format!("Read {} skills. New chats use them.", skills.len()));
+            } else {
+                say(&format!("Read {} skills ({enabled} enabled). New chats use them.", skills.len()));
+            }
         }
         Some(SkillCmd::New { name }) => {
             let path = scaffold_skill(&name)?;
@@ -431,6 +625,61 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Keep URLs as-is so the daemon validates the scheme; expand `~` and relative local paths
+/// against cwd so the daemon receives an unambiguous absolute path.
+/// The symbolic links in a skill directory, as paths inside it. The daemon never copies
+/// them; this is only to say so.
+fn symlinks_in(dir: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_symlink() {
+                out.push(path.strip_prefix(root).unwrap_or(&path).display().to_string());
+            } else if kind.is_dir() && depth < 8 && !entry.file_name().to_string_lossy().starts_with('.') {
+                walk(root, &path, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, 0, &mut out);
+    }
+    out.sort();
+    out
+}
+
+fn resolve_skill_source(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Usage("Skill source cannot be empty. Pass a path to SKILL.md, a skill directory, or an https:// URL.".into()).into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage(format!("Cannot expand `{trimmed}`: HOME is not set. Pass an absolute path instead.")))?;
+        PathBuf::from(home).join(rest)
+    } else if trimmed == "~" {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage("Cannot expand `~`: HOME is not set. Pass an absolute path instead.".into()))?;
+        PathBuf::from(home)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .context("Cannot determine the current directory. Pass an absolute path to `omakai skill install`.")?
+                .join(p)
+        }
+    };
+    Ok(expanded.display().to_string())
 }
 
 const SKILL_TEMPLATE: &str = "---
@@ -481,10 +730,10 @@ fn scaffold_skill(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub async fn sessions(json: bool, limit: u32) -> Result<()> {
-    let reply = Client::connect().await?.call(Call::SessionsList { limit }).await?;
+pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
+    let reply = Client::connect().await?.call(Call::SessionsList { limit, all }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
-    say_rows(&sessions, json, |s| render::session_rows(s, now()), "No sessions yet. Start one with: omakai");
+    say_rows(&sessions, json, |s| render::session_rows(s, now(), all), "No sessions yet. Start one with: omakai");
     Ok(())
 }
 
@@ -540,9 +789,10 @@ pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Ok(())
 }
 
-/// The newest session, for `--continue`.
+/// The newest session started at the desktop, for `--continue`: never one a channel or a
+/// trigger started, however recent.
 pub async fn last_session(client: &mut Client) -> Result<Option<String>> {
-    let reply = client.call(Call::SessionsList { limit: 1 }).await?;
+    let reply = client.call(Call::SessionsList { limit: 1, all: false }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
     Ok(sessions.into_iter().next().map(|s| s.id))
 }

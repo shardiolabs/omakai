@@ -5,6 +5,7 @@ The wire protocol (`src/lib.rs`) and the standard directories (`src/paths.rs`). 
 - Every client and daemon version in use must keep talking to each other. Add fields with `#[serde(default)]`; never rename or remove one, and never change what an existing value means.
 - A new `Call` or `State` is not finished here. It needs handling in `omakaid` (`server.rs`, `hub.rs`), in `omakai-cli` (commands, one-shot and the chat under `src/tui`) and in `shell-plugin/BarWidget.qml`, which matches states by their text.
 - `PromptParams.asking` is filled in by the daemon, never read from the socket. Keep it that way: a client must not be able to switch asking off for itself. Anything else that lowers a safeguard follows the same rule.
+- A session's `origin` is reported, never requested: there is no field for it in `PromptParams`. `SessionsList` lists desktop sessions unless `all` is set, so a client from before `all` gets the same list a new one gets by default.
 - `Unattended.pretend` accepts a change without running it. It exists for the benchmark and only applies to unattended runs; do not let it reach normal turns.
 - All paths come from `paths.rs` and honour `OMAKAI_CONFIG_DIR`, `OMAKAI_DATA_DIR`, `OMAKAI_STATE_DIR`, `OMAKAI_RUNTIME_DIR` and `OMAKAI_SHARE_DIR`. Other crates must not build a path from the home directory themselves: the tests and the benchmark sandbox depend on those overrides.
 

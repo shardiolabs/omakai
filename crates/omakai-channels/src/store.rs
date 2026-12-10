@@ -24,6 +24,11 @@ pub struct ChannelFile {
     pub new_session_after_hours: u64,
     /// Another address for the service; empty for its own.
     pub base_url: String,
+    /// While the agent works in the browser, send the chat a picture of the page. Off unless
+    /// asked for: the browser keeps its logins, and a picture leaves the machine. Written
+    /// only when on, so a file without it is still read by an older daemon.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previews: bool,
 }
 
 impl Default for ChannelFile {
@@ -35,6 +40,7 @@ impl Default for ChannelFile {
             chat_id: None,
             new_session_after_hours: 4,
             base_url: String::new(),
+            previews: false,
         }
     }
 }

@@ -7,12 +7,13 @@
 //! the knowledge lives in skills, not in the prompt.
 
 mod frontmatter;
+mod manage;
 mod scaffold;
 mod source;
 mod tool;
 
 pub use scaffold::scaffold;
-pub use source::{Skills, search_dirs};
+pub use source::{SkillOrigin, Skills, search_dirs, search_sources};
 pub use tool::{MAX_SKILL_BYTES, load_skill_tool};
 
 use omakai_core::SkillMeta;

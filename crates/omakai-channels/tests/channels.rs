@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use omakai_channels::runner::Live;
-use omakai_channels::{Channel, ChannelError, Host, Inbound, Runner, split_message, store};
+use omakai_channels::{
+    Channel, ChannelError, Host, Inbound, Preview, Runner, split_message, store,
+};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, StopReason};
 use std::sync::{Arc, Mutex};
@@ -31,6 +33,15 @@ impl Channel for Chat {
         Ok(())
     }
 
+    async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        let _ = self.sent.send(format!(
+            "[picture, {} bytes] {}",
+            preview.jpeg.len(),
+            preview.caption()
+        ));
+        Ok(())
+    }
+
     fn max_len(&self) -> usize {
         120
     }
@@ -40,22 +51,57 @@ impl Channel for Chat {
 #[derive(Default)]
 struct Daemon {
     prompts: Mutex<Vec<PromptParams>>,
+    /// The channel each prompt was sent for.
+    channels: Mutex<Vec<String>>,
     answers: Mutex<Vec<(String, Decision)>>,
     answered: Notify,
-    /// A turn whose text is "wait" runs until it is cancelled.
+    /// A turn whose text ends in "wait" runs until it is cancelled.
     cancelled: Mutex<bool>,
+    /// How often a picture of the browser's page was asked for.
+    pictures: Mutex<u32>,
+    /// The next picture takes this long: a page that does not paint.
+    slow_picture: Mutex<Option<Duration>>,
 }
 
 #[async_trait]
 impl Host for Daemon {
-    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+    async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+        self.channels.lock().unwrap().push(channel.to_string());
         self.prompts.lock().unwrap().push(params.clone());
         let session = params.session.clone().unwrap_or_else(|| "s1".to_string());
         let _ = events.send(Event::Session { session: session.clone() }).await;
         if params.text == "fail" {
             return Err("No model is running. Start one with: omakai model".into());
         }
-        if params.text == "wait" {
+        // "browse": the agent opens a page, reads it, clicks at once, then a click fails.
+        if params.text.starts_with("browse") {
+            for (id, tool, ok) in [
+                ("c1", "browser__navigate", true),
+                ("c2", "browser__snapshot", true),
+                ("c3", "browser__click", true),
+                ("c4", "browser__click", false),
+            ] {
+                let _ = events
+                    .send(Event::ToolStarted {
+                        call_id: id.into(),
+                        tool: tool.into(),
+                        summary: String::new(),
+                    })
+                    .await;
+                let _ = events
+                    .send(Event::ToolFinished {
+                        call_id: id.into(),
+                        ok,
+                        preview: String::new(),
+                    })
+                    .await;
+            }
+        }
+        // Something follows the browsing: by then the first picture is being taken.
+        if params.text.starts_with("browse ") {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        if params.text.ends_with("wait") {
             cancel.cancelled().await;
             *self.cancelled.lock().unwrap() = true;
             return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
@@ -76,6 +122,19 @@ impl Host for Daemon {
         self.answers.lock().unwrap().push((approval_id.to_string(), decision));
         self.answered.notify_one();
         true
+    }
+
+    async fn browser_preview(&self) -> Option<Preview> {
+        *self.pictures.lock().unwrap() += 1;
+        let slow = self.slow_picture.lock().unwrap().take();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        Some(Preview {
+            title: "Example Domain".into(),
+            host: "example.org".into(),
+            jpeg: vec![0xff, 0xd8, 0xff],
+        })
     }
 }
 
@@ -104,6 +163,10 @@ impl Setup {
 }
 
 fn start(yolo: bool) -> Setup {
+    start_with(yolo, true)
+}
+
+fn start_with(yolo: bool, previews: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
@@ -117,6 +180,7 @@ fn start(yolo: bool) -> Setup {
         host: daemon.clone(),
         yolo,
         read_only: false,
+        previews,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
@@ -137,10 +201,81 @@ async fn a_message_is_answered_and_the_conversation_continues() {
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts[0].session, None);
     assert_eq!(prompts[1].session.as_deref(), Some("s1"), "the second message continues the first one's session");
-    assert_eq!(prompts[0].asking, Some(Asking::Always), "a channel asks unless it was set to yolo");
+    assert_eq!(prompts[0].asking, Some(Asking::Ask), "a channel asks; whether yolo skips that is decided per turn by the daemon");
     assert_eq!(prompts[0].unattended, None);
+    assert_eq!(*s.daemon.channels.lock().unwrap(), ["test", "test"], "every turn says which channel it is for");
     assert_eq!(s.state(), "connected");
     assert_eq!(s.live.lock().unwrap().messages, 2);
+}
+
+#[tokio::test]
+async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() {
+    let mut s = start(false);
+    s.say("browse");
+    // The page it opened is shown at once. Reading changes nothing and a failed click shows
+    // nothing new. The click that worked came too soon for a picture of its own, so the page
+    // it led to is shown once, just before the answer.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_slow_picture_never_holds_up_a_stop_and_a_stopped_turn_shows_nothing() {
+    let mut s = start(false);
+    *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
+    s.say("browse wait");
+    // Let the picture start before the stop arrives.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1);
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    assert!(*s.daemon.cancelled.lock().unwrap());
+    // Neither the slow picture nor the one owed before the answer is sent afterwards.
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_approval_is_asked_at_once_and_the_page_is_shown_before_the_answer() {
+    let mut s = start(false);
+    *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
+    s.say("browse change");
+    // The question does not wait for the picture that is still being taken.
+    assert!(s.next().await.starts_with("Allow this?"));
+    s.say("yes");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
+    s.stop.cancel();
+}
+
+#[test]
+fn pictures_are_off_until_asked_for_and_an_older_daemon_still_reads_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store::ChannelFile { kind: "whatsapp".into(), ..store::ChannelFile::default() };
+    assert!(!file.previews);
+    store::save(dir.path(), "plain", &file).unwrap();
+    // A daemon from before pictures refuses a key it does not know: write it only when on.
+    assert!(!std::fs::read_to_string(dir.path().join("plain.toml")).unwrap().contains("previews"));
+    assert!(!store::load(&dir.path().join("plain.toml")).unwrap().previews);
+    store::save(dir.path(), "shown", &store::ChannelFile { previews: true, ..file }).unwrap();
+    assert!(std::fs::read_to_string(dir.path().join("shown.toml")).unwrap().contains("previews = true"));
+    assert!(store::load(&dir.path().join("shown.toml")).unwrap().previews);
+}
+
+#[tokio::test]
+async fn a_channel_with_previews_off_gets_text_only() {
+    let mut s = start_with(false, false);
+    s.say("browse");
+    assert_eq!(s.next().await, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 0);
+    s.stop.cancel();
 }
 
 #[tokio::test]
@@ -358,6 +493,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         host: daemon.clone(),
         yolo: false,
         read_only: false,
+        previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -423,6 +559,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         host: daemon.clone(),
         yolo: false,
         read_only: false,
+        previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -480,6 +617,7 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         host: daemon.clone(),
         yolo: false,
         read_only: true,
+        previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -600,6 +738,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         host: daemon.clone(),
         yolo: false,
         read_only: false,
+        previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
@@ -631,4 +770,142 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
     assert_eq!(reply, "Changed.");
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Allow)]);
     stop.cancel();
+}
+
+/// A chat service on a local port that answers every request with `answer(path)` and keeps
+/// what it was sent, whole: a picture does not fit in one read.
+async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let keep = keep.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, length) = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..at]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, length);
+                    }
+                };
+                while request.len() < head_end + length {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = answer(&path);
+                keep.lock()
+                    .unwrap()
+                    .push((head, request[head_end..].to_vec()));
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    (base, seen)
+}
+
+fn page() -> Preview {
+    Preview {
+        title: "Example Domain".into(),
+        host: "example.org".into(),
+        jpeg: vec![0xff, 0xd8, 0x00, 0x0d, 0x0a, 0xff, 0xd9],
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn whatsapp_uploads_the_picture_then_sends_it_with_its_caption() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let (base, seen) = fake_service(|path| {
+        if path.starts_with("/updates") {
+            r#"{"next_offset":5,"entry":[{"changes":[{"value":{"messages":[{"from":"user:1","id":"wamid.A","timestamp":"1","type":"text","text":{"body":"hi"}}]}}]}]}"#.into()
+        } else if path == "/media" {
+            r#"{"id":"media-7"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.B"}]}"#.into()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+
+    // Nobody wrote yet: there is nobody to send a picture to, and nothing is uploaded.
+    assert!(chat.send_preview(&page()).await.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+    chat.send_preview(&page()).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let (upload_head, upload) = &seen[1];
+    assert!(upload_head.starts_with("POST /media "), "{upload_head}");
+    assert!(
+        upload_head
+            .to_lowercase()
+            .contains("authorization: bearer the-key"),
+        "{upload_head}"
+    );
+    assert!(
+        upload_head
+            .to_lowercase()
+            .contains("content-type: multipart/form-data; boundary="),
+        "{upload_head}"
+    );
+    assert!(contains(
+        upload,
+        b"name=\"messaging_product\"\r\n\r\nwhatsapp\r\n"
+    ));
+    assert!(contains(upload, b"name=\"type\"\r\n\r\nimage/jpeg\r\n"));
+    assert!(contains(
+        upload,
+        b"Content-Type: image/jpeg\r\n\r\n\xff\xd8\x00\x0d\x0a\xff\xd9\r\n"
+    ));
+
+    let (send_head, send) = &seen[2];
+    assert!(send_head.starts_with("POST /messages "), "{send_head}");
+    let message: serde_json::Value = serde_json::from_slice(send).unwrap();
+    assert_eq!(
+        message,
+        serde_json::json!({ "messaging_product": "whatsapp", "to": "user:1", "type": "image", "image": { "id": "media-7", "caption": "Example Domain\nexample.org" } })
+    );
+}
+
+#[tokio::test]
+async fn telegram_sends_the_picture_as_a_photo_with_its_caption() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+    chat.send_preview(&page()).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let (head, body) = &seen[0];
+    assert!(head.starts_with("POST /bot123:abc/sendPhoto "), "{head}");
+    assert!(contains(body, b"name=\"chat_id\"\r\n\r\n4242\r\n"));
+    assert!(contains(
+        body,
+        b"name=\"caption\"\r\n\r\nExample Domain\nexample.org\r\n"
+    ));
+    assert!(contains(body, b"name=\"photo\"; filename=\"page.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\x00\x0d\x0a\xff\xd9\r\n"));
 }

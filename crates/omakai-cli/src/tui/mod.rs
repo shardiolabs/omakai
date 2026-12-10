@@ -4,6 +4,7 @@
 pub mod app;
 mod draw;
 pub mod picker;
+pub mod skills;
 
 use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};

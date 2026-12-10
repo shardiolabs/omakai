@@ -1,7 +1,7 @@
 //! Seven focused browser navigation tools (`browser__*`), exposed through `find_tools`
 //! and `call_tool` so the fixed 6-tool prompt stays unchanged.
 
-use crate::cdp::{CachedRef, CachedSnapshot, CdpClient};
+use crate::cdp::{CachedRef, CachedSnapshot, CdpClient, DEVTOOLS_PAGE_BLOCKED};
 use crate::scripts::{self, ExpectedRef, ExpectedTarget};
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -127,7 +127,14 @@ impl Tool for SnapshotTool {
         };
         match self.cdp.eval_json(&page, scripts::SNAPSHOT_JS, &ctx.cancel).await {
             Ok(v) => {
-                self.cdp.cache_snapshot(&page.id, extract_cached_snapshot(&v));
+                let snap = extract_cached_snapshot(&v);
+                // A page can reach the DevTools endpoint on its own (script, link in a new tab),
+                // so the URL that came back with the content is checked before any of it is used.
+                if self.cdp.is_devtools_url(&snap.url) {
+                    self.cdp.replace_tab_url(&page.id, &snap.url);
+                    return ToolOutput::error(devtools_tab_error());
+                }
+                self.cdp.cache_snapshot(&page.id, snap);
                 ToolOutput::ok(frame_untrusted(&format_snapshot_inner(&v), self.cdp.output_bytes()))
             }
             Err(e) => ToolOutput::error(format!("{e:#}")),
@@ -362,6 +369,10 @@ impl Tool for NavigateTool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&url);
+                // The approved URL can redirect; the URL the tab ended up on gets the same check.
+                if self.cdp.is_devtools_url(raw_now_url) {
+                    return ToolOutput::error(self.cdp.leave_devtools_page(&page, &ctx.cancel).await);
+                }
                 self.cdp.replace_tab_url(&page.id, raw_now_url);
                 let now_url = sanitize_inline(raw_now_url, 200);
                 let inner = format!("Opened {now_url}\nTitle: {title}\nCall browser__snapshot to inspect the page.");
@@ -477,7 +488,9 @@ impl Tool for ClickTool {
                 self.cdp.remove_tab_snapshot(&page.id);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
-                self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
+                if let Err(err) = self.cdp.refresh_tab_url(&page, &ctx.cancel).await {
+                    return ToolOutput::error(err);
+                }
                 let tag = v.get("tag").and_then(Value::as_str).unwrap_or("element");
                 let label = sanitize_inline(v.get("label").and_then(Value::as_str).unwrap_or(""), 100);
                 let inner = format!("Clicked {tag} \"{label}\". Call browser__snapshot to see the updated page.");
@@ -606,7 +619,9 @@ impl Tool for TypeTool {
                     self.cdp.remove_tab_snapshot(&page.id);
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
-                    self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
+                    if let Err(err) = self.cdp.refresh_tab_url(&page, &ctx.cancel).await {
+                        return ToolOutput::error(err);
+                    }
                 }
                 ToolOutput::ok(if submit {
                     "Typed text and submitted. Call browser__snapshot to see the result."
@@ -680,8 +695,10 @@ impl Tool for PressTool {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
-        if let Err(err) = verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
-            return ToolOutput::error(err);
+        match verify_live_origin(&self.cdp, &page, &expected_url, &ctx.cancel).await {
+            Ok(live_url) if self.cdp.is_devtools_url(&live_url) => return ToolOutput::error(devtools_tab_error()),
+            Ok(_) => {}
+            Err(err) => return ToolOutput::error(err),
         }
         if let Some(dir) = args.get("scroll").and_then(Value::as_str) {
             let js = scripts::scroll_js(dir);
@@ -710,7 +727,9 @@ impl Tool for PressTool {
         }
         // A key press such as Enter may submit or navigate, so drop stale refs and refresh the live URL.
         self.cdp.remove_tab_snapshot(&page.id);
-        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
+        if let Err(err) = self.cdp.refresh_tab_url(&page, &ctx.cancel).await {
+            return ToolOutput::error(err);
+        }
         ToolOutput::ok(format!("Pressed {key}."))
     }
 }
@@ -843,7 +862,9 @@ impl Tool for HistoryTool {
                     Ok(_) => {
                         self.cdp.remove_tab_snapshot(&page.id);
                         wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
-                        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
+                        if let Err(err) = self.cdp.refresh_tab_url(&page, &ctx.cancel).await {
+                            return ToolOutput::error(err);
+                        }
                         ToolOutput::ok("Reloaded the current tab.")
                     }
                     Err(e) => ToolOutput::error(format!("{e:#}")),
@@ -882,12 +903,20 @@ impl Tool for HistoryTool {
                 let Some(entry_id) = entry.get("id").and_then(Value::as_i64) else {
                     return ToolOutput::error("History entry has no id.");
                 };
+                // A tab moved off the DevTools endpoint keeps that address in its history.
+                if entry.get("url").and_then(Value::as_str).is_some_and(|u| self.cdp.is_devtools_url(u)) {
+                    return ToolOutput::error(format!(
+                        "Cannot go {action}: that history entry is the browser's own DevTools address, which Omakai does not open. Open a different page with browser__navigate."
+                    ));
+                }
                 match self.cdp.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), &ctx.cancel).await {
                     Ok(_) => {
                         let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
                         self.cdp.remove_tab_snapshot(&page.id);
                         wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
-                        self.cdp.refresh_tab_url(&page, &ctx.cancel).await;
+                        if let Err(err) = self.cdp.refresh_tab_url(&page, &ctx.cancel).await {
+                            return ToolOutput::error(err);
+                        }
                         let inner = format!("Went {action} to {}.", sanitize_inline(url, 160));
                         ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
                     }
@@ -905,6 +934,14 @@ fn require_active_id(cdp: &CdpClient) -> Result<String, ToolOutput> {
     })
 }
 
+/// Said when a tab is found sitting on the DevTools endpoint: its content is not read and no
+/// click, text or key is sent to it. Leaving it stays possible.
+fn devtools_tab_error() -> String {
+    format!(
+        "{DEVTOOLS_PAGE_BLOCKED} Open a different page with browser__navigate, or close the tab with browser__history close."
+    )
+}
+
 async fn verify_live_url(
     cdp: &CdpClient,
     page: &crate::cdp::TargetInfo,
@@ -912,6 +949,10 @@ async fn verify_live_url(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
     let live_url = cdp.read_live_url(page, cancel).await.map_err(|e| format!("{e:#}"))?;
+    if cdp.is_devtools_url(&live_url) {
+        cdp.replace_tab_url(&page.id, &live_url);
+        return Err(devtools_tab_error());
+    }
     if live_url != expected_url {
         cdp.replace_tab_url(&page.id, &live_url);
         return Err("Page URL changed since approval. Run browser__snapshot again before acting.".into());
