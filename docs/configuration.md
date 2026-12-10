@@ -57,6 +57,7 @@ include_omarchy = false        # also load the skills Omarchy ships for coding a
 disabled = []                  # skill names to leave out of new chats (updated by `omakai skill disable`)
 
 [spaces]
+tools = false                  # let the model read and write artifacts (the spaces skill and the space__ and artifact__ tools)
 artifact_server = true         # host the token-authenticated loopback preview server in omakaid
 
 [mcp]

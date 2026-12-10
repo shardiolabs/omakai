@@ -5,12 +5,23 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
 - **Space** = the project container (`~/.local/share/omakai/spaces/<slug>/`), holding `space.toml`, optional pinned instructions (`INSTRUCTIONS.md`), and all artifacts for that topic.
 - **Artifact** = a living, versioned file inside a Space (`artifacts/<name>.<ext>`), such as a Markdown itinerary, CSV table, JSON dataset, SVG diagram, or interactive HTML dashboard. Every update snapshots the previous version under `artifacts/.history/`.
 - **Unified right-side Preview Panel (zero CLI commands, zero browser chrome):** `omakaid` hosts a token-authenticated loopback HTTP server (`127.0.0.1`, `Cache-Control: no-store`) for the chromeless Preview Panel and sibling artifact previews. It renders:
-  - **HTML / SVG** interactively inside a cross-origin sandboxed iframe scoped to that Space (sibling `fetch('./data.json')` works, while scripts are isolated from daemon APIs, other Spaces, and external hosts) + `Code` + `Diff`,
+  - **HTML / SVG** interactively inside a cross-origin sandboxed iframe scoped to that Space (sibling `fetch('./data.json')` works, while scripts are kept from daemon APIs and from other Spaces' files, and may not fetch from other hosts; a script can still send the frame itself to another address, so open only HTML you trust) + `Code` + `Diff`,
   - **Markdown** in rendered `Preview` or `Code` + `Diff` mode,
   - **CSV** as a formatted table + `Code` + `Diff`,
   - **JSON / code / text** syntax-highlighted + `Diff`, with a one-click **`Edit`** button to open the file in your external editor (`omarchy-launch-editor`, `$VISUAL`, or system default).
 - **Prompt-cache & safety friendly:** Space tools (`space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`) stay deferred behind `find_tools` / `call_tool`, leaving the fixed 6-tool prompt untouched. Active Space context goes into the new turn's `<context>` block, and `artifact__write` / `artifact__open` ask for approval (`Ask`).
 - **Stored text is read as untrusted:** what `artifact__read`, `artifact__list` and `space__read` return (file contents, titles, instructions) may have been saved by an earlier session from a web page or an MCP tool. Once one of them has returned output in a session, changes are asked about for the rest of that session even with yolo or session-allow on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)). Finding the tools, `space__list` and writing an artifact do not have this effect.
+
+## Letting Omakai write artifacts
+
+Spaces work from the chat, the command line and the widget as soon as Omakai is installed. Letting the model itself read and write artifacts is off until you turn it on:
+
+```toml
+[spaces]
+tools = true
+```
+
+Then restart the daemon (`omakai daemon restart`). With it off, the model is told nothing about Spaces: no skill and no tools, so nothing changes for a setup that does not use them.
 
 ## In the TUI chat (`omakai`)
 

@@ -10,6 +10,7 @@ Persistent local Spaces, versioned Artifacts (`src/store.rs`), deferred tools (`
 - Every API, viewer, and file route requires a 128-bit random token checked in constant time; `POST` routes also require a matching loopback `Origin` or `X-Omakai-Token`.
 - Never pass a `/t/<token>/...` URL on a browser command line or print it in `omakai artifact open` output: issue a short-lived, single-use `/open/<ticket>` launch URL (`POST /t/<token>/api/ticket` or `ArtifactServer::issue_*_ticket`) that redeems once via `302 Found` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. `open_webapp` and `open_default` refuse `/t/` URLs directly as defense in depth.
 - Executable HTML/SVG previews in multi-space mode are served only from the separate sandbox loopback origin (`/s/<space-token>/<file>`) inside `<iframe sandbox="allow-scripts allow-same-origin">` with a strict `Content-Security-Policy` blocking external requests and cross-Space access.
+- The skill and the six tools are offered to the model only while `[spaces] tools = true` (off by default; `hidden_skills` and the deferred list in `crates/omakaid/src/lib.rs`). With it off, a session's system prompt and the answers of `find_tools` are what they were before Spaces. Turning it on by default changes what every session sends and needs a benchmark run first.
 
 Test: `cargo test -p omakai-spaces`.
 

@@ -18,6 +18,9 @@ pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
 /// The bundled skill that is only offered while `[vault] enabled = true`.
 pub(crate) const VAULT_SKILL: &str = "vault";
 
+/// The bundled skill that is only offered while `[spaces] tools = true`.
+pub(crate) const SPACES_SKILL: &str = "spaces";
+
 /// A bundled skill left out because its feature is turned off in the configuration.
 pub(crate) struct Hidden {
     pub(crate) name: &'static str,
@@ -35,11 +38,14 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.vault.enabled {
         hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
     }
+    if !config.spaces.tools {
+        hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
+    }
     hidden
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
@@ -155,13 +161,19 @@ pub async fn build(config: Config) -> Result<Built> {
     let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
     hub.set_artifacts_url(artifacts_url.clone());
     let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
+    // With the Space tools off, the model is offered nothing about Spaces: the answers of
+    // `find_tools` stay what they were.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![mcp.clone(), browser.clone(), vault];
+    if config.spaces.tools {
+        deferred.push(spaces_host);
+    }
     let spaces_for_ctx = spaces.clone();
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone(), vault, spaces_host],
+        deferred,
         skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
@@ -277,6 +289,11 @@ mod tests {
         config.vault.enabled = true;
         assert_eq!(names(&config), [VAULT_SKILL, "other"]);
         config.browser.enabled = true;
+        // The Space tools are off until asked for, and their skill says how to turn them on.
+        assert!(!config.spaces.tools);
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(SPACES_SKILL).unwrap_err().to_string().contains("is disabled"));
+        config.spaces.tools = true;
         assert!(hidden_skills(&config).is_empty());
     }
 }
