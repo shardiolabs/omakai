@@ -48,6 +48,24 @@ impl SkillSource for FilteredSkills {
     }
 }
 
+/// After an update from a version that kept no origins, every session reads as the
+/// desktop's. A channel's current conversation is still named in its session file, which
+/// only the daemon writes: give those sessions their channel, so `omakai -c` does not
+/// continue one while the channel is still using it.
+fn adopt_channel_sessions(store: &omakai_agent::Store) {
+    let Ok(entries) = std::fs::read_dir(paths::state_dir().join("channels")) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "session") {
+            continue;
+        }
+        let (Some(name), Ok(id)) = (path.file_stem().and_then(|s| s.to_str()), std::fs::read_to_string(&path)) else { continue };
+        if let Err(e) = store.adopt_channel_session(id.trim(), name) {
+            tracing::warn!("cannot label the session of channel {name}: {e:#}");
+        }
+    }
+}
+
 pub struct Built {
     pub daemon: Arc<Daemon>,
     pub mcp: Arc<omakai_mcp::McpHost>,
@@ -81,6 +99,9 @@ pub async fn build(config: Config) -> Result<Built> {
     core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
+    if store.origin_was_added() {
+        adopt_channel_sessions(&store);
+    }
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,

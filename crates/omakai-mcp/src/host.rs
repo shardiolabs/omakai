@@ -664,7 +664,7 @@ impl Connector {
                 if let Some(reason) = redirect_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     return Err(ConnectError::Failed(format!("cannot connect to {url}: {reason}")));
                 }
-                Err(ConnectError::Failed(format!("cannot connect to {url}: {}", error_chain(&e))))
+                Err(ConnectError::Failed(format!("cannot connect to {url}: {}", plain_connect_error(&error_chain(&e)))))
             }
             Err(_) => Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
         }
@@ -782,6 +782,28 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// A connection error without the transport's own wording: the client library names its
+/// Rust types and the step it was in, which says nothing to the person reading the list.
+fn plain_connect_error(text: &str) -> String {
+    if text.contains("error sending request") {
+        return "the server did not answer. Check the address and that the server is running".into();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    // Drop `[some::rust::Type<...>]`.
+    while let Some(start) = rest.find('[') {
+        let Some(len) = rest[start..].find(']') else { break };
+        let inner = &rest[start + 1..start + len];
+        out.push_str(&rest[..start]);
+        if !inner.contains("::") {
+            out.push_str(&rest[start..=start + len]);
+        }
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl std::fmt::Debug for McpHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpHost").field("config_path", &self.options.config_path).finish_non_exhaustive()
@@ -872,4 +894,21 @@ fn sensitive_sandbox_masks() -> Vec<PathBuf> {
         }
     }
     masks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_connect_error;
+
+    #[test]
+    fn a_connection_error_names_no_rust_types() {
+        let raw = "Send message error Transport [rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<reqwest::Client>>] error: Client error: error sending request for url (http://127.0.0.1:9/mcp), when send initialize request";
+        let plain = plain_connect_error(raw);
+        assert_eq!(plain, "the server did not answer. Check the address and that the server is running");
+
+        let other = plain_connect_error("Transport [a::b::C<d::E>] error: unexpected status 500 [retry later]");
+        assert_eq!(other, "Transport error: unexpected status 500 [retry later]");
+        assert_eq!(plain_connect_error("plain words"), "plain words");
+        assert_eq!(plain_connect_error("an [unclosed bracket"), "an [unclosed bracket");
+    }
 }

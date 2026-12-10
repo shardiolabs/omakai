@@ -67,6 +67,63 @@ fn cut_point_hides_old_messages_from_replay_but_not_from_the_transcript() {
 }
 
 #[test]
+fn the_transcript_shows_what_a_call_did_and_whether_it_failed() {
+    use omakai_core::ToolCall;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("omakai.db")).unwrap();
+    let s = store.create_session("S", &tools(), &Origin::Desktop).unwrap();
+    let call = |id: &str, name: &str, arguments: &str| ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() };
+    store.append(&s.id, &Message::user("go")).unwrap();
+    let calls = vec![
+        call("a", "shell", r#"{"command": "touch x"}"#),
+        call("b", "call_tool", r#"{"name":"docs__search","arguments":{"q":"hi"}}"#),
+        call("c", "load_skill", r#"{"name":"find-files"}"#),
+        call("d", "odd", r#"{"one":1,"two":2}"#),
+    ];
+    store.append(&s.id, &Message::assistant("", calls)).unwrap();
+    let denied = store.append(&s.id, &Message::tool_result("a".to_string(), "The user denied this action.".to_string())).unwrap();
+    store.mark_failed(&s.id, denied).unwrap();
+    for id in ["b", "c", "d"] {
+        store.append(&s.id, &Message::tool_result(id.to_string(), "fine".to_string())).unwrap();
+    }
+    // What is sent to the model is the message as it was stored: the mark is beside it.
+    assert_eq!(store.messages(&s.id, 0).unwrap()[2].1, Message::tool_result("a".to_string(), "The user denied this action.".to_string()));
+
+    let (_, entries) = store.transcript(&s.id).unwrap();
+    let view: Vec<(&str, bool)> = entries[1..].iter().map(|e| (e.text.lines().next().unwrap_or(""), e.failed)).collect();
+    assert_eq!(
+        view,
+        [("touch x", true), (r#"docs__search {"q":"hi"}"#, false), ("find-files", false), (r#"{"one":1,"two":2}"#, false)]
+    );
+}
+
+#[test]
+fn a_channels_session_from_before_origins_is_given_to_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omakai.db");
+    let (old, own) = {
+        let store = Store::open(&path).unwrap();
+        assert!(!store.origin_was_added(), "a new database has origins from the start");
+        (store.create_session("S", &tools(), &Origin::Desktop).unwrap().id, store.create_session("S", &tools(), &Origin::Trigger).unwrap().id)
+    };
+    // As a version without origins and without failure marks left it.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE sessions DROP COLUMN origin; ALTER TABLE messages DROP COLUMN failed;").unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert!(store.origin_was_added());
+    assert!(store.adopt_channel_session(&old, "telegram").unwrap());
+    assert_eq!(store.session(&old).unwrap().unwrap().origin, "channel:telegram");
+    assert!(!store.adopt_channel_session(&old, "whatsapp").unwrap(), "an origin that is set stays");
+    assert!(!store.adopt_channel_session("missing", "telegram").unwrap());
+    assert_eq!(store.session(&own).unwrap().unwrap().origin, "desktop", "untouched sessions read as the desktop's");
+    assert!(store.transcript(&old).is_ok(), "the failure mark was added back");
+    drop(store);
+    assert!(!Store::open(&path).unwrap().origin_was_added());
+}
+
+#[test]
 fn list_is_newest_first_and_limited() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("omakai.db")).unwrap();

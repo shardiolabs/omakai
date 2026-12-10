@@ -517,6 +517,10 @@ pub struct TranscriptEntry {
     pub role: String,
     pub text: String,
     pub tool: Option<String>,
+    /// On a `tool` entry: the call was refused or ended in an error. A daemon from before
+    /// this field sends none, which reads as done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Encode one protocol line, including the trailing newline.

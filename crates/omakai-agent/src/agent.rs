@@ -330,8 +330,12 @@ impl Agent {
                 } else {
                     self.run_call(call, &turn).await
                 };
+                let failed = output.is_error;
                 let result = Message::tool_result(call.id.clone(), output.content);
                 let seq = store.append(&session.id, &result)?;
+                if failed {
+                    store.mark_failed(&session.id, seq)?;
+                }
                 history.push((seq, result));
             }
         }

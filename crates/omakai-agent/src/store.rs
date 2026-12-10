@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS messages(
     seq     INTEGER NOT NULL,
     role    TEXT NOT NULL,
     json    TEXT NOT NULL,
+    failed  INTEGER NOT NULL DEFAULT 0, -- a tool result that was an error or a refusal
     PRIMARY KEY(session, seq)
 ) WITHOUT ROWID;
 ";
@@ -46,6 +47,8 @@ const TRANSCRIPT_TOOL_CHARS: usize = 2000;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// True when this start added the `origin` column, so older sessions have no origin yet.
+    origin_added: bool,
 }
 
 /// A session as stored: everything needed to rebuild its request prefix.
@@ -91,6 +94,25 @@ impl Origin {
             Self::Trigger => "trigger".to_string(),
         }
     }
+}
+
+/// What a stored tool call did, on one line: the command, the words searched for or the
+/// tool that was called, as it was shown while it ran. Arguments of another shape are
+/// shown as they are.
+fn call_summary(arguments: &str) -> String {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return arguments.to_string();
+    };
+    let text = |key: &str| map.get(key).and_then(|v| v.as_str());
+    match (text("name"), map.get("arguments")) {
+        (Some(name), Some(inner)) => return format!("{name} {inner}"),
+        (Some(name), None) if map.len() == 1 => return name.to_string(),
+        _ => {}
+    }
+    ["command", "args", "query"]
+        .iter()
+        .find_map(|key| text(key).filter(|_| map.len() == 1))
+        .map_or_else(|| arguments.to_string(), str::to_string)
 }
 
 fn now_ms() -> i64 {
@@ -156,10 +178,19 @@ impl Store {
             conn.execute("ALTER TABLE sessions ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0", [])?;
         }
         // Sessions from before origins were kept all read as the user's own.
-        if !columns.iter().any(|col| col == "origin") {
+        let origin_added = !columns.iter().any(|col| col == "origin");
+        if origin_added {
             conn.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'desktop'", [])?;
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        let has_failed = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "failed");
+        if !has_failed {
+            conn.execute("ALTER TABLE messages ADD COLUMN failed INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        Ok(Self { conn: Mutex::new(conn), origin_added })
     }
 
     /// Open the database at its standard place, `state_dir()/omakai.db`.
@@ -284,6 +315,30 @@ impl Store {
         Ok(out)
     }
 
+    /// Remember that the tool result stored as message `seq` was an error or a refusal, so
+    /// the transcript does not show it as done. The message itself is left as it was sent.
+    pub fn mark_failed(&self, session: &str, seq: i64) -> Result<()> {
+        self.conn().execute("UPDATE messages SET failed = 1 WHERE session = ?1 AND seq = ?2", params![session, seq])?;
+        Ok(())
+    }
+
+    /// True when this start added origins to a database from before they were kept. Only
+    /// then may [`Store::adopt_channel_session`] be used.
+    pub fn origin_was_added(&self) -> bool {
+        self.origin_added
+    }
+
+    /// Give a session from before origins were kept the channel it belongs to. The caller
+    /// knows it from the channel's own session file. A session that already has another
+    /// origin keeps it. True when the session was relabelled.
+    pub fn adopt_channel_session(&self, session: &str, channel: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE sessions SET origin = ?2 WHERE id = ?1 AND origin = ?3",
+            params![session, Origin::Channel(channel.to_string()).label(), omakai_core::proto::ORIGIN_DESKTOP],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Move the cut point forward (compaction). It never moves back.
     pub fn set_cut(&self, session: &str, seq: i64) -> Result<()> {
         let changed = self
@@ -320,7 +375,12 @@ impl Store {
         let mut entries = Vec::new();
         let mut calls: HashMap<String, (String, String)> = HashMap::new();
         let mut turns = 0;
-        for (_, m) in self.messages(session, 0)? {
+        let failed: std::collections::HashSet<i64> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare("SELECT seq FROM messages WHERE session = ?1 AND failed = 1")?;
+            stmt.query_map(params![session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (seq, m) in self.messages(session, 0)? {
             match m.role {
                 Role::System => {}
                 Role::User => {
@@ -329,11 +389,12 @@ impl Store {
                         role: "user".into(),
                         text: prompt::strip_context(&m.content).to_string(),
                         tool: None,
+                        failed: false,
                     });
                 }
                 Role::Assistant => {
                     if !m.content.trim().is_empty() {
-                        entries.push(TranscriptEntry { role: "assistant".into(), text: m.content, tool: None });
+                        entries.push(TranscriptEntry { role: "assistant".into(), text: m.content, tool: None, failed: false });
                     }
                     for c in m.tool_calls {
                         calls.insert(c.id, (c.name, c.arguments));
@@ -343,8 +404,9 @@ impl Store {
                     let (name, arguments) = m.tool_call_id.and_then(|id| calls.remove(&id)).unwrap_or_default();
                     entries.push(TranscriptEntry {
                         role: "tool".into(),
-                        text: cut_chars(&format!("{arguments}\n{}", m.content), TRANSCRIPT_TOOL_CHARS),
+                        text: cut_chars(&format!("{}\n{}", call_summary(&arguments), m.content), TRANSCRIPT_TOOL_CHARS),
                         tool: Some(name).filter(|n| !n.is_empty()),
+                        failed: failed.contains(&seq),
                     });
                 }
             }

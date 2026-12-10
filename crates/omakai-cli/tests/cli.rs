@@ -509,12 +509,31 @@ fn mcp_secret_set_list_clear_send_rpc_calls() {
         Call::McpSecretSet { .. } => vec![ok(r.id, Reply::Ok)],
         Call::McpSecretList { .. } => vec![ok(r.id, Reply::McpSecrets { keys: vec!["api_key".into(), "token".into()] })],
         Call::McpSecretClear { key, .. } => vec![ok(r.id, Reply::McpSecretCleared { removed: key == "token" })],
+        Call::McpList => {
+            let docs = McpServerInfo {
+                name: "docs".into(),
+                target: "https://example.invalid/mcp".into(),
+                transport: "http".into(),
+                enabled: true,
+                state: "connected".into(),
+                detail: None,
+                tools: 1,
+            };
+            vec![ok(r.id, Reply::McpServers { servers: vec![docs] })]
+        }
         _ => vec![ok(r.id, Reply::Ok)],
     });
+
+    // A secret for a server that is not there is kept (it may be added next), and said.
+    let early = fake.run_with_stdin(&["mcp", "secret", "set", "dcos", "token"], Some("my-secret-val\n"));
+    assert_eq!(early.code, 0, "{}", early.stderr);
+    assert!(early.stdout.contains("Saved secret `token` for `dcos`"), "{}", early.stdout);
+    assert!(early.stdout.contains("There is no MCP server named `dcos` yet") && early.stdout.contains("omakai mcp secret clear dcos token"), "{}", early.stdout);
 
     let set = fake.run_with_stdin(&["mcp", "secret", "set", "docs", "token"], Some("my-secret-val\n"));
     assert_eq!(set.code, 0, "{}", set.stderr);
     assert!(set.stdout.contains("Saved secret `token` for `docs`") && !set.stdout.contains("my-secret-val"), "{}", set.stdout);
+    assert!(!set.stdout.contains("There is no MCP server"), "{}", set.stdout);
 
     let list = fake.run(&["mcp", "secret", "list", "docs"]);
     assert_eq!(list.code, 0, "{}", list.stderr);
@@ -529,9 +548,10 @@ fn mcp_secret_set_list_clear_send_rpc_calls() {
     assert!(clear_miss.stdout.contains("No secret `missing` stored for `docs`"), "{}", clear_miss.stdout);
 
     assert_eq!(
-        fake.calls(),
+        fake.calls()[2..],
         [
             Call::McpSecretSet { server: "docs".into(), key: "token".into(), value: "my-secret-val".into() },
+            Call::McpList,
             Call::McpSecretList { server: "docs".into() },
             Call::McpSecretClear { server: "docs".into(), key: "token".into() },
             Call::McpSecretClear { server: "docs".into(), key: "missing".into() },
