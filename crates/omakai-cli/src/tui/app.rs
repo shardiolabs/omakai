@@ -52,6 +52,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
+    ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
@@ -127,6 +128,10 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ),
     ("mcp", MCP_WORDS),
     ("connectors", MCP_WORDS),
+    (
+        "site",
+        &[("list", "the sites you allowed with \"always\""), ("remove", "remove <site>: ask again before each step there")],
+    ),
     (
         "channel",
         &[
@@ -700,7 +705,9 @@ impl App {
             let decision = match key.code {
                 // An always-ask command the window was too small to show whole cannot be allowed.
                 KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
-                KeyCode::Char('s' | 'S') if !approval.always_ask => Some(Decision::AllowSession),
+                // What always asks cannot be allowed for the session. A web site can be
+                // allowed for good, and the question says so.
+                KeyCode::Char('s' | 'S') if !approval.always_ask || approval.site.is_some() => Some(Decision::AllowSession),
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -1376,8 +1383,9 @@ impl App {
                     }
                 }
             }
-            // The chat shows channels through `/channel`, which prints the CLI's own list.
-            Reply::Channels { .. } => {}
+            // The chat shows channels through `/channel` and allowed sites through `/site`,
+            // which print the CLI's own lists.
+            Reply::Channels { .. } | Reply::Sites { .. } => {}
             Reply::McpServers { servers } => {
                 self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len()));
                 let open_or_update = self.mcp_req == Some(id) || matches!(self.overlay, Overlay::Mcp(_));
@@ -1591,7 +1599,13 @@ impl App {
             0 => String::new(),
             n => format!("  (+{n} more)"),
         };
-        let choices = if approval.always_ask { "[y]es (once)  [n]o" } else { "[y]es  [s]ession  [n]o" };
+        // A question about a web site can be answered for good; any other question that
+        // always asks is for this once.
+        let choices = match (&approval.site, approval.always_ask) {
+            (Some(_), _) => "[y]es  [s] always  [n]o",
+            (None, true) => "[y]es (once)  [n]o",
+            (None, false) => "[y]es  [s]ession  [n]o",
+        };
         let keys = if self.input.is_empty() {
             format!("{choices}{more}")
         } else {
@@ -1659,7 +1673,7 @@ mod tests {
     }
 
     fn approval(id: &str) -> Approval {
-        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false }
+        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, site: None }
     }
 
     /// An app with a turn in flight; returns the turn's request id.
@@ -1918,6 +1932,26 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_a_site_says_that_s_is_for_good() {
+        let mut app = App::new(false, None);
+        app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval: approval("a") } });
+        assert_eq!(app.approval_prompt().map(|(_, keys)| keys).as_deref(), Some("[y]es  [s]ession  [n]o"));
+        let mut app = App::new(false, None);
+        let about_a_site = Approval { site: Some("shop.example".into()), ..approval("a") };
+        app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval: about_a_site } });
+        assert_eq!(app.approval_prompt().map(|(_, keys)| keys).as_deref(), Some("[y]es  [s] always  [n]o"));
+        // A site question always asks, and `s` still answers it; any other question that
+        // always asks ignores `s`.
+        let (mut app, id) = running();
+        let about_a_site = Approval { site: Some("shop.example".into()), always_ask: true, ..approval("a") };
+        event(&mut app, id, Event::ApprovalRequested { approval: about_a_site });
+        std::thread::sleep(APPROVAL_GRACE);
+        let sent = app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "a".into(), decision: Decision::AllowSession });
+    }
+
+    #[test]
     fn continue_loads_the_newest_session_without_a_list() {
         let mut app = App::new(true, None);
         let start = app.start();
@@ -2169,7 +2203,7 @@ mod tests {
     fn a_letter_typed_ahead_never_answers_an_approval() {
         let mut app = App::new(false, None);
         app.input = "ye".into();
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, site: None };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
@@ -2376,6 +2410,7 @@ mod tests {
             summary: "vault exec [github -> $GITHUB_TOKEN] curl ...".into(),
             reason: "injects secret".into(),
             always_ask: true,
+            site: None,
         };
         event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });
         let (question, keys) = app.approval_prompt().unwrap();

@@ -1512,3 +1512,159 @@ async fn a_session_keeps_the_origin_it_started_with_and_the_model_never_sees_it(
     }
     assert!(h.model.wires().iter().all(|w| !w.contains("channel:telegram")), "the origin is not sent to the model");
 }
+
+#[tokio::test]
+async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{Asking, PromptParams, Reply, Unattended};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A step on a web page: always asked, inside the site its argument names, and its
+    /// output is page content.
+    struct PageStep(AtomicUsize);
+    #[async_trait]
+    impl Tool for PageStep {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "web__step".into(), description: "Step".into(), parameters: json!({"type":"object"}) }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let decision = RiskDecision::ask_always("web step", "it clicks on a page");
+            match args.get("site").and_then(Value::as_str) {
+                Some(site) => decision.within_site(site),
+                None => decision,
+            }
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok("page text")
+        }
+    }
+
+    struct Provider(Arc<PageStep>);
+    #[async_trait]
+    impl ToolProvider for Provider {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Model::default());
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::Allow, Decision::AllowSession, Decision::Deny, Decision::Allow, Decision::Allow].into()),
+        seen: Mutex::default(),
+        everything: Mutex::new(true), // yolo on: it must not stand in for the person's answer about a site
+    });
+    let step = Arc::new(PageStep(AtomicUsize::new(0)));
+    let shell = FakeTool::new("shell", "shell", "ok");
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell.clone()],
+        deferred: vec![Arc::new(Provider(step.clone()))],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+    let a = r#"{"name":"web__step","arguments":{"site":"a.example"}}"#;
+    let b = r#"{"name":"web__step","arguments":{"site":"b.example"}}"#;
+    let run_as = |session: Option<String>, unattended: Option<Unattended>, asking: Asking| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let params = PromptParams { session, text: "go".into(), cwd: None, space: None, unattended, asking: Some(asking) };
+        agent.run_turn(params, tx, CancellationToken::new())
+    };
+    let run = |session: Option<String>, unattended: Option<Unattended>| run_as(session, unattended, Asking::Ask);
+
+    // Yes covers the site until the answer: the second step in it is not asked about.
+    model.push(vec![Step::Calls(vec![("c1", "call_tool", a)]), Step::Calls(vec![("c2", "call_tool", a)]), Step::Say("done")]);
+    let Reply::Turn { session, .. } = run(None, None).await.unwrap() else { panic!("not a turn") };
+    assert_eq!(approver.seen().len(), 1);
+    assert_eq!(approver.seen()[0].site.as_deref(), Some("a.example"));
+    assert_eq!(step.0.load(Ordering::SeqCst), 2);
+
+    // The next request asks again. Allowing for the session then covers that site, even though
+    // the session has read page content by now, and no other site.
+    model.push(vec![
+        Step::Calls(vec![("c3", "call_tool", a)]),
+        Step::Calls(vec![("c4", "call_tool", a)]),
+        Step::Calls(vec![("c5", "call_tool", b)]),
+        Step::Calls(vec![("c6", "call_tool", b)]),
+        Step::Say("done"),
+    ]);
+    run(Some(session.clone()), None).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 4, "asked for a.example once, then for b.example again after the no");
+    assert_eq!(seen[2].site.as_deref(), Some("b.example"));
+    assert_eq!(step.0.load(Ordering::SeqCst), 5, "the denied step on b.example did not run");
+
+    // In a later request the allowed site is still allowed; a step outside any site, and a
+    // command on this computer, are asked about as before.
+    model.push(vec![
+        Step::Calls(vec![("c7", "call_tool", a)]),
+        Step::Calls(vec![("c8", "call_tool", r#"{"name":"web__step","arguments":{}}"#)]),
+        Step::Say("done"),
+    ]);
+    run(Some(session.clone()), None).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen[4].site, None);
+    assert_eq!(step.0.load(Ordering::SeqCst), 7);
+
+    // With nobody there the step is refused, allowed site or not.
+    model.push(vec![Step::Calls(vec![("c9", "call_tool", a)]), Step::Say("refused")]);
+    run(Some(session), Some(Unattended { allow: vec!["tool:web__step".into()], pretend: false })).await.unwrap();
+    assert_eq!(step.0.load(Ordering::SeqCst), 7);
+    assert_eq!(approver.seen().len(), 5);
+
+    // An "Always" grant persists into a brand-new session too.
+    model.push(vec![Step::Calls(vec![("c10", "call_tool", a)]), Step::Say("remembered")]);
+    run(None, None).await.unwrap();
+    assert_eq!(step.0.load(Ordering::SeqCst), 8);
+    assert_eq!(approver.seen().len(), 5, "a.example is remembered across sessions");
+
+    // It is on the list a person can read, and nothing else is: the yes that covered one
+    // request, and the site that was denied, left nothing behind.
+    let listed: Vec<String> = agent.allowed_sites().unwrap().into_iter().map(|s| s.site).collect();
+    assert_eq!(listed, ["a.example"]);
+
+    // A command on this computer is still asked about once page content was read, with yolo
+    // on and inside a request that works in an allowed site.
+    model.push(vec![
+        Step::Calls(vec![("c11", "call_tool", a)]),
+        Step::Calls(vec![("c12", "shell", r#"{"command":"set theme"}"#)]),
+        Step::Say("done"),
+    ]);
+    run(None, None).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 6);
+    assert_eq!((seen[5].tool.as_str(), &seen[5].site), ("shell", &None));
+    assert!(shell.calls().is_empty(), "nobody said yes to the command");
+    assert_eq!(step.0.load(Ordering::SeqCst), 9);
+
+    // A channel that only reads refuses the step without asking, allowed site or not.
+    model.push(vec![Step::Calls(vec![("c13", "call_tool", a)]), Step::Say("refused")]);
+    run_as(None, None, Asking::ReadOnly).await.unwrap();
+    assert_eq!(step.0.load(Ordering::SeqCst), 9);
+    assert_eq!(approver.seen().len(), 6);
+
+    // Taking the site off the list makes Omakai ask again at once, also in a channel that
+    // is set not to ask.
+    assert!(agent.forget_site("a.example").unwrap());
+    assert!(!agent.forget_site("a.example").unwrap(), "it was already gone");
+    assert!(agent.allowed_sites().unwrap().is_empty());
+    model.push(vec![Step::Calls(vec![("c14", "call_tool", a)]), Step::Say("asked")]);
+    run_as(None, None, Asking::Never).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 7);
+    assert_eq!(seen[6].site.as_deref(), Some("a.example"));
+    assert!(seen[6].always_ask, "yolo must not answer a question about a site");
+    assert!(seen[6].reason.contains("omakai site remove a.example"), "{}", seen[6].reason);
+    assert_eq!(step.0.load(Ordering::SeqCst), 9, "nobody answered, so the step did not run");
+}

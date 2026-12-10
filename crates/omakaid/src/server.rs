@@ -71,7 +71,31 @@ impl omakai_channels::Host for ChannelHost {
             title: shot.title,
             host: shot.host,
             jpeg: shot.jpeg,
+            // The runner asks for the link of its own turn.
+            live_url: None,
         })
+    }
+
+    fn set_browser_activity(&self, status: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.set_live_activity(status);
+        }
+    }
+
+    fn browser_turn_started(&self, channel: &str, cancel: CancellationToken, may_control: bool) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_started(channel, cancel, may_control);
+        }
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_ended(channel);
+        }
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_url(channel)
     }
 }
 
@@ -395,6 +419,17 @@ impl Daemon {
             Call::SkillInstall(params) => {
                 let skill = p.skills.install(params).await.map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
                 Ok(Reply::Skill { skill })
+            }
+
+            Call::SitesList => Ok(Reply::Sites { sites: p.agent.allowed_sites()? }),
+            Call::SiteRemove { site } => {
+                if !p.agent.forget_site(site.trim())? {
+                    return Err(Failure::new(
+                        "not_found",
+                        format!("`{}` is not an allowed site. See the allowed ones with: omakai site list", site.trim()),
+                    ));
+                }
+                Ok(Reply::Sites { sites: p.agent.allowed_sites()? })
             }
 
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),

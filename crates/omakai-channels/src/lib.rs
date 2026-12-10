@@ -42,6 +42,9 @@ pub struct Preview {
     /// The page's host only: a full address can hold a token.
     pub host: String,
     pub jpeg: Vec<u8>,
+    /// A link to the live view of the browser, for this turn of this channel only. Whoever
+    /// opens it can watch the page, so it is sent to the chat and never logged.
+    pub live_url: Option<String>,
 }
 
 impl Preview {
@@ -85,6 +88,9 @@ pub trait Channel: Send + Sync {
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
         Ok(())
     }
+    /// Called at the start of each new turn so channels can reset per-turn state (such as
+    /// tracking a single in-place browser preview card).
+    fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
     /// Longest message the service takes, in characters.
@@ -105,4 +111,17 @@ pub trait Host: Send + Sync {
     async fn browser_preview(&self) -> Option<Preview> {
         None
     }
+    /// A turn of `channel` began that may show the browser. Until `browser_turn_ended`,
+    /// `browser_live_url` may give that channel a link to watch it. `may_control` is false
+    /// for a read-only channel: its link watches and stops, and changes nothing.
+    fn browser_turn_started(&self, _channel: &str, _cancel: CancellationToken, _may_control: bool) {}
+    /// The turn is over, however it ended: its link stops working.
+    fn browser_turn_ended(&self, _channel: &str) {}
+    /// The link to the live view for the running turn of `channel`, when the daemon offers
+    /// one. It must not wait on anything.
+    fn browser_live_url(&self, _channel: &str) -> Option<String> {
+        None
+    }
+    /// What the live view says the agent is doing (e.g. "Opening example.org...").
+    fn set_browser_activity(&self, _status: &str) {}
 }

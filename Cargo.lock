@@ -1648,10 +1648,13 @@ dependencies = [
  "omakai-proto",
  "omakai-testkit",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
