@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use omakai_agent::{Agent, AgentDeps, Store};
-use omakai_core::proto::{ActiveModel, Approval, Decision, PromptParams, RecipeInfo, Reply};
+use omakai_core::proto::{ActiveModel, Approval, Asking, Decision, PromptParams, RecipeInfo, Reply, Unattended};
 use omakai_core::{
     Approver, CancellationToken, ChatOutcome, ChatRequest, Config, Message, ModelClient, ModelEvent,
     ModelManager, RiskDecision, SkillMeta, SkillSource, SwitchProgress, Tool, ToolCall, ToolCtx,
@@ -238,6 +238,11 @@ impl Rig {
 
     /// Run one turn in `session` (a new session when `None`) and return the session id.
     async fn turn(&self, session: Option<&str>, steps: Vec<Step>) -> String {
+        self.turn_from(session, None, None, steps).await
+    }
+
+    /// A turn as a trigger (`unattended`) or a channel (`asking`) sends it.
+    async fn turn_from(&self, session: Option<&str>, unattended: Option<Unattended>, asking: Option<Asking>, steps: Vec<Step>) -> String {
         self.model.push(steps);
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let reply = self
@@ -248,8 +253,8 @@ impl Rig {
                     text: "go".into(),
                     cwd: Some(self.dir.path().display().to_string()),
                     space: Some("trip".into()),
-                    unattended: None,
-                    asking: None,
+                    unattended,
+                    asking,
                 },
                 tx,
                 CancellationToken::new(),
@@ -396,4 +401,35 @@ async fn a_space_does_not_carry_untrusted_text_into_a_clean_session() {
     assert!(seen[1].always_ask);
     assert!(seen[1].summary.contains("rm -rf x"), "{}", seen[1].summary);
     assert!(rig.tainted(&b), "reading the artifact must taint session B");
+}
+
+/// Writing an artifact is a change like any other: a read-only channel is refused it whatever
+/// yolo says, and a trigger only when its allow-list names the tool. Reading stays open to both.
+#[tokio::test]
+async fn a_read_only_channel_and_a_trigger_cannot_write_an_artifact_unasked() {
+    const WRITE: &str = r#"{"name":"artifact__write","arguments":{"space":"trip","name":"plan","content":"day one"}}"#;
+    const READ: &str = r#"{"name":"artifact__read","arguments":{"space":"trip","name":"notes"}}"#;
+    let steps = || vec![Step::Calls(vec![("c1", "call_tool", READ)]), Step::Calls(vec![("c2", "call_tool", WRITE)]), Step::Say("done")];
+    let written = |rig: &Rig| rig.spaces.find_artifact("trip", "plan").unwrap().is_some();
+
+    // The approver here allows everything, as with yolo on.
+    let rig = Rig::new();
+    rig.seed_trip();
+    rig.turn_from(None, None, Some(Asking::ReadOnly), steps()).await;
+    assert!(!written(&rig), "a read-only channel must not write");
+    assert!(rig.asked().is_empty(), "and nobody is asked on its behalf");
+
+    let rig = Rig::new();
+    rig.seed_trip();
+    let nothing = Unattended { allow: vec!["tool:artifact__read".into()], pretend: false };
+    rig.turn_from(None, Some(nothing), None, steps()).await;
+    assert!(!written(&rig), "a trigger that does not allow the write must not write");
+    assert!(rig.asked().is_empty());
+
+    let rig = Rig::new();
+    rig.seed_trip();
+    let allowed = Unattended { allow: vec!["tool:artifact__write".into()], pretend: false };
+    rig.turn_from(None, Some(allowed), None, steps()).await;
+    assert!(written(&rig), "a trigger that allows the write may write");
+    assert!(rig.asked().is_empty());
 }

@@ -227,3 +227,31 @@ fn session_space_persists_across_reopen() {
     assert_eq!(reopened.session(&session_id).unwrap().unwrap().space.as_deref(), Some("japan-trip"));
     assert_eq!(reopened.list(10, false).unwrap()[0].space.as_deref(), Some("japan-trip"));
 }
+
+/// The `origin` and `space` columns arrived separately, so a database may have either, both
+/// or neither. Each is added on its own, and the rows already there keep what they had.
+#[test]
+fn a_database_with_only_one_of_origin_and_space_gets_the_other() {
+    for (dropped, kept_origin, kept_space) in [("space", "channel:telegram", None), ("origin", "desktop", Some("japan-trip"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("omakai.db");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let s = store.create_session("S", &[], &Origin::Channel("telegram".into())).unwrap();
+            store.set_space(&s.id, Some("japan-trip")).unwrap();
+            s.id
+        };
+        rusqlite::Connection::open(&path).unwrap().execute_batch(&format!("ALTER TABLE sessions DROP COLUMN {dropped};")).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.origin_was_added(), dropped == "origin");
+        let old = store.session(&id).unwrap().expect("the session is still there");
+        assert_eq!((old.origin.as_str(), old.space.as_deref()), (kept_origin, kept_space), "without {dropped}");
+        store.set_space(&id, Some("inbox")).unwrap();
+        // Opening it again changes nothing.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(!store.origin_was_added());
+        assert_eq!(store.session(&id).unwrap().unwrap().space.as_deref(), Some("inbox"));
+    }
+}

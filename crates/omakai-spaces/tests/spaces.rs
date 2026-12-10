@@ -228,6 +228,7 @@ async fn artifact_server_serves_sibling_files_and_enforces_security_boundaries()
     let server = ArtifactServer::start(store.artifacts_dir("demo").unwrap(), 0).await.unwrap();
     let addr = server.addr();
     let tok = server.token();
+    assert!(addr.ip().is_loopback(), "the single-space server listens on {addr}");
 
     // Unauthenticated or wrong-token requests are rejected on single-space server.
     for unauth in ["/", "/dashboard.html", "/t/wrong/dashboard.html"] {
@@ -297,6 +298,7 @@ async fn artifact_server_serves_sibling_files_and_enforces_security_boundaries()
     let maddr = multi.addr();
     let saddr = multi.sandbox_addr().expect("sandbox listener must run in multi-space mode");
     assert_ne!(maddr.port(), saddr.port());
+    assert!(maddr.ip().is_loopback() && saddr.ip().is_loopback(), "the daemon's servers listen on {maddr} and {saddr}");
     let mtok = multi.token();
 
     // Missing or wrong daemon token -> 403 on every API/view/space route.

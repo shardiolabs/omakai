@@ -444,6 +444,78 @@ async fn context_goes_in_the_user_message_and_never_changes_earlier_messages() {
     assert_eq!(reqs[0].messages[0], reqs[1].messages[0]);
 }
 
+/// A Space's instructions and artifact list change while a session runs. They are per-turn
+/// context: they go in the new user message, never in the system prompt or a message that
+/// was already sent, so the prefix holds when they change and when the Space is switched.
+#[tokio::test]
+async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable() {
+    use std::sync::{Arc, Mutex};
+    let block = Arc::new(Mutex::new("Space: trip\nSpace instructions: Use USD.".to_string()));
+    let said = block.clone();
+    let space_context: SpaceContext = Arc::new(move |name: &str| {
+        let text = said.lock().unwrap().clone();
+        if name == "trip" { text } else { format!("Space: {name}") }
+    });
+    let h = harness(Opts { space_context: Some(space_context), ..Opts::default() });
+    let params = |session: Option<&str>, text: &str, space: Option<&str>| omakai_core::proto::PromptParams {
+        session: session.map(str::to_string),
+        text: text.into(),
+        cwd: None,
+        space: space.map(str::to_string),
+        unattended: None,
+        asking: None,
+    };
+    h.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"theme list"}"#)]),
+        Step::Say("one"),
+        Step::Say("two"),
+        Step::Say("(the read-ahead: its one token is thrown away)"),
+        Step::Say("three"),
+        Step::Say("four"),
+    ]);
+    let t = h.turn_params(params(None, "first", Some("trip")), CancellationToken::new()).await.unwrap();
+    // The Space gained an artifact; the session keeps its Space without being told again.
+    *block.lock().unwrap() = "Space: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)".into();
+    h.turn(Some(&t.session), "second").await;
+    // What the next question will start with is read ahead: the same bytes the turn then sends.
+    h.agent.prime(Some(&t.session), std::time::Duration::ZERO).await.unwrap();
+    h.turn(Some(&t.session), "third").await;
+    h.turn_params(params(Some(&t.session), "fourth", Some("other")), CancellationToken::new()).await.unwrap();
+
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 6);
+    let (primed, turns): (Vec<_>, Vec<_>) = reqs.iter().enumerate().partition(|(n, _)| *n == 3);
+    let wires: Vec<String> = turns.iter().map(|(_, r)| wire(r)).collect();
+    for (n, pair) in wires.windows(2).enumerate() {
+        assert!(pair[1].as_bytes().starts_with(pair[0].as_bytes()), "request {} does not start with request {n}", n + 1);
+    }
+    let system = &reqs[0].messages[0];
+    assert!(!system.content.contains("Space"), "nothing about a Space is in the system prompt");
+    assert!(reqs.iter().all(|r| &r.messages[0] == system && r.tools == reqs[0].tools));
+
+    let users: Vec<&str> = reqs[5].messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.as_str()).collect();
+    assert_eq!(
+        users,
+        [
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\ndate: tick 1\n</context>\n\nfirst",
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)\ndate: tick 2\n</context>\n\nsecond",
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)\ndate: tick 4\n</context>\n\nthird",
+            "<context>\nSpace: other\ndate: tick 5\n</context>\n\nfourth",
+        ]
+    );
+    // The read-ahead request is the stored messages plus the context the question will carry.
+    let primed = wire(primed[0].1);
+    assert!(primed.starts_with(&wires[2]), "the read-ahead starts with what was already sent");
+    assert!(primed.ends_with(r#"Space artifacts: plan.md (v1)\ndate: tick 3\n</context>\n\n"}"#), "{primed}");
+
+    // A session with no Space is told nothing about one.
+    h.model.push(vec![Step::Say("hi")]);
+    h.turn(None, "hello").await;
+    let plain = h.model.requests().pop().unwrap();
+    assert_eq!(plain.messages[0], *system);
+    assert_eq!(plain.messages[1].content, "<context>\ndate: tick 6\n</context>\n\nhello");
+}
+
 /// The property the whole design rests on: every request is the previous request plus
 /// appended messages, byte for byte, so the model server reuses its prompt cache.
 #[tokio::test]
