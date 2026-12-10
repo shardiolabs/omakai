@@ -7,7 +7,7 @@
 
 use crate::prompt;
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::proto::{SessionInfo, TranscriptEntry};
+use omakai_core::proto::{SessionInfo, SiteInfo, TranscriptEntry};
 use omakai_core::{Message, Role, ToolSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -289,7 +289,8 @@ impl Store {
         Ok(())
     }
 
-    /// True when the user previously granted "Always" for this browser domain.
+    /// True when the user previously granted "Always" for this browser site. A store that
+    /// cannot be read answers no, so the step is asked about.
     pub fn is_site_allowed(&self, site: &str) -> bool {
         self.conn()
             .query_row("SELECT 1 FROM allowed_sites WHERE site = ?1", params![site], |_| Ok(()))
@@ -299,11 +300,11 @@ impl Store {
             .is_some()
     }
 
-    /// List all persistently allowed browser domains, most recently granted first.
-    pub fn list_allowed_sites(&self) -> Result<Vec<String>> {
+    /// The allowed browser sites, most recently allowed first.
+    pub fn list_allowed_sites(&self) -> Result<Vec<SiteInfo>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT site FROM allowed_sites ORDER BY granted_at DESC, site ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare("SELECT site, granted_at FROM allowed_sites ORDER BY granted_at DESC, site ASC")?;
+        let rows = stmt.query_map([], |r| Ok(SiteInfo { site: r.get(0)?, allowed_at: r.get::<_, i64>(1)? / 1000 }))?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 

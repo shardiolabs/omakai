@@ -92,7 +92,8 @@ enum Cmd {
         id: String,
         #[arg(long, conflicts_with = "session")]
         deny: bool,
-        /// Allow this and identical requests for the rest of the session
+        /// Allow this and identical requests for the rest of the session; for a question
+        /// about a web site, allow the site until `omakai site remove`
         #[arg(long)]
         session: bool,
     },
@@ -107,6 +108,11 @@ enum Cmd {
     Channel {
         #[command(subcommand)]
         action: Option<ChannelCmd>,
+    },
+    /// Web sites the browser may work in without asking: list, remove
+    Site {
+        #[command(subcommand)]
+        action: Option<SiteCmd>,
     },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
@@ -256,6 +262,21 @@ pub enum McpSecretCmd {
     List { server: String },
     /// Forget a stored secret for a server
     Clear { server: String, key: String },
+}
+
+#[derive(Subcommand)]
+pub enum SiteCmd {
+    /// The sites you allowed with "always", newest first
+    List {
+        /// One JSON SiteInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop allowing a site: Omakai asks again before each step there
+    Remove {
+        /// The site as `omakai site list` shows it
+        site: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -452,6 +473,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Yolo { mode } => commands::yolo(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,
+        Cmd::Site { action } => commands::site(action).await?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,

@@ -9,7 +9,7 @@ use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
 use omakai_core::{
     Approver, CancellationToken, ChatRequest, Config, Message, ModelEvent, ModelManager, Risk, Role, SkillSource, Tool,
     ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
@@ -58,9 +58,6 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// Per session: `(tool, full_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// Per session: web sites the user allowed the agent to move around in for the rest of
-    /// the session. Kept apart from `allowed` because it outlasts the untrusted-content rule.
-    sites: Mutex<HashMap<String, HashSet<String>>>,
     next_approval: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
@@ -110,7 +107,6 @@ impl Agent {
             core,
             specs,
             allowed: Mutex::default(),
-            sites: Mutex::default(),
             next_approval: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
@@ -121,6 +117,16 @@ impl Agent {
     /// The sessions started at the desktop, or with `all` every session.
     pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         self.deps.store.list(limit, all)
+    }
+
+    /// The web sites the person allowed with "always", newest first.
+    pub fn allowed_sites(&self) -> Result<Vec<SiteInfo>> {
+        self.deps.store.list_allowed_sites()
+    }
+
+    /// Stop allowing a site. False when it was not allowed.
+    pub fn forget_site(&self, site: &str) -> Result<bool> {
+        self.deps.store.revoke_site(site)
     }
 
     /// `Reply::Transcript`
@@ -615,8 +621,9 @@ impl Agent {
                         tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
                     } else if !session_allowed {
                         let reason = if let Some(site) = &decision.site {
+                            // The answer covers more than this step, so the question says so.
                             format!(
-                                "{} (Allowing lets Omakai browse {site} for this request; allowing always remembers {site} across sessions.)",
+                                "{} (Yes also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
                                 decision.reason
                             )
                         } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {
@@ -653,7 +660,7 @@ impl Agent {
                             }
                             Decision::AllowSession => {
                                 if let Some(site) = &decision.site {
-                                    self.remember_site(turn.session, site);
+                                    self.remember_site(turn, site);
                                 } else if !force_ask {
                                     self.remember(turn.session, key);
                                 }
@@ -716,28 +723,16 @@ impl Agent {
     }
 
     fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
-        if turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) {
-            return true;
-        }
-        let in_session = {
-            let sites = self.sites.lock().unwrap_or_else(|p| p.into_inner());
-            sites.get(turn.session).is_some_and(|set| set.contains(site))
-        };
-        in_session || self.deps.store.is_site_allowed(site)
+        turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
     }
 
-    fn remember_site(&self, session: &str, site: &str) {
-        let mut sites = self.sites.lock().unwrap_or_else(|p| p.into_inner());
-        if !sites.contains_key(session)
-            && sites.len() >= MAX_ALLOWED_SESSIONS
-            && let Some(evict) = sites.keys().next().cloned()
-        {
-            sites.remove(&evict);
-        }
-        sites.entry(session.to_string()).or_default().insert(site.to_string());
-        drop(sites);
+    /// Keep a site the person allowed with "always". The store is the only record, so the
+    /// list a person sees is the whole truth and removing a site there takes effect at once.
+    /// If it cannot be written, the answer still counts for this request.
+    fn remember_site(&self, turn: &Turn<'_>, site: &str) {
         if let Err(e) = self.deps.store.allow_site(site) {
-            tracing::warn!(site, "cannot persist allowed browser domain: {e:#}");
+            tracing::warn!(site, "cannot remember the allowed site; it is allowed for this request only: {e:#}");
+            turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.to_string());
         }
     }
 

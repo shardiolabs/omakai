@@ -798,6 +798,7 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
     let prompt = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert!(prompt.starts_with("Let Omakai browse shop.example?"), "{prompt}");
     assert!(prompt.contains("`rm x`") && prompt.contains("yes for this request, always to remember shop.example, or no"), "{prompt}");
+    assert!(prompt.ends_with("omakai site remove shop.example"), "{prompt}");
 
     write.send(Ok(Inbound::text("Always"))).unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();

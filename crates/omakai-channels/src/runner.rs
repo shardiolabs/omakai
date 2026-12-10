@@ -255,7 +255,7 @@ impl Runner {
                 }
                 let prompt = match &approval.site {
                     Some(site) => format!(
-                        "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before passwords/credentials or leaving {site}.",
+                        "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
                         approval.summary
                     ),
                     None => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),

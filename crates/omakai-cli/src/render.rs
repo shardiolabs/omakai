@@ -1,6 +1,6 @@
 //! Text for people: compact rows built from protocol types. No IO here.
 
-use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillDetail, SkillInfo, State, Status};
+use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SiteInfo, SkillDetail, SkillInfo, State, Status};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const DIM: &str = "\x1b[2m";
@@ -331,6 +331,11 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64, origins: bool) -> Vec<St
             row
         })
         .collect();
+    table(&rows)
+}
+
+pub fn site_rows(sites: &[SiteInfo], now: i64) -> Vec<String> {
+    let rows: Vec<Vec<String>> = sites.iter().map(|s| vec![first_line(&s.site).to_string(), format!("allowed {}", age(now, s.allowed_at))]).collect();
     table(&rows)
 }
 

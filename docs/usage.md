@@ -44,6 +44,13 @@ When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the ses
 
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
+A question about a web page names its site. There, `s` means always: Omakai works on that site without asking, in this and every later conversation, until you take it back. [Allowing a site](browser.md#allowing-a-site) says what that covers and what still asks.
+
+```
+omakai site list            # the sites you allowed with "always"
+omakai site remove <site>   # ask again before each step there
+```
+
 Commands that need `sudo` open in a terminal window, where you type the password yourself.
 
 A request that comes in over a channel is asked about in that chat: reply `yes` or `no` there.

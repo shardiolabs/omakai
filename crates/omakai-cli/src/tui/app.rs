@@ -42,6 +42,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
     ("mcp", "/mcp list, add, remove, enable, disable, login, secret list|clear", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
+    ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
@@ -87,6 +88,10 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("login", "login <name>: sign in in the browser"),
             ("secret", "secret list <server>, secret clear <server> <key>"),
         ],
+    ),
+    (
+        "site",
+        &[("list", "the sites you allowed with \"always\""), ("remove", "remove <site>: ask again before each step there")],
     ),
     (
         "channel",
@@ -759,8 +764,9 @@ impl App {
                     }
                 }
             }
-            // The chat shows channels through `/channel`, which prints the CLI's own list.
-            Reply::Channels { .. } => {}
+            // The chat shows channels through `/channel` and allowed sites through `/site`,
+            // which print the CLI's own lists.
+            Reply::Channels { .. } | Reply::Sites { .. } => {}
             Reply::McpServers { servers } => self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len())),
             Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
             Reply::Ok => {
@@ -910,10 +916,12 @@ impl App {
             0 => String::new(),
             n => format!("  (+{n} more)"),
         };
+        // For a web site, `s` is not for the session: the site stays allowed afterwards.
+        let session = if approval.site.is_some() { "[s] always" } else { "[s]ession" };
         let keys = if self.input.is_empty() {
-            format!("[y]es  [s]ession  [n]o{more}")
+            format!("[y]es  {session}  [n]o{more}")
         } else {
-            format!("Clear what you typed (Ctrl+U), then: [y]es  [s]ession  [n]o{more}")
+            format!("Clear what you typed (Ctrl+U), then: [y]es  {session}  [n]o{more}")
         };
         Some((format!("Allow {}?  {}", approval.summary, approval.reason), keys))
     }
@@ -1224,6 +1232,17 @@ mod tests {
         app.on_frame(Frame::Result { id: 9, result: Reply::Sessions { sessions: vec![] } });
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.entries, [Entry::Notice("No sessions yet.".into())]);
+    }
+
+    #[test]
+    fn a_question_about_a_site_says_that_s_is_for_good() {
+        let mut app = App::new(false, None);
+        app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval: approval("a") } });
+        assert_eq!(app.approval_prompt().map(|(_, keys)| keys).as_deref(), Some("[y]es  [s]ession  [n]o"));
+        let mut app = App::new(false, None);
+        let about_a_site = Approval { site: Some("shop.example".into()), ..approval("a") };
+        app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval: about_a_site } });
+        assert_eq!(app.approval_prompt().map(|(_, keys)| keys).as_deref(), Some("[y]es  [s] always  [n]o"));
     }
 
     #[test]

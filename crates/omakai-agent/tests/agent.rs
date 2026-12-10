@@ -1490,11 +1490,12 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     });
     let a = r#"{"name":"web__step","arguments":{"site":"a.example"}}"#;
     let b = r#"{"name":"web__step","arguments":{"site":"b.example"}}"#;
-    let run = |session: Option<String>, unattended: Option<Unattended>| {
+    let run_as = |session: Option<String>, unattended: Option<Unattended>, asking: Asking| {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let params = PromptParams { session, text: "go".into(), cwd: None, unattended, asking: Some(Asking::Ask) };
+        let params = PromptParams { session, text: "go".into(), cwd: None, unattended, asking: Some(asking) };
         agent.run_turn(params, tx, CancellationToken::new())
     };
+    let run = |session: Option<String>, unattended: Option<Unattended>| run_as(session, unattended, Asking::Ask);
 
     // Yes covers the site until the answer: the second step in it is not asked about.
     model.push(vec![Step::Calls(vec![("c1", "call_tool", a)]), Step::Calls(vec![("c2", "call_tool", a)]), Step::Say("done")]);
@@ -1542,4 +1543,43 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     run(None, None).await.unwrap();
     assert_eq!(step.0.load(Ordering::SeqCst), 8);
     assert_eq!(approver.seen().len(), 5, "a.example is remembered across sessions");
+
+    // It is on the list a person can read, and nothing else is: the yes that covered one
+    // request, and the site that was denied, left nothing behind.
+    let listed: Vec<String> = agent.allowed_sites().unwrap().into_iter().map(|s| s.site).collect();
+    assert_eq!(listed, ["a.example"]);
+
+    // A command on this computer is still asked about once page content was read, with yolo
+    // on and inside a request that works in an allowed site.
+    model.push(vec![
+        Step::Calls(vec![("c11", "call_tool", a)]),
+        Step::Calls(vec![("c12", "shell", r#"{"command":"set theme"}"#)]),
+        Step::Say("done"),
+    ]);
+    run(None, None).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 6);
+    assert_eq!((seen[5].tool.as_str(), &seen[5].site), ("shell", &None));
+    assert!(shell.calls().is_empty(), "nobody said yes to the command");
+    assert_eq!(step.0.load(Ordering::SeqCst), 9);
+
+    // A channel that only reads refuses the step without asking, allowed site or not.
+    model.push(vec![Step::Calls(vec![("c13", "call_tool", a)]), Step::Say("refused")]);
+    run_as(None, None, Asking::ReadOnly).await.unwrap();
+    assert_eq!(step.0.load(Ordering::SeqCst), 9);
+    assert_eq!(approver.seen().len(), 6);
+
+    // Taking the site off the list makes Omakai ask again at once, also in a channel that
+    // is set not to ask.
+    assert!(agent.forget_site("a.example").unwrap());
+    assert!(!agent.forget_site("a.example").unwrap(), "it was already gone");
+    assert!(agent.allowed_sites().unwrap().is_empty());
+    model.push(vec![Step::Calls(vec![("c14", "call_tool", a)]), Step::Say("asked")]);
+    run_as(None, None, Asking::Never).await.unwrap();
+    let seen = approver.seen();
+    assert_eq!(seen.len(), 7);
+    assert_eq!(seen[6].site.as_deref(), Some("a.example"));
+    assert!(seen[6].always_ask, "yolo must not answer a question about a site");
+    assert!(seen[6].reason.contains("omakai site remove a.example"), "{}", seen[6].reason);
+    assert_eq!(step.0.load(Ordering::SeqCst), 9, "nobody answered, so the step did not run");
 }

@@ -70,7 +70,9 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
+                        // For a web site, `s` is not for the session: the site stays allowed afterwards.
+                        let session = if approval.site.is_some() { "[s] always" } else { "[s]ession" };
+                        eprint!("Allow {}? ({})  [y]es / {session} / [n]o: ", approval.summary, approval.reason);
                         answers.get_or_insert_with(stdin_lines);
                         waiting = Some(approval);
                     }

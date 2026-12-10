@@ -222,7 +222,10 @@ fn allowed_sites_persist_across_reopen_and_can_be_revoked() {
         store.allow_site("example.org").unwrap();
         store.allow_site("docs.test").unwrap();
         assert!(store.is_site_allowed("example.org"));
-        assert_eq!(store.list_allowed_sites().unwrap().len(), 2);
+        let listed = store.list_allowed_sites().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.allowed_at > 1_600_000_000), "seconds, not milliseconds: {listed:?}");
+        assert!(listed.iter().all(|s| s.allowed_at < 100_000_000_000), "seconds, not milliseconds: {listed:?}");
     }
     let reopened = Store::open(&db).unwrap();
     assert!(reopened.is_site_allowed("example.org"));
@@ -230,4 +233,23 @@ fn allowed_sites_persist_across_reopen_and_can_be_revoked() {
     assert!(reopened.revoke_site("example.org").unwrap());
     assert!(!reopened.is_site_allowed("example.org"));
     assert!(!reopened.revoke_site("example.org").unwrap());
+}
+
+#[test]
+fn a_database_from_before_allowed_sites_gets_the_table_and_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        store.create_session("p", &[], &Origin::Desktop).unwrap().id
+    };
+    // What an earlier version left behind: sessions, and no table of sites.
+    rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE allowed_sites;").unwrap();
+    let store = Store::open(&db).unwrap();
+    assert!(store.session(&id).unwrap().is_some(), "what was there is kept");
+    assert!(store.list_allowed_sites().unwrap().is_empty());
+    store.allow_site("example.org").unwrap();
+    assert!(store.is_site_allowed("example.org"));
+    assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }
