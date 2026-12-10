@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, ModelCmd, SkillCmd, Usage, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -205,13 +205,26 @@ fn resolve_sandbox_path(raw: &str) -> Result<String> {
 
 pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
     // Check arguments before talking to the daemon, so usage errors never depend on it.
+    if let Some(McpCmd::Secret { action }) = action {
+        return mcp_secret(action).await;
+    }
     let action = match action {
-        Some(McpCmd::Add { name, target, env, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
+        Some(McpCmd::Add { name, target, env, header, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
+            let headers = header.iter().map(|pair| parse_header(pair)).collect::<Result<Vec<_>>>()?;
             let sandbox_rw = sandbox_rw.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox_ro = sandbox_ro.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox = sandbox || !sandbox_rw.is_empty() || !sandbox_ro.is_empty() || no_net;
-            Ok(McpAddParams { name, target: target.join(" "), env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net: no_net })
+            Ok(McpAddParams {
+                name,
+                target: target.join(" "),
+                env,
+                headers,
+                sandbox,
+                sandbox_rw,
+                sandbox_ro,
+                sandbox_no_net: no_net,
+            })
         }
         other => Err(other),
     };
@@ -235,8 +248,88 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
                 .await?;
             say_servers(reply, false)
         }
-        Err(Some(McpCmd::Add { .. })) => unreachable!("handled above"),
+        Err(Some(McpCmd::Add { .. } | McpCmd::Secret { .. })) => unreachable!("handled above"),
     }
+}
+
+fn validate_mcp_server_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !name.contains("__");
+    if !valid {
+        return Err(Usage(format!(
+            "`{name}` is not a usable MCP server name: use 1-32 letters, digits, `-` or `_`, without a double underscore. See configured servers with: omakai mcp list"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_mcp_secret_key(server: &str, key: &str) -> Result<()> {
+    let valid = !key.is_empty()
+        && key.len() <= 64
+        && key.as_bytes()[0].is_ascii_alphanumeric()
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !key.contains("__");
+    if !valid {
+        return Err(Usage(format!(
+            "`{key}` is not a valid secret key: start with a letter or digit, then use 1-64 letters, digits, `-` or `_`, without a double underscore. Retry with a plain key name, for example: omakai mcp secret set {server} api_key"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn mcp_secret(action: McpSecretCmd) -> Result<()> {
+    // Validate names before connecting or prompting so usage errors fail immediately with exit 2.
+    match &action {
+        McpSecretCmd::Set { server, key } | McpSecretCmd::Clear { server, key } => {
+            validate_mcp_server_name(server)?;
+            validate_mcp_secret_key(server, key)?;
+        }
+        McpSecretCmd::List { server } => {
+            validate_mcp_server_name(server)?;
+        }
+    }
+    let mut client = Client::connect().await?;
+    match action {
+        McpSecretCmd::Set { server, key } => {
+            let value = ask_key(&format!("Enter secret `{key}` for `{server}` (not shown): "))?;
+            if value.is_empty() {
+                return Err(Usage(format!(
+                    "secret `{key}` for `{server}` cannot be empty. Run `omakai mcp secret set {server} {key}` in a terminal or pipe a non-empty value on stdin."
+                ))
+                .into());
+            }
+            let reply = client.call(Call::McpSecretSet { server: server.clone(), key: key.clone(), value }).await?;
+            let Reply::Ok = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Saved secret `{key}` for `{server}`. Reference it as ${{secret:{key}}}."));
+        }
+        McpSecretCmd::List { server } => {
+            let reply = client.call(Call::McpSecretList { server: server.clone() }).await?;
+            let Reply::McpSecrets { keys } = reply else { return Err(unexpected(&reply)) };
+            if keys.is_empty() {
+                say(&format!("No secrets stored for `{server}`. Store one with: omakai mcp secret set {server} <key>"));
+            } else {
+                for key in keys {
+                    say(&key);
+                }
+            }
+        }
+        McpSecretCmd::Clear { server, key } => {
+            let reply = client.call(Call::McpSecretClear { server: server.clone(), key: key.clone() }).await?;
+            let Reply::McpSecretCleared { removed } = reply else { return Err(unexpected(&reply)) };
+            if removed {
+                say(&format!("Removed secret `{key}` for `{server}`."));
+            } else {
+                say(&format!(
+                    "No secret `{key}` stored for `{server}`. See stored keys with: omakai mcp secret list {server}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 const NO_CHANNELS: &str = "No channels. Connect one with: omakai channel add whatsapp, or: omakai channel add telegram --chat-id <ID>";
@@ -305,7 +398,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else {
-                "Before anything changes this computer, Omakai asks in the chat and waits for your yes."
+                "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
             let key = match key_file {
                 Some(path) => std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,
@@ -393,8 +486,37 @@ fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
 fn parse_env(pair: &str) -> Result<(String, String)> {
     match pair.split_once('=') {
         Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
-        _ => Err(Usage(format!("--env takes KEY=VALUE, got `{pair}`.")).into()),
+        _ => Err(Usage("--env takes KEY=VALUE with a non-empty variable name, for example: --env ROOT=/srv/files".into()).into()),
     }
+}
+
+fn is_header_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+fn parse_header(pair: &str) -> Result<(String, String)> {
+    let Some((key, value)) = pair.split_once('=') else {
+        return Err(Usage(
+            "--header takes KEY=VALUE with a non-empty header name, for example: --header 'X-Api-Key=${secret:api_key}'"
+                .into(),
+        )
+        .into());
+    };
+    // The name is not quoted back: `--header 'Name: value=x'` would put part of the value in it.
+    if key.is_empty() || !key.bytes().all(is_header_tchar) {
+        return Err(Usage(
+            "--header takes KEY=VALUE, and the name before `=` is not a valid HTTP header name. Use letters, digits or `-`, for example: --header 'X-Api-Key=${secret:api_key}'"
+                .into(),
+        )
+        .into());
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(Usage(format!(
+            "HTTP header `{key}` contains an invalid control character. Remove line breaks or control characters from its value, or store it with: omakai mcp secret set <server> <key>"
+        ))
+        .into());
+    }
+    Ok((key.to_string(), value.to_string()))
 }
 
 /// Best effort; the URL is printed either way.
@@ -556,10 +678,10 @@ fn scaffold_skill(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub async fn sessions(json: bool, limit: u32) -> Result<()> {
-    let reply = Client::connect().await?.call(Call::SessionsList { limit }).await?;
+pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
+    let reply = Client::connect().await?.call(Call::SessionsList { limit, all }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
-    say_rows(&sessions, json, |s| render::session_rows(s, now()), "No sessions yet. Start one with: omakai");
+    say_rows(&sessions, json, |s| render::session_rows(s, now(), all), "No sessions yet. Start one with: omakai");
     Ok(())
 }
 
@@ -615,9 +737,10 @@ pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Ok(())
 }
 
-/// The newest session, for `--continue`.
+/// The newest session started at the desktop, for `--continue`: never one a channel or a
+/// trigger started, however recent.
 pub async fn last_session(client: &mut Client) -> Result<Option<String>> {
-    let reply = client.call(Call::SessionsList { limit: 1 }).await?;
+    let reply = client.call(Call::SessionsList { limit: 1, all: false }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
     Ok(sessions.into_iter().next().map(|s| s.id))
 }

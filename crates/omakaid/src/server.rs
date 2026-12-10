@@ -1,6 +1,6 @@
 use crate::hub::Hub;
 use anyhow::{Context, Result};
-use omakai_agent::Agent;
+use omakai_agent::{Agent, Origin};
 use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchProgress};
 use omakai_mcp::McpHost;
 use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request};
@@ -38,7 +38,7 @@ struct ChannelHost(Weak<Daemon>);
 
 #[async_trait::async_trait]
 impl omakai_channels::Host for ChannelHost {
-    async fn prompt(&self, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+    async fn prompt(&self, channel: &str, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
         let Some(daemon) = self.0.upgrade() else {
             return Err("Omakai is shutting down. Check `omakai daemon status` or restart with `omakai daemon restart`.".into());
         };
@@ -52,7 +52,8 @@ impl omakai_channels::Host for ChannelHost {
                 }
             }
         });
-        let result = daemon.prompt(0, params, &out, cancel).await;
+        // Only this call, made inside the daemon by a channel's own loop, names a channel.
+        let result = daemon.prompt(0, Origin::Channel(channel.to_string()), params, &out, cancel).await;
         drop(out);
         let _ = forward.await;
         result.map_err(|f| f.message)
@@ -207,7 +208,13 @@ impl Daemon {
                 Ok(Reply::Ok)
             }
 
-            Call::Prompt(params) => self.prompt(id, params, out, closed).await,
+            Call::Prompt(params) => {
+                // A turn from the socket is the desktop's, or a trigger's when it says nobody
+                // is there to approve. That flag only restricts the client that sets it, and
+                // nothing a client sends can make its session a channel's.
+                let origin = if params.unattended.is_some() { Origin::Trigger } else { Origin::Desktop };
+                self.prompt(id, origin, params, out, closed).await
+            }
 
             Call::Approve { approval_id, decision } => {
                 if p.hub.resolve(&approval_id, decision) {
@@ -240,7 +247,7 @@ impl Daemon {
                 }
             }
 
-            Call::SessionsList { limit } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit)? }),
+            Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
 
             Call::ModelList => Ok(Reply::Models { models: p.models.list().await? }),
@@ -327,6 +334,18 @@ impl Daemon {
                 result?;
                 Ok(Reply::McpServers { servers: p.mcp.list().await })
             }
+            Call::McpSecretSet { server, key, value } => {
+                p.mcp.secret_set(&server, &key, &value).await?;
+                Ok(Reply::Ok)
+            }
+            Call::McpSecretList { server } => {
+                let keys = p.mcp.secret_list(&server).await?;
+                Ok(Reply::McpSecrets { keys })
+            }
+            Call::McpSecretClear { server, key } => {
+                let removed = p.mcp.secret_clear(&server, &key).await?;
+                Ok(Reply::McpSecretCleared { removed })
+            }
 
             Call::SkillsList => Ok(skills_reply(&p.config, p.skills.list_all())),
             Call::SkillShow { name } => {
@@ -363,9 +382,12 @@ impl Daemon {
         }
     }
 
+    /// Run a turn. `origin` is where it came from, as the caller inside the daemon knows
+    /// it: a session the turn starts keeps it for good.
     async fn prompt(
         self: &Arc<Self>,
         id: u64,
+        origin: Origin,
         params: omakai_proto::PromptParams,
         out: &mpsc::Sender<Frame>,
         closed: CancellationToken,
@@ -414,7 +436,7 @@ impl Daemon {
         let turn = {
             let agent = p.agent.clone();
             let cancel = cancel.clone();
-            tokio::spawn(async move { agent.run_turn(params, tx, cancel).await })
+            tokio::spawn(async move { agent.run_turn_from(origin, params, tx, cancel).await })
         };
 
         while let Some(event) = events.recv().await {

@@ -40,7 +40,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("skills", "manage skills; or /skills <subcommand>", Runs::Native),
     ("trigger", "/trigger list, run, log, show, enable, disable, remove <name>", Runs::Cli),
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
-    ("mcp", "/mcp list, add, remove, enable, disable, login", Runs::Cli),
+    ("mcp", "/mcp list, add, remove, enable, disable, login, secret list|clear", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
@@ -152,7 +152,8 @@ impl App {
             out.push(self.request(Call::Prime { session: None }));
         }
         if self.continue_last {
-            out.push(self.request(Call::SessionsList { limit: 1 }));
+            // The newest session started at the desktop, not a channel's or a trigger's.
+            out.push(self.request(Call::SessionsList { limit: 1, all: false }));
         }
         if let Some(session) = self.resume.take() {
             out.push(self.request(Call::SessionGet { session }));
@@ -382,6 +383,17 @@ impl App {
                 self.run_cli(command, cli(&["skill"]));
                 return vec![];
             }
+            // `/mcp secret set` needs a terminal to read a secret securely without echoing.
+            ("mcp", _) if args.first().map(String::as_str) == Some("secret") && args.get(1).map(String::as_str) == Some("set") => {
+                let server = args.get(2).map(String::as_str).unwrap_or("<server>");
+                let key = args.get(3).map(String::as_str).unwrap_or("<key>");
+                self.entries.push(Entry::User(format!("/{command}")));
+                self.notice(format!(
+                    "Cannot read a secret interactively in the chat. Run this in a terminal so the secret can be read securely without echoing: omakai mcp secret set {server} {key}"
+                ));
+                self.scroll = 0;
+                return vec![];
+            }
             (_, Some(Runs::Cli)) => {
                 self.run_cli(command, cli(&[name]));
                 return vec![];
@@ -399,7 +411,7 @@ impl App {
                 self.skills_req = Some(req.id);
                 vec![req]
             }
-            "sessions" => vec![self.request(Call::SessionsList { limit: 20 })],
+            "sessions" => vec![self.request(Call::SessionsList { limit: 20, all: args.iter().any(|a| a == "--all") })],
             "quit" | "q" | "exit" => {
                 self.quit = true;
                 self.cancel_turn()
@@ -627,6 +639,7 @@ impl App {
             // The chat shows channels through `/channel`, which prints the CLI's own list.
             Reply::Channels { .. } => {}
             Reply::McpServers { servers } => self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len())),
+            Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
             Reply::Ok => {
                 if self.skills_reload == Some(id) {
                     self.skills_reload = None;
@@ -1054,14 +1067,14 @@ mod tests {
 
     fn sessions() -> Vec<SessionInfo> {
         vec![
-            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1 },
-            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4 },
+            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1, origin: "desktop".into() },
+            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4, origin: "desktop".into() },
         ]
     }
 
     fn transcript(id: &str) -> Reply {
         Reply::Transcript {
-            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1 },
+            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() },
             entries: vec![
                 TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None },
                 TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()) },
@@ -1074,7 +1087,8 @@ mod tests {
     fn slash_sessions_lists_and_loads_one() {
         let mut app = App::new(false, None);
         let sent = type_text(&mut app, "/sessions");
-        assert_eq!(sent[0].call, Call::SessionsList { limit: 20 });
+        assert_eq!(sent[0].call, Call::SessionsList { limit: 20, all: false }, "the picker lists desktop sessions");
+        assert_eq!(type_text(&mut App::new(false, None), "/sessions --all")[0].call, Call::SessionsList { limit: 20, all: true });
         app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Sessions { sessions: sessions() } });
         app.on_key(key(KeyCode::Down));
         let sent = app.on_key(key(KeyCode::Enter));
@@ -1094,7 +1108,7 @@ mod tests {
     fn continue_loads_the_newest_session_without_a_list() {
         let mut app = App::new(true, None);
         let start = app.start();
-        assert_eq!(start[2].call, Call::SessionsList { limit: 1 });
+        assert_eq!(start[2].call, Call::SessionsList { limit: 1, all: false }, "never a channel's or a trigger's session");
         let next = app.on_frame(Frame::Result { id: start[2].id, result: Reply::Sessions { sessions: sessions() } });
         assert_eq!(next[0].call, Call::SessionGet { session: "s2".into() });
         assert_eq!(app.overlay, Overlay::None);
@@ -1331,5 +1345,27 @@ mod tests {
         assert!(type_text(&mut app, "/skills list").is_empty());
         assert_eq!(app.to_run[0], ["skill", "disable", "alpha"]);
         assert_eq!(app.to_run[1], ["skill", "list"]);
+    }
+
+    #[test]
+    fn slash_mcp_secret_set_is_refused_with_terminal_command() {
+        let mut app = App::new(false, None);
+        assert!(type_text(&mut app, "/mcp secret set docs api_key").is_empty());
+        assert!(app.to_run.is_empty(), "must not spawn CLI with no stdin");
+        let Some(Entry::Notice(text)) = app.entries.last() else { panic!("{:?}", app.entries) };
+        assert!(text.contains("omakai mcp secret set docs api_key"), "{text}");
+        assert!(text.contains("terminal"), "{text}");
+
+        // Without arguments it still shows placeholders for the terminal command.
+        assert!(type_text(&mut app, "/mcp secret set").is_empty());
+        assert!(app.to_run.is_empty());
+        let Some(Entry::Notice(text)) = app.entries.last() else { panic!("{:?}", app.entries) };
+        assert!(text.contains("omakai mcp secret set <server> <key>"), "{text}");
+
+        // Non-interactive secret subcommands still run through the CLI.
+        assert!(type_text(&mut app, "/mcp secret list docs").is_empty());
+        assert!(type_text(&mut app, "/mcp secret clear docs api_key").is_empty());
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(app.to_run, [argv(&["mcp", "secret", "list", "docs"]), argv(&["mcp", "secret", "clear", "docs", "api_key"])]);
     }
 }

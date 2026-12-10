@@ -39,8 +39,13 @@ pub enum Call {
     Approve { approval_id: String, decision: Decision },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
-    /// -> `Reply::Sessions`
-    SessionsList { limit: u32 },
+    /// Sessions started at the desktop, newest first; with `all`, also the ones channels
+    /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
+    SessionsList {
+        limit: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     /// -> `Reply::Transcript`
     SessionGet { session: String },
     /// -> `Reply::Models`
@@ -67,6 +72,12 @@ pub enum Call {
     McpSetEnabled { name: String, enabled: bool },
     /// Run the OAuth login for a remote server. Streams `Event::AuthUrl`. -> `Reply::McpServers`
     McpLogin { name: String },
+    /// Store a named secret for an MCP server. -> `Reply::Ok`
+    McpSecretSet { server: String, key: String, value: String },
+    /// List stored secret key names (never values) for an MCP server. -> `Reply::McpSecrets`
+    McpSecretList { server: String },
+    /// Forget a stored secret for an MCP server. -> `Reply::McpSecretCleared`
+    McpSecretClear { server: String, key: String },
     /// Every skill found. -> `Reply::Skills`
     SkillsList,
     /// Show metadata, companion files and full body of one skill. -> `Reply::Skill`
@@ -104,8 +115,8 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask even with yolo on: the person is not at the desktop.
-    Always,
+    /// Ask in the chat the turn came from, unless yolo is on.
+    Ask,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
@@ -204,6 +215,9 @@ pub struct McpAddParams {
     pub target: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Extra HTTP headers for a remote server (`KEY=VALUE`). Values may reference `${env:VAR}` or `${secret:key}`.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
     #[serde(default)]
     pub sandbox: bool,
@@ -284,6 +298,8 @@ pub enum Reply {
     Models { models: Vec<RecipeInfo> },
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
+    McpSecrets { keys: Vec<String> },
+    McpSecretCleared { removed: bool },
     /// `skills` holds the enabled skills only, as it did before a skill could be disabled: a
     /// client that predates `disabled` reads every entry of `skills` as in use. The skills
     /// that are turned off come in `disabled`; both lists are sorted by name.
@@ -481,6 +497,18 @@ pub struct SessionInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub turns: u32,
+    /// Where the session was started: `desktop`, `channel:<name>` or `trigger`. Set by the
+    /// daemon when the session is created and never changed. A daemon from before this
+    /// field sends none, which reads as `desktop`.
+    #[serde(default = "desktop_origin")]
+    pub origin: String,
+}
+
+/// The origin of a session started at the desktop: the chat, a one-shot or the bar widget.
+pub const ORIGIN_DESKTOP: &str = "desktop";
+
+fn desktop_origin() -> String {
+    ORIGIN_DESKTOP.into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -532,6 +560,75 @@ mod tests {
         assert_eq!((p.name.as_str(), p.api_key_env.as_deref(), p.context_tokens), ("desk", None, None));
         let remove = Request { id: 3, call: Call::ModelEndpointRemove { name: "desk".into() } };
         assert_eq!(serde_json::to_value(&remove).unwrap()["method"], "model_endpoint_remove");
+    }
+
+    #[test]
+    fn session_lists_and_origins_work_across_versions() {
+        // An older client asks without `all`: it gets what a new one gets by default.
+        let old: Request = serde_json::from_str(r#"{"id":4,"method":"sessions_list","params":{"limit":1}}"#).unwrap();
+        assert_eq!(old.call, Call::SessionsList { limit: 1, all: false });
+        // A new client that does not ask for all sends what an older daemon already knows.
+        let plain = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: false } }).unwrap();
+        assert_eq!(plain["params"], serde_json::json!({"limit": 1}));
+        let all = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: true } }).unwrap();
+        assert_eq!(all["params"], serde_json::json!({"limit": 1, "all": true}));
+        assert_eq!(serde_json::from_value::<Request>(all).unwrap().call, Call::SessionsList { limit: 1, all: true });
+
+        // An older daemon's session has no origin: it reads as a desktop session.
+        let s: SessionInfo = serde_json::from_str(r#"{"id":"s1","title":"t","updated_at":1,"turns":2}"#).unwrap();
+        assert_eq!(s.origin, ORIGIN_DESKTOP);
+        let s = SessionInfo { origin: "channel:telegram".into(), ..s };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["origin"], "channel:telegram");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), s);
+    }
+
+    #[test]
+    fn a_client_cannot_name_where_its_turn_came_from() {
+        // Whatever a client adds to a prompt, nothing about its origin or asking is read.
+        let r: Request = serde_json::from_str(
+            r#"{"id":1,"method":"prompt","params":{"session":null,"text":"hi","cwd":null,"origin":"channel:telegram","channel":"telegram","asking":"never"}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.call, Call::Prompt(PromptParams { text: "hi".into(), ..PromptParams::default() }));
+    }
+
+    #[test]
+    fn mcp_headers_and_secret_calls_wire_shape() {
+        let old = r#"{"id":4,"method":"mcp_add","params":{"name":"docs","target":"https://example.com/mcp"}}"#;
+        let r: Request = serde_json::from_str(old).unwrap();
+        let Call::McpAdd(p) = &r.call else { panic!("{r:?}") };
+        assert_eq!(p.name, "docs");
+        assert!(p.headers.is_empty());
+        assert!(p.env.is_empty());
+
+        let with_headers = Request {
+            id: 5,
+            call: Call::McpAdd(McpAddParams {
+                name: "docs".into(),
+                target: "https://example.com/mcp".into(),
+                headers: vec![("X-Api-Key".into(), "${secret:api_key}".into())],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(serde_json::from_str::<Request>(&encode(&with_headers)).unwrap(), with_headers);
+
+        for call in [
+            Call::McpSecretSet { server: "docs".into(), key: "api_key".into(), value: "val".into() },
+            Call::McpSecretList { server: "docs".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "api_key".into() },
+        ] {
+            let req = Request { id: 6, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&req)).unwrap(), req);
+        }
+
+        for reply in [
+            Reply::McpSecrets { keys: vec!["api_key".into()] },
+            Reply::McpSecretCleared { removed: true },
+        ] {
+            let frame = Frame::Result { id: 6, result: reply };
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&frame)).unwrap(), frame);
+        }
     }
 
     #[test]

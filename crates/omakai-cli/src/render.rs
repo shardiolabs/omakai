@@ -62,7 +62,7 @@ pub const WORDMARK: [&str; 5] = [
 
 pub fn yolo(on: bool) -> &'static str {
     if on {
-        "Yolo is on: Omakai runs everything without asking. What it refuses outright is still refused. Turn it off with: omakai yolo off"
+        "Yolo is on: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Turn it off with: omakai yolo off"
     } else {
         "Yolo is off: Omakai asks before anything that changes your system."
     }
@@ -179,7 +179,7 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         (None, None) => "model    none running. Choose one with: omakai model".into(),
     });
     if s.yolo {
-        out.push("approve  yolo: everything is allowed without asking".into());
+        out.push("approve  yolo: everything is allowed without asking, also from channels".into());
     }
     if s.keep == omakai_proto::KeepMode::AlwaysOn {
         out.push("keep     always on".into());
@@ -254,7 +254,7 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
             let approvals = match c.approvals.as_str() {
                 "yolo" => "yolo, nothing is asked",
                 "read_only" => "read-only, changes are refused",
-                _ => "asks in the chat",
+                _ => "asks in the chat, unless yolo is on",
             };
             let mut state = c.state.clone();
             if let Some(detail) = &c.detail {
@@ -314,7 +314,8 @@ pub fn skill_detail_lines(detail: &SkillDetail) -> Vec<String> {
     out
 }
 
-pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
+/// One row per session. With `origins`, each row also says where the session came from.
+pub fn session_rows(sessions: &[SessionInfo], now: i64, origins: bool) -> Vec<String> {
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|s| {
@@ -322,7 +323,12 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
                 1 => "1 turn".to_string(),
                 n => format!("{n} turns"),
             };
-            vec![s.id.clone(), age(now, s.updated_at), turns, first_line(&s.title).to_string()]
+            let mut row = vec![s.id.clone(), age(now, s.updated_at), turns];
+            if origins {
+                row.push(first_line(&s.origin).to_string());
+            }
+            row.push(first_line(&s.title).to_string());
+            row
         })
         .collect();
     table(&rows)
@@ -397,6 +403,17 @@ mod tests {
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("a long sentence", 7), "a long…");
         assert!(truncate("日本語のテキスト", 7).width() <= 7);
+    }
+
+    #[test]
+    fn session_rows_say_where_a_session_came_from_only_when_asked() {
+        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into() };
+        let sessions = [s("s1", "desktop"), s("s2", "channel:telegram")];
+        assert_eq!(session_rows(&sessions[..1], 100, false), ["s1  now  1 turn  Dark theme"]);
+        assert_eq!(
+            session_rows(&sessions, 100, true),
+            ["s1  now  1 turn  desktop           Dark theme", "s2  now  1 turn  channel:telegram  Dark theme"]
+        );
     }
 
     #[test]

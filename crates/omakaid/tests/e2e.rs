@@ -187,7 +187,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     assert_eq!(&m2[..m1.len()], &m1[..]);
     assert!(m1[0]["content"].as_str().unwrap().contains("demo: A demo skill."));
 
-    let Reply::Sessions { sessions } = client.call(4, Call::SessionsList { limit: 5 }).await else { panic!() };
+    let Reply::Sessions { sessions } = client.call(4, Call::SessionsList { limit: 5, all: false }).await else { panic!() };
     assert_eq!(sessions[0].id, session);
     let Reply::Status { status } = client.call(5, Call::Status).await else { panic!() };
     assert_eq!(status.state, State::Idle);

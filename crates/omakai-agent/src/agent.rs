@@ -5,7 +5,7 @@
 //! session's stored tool specs. Nothing already sent is ever rebuilt or reordered, so
 //! request N is a byte prefix of request N+1 (compaction, logged, is the one exception).
 
-use crate::store::{SessionRecord, Store};
+use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
@@ -112,8 +112,9 @@ impl Agent {
         }
     }
 
-    pub fn sessions(&self, limit: u32) -> Result<Vec<SessionInfo>> {
-        self.deps.store.list(limit)
+    /// The sessions started at the desktop, or with `all` every session.
+    pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
+        self.deps.store.list(limit, all)
     }
 
     /// `Reply::Transcript`
@@ -122,10 +123,17 @@ impl Agent {
         Ok(Reply::Transcript { session, entries })
     }
 
+    /// Run one user turn that came from the desktop. See [`Agent::run_turn_from`].
+    pub async fn run_turn(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply> {
+        self.run_turn_from(Origin::Desktop, params, events, cancel).await
+    }
+
     /// Run one user turn and return `Reply::Turn`. Every message is stored as it happens,
-    /// so a crash or cancel loses nothing that was already said.
-    pub async fn run_turn(
+    /// so a crash or cancel loses nothing that was already said. `origin` is where the turn
+    /// came from; a session it starts keeps it, and a session it continues keeps its own.
+    pub async fn run_turn_from(
         &self,
+        origin: Origin,
         params: PromptParams,
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
@@ -154,7 +162,7 @@ impl Agent {
             Some(id) => store
                 .session(id)?
                 .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?,
-            None => self.new_session()?,
+            None => self.new_session(&origin)?,
         };
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
@@ -399,7 +407,7 @@ impl Agent {
         prompt::system_prompt_with(&index, quick.as_deref(), budget)
     }
 
-    fn new_session(&self) -> Result<SessionRecord> {
+    fn new_session(&self, origin: &Origin) -> Result<SessionRecord> {
         let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
         let system = self.fresh_system_prompt();
         let fixed_tokens = (system.len() + tools_bytes) / 4;
@@ -410,7 +418,7 @@ impl Agent {
                 "the fixed prompt is over budget: tool descriptions are too long"
             );
         }
-        self.deps.store.create_session(&system, &self.specs)
+        self.deps.store.create_session(&system, &self.specs, origin)
     }
 
     /// A turn that ends without an answer still gets an assistant message, so the next
@@ -580,10 +588,10 @@ impl Agent {
                 } else {
                     let yolo_allowed = !force_ask
                         && match turn.asking {
-                            // A channel decides for itself: yolo is a choice made at the desktop.
-                            Some(omakai_core::proto::Asking::Always) | Some(omakai_core::proto::Asking::ReadOnly) => false,
+                            Some(omakai_core::proto::Asking::ReadOnly) => false,
                             Some(omakai_core::proto::Asking::Never) => true,
-                            None => self.deps.approver.allows_everything(),
+                            // Yolo covers a channel that asks as it covers the desktop.
+                            Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
                         };
                     let session_allowed = !force_ask && self.is_allowed(turn.session, &key);
                     if yolo_allowed {
@@ -603,7 +611,7 @@ impl Agent {
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
-                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Always),
+                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Ask),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();

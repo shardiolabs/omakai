@@ -1,4 +1,4 @@
-use omakai_agent::Store;
+use omakai_agent::{Origin, Store};
 use omakai_core::{Message, ToolCall, ToolSpec};
 use serde_json::json;
 
@@ -23,7 +23,7 @@ fn round_trip_survives_reopening_byte_for_byte() {
     ];
     let id = {
         let store = Store::open(&path).unwrap();
-        let s = store.create_session("SYSTEM PROMPT", &tools()).unwrap();
+        let s = store.create_session("SYSTEM PROMPT", &tools(), &Origin::Desktop).unwrap();
         for (i, m) in messages.iter().enumerate() {
             assert_eq!(store.append(&s.id, m).unwrap(), i as i64 + 1);
         }
@@ -48,7 +48,7 @@ fn round_trip_survives_reopening_byte_for_byte() {
 fn cut_point_hides_old_messages_from_replay_but_not_from_the_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("omakai.db")).unwrap();
-    let s = store.create_session("S", &tools()).unwrap();
+    let s = store.create_session("S", &tools(), &Origin::Desktop).unwrap();
     for text in ["one", "two", "three"] {
         store.append(&s.id, &Message::user(text)).unwrap();
         store.append(&s.id, &Message::assistant("ok", vec![])).unwrap();
@@ -70,17 +70,77 @@ fn cut_point_hides_old_messages_from_replay_but_not_from_the_transcript() {
 fn list_is_newest_first_and_limited() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("omakai.db")).unwrap();
-    let a = store.create_session("S", &[]).unwrap();
-    let b = store.create_session("S", &[]).unwrap();
+    let a = store.create_session("S", &[], &Origin::Desktop).unwrap();
+    let b = store.create_session("S", &[], &Origin::Desktop).unwrap();
     assert_ne!(a.id, b.id);
     store.append(&a.id, &Message::user(format!("{} tail", "long title ".repeat(20)))).unwrap();
     store.append(&b.id, &Message::user("b")).unwrap();
 
-    let list = store.list(10).unwrap();
+    let list = store.list(10, false).unwrap();
     assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [b.id.as_str(), a.id.as_str()]);
     assert!(list[1].title.chars().count() <= 60, "long titles are cut");
     assert!(list[0].updated_at > 1_700_000_000);
-    assert_eq!(store.list(1).unwrap().len(), 1);
+    assert_eq!(store.list(1, false).unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_keeps_its_origin_and_the_list_shows_desktop_sessions_unless_asked_for_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omakai.db");
+    let store = Store::open(&path).unwrap();
+    let mine = store.create_session("S", &[], &Origin::Desktop).unwrap();
+    let chat = store.create_session("S", &[], &Origin::Channel("telegram".into())).unwrap();
+    let job = store.create_session("S", &[], &Origin::Trigger).unwrap();
+    assert_eq!((mine.origin.as_str(), chat.origin.as_str(), job.origin.as_str()), ("desktop", "channel:telegram", "trigger"));
+    // The desktop session is the oldest: the channel and the trigger were used after it.
+    for s in [&mine, &chat, &job] {
+        store.append(&s.id, &Message::user("hello")).unwrap();
+    }
+
+    let ids = |list: Vec<omakai_core::proto::SessionInfo>| list.into_iter().map(|s| (s.id, s.origin)).collect::<Vec<_>>();
+    assert_eq!(ids(store.list(10, false).unwrap()), [(mine.id.clone(), "desktop".to_string())]);
+    assert_eq!(ids(store.list(1, false).unwrap()), [(mine.id.clone(), "desktop".to_string())], "what --continue asks for");
+    assert_eq!(
+        ids(store.list(10, true).unwrap()),
+        [(job.id.clone(), "trigger".to_string()), (chat.id.clone(), "channel:telegram".to_string()), (mine.id.clone(), "desktop".to_string())]
+    );
+
+    // Any session opens by its id, and says where it came from; later turns do not change that.
+    assert_eq!(store.transcript(&chat.id).unwrap().0.origin, "channel:telegram");
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.session(&chat.id).unwrap().unwrap().origin, "channel:telegram");
+    assert_eq!(store.session(&job.id).unwrap().unwrap().origin, "trigger");
+}
+
+#[test]
+fn a_database_from_before_origins_is_migrated_and_its_sessions_are_the_desktops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omakai.db");
+    {
+        // The table as it was before the `origin` column.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(
+                id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                system_prompt TEXT NOT NULL, tools TEXT NOT NULL, cut_seq INTEGER NOT NULL DEFAULT 0, tainted INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages(session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, role TEXT NOT NULL, json TEXT NOT NULL,
+                PRIMARY KEY(session, seq)) WITHOUT ROWID;
+             INSERT INTO sessions(id, title, created_at, updated_at, system_prompt, tools) VALUES ('old1', 'Before', 1000, 1000, 'S', '[]');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let old = store.session("old1").unwrap().expect("the old session is still there");
+    assert_eq!((old.origin.as_str(), old.system_prompt.as_str()), ("desktop", "S"));
+    assert_eq!(store.list(10, false).unwrap().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["old1"]);
+    let chat = store.create_session("S", &[], &Origin::Channel("whatsapp".into())).unwrap();
+    assert_eq!(store.session(&chat.id).unwrap().unwrap().origin, "channel:whatsapp");
+    // Opening it again changes nothing.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.list(10, true).unwrap().len(), 2);
+    assert_eq!(store.list(10, false).unwrap().len(), 1);
 }
 
 #[cfg(unix)]

@@ -59,7 +59,7 @@ omakai channel approvals whatsapp read-only   answer questions only; refuse ever
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-Asking is separate from `omakai yolo`: with yolo on at the desktop, a channel still asks unless you set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even when a channel is set to yolo, once an MCP tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
+`omakai yolo on` covers the channels too: while it is on, a channel in `ask` mode makes changes without asking, like the desktop. A `read-only` channel stays read-only. To skip asking in one channel only, leave yolo off and set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Even with yolo on, or a channel set to yolo, once an MCP or browser tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, get a new key from the service (a new API key in WhatsApp, a new bot token from `@BotFather` in Telegram) and run the same `omakai channel add` command again. `unreachable` means the network or the chat service is down; Omakai keeps trying.
 
@@ -79,3 +79,5 @@ base_url = ""                  # another address for the service; empty for its 
 After editing it by hand, run `omakai skill reload`, which re-reads channels too.
 
 What Omakai remembers about a channel's conversation (where reading stopped, the current session) is in `~/.local/state/omakai/channels/`. `omakai channel remove` deletes it with the file and the key.
+
+A channel's sessions are kept apart from the desktop's: `omakai sessions` and `omakai -c` leave them out. `omakai sessions --all` lists them as `channel:<name>`, and `omakai --resume <id>` opens one.

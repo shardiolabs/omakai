@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-agent"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1638,13 +1638,14 @@ dependencies = [
 
 [[package]]
 name = "omakai-browser"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "getrandom 0.3.4",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",
@@ -1656,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-channels"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1673,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1681,6 +1682,7 @@ dependencies = [
  "futures",
  "omakai-channels",
  "omakai-proto",
+ "omakai-testkit",
  "ratatui",
  "serde",
  "serde_json",
@@ -1692,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1707,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-mcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1716,6 +1718,7 @@ dependencies = [
  "libc",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "rmcp",
  "serde",
@@ -1730,13 +1733,14 @@ dependencies = [
 
 [[package]]
 name = "omakai-model"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "futures",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",
@@ -1749,13 +1753,14 @@ dependencies = [
 
 [[package]]
 name = "omakai-omarchy"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "libc",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -1766,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-proto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1774,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-skills"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1791,8 +1796,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omakai-testkit"
+version = "0.4.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "omakaid"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
