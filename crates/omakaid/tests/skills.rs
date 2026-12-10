@@ -1,4 +1,5 @@
-//! End-to-end daemon tests for skill management RPCs, hot reload and prompt cache stability.
+//! End-to-end daemon tests for skill management RPCs, hot reload, prompt cache stability and
+//! the skills of features that are turned off.
 
 use omakai_proto::{Call, Frame, PromptParams, Reply, Request, SkillInstallParams, StopReason};
 use std::sync::Arc;
@@ -130,13 +131,19 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     std::fs::create_dir_all(&bundled).unwrap();
     std::fs::write(bundled.join("SKILL.md"), "---\nname: shipped\ndescription: Shipped bundled skill.\n---\nShipped body.\n").unwrap();
 
+    // The skill of a feature that is off by default: neither the model nor `omakai skill list` offers it.
+    let vault_skill = home.path().join("share/skills/vault");
+    std::fs::create_dir_all(&vault_skill).unwrap();
+    std::fs::write(vault_skill.join("SKILL.md"), "---\nname: vault\ndescription: Vault test skill.\n---\nVault body.\n").unwrap();
+
     let mut config = omakai_core::Config::default();
+    assert!(!config.vault.enabled, "the vault is opt-in");
     config.model.provider = "endpoint".into();
     config.model.endpoint.base_url = model_url;
     config.agent.warm_up = false;
     config.approvals.notify = false;
 
-    let built = omakaid::build(config).await.unwrap();
+    let built = omakaid::build(config.clone()).await.unwrap();
     let socket = omakai_proto::paths::socket();
     let daemon = built.daemon.clone();
     let serving = {
@@ -215,6 +222,7 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     let sys1 = r1["messages"][0]["content"].as_str().unwrap();
     let sys3 = r3["messages"][0]["content"].as_str().unwrap();
     assert!(sys1.contains("shipped: Shipped bundled skill.") && !sys1.contains("hot-skill"));
+    assert!(!sys1.contains("vault") && !sys3.contains("vault"), "a disabled vault adds nothing to the prompt");
     assert!(!sys3.contains("shipped: Shipped bundled skill."), "disabled skill must be omitted from new session");
     assert!(sys3.contains("hot-skill: Added directly on disk."), "hot-reloaded skill must appear in new session");
 
@@ -241,5 +249,29 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     assert!(!skills.iter().chain(&disabled).any(|s| s.name == "installed-one"));
 
     assert_eq!(client.call_result(11, Call::Shutdown).await.unwrap(), Reply::Ok);
+    serving.await.unwrap().unwrap();
+
+    // 7. With `[vault] enabled = true` the same skill is offered, to the model and in the list.
+    config.vault.enabled = true;
+    let built = omakaid::build(config).await.unwrap();
+    let daemon = built.daemon.clone();
+    let serving = {
+        let socket = socket.clone();
+        tokio::spawn(async move { daemon.serve(&socket).await })
+    };
+    let mut client = Client::connect(&socket).await;
+    let Reply::Skills { skills, .. } = client.call_result(1, Call::SkillsList).await.unwrap() else { panic!() };
+    assert!(skills.iter().any(|s| s.name == "vault" && s.enabled && s.source == "bundled"), "{skills:?}");
+    let Reply::Turn { stopped: StopReason::Done, .. } = client
+        .call_result(2, Call::Prompt(PromptParams { session: None, text: "with the vault".into(), cwd: None, unattended: None, asking: None }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let bodies = seen.lock().unwrap().clone();
+    let last: serde_json::Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+    assert!(last["messages"][0]["content"].as_str().unwrap().contains("vault: Vault test skill."), "an enabled vault offers its skill");
+    assert_eq!(client.call_result(3, Call::Shutdown).await.unwrap(), Reply::Ok);
     serving.await.unwrap().unwrap();
 }

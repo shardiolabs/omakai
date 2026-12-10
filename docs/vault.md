@@ -56,6 +56,8 @@ timeout_secs = 60
 output_bytes = 8000
 ```
 
+While the vault is off, the bundled `vault` skill is left out too: the model is not told about it and `omakai skill list` does not show it.
+
 When enabled, three deferred tools become discoverable via `find_tools` and `call_tool` (without changing the fixed six-tool prompt):
 
 - `vault__list` (`ReadOnly`): lists entry names, kinds, origins, usernames, and environment variable names—never secret values.

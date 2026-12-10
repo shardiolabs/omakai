@@ -210,3 +210,50 @@ pub(crate) async fn prime(
         tracing::warn!("could not prime the model: {e:#}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Two;
+
+    impl SkillSource for Two {
+        fn index(&self) -> Vec<SkillMeta> {
+            [BROWSER_SKILL, VAULT_SKILL, "other"]
+                .into_iter()
+                .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
+                .collect()
+        }
+        fn load(&self, name: &str) -> Result<String> {
+            Ok(format!("body of {name}"))
+        }
+        fn reload(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn names(config: &Config) -> Vec<String> {
+        FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(config) }.index().into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn a_feature_that_is_off_hides_its_skill_from_the_model() {
+        let mut config = Config::default();
+        config.browser.enabled = false;
+        config.vault.enabled = false;
+        assert_eq!(names(&config), ["other"]);
+
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        // The vault says how to turn it on; the browser skill reads as one that does not exist.
+        let vault = filtered.load(VAULT_SKILL).unwrap_err().to_string();
+        assert!(vault.contains("is disabled") && vault.contains("config.toml"), "{vault}");
+        let browser = filtered.load(BROWSER_SKILL).unwrap_err().to_string();
+        assert!(browser.contains("No skill named"), "{browser}");
+        assert_eq!(filtered.load("other").unwrap(), "body of other");
+
+        config.vault.enabled = true;
+        assert_eq!(names(&config), [VAULT_SKILL, "other"]);
+        config.browser.enabled = true;
+        assert!(hidden_skills(&config).is_empty());
+    }
+}
