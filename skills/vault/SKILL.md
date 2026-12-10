@@ -1,6 +1,6 @@
 ---
 name: vault
-description: Use the credential vault for API tokens, keys, and logins without exposing secrets in chat or command output.
+description: Use the credential vault for API tokens, keys and logins; secrets stay out of the chat.
 ---
 
 # Credential vault

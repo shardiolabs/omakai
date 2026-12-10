@@ -1,6 +1,6 @@
 ---
 name: spaces
-description: Save, read, and update versioned artifacts (notes, checklists, JSON data, HTML dashboards, SVG diagrams) inside persistent project Spaces.
+description: Save notes, plans, data and HTML pages as artifacts.
 ---
 
 # Spaces and artifacts
