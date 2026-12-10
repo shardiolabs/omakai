@@ -327,6 +327,18 @@ impl Daemon {
                 result?;
                 Ok(Reply::McpServers { servers: p.mcp.list().await })
             }
+            Call::McpSecretSet { server, key, value } => {
+                p.mcp.secret_set(&server, &key, &value).await?;
+                Ok(Reply::Ok)
+            }
+            Call::McpSecretList { server } => {
+                let keys = p.mcp.secret_list(&server).await?;
+                Ok(Reply::McpSecrets { keys })
+            }
+            Call::McpSecretClear { server, key } => {
+                let removed = p.mcp.secret_clear(&server, &key).await?;
+                Ok(Reply::McpSecretCleared { removed })
+            }
 
             Call::SkillsList => Ok(Reply::Skills {
                 skills: p

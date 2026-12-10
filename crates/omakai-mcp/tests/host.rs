@@ -579,3 +579,47 @@ exit 2
 
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn stdio_env_expands_secrets_and_preserves_literal_braces() {
+    let fx = Fixture::new("");
+    let host = fx.start(&Config::default()).await;
+
+    let secret = "stdio-secret-value-456";
+    let literal = "p${w0rd!}x";
+    host.secret_set("local", "api_key", secret).await.unwrap();
+
+    // SAFETY: unique env var name used only by this test.
+    unsafe {
+        std::env::set_var("OMAKAI_TEST_STDIO_ENV_REF", "from-daemon-env");
+    }
+
+    host.add(McpAddParams {
+        name: "local".into(),
+        target: format!("'{}'", server_bin()),
+        env: vec![
+            ("API_KEY".into(), "${secret:api_key}".into()),
+            ("DAEMON_VAL".into(), "${env:OMAKAI_TEST_STDIO_ENV_REF}".into()),
+            ("LITERAL_PASS".into(), literal.into()),
+        ],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(host.list().await[0].state, "connected", "{:?}", host.list().await);
+    assert_eq!(tool(&host, "local__env").await.call(json!({"name": "API_KEY"}), &ctx()).await.content, secret);
+    assert_eq!(
+        tool(&host, "local__env").await.call(json!({"name": "DAEMON_VAL"}), &ctx()).await.content,
+        "from-daemon-env"
+    );
+    assert_eq!(tool(&host, "local__env").await.call(json!({"name": "LITERAL_PASS"}), &ctx()).await.content, literal);
+
+    // Secret never appears in mcp.toml or `list()`.
+    let toml_text = fx.text();
+    assert!(!toml_text.contains(secret), "{toml_text}");
+    assert!(toml_text.contains("${secret:api_key}"), "{toml_text}");
+    assert!(!format!("{:?}", host.list().await).contains(secret));
+
+    host.shutdown().await;
+}
