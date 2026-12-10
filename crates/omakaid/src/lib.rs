@@ -121,7 +121,7 @@ pub async fn build(config: Config) -> Result<Built> {
         keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
     };
     let daemon =
-        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), skills, keeper: keeper.clone() });
+        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper })
 }
 

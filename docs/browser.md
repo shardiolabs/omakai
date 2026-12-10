@@ -22,6 +22,10 @@ Navigation to non-web schemes (`file://`, `javascript:`, `data:`, `chrome://`, e
 
 Because web pages are untrusted external content, once any browser tool runs in a session, Omakai asks for approval before every later state-changing action for the rest of that session — even with `yolo` on (on the desktop or on a channel), and "allow for the session" (`s` / `always`) applies once only. Triggers can still run allow-listed non-interactive commands (`browser__tabs` and `browser__snapshot` on a managed browser, or an explicitly allow-listed `browser__navigate`), while `browser__click`, `browser__type`, `browser__press`, and `browser__history` are never allowed unattended. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable session tainting (interactive browser actions still ask every time).
 
+## From a chat
+
+When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page.
+
 ## Connecting to a browser
 
 Browser navigation is **off by default**. Enable it under `[browser]` in `~/.config/omakai/config.toml` and choose how Omakai connects to `http://127.0.0.1:9222`:
