@@ -78,8 +78,16 @@ pub enum Call {
     McpSecretList { server: String },
     /// Forget a stored secret for an MCP server. -> `Reply::McpSecretCleared`
     McpSecretClear { server: String, key: String },
-    /// -> `Reply::Skills`
+    /// Every skill found. -> `Reply::Skills`
     SkillsList,
+    /// Show metadata, companion files and full body of one skill. -> `Reply::Skill`
+    SkillShow { name: String },
+    /// Enable or disable one skill by name. -> `Reply::Skills`
+    SkillSetEnabled { name: String, enabled: bool },
+    /// Remove a user skill from `config_dir()/skills/<name>`. -> `Reply::Skills`
+    SkillRemove { name: String },
+    /// Install a skill from a local file, local directory or raw `SKILL.md` URL. -> `Reply::Skill`
+    SkillInstall(SkillInstallParams),
     /// The channels in `~/.config/omakai/channels` and what each is doing. -> `Reply::Channels`
     ChannelsList,
     /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
@@ -224,6 +232,18 @@ pub struct McpAddParams {
     pub sandbox_no_net: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillInstallParams {
+    /// Local path to a `SKILL.md` file or skill directory, or an `http(s)://` URL to a raw `SKILL.md`.
+    pub source: String,
+    /// Optional skill name override.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Overwrite an existing skill of the same name.
+    #[serde(default)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -280,7 +300,15 @@ pub enum Reply {
     McpServers { servers: Vec<McpServerInfo> },
     McpSecrets { keys: Vec<String> },
     McpSecretCleared { removed: bool },
-    Skills { skills: Vec<SkillInfo> },
+    /// `skills` holds the enabled skills only, as it did before a skill could be disabled: a
+    /// client that predates `disabled` reads every entry of `skills` as in use. The skills
+    /// that are turned off come in `disabled`; both lists are sorted by name.
+    Skills {
+        skills: Vec<SkillInfo>,
+        #[serde(default)]
+        disabled: Vec<SkillInfo>,
+    },
+    Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
 }
 
@@ -427,11 +455,39 @@ pub struct McpServerInfo {
     pub tools: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Where the skill comes from: `"user"`, `"agents"`, `"bundled"`, or `"omarchy"`.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl Default for SkillInfo {
+    fn default() -> Self {
+        Self { name: String::new(), description: String::new(), path: String::new(), enabled: true, source: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillDetail {
+    #[serde(flatten)]
+    pub info: SkillInfo,
+    /// Companion files inside the skill directory (excluding `SKILL.md`), sorted.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// The `SKILL.md` body (without front matter).
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -590,6 +646,80 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_str::<Frame>(&encode(&f)).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn skill_info_without_new_fields_still_parses_and_new_calls_round_trip() {
+        let old = r#"{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}"#;
+        let info: SkillInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(info.name, "themes");
+        assert!(info.enabled, "older daemons omit enabled; default is true");
+        assert_eq!(info.source, "");
+
+        let minimal = r#"{"name":"themes","description":"Change themes"}"#;
+        let info2: SkillInfo = serde_json::from_str(minimal).unwrap();
+        assert_eq!(info2.path, "");
+        assert!(info2.enabled);
+
+        let detail = SkillDetail {
+            info: SkillInfo { name: "demo".into(), description: "Desc".into(), path: "/p/SKILL.md".into(), enabled: false, source: "user".into() },
+            files: vec!["scripts/run.sh".into()],
+            body: "# Demo\n".into(),
+        };
+        let encoded = encode(&Reply::Skill { skill: detail.clone() });
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), Reply::Skill { skill: detail });
+
+        let install_old = r#"{"id":4,"method":"skill_install","params":{"source":"/tmp/SKILL.md"}}"#;
+        let req: Request = serde_json::from_str(install_old).unwrap();
+        assert_eq!(
+            req.call,
+            Call::SkillInstall(SkillInstallParams { source: "/tmp/SKILL.md".into(), name: None, force: false })
+        );
+
+        for call in [
+            Call::SkillShow { name: "demo".into() },
+            Call::SkillSetEnabled { name: "demo".into(), enabled: false },
+            Call::SkillRemove { name: "demo".into() },
+            Call::SkillInstall(SkillInstallParams { source: "https://example.invalid/SKILL.md".into(), name: Some("alt".into()), force: true }),
+        ] {
+            let r = Request { id: 9, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&r)).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_skills_reply_keeps_disabled_skills_away_from_older_clients() {
+        let skill = |name: &str, enabled: bool| SkillInfo {
+            name: name.into(),
+            description: "Desc".into(),
+            path: format!("/s/{name}/SKILL.md"),
+            enabled,
+            source: "user".into(),
+        };
+        let reply = Reply::Skills { skills: vec![skill("on", true)], disabled: vec![skill("off", false)] };
+        let encoded = encode(&reply);
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply);
+
+        // A client from before `disabled` and `enabled` existed reads only `skills`, and counts
+        // each entry as in use. The skill that is turned off must not be among them.
+        #[derive(Deserialize)]
+        struct OldSkill {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldReply {
+            Skills { skills: Vec<OldSkill> },
+        }
+        let OldReply::Skills { skills } = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["on"]);
+
+        // A daemon from before `disabled` leaves the field out; every skill it lists is enabled.
+        let old = r#"{"type":"skills","skills":[{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}]}"#;
+        let Reply::Skills { skills, disabled } = serde_json::from_str(old).unwrap() else { panic!("expected skills") };
+        assert_eq!(skills.len(), 1);
+        assert!(skills[0].enabled);
+        assert!(disabled.is_empty());
     }
 
     #[test]

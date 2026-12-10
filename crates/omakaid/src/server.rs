@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use omakai_agent::{Agent, Origin};
 use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchProgress};
 use omakai_mcp::McpHost;
-use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, SkillInfo};
+use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request};
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
@@ -18,7 +18,7 @@ pub struct Parts {
     pub agent: Arc<Agent>,
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
-    pub skills: Arc<dyn SkillSource>,
+    pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
 
@@ -347,14 +347,23 @@ impl Daemon {
                 Ok(Reply::McpSecretCleared { removed })
             }
 
-            Call::SkillsList => Ok(Reply::Skills {
-                skills: p
-                    .skills
-                    .index()
-                    .into_iter()
-                    .map(|s| SkillInfo { name: s.name, description: s.description, path: s.path.display().to_string() })
-                    .collect(),
-            }),
+            Call::SkillsList => Ok(skills_reply(&p.config, p.skills.list_all())),
+            Call::SkillShow { name } => {
+                let skill = p.skills.show(&name).map_err(|e| Failure::new("not_found", format!("{e:#}")))?;
+                Ok(Reply::Skill { skill })
+            }
+            Call::SkillSetEnabled { name, enabled } => {
+                let skills = p.skills.set_enabled(&name, enabled).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(skills_reply(&p.config, skills))
+            }
+            Call::SkillRemove { name } => {
+                let skills = p.skills.remove(&name).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(skills_reply(&p.config, skills))
+            }
+            Call::SkillInstall(params) => {
+                let skill = p.skills.install(params).await.map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(Reply::Skill { skill })
+            }
 
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),
 
@@ -461,6 +470,18 @@ impl Daemon {
             Err(e) => Err(Failure::new("internal", format!("the turn crashed: {e}"))),
         }
     }
+}
+
+/// The skills a client is shown: one that belongs to a feature turned off in the
+/// configuration is left out, as it is left out of what the model sees.
+/// The reply for a skill list. Disabled skills travel in their own field: a client older than
+/// that field treats everything in `skills` as in use.
+fn skills_reply(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Reply {
+    if !config.browser.enabled {
+        skills.retain(|s| s.name != crate::BROWSER_SKILL);
+    }
+    let (skills, disabled) = skills.into_iter().partition(|s| s.enabled);
+    Reply::Skills { skills, disabled }
 }
 
 /// Bind the socket under an exclusive lockfile: private directory, private socket, and

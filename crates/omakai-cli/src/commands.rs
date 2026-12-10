@@ -6,10 +6,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow};
-use omakai_proto::{Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply, State, encode, paths};
+use omakai_proto::{
+    Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply,
+    SkillInstallParams, State, encode, paths,
+};
 use serde::Serialize;
 
-use crate::client::{Client, DaemonError, unexpected};
+use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
 use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, tui};
 
@@ -528,15 +531,55 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         None | Some(SkillCmd::List { .. }) => {
             let json = matches!(action, Some(SkillCmd::List { json: true }));
             let reply = Client::connect().await?.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
             say_rows(&skills, json, render::skill_rows, "No skills found. Create one with: omakai skill new <name>");
+        }
+        Some(SkillCmd::Show { name, json }) => {
+            let reply = Client::connect().await?.call(Call::SkillShow { name }).await?;
+            let Reply::Skill { skill } = reply else { return Err(unexpected(&reply)) };
+            if json {
+                say_json(&skill);
+            } else {
+                for line in render::skill_detail_lines(&skill) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SkillCmd::Enable { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillSetEnabled { name: name.clone(), enabled: true }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("{name} is enabled. New chats use it."));
+        }
+        Some(SkillCmd::Disable { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillSetEnabled { name: name.clone(), enabled: false }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("{name} is disabled. New chats leave it out."));
+        }
+        Some(SkillCmd::Remove { name }) => {
+            let reply = Client::connect().await?.call(Call::SkillRemove { name: name.clone() }).await?;
+            let Reply::Skills { .. } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Removed {name}."));
+        }
+        Some(SkillCmd::Install { source, name, force }) => {
+            let source = resolve_skill_source(&source)?;
+            let params = SkillInstallParams { source, name, force };
+            let reply = Client::connect().await?.call(Call::SkillInstall(params)).await?;
+            let Reply::Skill { skill } = reply else { return Err(unexpected(&reply)) };
+            say(&format!("Installed {} ({}). New chats use it.", skill.info.name, skill.info.path));
         }
         Some(SkillCmd::Reload) => {
             let mut client = Client::connect().await?;
             client.call(Call::Reload).await?;
             let reply = client.call(Call::SkillsList).await?;
-            let Reply::Skills { skills } = reply else { return Err(unexpected(&reply)) };
-            say(&format!("Read {} skills. New chats use them.", skills.len()));
+            let Reply::Skills { skills, disabled } = reply else { return Err(unexpected(&reply)) };
+            let skills = all_skills(skills, disabled);
+            let enabled = skills.iter().filter(|s| s.enabled).count();
+            if enabled == skills.len() {
+                say(&format!("Read {} skills. New chats use them.", skills.len()));
+            } else {
+                say(&format!("Read {} skills ({enabled} enabled). New chats use them.", skills.len()));
+            }
         }
         Some(SkillCmd::New { name }) => {
             let path = scaffold_skill(&name)?;
@@ -553,6 +596,38 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Keep URLs as-is so the daemon validates the scheme; expand `~` and relative local paths
+/// against cwd so the daemon receives an unambiguous absolute path.
+fn resolve_skill_source(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Usage("Skill source cannot be empty. Pass a path to SKILL.md, a skill directory, or an https:// URL.".into()).into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage(format!("Cannot expand `{trimmed}`: HOME is not set. Pass an absolute path instead.")))?;
+        PathBuf::from(home).join(rest)
+    } else if trimmed == "~" {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Usage("Cannot expand `~`: HOME is not set. Pass an absolute path instead.".into()))?;
+        PathBuf::from(home)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .context("Cannot determine the current directory. Pass an absolute path to `omakai skill install`.")?
+                .join(p)
+        }
+    };
+    Ok(expanded.display().to_string())
 }
 
 const SKILL_TEMPLATE: &str = "---

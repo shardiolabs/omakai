@@ -10,6 +10,7 @@ use omakai_proto::{
 };
 
 use super::picker::{Outcome, Picker};
+use super::skills::{SkillsModal, SkillsOutcome};
 use crate::client::LOST;
 use crate::render;
 
@@ -35,8 +36,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("status", "what is running", Runs::Cli),
     ("yolo", "/yolo on or /yolo off: stop or resume asking for approval", Runs::Cli),
     ("keep", "/keep always or /keep smart: keep the model loaded, or let it sleep", Runs::Alias(&["model", "keep"])),
-    ("skill", "/skill list, /skill reload, /skill new <name>", Runs::Cli),
-    ("skills", "list the skills", Runs::Alias(&["skill", "list"])),
+    ("skill", "/skill list, show, enable, disable, install, remove, new, reload", Runs::Cli),
+    ("skills", "manage skills; or /skills <subcommand>", Runs::Native),
     ("trigger", "/trigger list, run, log, show, enable, disable, remove <name>", Runs::Cli),
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
     ("mcp", "/mcp list, add, remove, enable, disable, login, secret list|clear", Runs::Cli),
@@ -90,6 +91,7 @@ pub enum Overlay {
     None,
     Models(Picker),
     Sessions(SessionList),
+    Skills(SkillsModal),
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +120,10 @@ pub struct App {
     /// Request id of the running turn.
     turn: Option<u64>,
     switch: Option<u64>,
+    /// Request id of an interactive `/skills` modal call (`SkillsList`, `SkillSetEnabled`, `SkillShow`).
+    skills_req: Option<u64>,
+    /// Request id of a `Reload` issued from the `/skills` modal.
+    skills_reload: Option<u64>,
     /// The turn streamed text, so the final reply's text is not shown again.
     streamed: bool,
     /// `-c`: the first session list loads its newest session instead of opening the list.
@@ -211,6 +217,34 @@ impl App {
                     _ => {}
                 }
                 return vec![];
+            }
+            Overlay::Skills(modal) => {
+                return match modal.on_key(key) {
+                    SkillsOutcome::Stay => vec![],
+                    SkillsOutcome::Close => {
+                        self.overlay = Overlay::None;
+                        self.skills_req = None;
+                        self.skills_reload = None;
+                        vec![]
+                    }
+                    SkillsOutcome::Toggle { name, enabled } => {
+                        let req = self.request(Call::SkillSetEnabled { name, enabled });
+                        self.skills_req = Some(req.id);
+                        vec![req]
+                    }
+                    SkillsOutcome::Inspect(name) => {
+                        let req = self.request(Call::SkillShow { name });
+                        self.skills_req = Some(req.id);
+                        vec![req]
+                    }
+                    SkillsOutcome::Reload => {
+                        let reload = self.request(Call::Reload);
+                        let list = self.request(Call::SkillsList);
+                        self.skills_reload = Some(reload.id);
+                        self.skills_req = Some(list.id);
+                        vec![reload, list]
+                    }
+                };
             }
             Overlay::None => {}
         }
@@ -344,6 +378,11 @@ impl App {
                 self.run_cli(command, cli(&["model"]));
                 return vec![];
             }
+            // `/skills` alone opens the modal; with words after it, it runs `omakai skill ...`.
+            ("skills", _) if !args.is_empty() => {
+                self.run_cli(command, cli(&["skill"]));
+                return vec![];
+            }
             // `/mcp secret set` needs a terminal to read a secret securely without echoing.
             ("mcp", _) if args.first().map(String::as_str) == Some("secret") && args.get(1).map(String::as_str) == Some("set") => {
                 let server = args.get(2).map(String::as_str).unwrap_or("<server>");
@@ -367,6 +406,11 @@ impl App {
         }
         match name {
             "model" | "models" => vec![self.request(Call::ModelList)],
+            "skills" => {
+                let req = self.request(Call::SkillsList);
+                self.skills_req = Some(req.id);
+                vec![req]
+            }
             "sessions" => vec![self.request(Call::SessionsList { limit: 20, all: args.iter().any(|a| a == "--all") })],
             "quit" | "q" | "exit" => {
                 self.quit = true;
@@ -409,6 +453,18 @@ impl App {
                     self.switch = None;
                     if let Overlay::Models(picker) = &mut self.overlay {
                         picker.on_error(error.message);
+                        return vec![];
+                    }
+                }
+                if self.skills_req == Some(id) || self.skills_reload == Some(id) {
+                    if self.skills_req == Some(id) {
+                        self.skills_req = None;
+                    }
+                    if self.skills_reload == Some(id) {
+                        self.skills_reload = None;
+                    }
+                    if let Overlay::Skills(modal) = &mut self.overlay {
+                        modal.on_error(error.message);
                         return vec![];
                     }
                 }
@@ -560,12 +616,35 @@ impl App {
                 self.cache = None;
                 self.scroll = 0;
             }
-            Reply::Skills { skills } => self.skills = Some(skills.len()),
+            Reply::Skills { skills, disabled } => {
+                let skills = crate::client::all_skills(skills, disabled);
+                self.skills = Some(skills.iter().filter(|s| s.enabled).count());
+                if self.skills_req == Some(id) {
+                    self.skills_req = None;
+                    self.skills_reload = None;
+                    match &mut self.overlay {
+                        Overlay::Skills(modal) => modal.set_skills(skills),
+                        _ => self.overlay = Overlay::Skills(SkillsModal::new(skills)),
+                    }
+                }
+            }
+            Reply::Skill { skill } => {
+                if self.skills_req == Some(id) {
+                    self.skills_req = None;
+                    if let Overlay::Skills(modal) = &mut self.overlay {
+                        modal.set_detail(skill);
+                    }
+                }
+            }
             // The chat shows channels through `/channel`, which prints the CLI's own list.
             Reply::Channels { .. } => {}
             Reply::McpServers { servers } => self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len())),
             Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
-            Reply::Ok => {}
+            Reply::Ok => {
+                if self.skills_reload == Some(id) {
+                    self.skills_reload = None;
+                }
+            }
         }
         vec![]
     }
@@ -794,7 +873,7 @@ mod tests {
         assert_eq!(app.status_line(), format!("no model · disconnected · {HELP}"));
         app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: Status { yolo: true, ..status(State::Idle) } } });
         assert_eq!(app.status_line(), format!("fast · idle · {HELP}"));
-        app.on_frame(Frame::Result { id: 4, result: Reply::Skills { skills: vec![] } });
+        app.on_frame(Frame::Result { id: 4, result: Reply::Skills { skills: vec![], disabled: vec![] } });
         assert_eq!(app.header(), ["Omakai · fast · 32k context · local".to_string(), "approvals: yolo, nothing is asked · model: sleeps while unused · 0 skills · new session".to_string()]);
     }
 
@@ -1191,6 +1270,81 @@ mod tests {
         let first = app.on_reconnect();
         assert_eq!(first.iter().map(|r| r.call.clone()).collect::<Vec<_>>(), [Call::Status, Call::Subscribe]);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("again")));
+    }
+
+    #[test]
+    fn slash_skills_opens_modal_toggles_inspects_reloads_and_closes() {
+        use omakai_proto::{SkillDetail, SkillInfo};
+
+        // As the daemon sends it: the disabled skills in their own field.
+        fn skills_reply(all: &[SkillInfo]) -> Reply {
+            let (skills, disabled) = all.iter().cloned().partition(|s| s.enabled);
+            Reply::Skills { skills, disabled }
+        }
+
+        let mut app = App::new(false, None);
+        let startup = app.start();
+        let startup_skills_id = startup.iter().find(|r| r.call == Call::SkillsList).unwrap().id;
+        let initial = vec![
+            SkillInfo { name: "alpha".into(), description: "Alpha skill".into(), path: "/u/alpha/SKILL.md".into(), enabled: true, source: "user".into() },
+            SkillInfo { name: "beta".into(), description: "Beta skill".into(), path: "/b/beta/SKILL.md".into(), enabled: false, source: "bundled".into() },
+        ];
+        // Startup SkillsList updates the header count only; it must not open the modal.
+        app.on_frame(Frame::Result { id: startup_skills_id, result: skills_reply(&initial) });
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.skills, Some(1), "header counts enabled skills");
+
+        // `/skills` with no args opens the interactive modal.
+        let sent = type_text(&mut app, "/skills");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::SkillsList);
+        app.on_frame(Frame::Result { id: sent[0].id, result: skills_reply(&initial) });
+        assert!(matches!(app.overlay, Overlay::Skills(_)));
+
+        // Navigate down to `beta`, toggle it on with Space.
+        assert!(app.on_key(key(KeyCode::Char('j'))).is_empty());
+        let sent = app.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(sent[0].call, Call::SkillSetEnabled { name: "beta".into(), enabled: true });
+        let mut updated = initial.clone();
+        updated[1].enabled = true;
+        app.on_frame(Frame::Result { id: sent[0].id, result: skills_reply(&updated) });
+        assert_eq!(app.skills, Some(2));
+
+        // Inspect with Enter -> shows detail view -> Backspace returns to list.
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert_eq!(sent[0].call, Call::SkillShow { name: "beta".into() });
+        app.on_frame(Frame::Result {
+            id: sent[0].id,
+            result: Reply::Skill {
+                skill: SkillDetail { info: updated[1].clone(), files: vec!["ref.md".into()], body: "# Beta\n".into() },
+            },
+        });
+        assert!(matches!(app.overlay, Overlay::Skills(ref m) if matches!(m.view, crate::tui::skills::SkillsView::Detail { .. })));
+        assert!(app.on_key(key(KeyCode::Backspace)).is_empty());
+        assert!(matches!(app.overlay, Overlay::Skills(ref m) if m.view == crate::tui::skills::SkillsView::List));
+
+        // Press `r` to reload.
+        let sent = app.on_key(key(KeyCode::Char('r')));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].call, Call::Reload);
+        assert_eq!(sent[1].call, Call::SkillsList);
+        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Ok });
+        app.on_frame(Frame::Result { id: sent[1].id, result: skills_reply(&updated) });
+
+        // Errors stay inside the modal.
+        let sent = app.on_key(key(KeyCode::Char('e')));
+        app.on_frame(Frame::Error { id: sent[0].id, error: ErrorBody { code: "bad_request".into(), message: "cannot save".into() } });
+        assert!(matches!(app.overlay, Overlay::Skills(ref m) if m.error.as_deref() == Some("cannot save")));
+
+        // Esc closes the modal.
+        assert!(app.on_key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+
+        // `/skill` subcommands and `/skills <subcommand>` run the CLI.
+        assert!(type_text(&mut app, "/skill disable alpha").is_empty());
+        assert!(type_text(&mut app, "/skills list").is_empty());
+        assert_eq!(app.to_run[0], ["skill", "disable", "alpha"]);
+        assert_eq!(app.to_run[1], ["skill", "list"]);
     }
 
     #[test]

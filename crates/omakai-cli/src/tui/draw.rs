@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Kind, Overlay, SessionList};
 use super::picker::Picker;
+use super::skills::{SkillsModal, SkillsView};
 use crate::render;
 
 fn dim() -> Style {
@@ -140,6 +141,18 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             let inner = popup(frame, transcript, " Sessions ", list.sessions.len() + 2);
             sessions(frame, inner, list);
         }
+        Overlay::Skills(modal) => match &modal.view {
+            SkillsView::List => {
+                let inner = popup(frame, transcript, " Skills ", modal.skills.len().max(1) + 2);
+                skills_list(frame, inner, modal);
+            }
+            SkillsView::Detail { detail, scroll } => {
+                let title = format!(" Skill: {} ", detail.info.name);
+                let target_rows = usize::from(transcript.height).saturating_sub(2).max(6);
+                let inner = popup(frame, transcript, &title, target_rows);
+                skills_detail(frame, inner, modal, detail, *scroll);
+            }
+        },
     }
 }
 
@@ -198,6 +211,67 @@ fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
     let lines = list_lines(render::session_rows(&list.sessions, now, origins), list.selected, |_| false, rows);
     frame.render_widget(Paragraph::new(lines), rows);
     frame.render_widget(Paragraph::new(Line::styled("↑↓ move · Enter open · Esc close", dim())), footer);
+}
+
+fn skills_list(frame: &mut Frame, area: Rect, modal: &SkillsModal) {
+    let [rows_area, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let room = usize::from(rows_area.height);
+    let first = (modal.selected + 1).saturating_sub(room);
+    let rows = render::skill_modal_rows(&modal.skills);
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .take(room)
+        .map(|(i, row)| {
+            let text = render::truncate(&format!("{} {row}", if i == modal.selected { '›' } else { ' ' }), usize::from(rows_area.width));
+            let disabled = !modal.skills[i].enabled;
+            let style = match (i == modal.selected, disabled) {
+                (true, false) => Style::new().add_modifier(Modifier::BOLD),
+                (true, true) => Style::new().add_modifier(Modifier::BOLD | Modifier::DIM),
+                (false, true) => dim(),
+                (false, false) => Style::new(),
+            };
+            Line::styled(text, style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), rows_area);
+    let footer_style = if modal.error.is_some() && modal.busy.is_none() { Style::new().fg(Color::Red) } else { dim() };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&modal.footer(), usize::from(footer.width)), footer_style)), footer);
+}
+
+fn skills_detail(frame: &mut Frame, area: Rect, modal: &SkillsModal, detail: &omakai_proto::SkillDetail, scroll: usize) {
+    let [body_area, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let width = usize::from(body_area.width).max(1);
+    let state = if detail.info.enabled { "enabled" } else { "disabled" };
+    let source = if detail.info.source.is_empty() { "-" } else { detail.info.source.as_str() };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::styled(render::truncate(&format!("status: {state} · source: {source}"), width), Style::new().add_modifier(Modifier::BOLD)));
+    for line in render::wrap(&format!("path: {}", detail.info.path), width) {
+        lines.push(Line::styled(line, dim()));
+    }
+    for line in render::wrap(&format!("description: {}", detail.info.description), width) {
+        lines.push(Line::raw(line));
+    }
+    if !detail.files.is_empty() {
+        for line in render::wrap(&format!("files: {}", detail.files.join(", ")), width) {
+            lines.push(Line::styled(line, dim()));
+        }
+    }
+    lines.push(Line::raw(""));
+    for line in render::wrap(detail.body.trim_end(), width) {
+        lines.push(Line::raw(line));
+    }
+
+    let room = usize::from(body_area.height);
+    let max_scroll = lines.len().saturating_sub(room);
+    let start = scroll.min(max_scroll);
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(room).collect();
+    frame.render_widget(Paragraph::new(visible), body_area);
+
+    let footer_style = if modal.error.is_some() && modal.busy.is_none() { Style::new().fg(Color::Red) } else { dim() };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&modal.footer(), usize::from(footer.width)), footer_style)), footer);
 }
 
 #[cfg(test)]
@@ -290,5 +364,44 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("› ") && l.contains("r1")), "{lines:?}");
         app.overlay = Overlay::Sessions(SessionList::default());
         screen(&mut app, 30, 5);
+
+        let skills = vec![
+            omakai_proto::SkillInfo {
+                name: "alpha".into(),
+                description: "First skill".into(),
+                path: "/cfg/skills/alpha/SKILL.md".into(),
+                enabled: true,
+                source: "user".into(),
+            },
+            omakai_proto::SkillInfo {
+                name: "beta".into(),
+                description: "Second skill".into(),
+                path: "/share/skills/beta/SKILL.md".into(),
+                enabled: false,
+                source: "bundled".into(),
+            },
+        ];
+        let mut modal = SkillsModal::new(skills.clone());
+        app.overlay = Overlay::Skills(modal.clone());
+        for (w, h) in [(80, 24), (20, 6), (4, 3), (1, 1)] {
+            let lines = screen(&mut app, w, h);
+            assert_eq!(lines.len(), usize::from(h));
+        }
+        let lines = screen(&mut app, 80, 24);
+        assert!(lines.iter().any(|l| l.contains("Skills")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("[on]") && l.contains("alpha") && l.contains("user")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("[off]") && l.contains("beta") && l.contains("bundled")), "{lines:?}");
+
+        modal.set_detail(omakai_proto::SkillDetail {
+            info: skills[0].clone(),
+            files: vec!["scripts/check.sh".into()],
+            body: "# Alpha\n\nDo the alpha thing.\n".into(),
+        });
+        app.overlay = Overlay::Skills(modal);
+        let lines = screen(&mut app, 80, 24);
+        assert!(lines.iter().any(|l| l.contains("Skill: alpha")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("scripts/check.sh")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Do the alpha thing.")), "{lines:?}");
+        screen(&mut app, 4, 3);
     }
 }

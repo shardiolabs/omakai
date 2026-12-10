@@ -18,7 +18,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/status` | what is running |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
-| `/skills` | list the skills |
+| `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |

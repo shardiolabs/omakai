@@ -16,4 +16,13 @@ pub trait SkillSource: Send + Sync {
     fn load(&self, name: &str) -> Result<String>;
     /// Re-scan the skill directories.
     fn reload(&self) -> Result<()>;
+    /// Whether `name` exists on disk but is currently disabled.
+    fn is_disabled(&self, _name: &str) -> bool {
+        false
+    }
+    /// Re-scan only when watched skill directories or config changed on disk since the last scan.
+    /// Returns `Ok(true)` when a reload occurred.
+    fn refresh_if_changed(&self) -> Result<bool> {
+        Ok(false)
+    }
 }

@@ -12,6 +12,9 @@ use anyhow::{Context, Result};
 use omakai_core::{Config, ModelManager, SkillMeta, SkillSource, paths};
 use std::sync::Arc;
 
+/// The bundled skill that is only offered while `[browser] enabled = true`.
+pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
+
 /// Hides feature-gated skills (such as `browser-navigation` while `[browser] enabled = false`)
 /// so disabled features add nothing to the fixed system prompt or skill index.
 struct FilteredSkills {
@@ -33,6 +36,15 @@ impl SkillSource for FilteredSkills {
 
     fn reload(&self) -> Result<()> {
         self.inner.reload()
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        // A hidden skill is reported as missing, not as one the user could enable.
+        name != self.hidden && self.inner.is_disabled(name)
+    }
+
+    fn refresh_if_changed(&self) -> Result<bool> {
+        self.inner.refresh_if_changed()
     }
 }
 
@@ -57,24 +69,16 @@ pub async fn build(config: Config) -> Result<Built> {
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
     let browser = omakai_browser::BrowserHost::new(&config);
-    let raw_skills: Arc<dyn SkillSource> = if config.skills.include_omarchy {
-        omakai_skills::Skills::discover()?
+    let skills = omakai_skills::Skills::from_config(&config)?;
+    // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
+    let model_skills: Arc<dyn SkillSource> = if config.browser.enabled {
+        skills.clone()
     } else {
-        // The user's skills, `~/.agents/skills`, and the ones bundled with Omakai.
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let mut dirs = vec![paths::config_dir().join("skills")];
-        dirs.extend(home.map(|h| h.join(".agents/skills")));
-        dirs.push(paths::system_share_dir().join("skills"));
-        omakai_skills::Skills::without_omarchy(dirs)?
-    };
-    let skills: Arc<dyn SkillSource> = if config.browser.enabled {
-        raw_skills
-    } else {
-        Arc::new(FilteredSkills { inner: raw_skills, hidden: "browser-navigation" })
+        Arc::new(FilteredSkills { inner: skills.clone(), hidden: BROWSER_SKILL })
     };
 
     let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
-    core_tools.push(omakai_skills::load_skill_tool(skills.clone()));
+    core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
@@ -83,7 +87,7 @@ pub async fn build(config: Config) -> Result<Built> {
         models: models.clone(),
         core_tools,
         deferred: vec![mcp.clone(), browser.clone()],
-        skills: skills.clone(),
+        skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
         context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),

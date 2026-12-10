@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::ErrorKind;
 
 use anyhow::{Context, Result, anyhow};
-use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, encode, paths};
+use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, SkillInfo, encode, paths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -127,6 +127,14 @@ fn parse_frame(line: &str) -> Option<Frame> {
 }
 
 /// What a reply was expected to be, for the "wrong reply" error.
+/// Every skill in a `Reply::Skills`, by name. The daemon sends the disabled ones in a field of
+/// their own, so that a client older than that field does not take them for skills in use.
+pub fn all_skills(mut skills: Vec<SkillInfo>, disabled: Vec<SkillInfo>) -> Vec<SkillInfo> {
+    skills.extend(disabled.into_iter().map(|s| SkillInfo { enabled: false, ..s }));
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
 pub fn unexpected(reply: &Reply) -> anyhow::Error {
     anyhow!("omakaid sent an unexpected reply ({}). Update omakai to the daemon's version.", reply_name(reply))
 }
@@ -144,6 +152,7 @@ fn reply_name(reply: &Reply) -> &'static str {
         Reply::McpSecrets { .. } => "mcp_secrets",
         Reply::McpSecretCleared { .. } => "mcp_secret_cleared",
         Reply::Skills { .. } => "skills",
+        Reply::Skill { .. } => "skill",
         Reply::Channels { .. } => "channels",
     }
 }
