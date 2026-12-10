@@ -410,7 +410,8 @@ impl Channel for Telegram {
             if err_body.contains("message is not modified") {
                 return Ok(());
             }
-            tracing::debug!("Telegram editMessageMedia failed ({status}: {err_body}); sending a fresh preview card");
+            // The answer's text is not logged: it could repeat what was sent, link included.
+            tracing::debug!("Telegram editMessageMedia failed ({status}); sending a fresh preview card");
             *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
 
@@ -445,7 +446,7 @@ impl Channel for Telegram {
         // If Telegram rejects a web_app button (for example an invalid Mini App URL), retry once
         // as a plain preview photo without the button so the screenshot still arrives.
         if status == StatusCode::BAD_REQUEST && markup.is_some() {
-            tracing::warn!("Telegram rejected web_app live button ({resp_body}); falling back to photo without button");
+            tracing::warn!("Telegram did not take the picture with its Open browser button ({status}); sending it without the button");
             let (ct, b) = Form::new()
                 .text("chat_id", &self.chat_id.to_string())
                 .text("caption", &caption)

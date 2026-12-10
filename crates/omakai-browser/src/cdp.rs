@@ -168,8 +168,11 @@ pub(crate) struct CdpClient {
     managed_child: std::sync::Mutex<Option<tokio::process::Child>>,
     launch_lock: Mutex<()>,
     next_id: AtomicU64,
+    /// The person in the live viewer has the browser; tool calls wait.
     takeover: AtomicBool,
     takeover_notify: Notify,
+    /// Held (shared) by every running tool call, so a takeover can wait for them.
+    driving: tokio::sync::RwLock<()>,
 }
 
 impl CdpClient {
@@ -191,6 +194,7 @@ impl CdpClient {
             next_id: AtomicU64::new(1),
             takeover: AtomicBool::new(false),
             takeover_notify: Notify::new(),
+            driving: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -198,35 +202,80 @@ impl CdpClient {
         self.takeover.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_takeover(&self, active: bool) {
-        self.takeover.store(active, Ordering::Release);
+    /// Hand the browser to the person in the live viewer. Returns once no tool call is in
+    /// the middle of acting on the page, so the agent and the person never drive it at the
+    /// same time; false (and nothing changed) when a call does not finish within `wait`.
+    pub(crate) async fn take_over(&self, wait: Duration) -> bool {
+        self.takeover.store(true, Ordering::Release);
+        match tokio::time::timeout(wait, self.driving.write()).await {
+            Ok(_idle) => true,
+            Err(_) => {
+                self.release_takeover();
+                false
+            }
+        }
+    }
+
+    /// Give the browser back to the agent.
+    pub(crate) fn release_takeover(&self) {
+        self.takeover.store(false, Ordering::Release);
         self.takeover_notify.notify_waiters();
     }
 
-    /// Pause automated browser tool calls while the user has taken manual control in the live viewer.
-    pub(crate) async fn wait_while_taken_over(&self, cancel: &CancellationToken) -> Result<()> {
-        while self.is_taken_over() {
-            let notified = self.takeover_notify.notified();
-            if !self.is_taken_over() {
-                break;
+    /// Every browser tool call holds this while it runs. It waits while the person has
+    /// control in the live viewer, and a takeover waits for the calls that hold it.
+    pub(crate) async fn enter_tool(&self, cancel: &CancellationToken) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        loop {
+            while self.is_taken_over() {
+                let notified = self.takeover_notify.notified();
+                if !self.is_taken_over() {
+                    break;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
+                    _ = notified => {}
+                }
             }
-            tokio::select! {
+            let driving = tokio::select! {
                 _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
-                _ = notified => {}
+                guard = self.driving.read() => guard,
+            };
+            // A takeover that began while this call waited for the lock goes first.
+            if !self.is_taken_over() {
+                return Ok(driving);
             }
         }
-        Ok(())
     }
 
+    /// The page the person in the live viewer acts on: the tab the agent is on, in the
+    /// browser Omakai launched, and only a web page. Looking it up changes nothing the
+    /// agent remembers.
     async fn managed_active_page(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
         if self.uses_external_browser() {
             bail!("remote control is only available for Omakai's managed browser");
         }
-        let page = self.active_page(false, cancel).await?;
-        if self.is_devtools_url(&page.url) {
+        let page = self.peek_active_page(cancel).await?;
+        self.person_may_act_on(&page.url)?;
+        Ok(page)
+    }
+
+    /// The person acts only where the agent may be and the picture shows something: a web
+    /// page, never the DevTools endpoint, a file or a browser page.
+    pub(crate) fn person_may_act_on(&self, url: &str) -> Result<()> {
+        if self.is_devtools_url(url) {
             bail!("{DEVTOOLS_PAGE_BLOCKED}");
         }
-        Ok(page)
+        if crate::preview::host_of(url).is_none() {
+            bail!("there is no web page to act on");
+        }
+        Ok(())
+    }
+
+    /// After the person's input may have moved the page: the agent's refs for the tab are
+    /// stale, and a tab that landed on the DevTools endpoint is moved away, as after the
+    /// agent's own click.
+    async fn after_person_input(&self, page: &TargetInfo, cancel: &CancellationToken) {
+        let _ = self.refresh_tab_url(page, cancel).await;
     }
 
     async fn viewport_size(&self, page: &TargetInfo, cancel: &CancellationToken) -> (f64, f64) {
@@ -266,7 +315,7 @@ impl CdpClient {
             cancel,
         )
         .await?;
-        self.remove_tab_snapshot(&page.id);
+        self.after_person_input(&page, cancel).await;
         Ok(())
     }
 
@@ -325,7 +374,7 @@ impl CdpClient {
             self.send_cdp(&page, "Input.dispatchKeyEvent", params, cancel).await?;
         }
         if key == "Enter" {
-            self.remove_tab_snapshot(&page.id);
+            self.after_person_input(&page, cancel).await;
         }
         Ok(())
     }
@@ -345,7 +394,7 @@ impl CdpClient {
         }
         if let Some(entry_id) = entry.get("id").and_then(Value::as_i64) {
             self.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), cancel).await?;
-            self.remove_tab_snapshot(&page.id);
+            self.after_person_input(&page, cancel).await;
         }
         Ok(())
     }
@@ -354,7 +403,7 @@ impl CdpClient {
     pub(crate) async fn dispatch_reload(&self, cancel: &CancellationToken) -> Result<()> {
         let page = self.managed_active_page(cancel).await?;
         self.send_cdp(&page, "Page.reload", json!({}), cancel).await?;
-        self.remove_tab_snapshot(&page.id);
+        self.after_person_input(&page, cancel).await;
         Ok(())
     }
 

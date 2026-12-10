@@ -50,9 +50,28 @@ impl BrowserHost {
         preview::capture(&self.cdp, cancel).await
     }
 
-    /// Live viewer URL when `--tailscale` or `[browser]` live streaming is enabled and running.
-    pub fn live_url(&self) -> Option<String> {
-        self.live.as_ref().map(|server| server.viewer_url())
+    /// A channel turn began: until it ends, `live_url` gives that channel a link to the
+    /// live view. `may_control` is false for a read-only channel, whose link only watches.
+    /// Does nothing unless the live view is on.
+    pub fn live_turn_started(&self, channel: &str, cancel: omakai_core::CancellationToken, may_control: bool) {
+        if let Some(live) = &self.live {
+            live.turn_started(channel, cancel, may_control);
+        }
+    }
+
+    /// The channel's turn is over: its link stops working and control taken through it
+    /// goes back to the agent.
+    pub fn live_turn_ended(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.turn_ended(channel);
+        }
+    }
+
+    /// The link to the live view for the channel's running turn, when the live view is on
+    /// and reachable. Whoever opens it can watch the browser, so it goes only into the
+    /// chat the turn came from.
+    pub fn live_url(&self, channel: &str) -> Option<String> {
+        self.live.as_ref()?.viewer_url(channel)
     }
 
     /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").
@@ -62,17 +81,10 @@ impl BrowserHost {
         }
     }
 
-    /// Register or clear the active turn's cancel token so the viewer's "Stop task" button works.
-    pub fn set_active_turn(&self, cancel: Option<omakai_core::CancellationToken>) {
-        if let Some(live) = &self.live {
-            live.set_active_turn(cancel);
-        }
-    }
-
     /// Stop any managed Chromium process launched by Omakai itself and tear down live streaming.
     pub async fn shutdown(&self) {
         if let Some(live) = &self.live {
-            live.shutdown();
+            live.shutdown().await;
         }
         self.cdp.shutdown().await;
     }

@@ -34,8 +34,9 @@ impl Channel for Chat {
     }
 
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        let link = preview.live_url.as_ref().map(|url| format!(" <{url}>")).unwrap_or_default();
         let _ = self.sent.send(format!(
-            "[picture, {} bytes] {}",
+            "[picture, {} bytes] {}{link}",
             preview.jpeg.len(),
             preview.caption()
         ));
@@ -61,6 +62,10 @@ struct Daemon {
     pictures: Mutex<u32>,
     /// The next picture takes this long: a page that does not paint.
     slow_picture: Mutex<Option<Duration>>,
+    /// The daemon has a live view of the browser to offer.
+    offer_live: Mutex<bool>,
+    /// The channel turns the live view was told about, as they began and ended.
+    live_turns: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -136,6 +141,21 @@ impl Host for Daemon {
             jpeg: vec![0xff, 0xd8, 0xff],
             live_url: None,
         })
+    }
+
+    fn browser_turn_started(&self, channel: &str, _cancel: CancellationToken, may_control: bool) {
+        self.live_turns.lock().unwrap().push(format!("started {channel} control={may_control}"));
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        self.live_turns.lock().unwrap().push(format!("ended {channel}"));
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        // As the daemon does: a link only while a turn of that channel runs.
+        let turns = self.live_turns.lock().unwrap();
+        let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
+        (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
     }
 }
 
@@ -224,6 +244,34 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
 }
 
 #[tokio::test]
+async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
+    let mut s = start(false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("browse on");
+    // While the turn runs its picture carries the link. The last picture is sent when the
+    // turn is over, and so is the live view: no link that would lead nowhere.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "echo: browse on");
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
+    // A turn that never opens a page still ends its live view.
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_the_channel_stopping_ends_its_live_view() {
+    let s = start(false);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
+}
+
+#[tokio::test]
 async fn a_slow_picture_never_holds_up_a_stop_and_a_stopped_turn_shows_nothing() {
     let mut s = start(false);
     *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
@@ -276,6 +324,8 @@ async fn a_channel_with_previews_off_gets_text_only() {
     s.say("browse");
     assert_eq!(s.next().await, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 0);
+    // No pictures, so no live view either: the daemon is never told of the turn.
+    assert!(s.daemon.live_turns.lock().unwrap().is_empty());
     s.stop.cancel();
 }
 
@@ -629,6 +679,8 @@ async fn read_only_channel_denies_all_approvals_automatically() {
     write.send(Ok(Inbound::text("please change it"))).unwrap();
     let blocked = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert!(blocked.contains("Blocked (read-only channel)"), "{blocked}");
+    // Its live view may watch and stop, never take control: that would be a change.
+    assert_eq!(daemon.live_turns.lock().unwrap()[0], "started ro control=false");
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Not done.");
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Deny)]);

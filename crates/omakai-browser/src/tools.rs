@@ -54,9 +54,10 @@ impl Tool for TabsTool {
     }
 
     async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         match self.cdp.list_pages(false, &ctx.cancel).await {
             Ok(pages) if pages.is_empty() => ToolOutput::ok("No browser tabs are open."),
             Ok(pages) => {
@@ -116,9 +117,10 @@ impl Tool for SnapshotTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         // Looking up by `tab_id` stays strictly read-only (never activates/switches tabs).
         let page = if let Some(tab_id) = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             match self.cdp.find_page(tab_id, &ctx.cancel).await {
@@ -337,9 +339,10 @@ impl Tool for NavigateTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
         let url = match self.cdp.validate_nav_url(raw) {
             Ok(url) => url,
@@ -446,9 +449,10 @@ impl Tool for ClickTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let ref_id = args.get("ref").and_then(Value::as_u64);
         let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         if ref_id.is_none() && selector.is_none() {
@@ -575,9 +579,10 @@ impl Tool for TypeTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let ref_id = args.get("ref").and_then(Value::as_u64);
         let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let Some(text) = args.get("text").and_then(Value::as_str) else {
@@ -697,9 +702,10 @@ impl Tool for PressTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let active_id = match require_active_id(&self.cdp) {
             Ok(id) => id,
             Err(err) => return err,
@@ -803,9 +809,10 @@ impl Tool for HistoryTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Err(e) = self.cdp.wait_while_taken_over(&ctx.cancel).await {
-            return ToolOutput::error(format!("{e:#}"));
-        }
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         let explicit_tab = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty());
         match action {

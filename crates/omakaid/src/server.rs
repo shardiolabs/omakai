@@ -67,12 +67,12 @@ impl omakai_channels::Host for ChannelHost {
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
         let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
-        let live_url = daemon.parts.browser.live_url();
         Some(omakai_channels::Preview {
             title: shot.title,
             host: shot.host,
             jpeg: shot.jpeg,
-            live_url,
+            // The runner asks for the link of its own turn.
+            live_url: None,
         })
     }
 
@@ -82,10 +82,20 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
-    fn set_browser_turn(&self, cancel: Option<CancellationToken>) {
+    fn browser_turn_started(&self, channel: &str, cancel: CancellationToken, may_control: bool) {
         if let Some(daemon) = self.0.upgrade() {
-            daemon.parts.browser.set_active_turn(cancel);
+            daemon.parts.browser.live_turn_started(channel, cancel, may_control);
         }
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_ended(channel);
+        }
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_url(channel)
     }
 }
 

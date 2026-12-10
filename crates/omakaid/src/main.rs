@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
                 println!(
                     "omakaid — Omakai assistant daemon\n\n\
                      Options:\n  \
-                     --tailscale    Expose live browser streaming over Tailscale Serve HTTPS\n  \
+                     --tailscale    Offer channels a live view of the browser, on your tailnet only\n  \
                      -h, --help     Show this help"
                 );
                 return Ok(());
@@ -28,6 +28,9 @@ async fn main() -> Result<()> {
     let mut config = Config::load()?;
     if tailscale {
         config.browser.tailscale = true;
+        if !config.browser.enabled {
+            tracing::warn!("--tailscale does nothing while browser navigation is off. Set `enabled = true` under [browser] in config.toml.");
+        }
     }
 
     let built = omakaid::build(config).await?;
