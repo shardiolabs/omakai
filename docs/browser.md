@@ -24,7 +24,7 @@ Because web pages are untrusted external content, once any browser tool runs in 
 
 ## From a chat
 
-When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai sends the chat a picture of the page it is on, with the page's title and site name. See "Seeing the browser" in the channels page for when pictures are sent and how to turn them off.
+When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page.
 
 ## Connecting to a browser
 
