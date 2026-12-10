@@ -152,6 +152,19 @@ impl Telegram {
         Ok(())
     }
 
+    async fn post_message(&self, payload: &serde_json::Value) -> Result<(StatusCode, String), ChannelError> {
+        let resp = self
+            .http
+            .post(self.url("sendMessage"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+        let status = resp.status();
+        let body = if status.is_success() { String::new() } else { resp.text().await.unwrap_or_default() };
+        Ok((status, body))
+    }
+
     fn classify_http(status: StatusCode, body: &str) -> ChannelError {
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return ChannelError::Unauthorized(
@@ -297,45 +310,62 @@ impl Channel for Telegram {
     }
 
     async fn send(&self, text: &str) -> Result<(), ChannelError> {
-        let resp = self
-            .http
-            .post(self.url("sendMessage"))
-            .json(&json!({ "chat_id": self.chat_id, "text": text }))
-            .send()
-            .await
-            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Self::classify_http(status, &body));
+        let html = to_telegram_html(text);
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
         }
-        Ok(())
+        // If Telegram ever rejects formatted entities, retry once as plain text so a reply is not lost.
+        if status == StatusCode::BAD_REQUEST {
+            let plain = json!({ "chat_id": self.chat_id, "text": text });
+            let (fallback_status, fallback_body) = self.post_message(&plain).await?;
+            if fallback_status.is_success() {
+                return Ok(());
+            }
+            return Err(Self::classify_http(fallback_status, &fallback_body));
+        }
+        Err(Self::classify_http(status, &body))
     }
 
     async fn send_approval(&self, approval_id: &str, text: &str) -> Result<(), ChannelError> {
-        let resp = self
-            .http
-            .post(self.url("sendMessage"))
-            .json(&json!({
+        let reply_markup = json!({
+            "inline_keyboard": [[
+                { "text": "Allow", "callback_data": format!("a:{approval_id}") },
+                { "text": "Always", "callback_data": format!("s:{approval_id}") },
+                { "text": "Deny", "callback_data": format!("d:{approval_id}") }
+            ]]
+        });
+        let link_preview = json!({ "is_disabled": true });
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": to_telegram_html(text),
+            "parse_mode": "HTML",
+            "link_preview_options": link_preview,
+            "reply_markup": reply_markup,
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::BAD_REQUEST {
+            let plain = json!({
                 "chat_id": self.chat_id,
                 "text": text,
-                "reply_markup": {
-                    "inline_keyboard": [[
-                        { "text": "Allow", "callback_data": format!("a:{approval_id}") },
-                        { "text": "Always", "callback_data": format!("s:{approval_id}") },
-                        { "text": "Deny", "callback_data": format!("d:{approval_id}") }
-                    ]]
-                }
-            }))
-            .send()
-            .await
-            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Self::classify_http(status, &body));
+                "link_preview_options": link_preview,
+                "reply_markup": reply_markup,
+            });
+            let (fallback_status, fallback_body) = self.post_message(&plain).await?;
+            if fallback_status.is_success() {
+                return Ok(());
+            }
+            return Err(Self::classify_http(fallback_status, &fallback_body));
         }
-        Ok(())
+        Err(Self::classify_http(status, &body))
     }
 
     async fn working(&self) {
@@ -372,9 +402,201 @@ fn sanitize_err(err: &reqwest::Error, token: &str) -> String {
     if token.is_empty() { raw } else { raw.replace(token, "<redacted>") }
 }
 
+/// Markdown as the model writes it, rendered into Telegram's HTML subset (`<b>`, `<i>`, `<s>`,
+/// `<code>`, `<pre>`, `<a href="...">`). HTML escaping is deterministic and avoids MarkdownV2's
+/// strict punctuation escaping rules.
+pub fn to_telegram_html(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lines: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                out.push(format!("<pre>{}</pre>", escape_html(&fence_lines.join("\n"))));
+                fence_lines.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            fence_lines.push(line.to_string());
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let heading = trimmed.trim_start_matches('#');
+        if trimmed.starts_with('#') && heading.starts_with(' ') {
+            let content = heading.trim().trim_matches('*');
+            out.push(format!("<b>{}</b>", render_inline(content)));
+        } else {
+            out.push(render_inline(line));
+        }
+    }
+    if in_fence {
+        out.push(format!("<pre>{}</pre>", escape_html(&fence_lines.join("\n"))));
+    }
+    out.join("\n")
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_inline(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // Inline code: `...`
+        if c == '`'
+            && let Some(end) = chars[i + 1..].iter().position(|&ch| ch == '`').map(|p| i + 1 + p)
+            && end > i + 1
+        {
+            let inner: String = chars[i + 1..end].iter().collect();
+            out.push_str("<code>");
+            out.push_str(&escape_html(&inner));
+            out.push_str("</code>");
+            i = end + 1;
+            continue;
+        }
+        // Markdown links: [label](https://...)
+        if c == '['
+            && let Some((label, url, end)) = parse_link(&chars, i)
+        {
+            out.push_str("<a href=\"");
+            out.push_str(&escape_attr(&url));
+            out.push_str("\">");
+            out.push_str(&render_inline(&label));
+            out.push_str("</a>");
+            i = end + 1;
+            continue;
+        }
+        // Bold: **...** or __...__
+        if (c == '*' || c == '_')
+            && chars.get(i + 1) == Some(&c)
+            && let Some(end) = find_double(&chars, i + 2, c)
+            && end > i + 2
+        {
+            let inner: String = chars[i + 2..end].iter().collect();
+            out.push_str("<b>");
+            out.push_str(&render_inline(&inner));
+            out.push_str("</b>");
+            i = end + 2;
+            continue;
+        }
+        // Strikethrough: ~~...~~
+        if c == '~'
+            && chars.get(i + 1) == Some(&'~')
+            && let Some(end) = find_double(&chars, i + 2, '~')
+            && end > i + 2
+        {
+            let inner: String = chars[i + 2..end].iter().collect();
+            out.push_str("<s>");
+            out.push_str(&render_inline(&inner));
+            out.push_str("</s>");
+            i = end + 2;
+            continue;
+        }
+        // Italic: *...* (require non-space boundaries so `2 * 3 * 4` stays literal).
+        if c == '*'
+            && chars.get(i + 1).is_some_and(|ch| *ch != '*' && !ch.is_whitespace())
+            && let Some(end) = find_single_italic(&chars, i + 1)
+        {
+            let inner: String = chars[i + 1..end].iter().collect();
+            out.push_str("<i>");
+            out.push_str(&render_inline(&inner));
+            out.push_str("</i>");
+            i = end + 1;
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_double(chars: &[char], start: usize, marker: char) -> Option<usize> {
+    let mut j = start;
+    while j + 1 < chars.len() {
+        if chars[j] == '`'
+            && let Some(code_end) = chars[j + 1..].iter().position(|&ch| ch == '`').map(|p| j + 1 + p)
+        {
+            j = code_end + 1;
+            continue;
+        }
+        if chars[j] == marker && chars[j + 1] == marker {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_single_italic(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '`'
+            && let Some(code_end) = chars[j + 1..].iter().position(|&ch| ch == '`').map(|p| j + 1 + p)
+        {
+            j = code_end + 1;
+            continue;
+        }
+        if chars[j] == '*' && chars.get(j + 1) != Some(&'*') && j > start && !chars[j - 1].is_whitespace() {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    let close = chars[start + 1..].iter().position(|&c| c == ']').map(|p| start + 1 + p)?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = chars[close + 2..].iter().position(|&c| c == ')').map(|p| close + 2 + p)?;
+    let label: String = chars[start + 1..close].iter().collect();
+    let url: String = chars[close + 2..end].iter().collect();
+    if label.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    Some((label, url, end))
+}
+
 #[cfg(test)]
-mod cursor_tests {
-    use super::read_cursor;
+mod tests {
+    use super::{read_cursor, to_telegram_html};
 
     #[test]
     fn a_cursor_is_read_as_json_or_as_the_bare_number_older_versions_wrote() {
@@ -382,5 +604,34 @@ mod cursor_tests {
         assert_eq!(read_cursor("103\n"), Some(103), "written before the file became JSON");
         assert_eq!(read_cursor(r#"{"offset":null}"#), None);
         assert_eq!(read_cursor("not a cursor"), None, "unreadable means a fresh start");
+    }
+
+    #[test]
+    fn markdown_converts_to_telegram_html() {
+        assert_eq!(
+            to_telegram_html("The headline is: **\"A New Solution\"**"),
+            "The headline is: <b>\"A New Solution\"</b>"
+        );
+        assert_eq!(
+            to_telegram_html("## Summary\nUse `omakai status` & check *italic* and ~~old~~."),
+            "<b>Summary</b>\nUse <code>omakai status</code> &amp; check <i>italic</i> and <s>old</s>."
+        );
+        assert_eq!(
+            to_telegram_html("Check [BNY](https://www.bny.com/?a=1&b=2) and <tag>."),
+            "Check <a href=\"https://www.bny.com/?a=1&amp;b=2\">BNY</a> and &lt;tag&gt;."
+        );
+        assert_eq!(
+            to_telegram_html("```sh\necho 1 < 2 && **raw**\n```"),
+            "<pre>echo 1 &lt; 2 &amp;&amp; **raw**</pre>"
+        );
+        // Math multiplication and non-http link schemes stay literal.
+        assert_eq!(to_telegram_html("2 * 3 * 4 and [x](javascript:alert(1))"), "2 * 3 * 4 and [x](javascript:alert(1))");
+        // Bold wrapping inline code does not break inside code spans.
+        assert_eq!(
+            to_telegram_html("Run **`echo **hi**`** now"),
+            "Run <b><code>echo **hi**</code></b> now"
+        );
+        // Unclosed fence still emits balanced HTML.
+        assert_eq!(to_telegram_html("```\nline 1"), "<pre>line 1</pre>");
     }
 }

@@ -636,3 +636,63 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Allow)]);
     stop.cancel();
 }
+
+#[tokio::test]
+async fn telegram_formats_markdown_as_html_disables_approval_link_previews_and_falls_back_on_400() {
+    use omakai_channels::telegram::Telegram;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let bodies_clone = bodies.clone();
+    let req_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_clone = req_num.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                bodies_clone.lock().unwrap().push(val);
+            }
+            let idx = req_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Request 2 (third sendMessage) simulates Telegram rejecting HTML entities with 400.
+            let (status_line, resp_body) = if idx == 2 {
+                ("400 Bad Request", r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#)
+            } else {
+                ("200 OK", r#"{"ok":true,"result":true}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = Telegram::new("TEST_BOT_TOKEN".into(), 4242, &format!("http://{addr}"), dir.path().join("tg.cursor"));
+
+    tg.send("Headline: **\"Fragmented Markets\"** via `omakai`").await.unwrap();
+    tg.send_approval("a1", "Allow?\n`browser navigate https://example.org/`").await.unwrap();
+    // Third call hits 400 on HTML and retries once as plain text.
+    tg.send("Fallback **test**").await.unwrap();
+    server.abort();
+
+    let log = bodies.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log[0]["parse_mode"], "HTML");
+    assert_eq!(log[0]["text"], "Headline: <b>\"Fragmented Markets\"</b> via <code>omakai</code>");
+
+    assert_eq!(log[1]["parse_mode"], "HTML");
+    assert_eq!(log[1]["link_preview_options"]["is_disabled"], true);
+    assert_eq!(log[1]["text"], "Allow?\n<code>browser navigate https://example.org/</code>");
+
+    assert_eq!(log[2]["parse_mode"], "HTML");
+    assert!(log[3].get("parse_mode").is_none(), "400 fallback omits parse_mode");
+    assert_eq!(log[3]["text"], "Fallback **test**");
+}
