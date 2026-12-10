@@ -270,7 +270,8 @@ pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
     table(&skills.iter().map(|s| vec![s.name.clone(), first_line(&s.description).to_string()]).collect::<Vec<_>>())
 }
 
-pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
+/// One row per session. With `origins`, each row also says where the session came from.
+pub fn session_rows(sessions: &[SessionInfo], now: i64, origins: bool) -> Vec<String> {
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|s| {
@@ -278,7 +279,12 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
                 1 => "1 turn".to_string(),
                 n => format!("{n} turns"),
             };
-            vec![s.id.clone(), age(now, s.updated_at), turns, first_line(&s.title).to_string()]
+            let mut row = vec![s.id.clone(), age(now, s.updated_at), turns];
+            if origins {
+                row.push(first_line(&s.origin).to_string());
+            }
+            row.push(first_line(&s.title).to_string());
+            row
         })
         .collect();
     table(&rows)
@@ -330,6 +336,17 @@ mod tests {
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("a long sentence", 7), "a long…");
         assert!(truncate("日本語のテキスト", 7).width() <= 7);
+    }
+
+    #[test]
+    fn session_rows_say_where_a_session_came_from_only_when_asked() {
+        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into() };
+        let sessions = [s("s1", "desktop"), s("s2", "channel:telegram")];
+        assert_eq!(session_rows(&sessions[..1], 100, false), ["s1  now  1 turn  Dark theme"]);
+        assert_eq!(
+            session_rows(&sessions, 100, true),
+            ["s1  now  1 turn  desktop           Dark theme", "s2  now  1 turn  channel:telegram  Dark theme"]
+        );
     }
 
     #[test]

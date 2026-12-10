@@ -146,7 +146,8 @@ impl App {
             out.push(self.request(Call::Prime { session: None }));
         }
         if self.continue_last {
-            out.push(self.request(Call::SessionsList { limit: 1 }));
+            // The newest session started at the desktop, not a channel's or a trigger's.
+            out.push(self.request(Call::SessionsList { limit: 1, all: false }));
         }
         if let Some(session) = self.resume.take() {
             out.push(self.request(Call::SessionGet { session }));
@@ -366,7 +367,7 @@ impl App {
         }
         match name {
             "model" | "models" => vec![self.request(Call::ModelList)],
-            "sessions" => vec![self.request(Call::SessionsList { limit: 20 })],
+            "sessions" => vec![self.request(Call::SessionsList { limit: 20, all: args.iter().any(|a| a == "--all") })],
             "quit" | "q" | "exit" => {
                 self.quit = true;
                 self.cancel_turn()
@@ -987,14 +988,14 @@ mod tests {
 
     fn sessions() -> Vec<SessionInfo> {
         vec![
-            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1 },
-            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4 },
+            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1, origin: "desktop".into() },
+            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4, origin: "desktop".into() },
         ]
     }
 
     fn transcript(id: &str) -> Reply {
         Reply::Transcript {
-            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1 },
+            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() },
             entries: vec![
                 TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None },
                 TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()) },
@@ -1007,7 +1008,8 @@ mod tests {
     fn slash_sessions_lists_and_loads_one() {
         let mut app = App::new(false, None);
         let sent = type_text(&mut app, "/sessions");
-        assert_eq!(sent[0].call, Call::SessionsList { limit: 20 });
+        assert_eq!(sent[0].call, Call::SessionsList { limit: 20, all: false }, "the picker lists desktop sessions");
+        assert_eq!(type_text(&mut App::new(false, None), "/sessions --all")[0].call, Call::SessionsList { limit: 20, all: true });
         app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Sessions { sessions: sessions() } });
         app.on_key(key(KeyCode::Down));
         let sent = app.on_key(key(KeyCode::Enter));
@@ -1027,7 +1029,7 @@ mod tests {
     fn continue_loads_the_newest_session_without_a_list() {
         let mut app = App::new(true, None);
         let start = app.start();
-        assert_eq!(start[2].call, Call::SessionsList { limit: 1 });
+        assert_eq!(start[2].call, Call::SessionsList { limit: 1, all: false }, "never a channel's or a trigger's session");
         let next = app.on_frame(Frame::Result { id: start[2].id, result: Reply::Sessions { sessions: sessions() } });
         assert_eq!(next[0].call, Call::SessionGet { session: "s2".into() });
         assert_eq!(app.overlay, Overlay::None);

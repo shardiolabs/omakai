@@ -603,10 +603,10 @@ fn scaffold_skill(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub async fn sessions(json: bool, limit: u32) -> Result<()> {
-    let reply = Client::connect().await?.call(Call::SessionsList { limit }).await?;
+pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
+    let reply = Client::connect().await?.call(Call::SessionsList { limit, all }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
-    say_rows(&sessions, json, |s| render::session_rows(s, now()), "No sessions yet. Start one with: omakai");
+    say_rows(&sessions, json, |s| render::session_rows(s, now(), all), "No sessions yet. Start one with: omakai");
     Ok(())
 }
 
@@ -662,9 +662,10 @@ pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Ok(())
 }
 
-/// The newest session, for `--continue`.
+/// The newest session started at the desktop, for `--continue`: never one a channel or a
+/// trigger started, however recent.
 pub async fn last_session(client: &mut Client) -> Result<Option<String>> {
-    let reply = client.call(Call::SessionsList { limit: 1 }).await?;
+    let reply = client.call(Call::SessionsList { limit: 1, all: false }).await?;
     let Reply::Sessions { sessions } = reply else { return Err(unexpected(&reply)) };
     Ok(sessions.into_iter().next().map(|s| s.id))
 }

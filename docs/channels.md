@@ -79,3 +79,5 @@ base_url = ""                  # another address for the service; empty for its 
 After editing it by hand, run `omakai skill reload`, which re-reads channels too.
 
 What Omakai remembers about a channel's conversation (where reading stopped, the current session) is in `~/.local/state/omakai/channels/`. `omakai channel remove` deletes it with the file and the key.
+
+A channel's sessions are kept apart from the desktop's: `omakai sessions` and `omakai -c` leave them out. `omakai sessions --all` lists them as `channel:<name>`, and `omakai --resume <id>` opens one.

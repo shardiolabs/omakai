@@ -40,6 +40,8 @@ impl Channel for Chat {
 #[derive(Default)]
 struct Daemon {
     prompts: Mutex<Vec<PromptParams>>,
+    /// The channel each prompt was sent for.
+    channels: Mutex<Vec<String>>,
     answers: Mutex<Vec<(String, Decision)>>,
     answered: Notify,
     /// A turn whose text is "wait" runs until it is cancelled.
@@ -48,7 +50,8 @@ struct Daemon {
 
 #[async_trait]
 impl Host for Daemon {
-    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+    async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+        self.channels.lock().unwrap().push(channel.to_string());
         self.prompts.lock().unwrap().push(params.clone());
         let session = params.session.clone().unwrap_or_else(|| "s1".to_string());
         let _ = events.send(Event::Session { session: session.clone() }).await;
@@ -139,6 +142,7 @@ async fn a_message_is_answered_and_the_conversation_continues() {
     assert_eq!(prompts[1].session.as_deref(), Some("s1"), "the second message continues the first one's session");
     assert_eq!(prompts[0].asking, Some(Asking::Ask), "a channel asks; whether yolo skips that is decided per turn by the daemon");
     assert_eq!(prompts[0].unattended, None);
+    assert_eq!(*s.daemon.channels.lock().unwrap(), ["test", "test"], "every turn says which channel it is for");
     assert_eq!(s.state(), "connected");
     assert_eq!(s.live.lock().unwrap().messages, 2);
 }

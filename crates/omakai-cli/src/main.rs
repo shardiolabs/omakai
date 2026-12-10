@@ -76,13 +76,16 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<SkillCmd>,
     },
-    /// List recent sessions
+    /// List recent sessions started at the desktop
     Sessions {
         /// One JSON SessionInfo per line
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Also list the sessions channels and triggers started, and where each came from
+        #[arg(long)]
+        all: bool,
     },
     /// Answer a pending approval (allow unless --deny)
     Approve {
@@ -412,7 +415,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Model { action } => commands::model(action).await?,
         Cmd::Mcp { action } => commands::mcp(action).await?,
         Cmd::Skill { action } => commands::skill(action).await?,
-        Cmd::Sessions { json, limit } => commands::sessions(json, limit).await?,
+        Cmd::Sessions { json, limit, all } => commands::sessions(json, limit, all).await?,
         Cmd::Approve { id, deny, session } => {
             let decision = match (deny, session) {
                 (true, _) => Decision::Deny,

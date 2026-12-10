@@ -554,7 +554,7 @@ fn mcp_secret_set_list_clear_send_rpc_calls() {
 #[test]
 fn skill_and_session_lists_have_json() {
     let skills = vec![SkillInfo { name: "omarchy-themes".into(), description: "Change the theme".into(), path: "/x/SKILL.md".into() }];
-    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3 }];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into() }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
         Call::SkillsList => vec![ok(r.id, Reply::Skills { skills: sk.clone() })],
@@ -566,6 +566,61 @@ fn skill_and_session_lists_have_json() {
     assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("Change the theme"), "{}", human.stdout);
     let human = fake.run(&["sessions"]);
     assert!(human.stdout.contains("s1") && human.stdout.contains("Dark theme"), "{}", human.stdout);
+}
+
+/// A daemon with one session of each origin, the desktop's the oldest. Like the real
+/// one, it lists only desktop sessions unless asked for all.
+fn daemon_with_every_origin() -> Fake {
+    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into() };
+    let sessions = [
+        session("t3", "Tidy downloads", 3, "trigger"),
+        session("c2", "Lights off", 2, "channel:telegram"),
+        session("d1", "Dark theme", 1, "desktop"),
+    ];
+    Fake::start(move |r| match r.call {
+        Call::SessionsList { limit, all } => {
+            let listed = sessions.iter().filter(|s| all || s.origin == ORIGIN_DESKTOP).take(limit as usize).cloned().collect();
+            vec![ok(r.id, Reply::Sessions { sessions: listed })]
+        }
+        _ => turn(r.id),
+    })
+}
+
+#[test]
+fn sessions_lists_the_desktops_and_all_adds_the_others_with_their_origin() {
+    let fake = daemon_with_every_origin();
+    let own = fake.run(&["sessions"]);
+    assert_eq!(own.stdout.lines().count(), 1, "{}", own.stdout);
+    assert!(own.stdout.contains("d1") && own.stdout.contains("Dark theme") && !own.stdout.contains("desktop"), "{}", own.stdout);
+
+    let all = fake.run(&["sessions", "--all"]);
+    let rows: Vec<&str> = all.stdout.lines().collect();
+    assert_eq!(rows.len(), 3, "{}", all.stdout);
+    assert!(rows[0].starts_with("t3") && rows[0].contains("  trigger  ") && rows[0].ends_with("Tidy downloads"), "{}", rows[0]);
+    assert!(rows[1].starts_with("c2") && rows[1].contains("  channel:telegram  ") && rows[1].ends_with("Lights off"), "{}", rows[1]);
+    assert!(rows[2].starts_with("d1") && rows[2].contains("  desktop  ") && rows[2].ends_with("Dark theme"), "{}", rows[2]);
+
+    let origins = |args: &[&str]| lines::<serde_json::Value>(&fake.run(args).stdout).iter().map(|s| s["origin"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(origins(&["sessions", "--json"]), ["desktop"]);
+    assert_eq!(origins(&["sessions", "--all", "--json"]), ["trigger", "channel:telegram", "desktop"]);
+    assert_eq!(fake.calls()[..2], [Call::SessionsList { limit: 20, all: false }, Call::SessionsList { limit: 20, all: true }]);
+}
+
+#[test]
+fn continue_skips_newer_channel_and_trigger_sessions_and_an_id_opens_any() {
+    let fake = daemon_with_every_origin();
+    let session_of = |args: &[&str]| {
+        let run = fake.run(args);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        let calls = fake.calls();
+        let Some(Call::Prompt(p)) = calls.iter().rev().find(|c| matches!(c, Call::Prompt(_))) else { panic!("{calls:?}") };
+        p.session.clone()
+    };
+    assert_eq!(session_of(&["-c", "and now?"]).as_deref(), Some("d1"), "the newest desktop session, not the trigger's");
+    assert_eq!(session_of(&["ask", "--continue", "and now?"]).as_deref(), Some("d1"));
+    // By its id, a session of any origin is continued.
+    assert_eq!(session_of(&["--resume", "c2", "what did I ask?"]).as_deref(), Some("c2"));
+    assert_eq!(session_of(&["ask", "--session", "t3", "what did you do?"]).as_deref(), Some("t3"));
 }
 
 #[test]
@@ -660,8 +715,8 @@ fn a_prompt_may_contain_command_names() {
 #[test]
 fn one_shot_continue_uses_the_last_session() {
     let fake = Fake::start(|r| match r.call {
-        Call::SessionsList { limit: 1 } => {
-            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1 }] })]
+        Call::SessionsList { limit: 1, all: false } => {
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() }] })]
         }
         _ => turn(r.id),
     });
