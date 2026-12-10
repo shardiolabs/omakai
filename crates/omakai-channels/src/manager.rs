@@ -107,6 +107,7 @@ impl Manager {
                     host,
                     yolo: run_file.yolo(),
                     read_only: run_file.read_only(),
+                    previews: run_file.previews,
                     session_file,
                     new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
                     live: run_live,

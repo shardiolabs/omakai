@@ -2,12 +2,13 @@
 
 use crate::config::{McpFile, ServerEntry, Target, validate_new_name};
 use crate::oauth::{self, LoginRequest, ServerCredentials};
-use crate::tokens::{TokenStore, default_token_store};
 use crate::tool::{McpTool, ToolOverrides};
+use crate::tokens::{ServerSecrets, TokenStore, default_token_store, resolve_template};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use omakai_core::{Config, Tool, ToolProvider};
 use omakai_proto::{McpAddParams, McpServerInfo};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::RunningService;
 use rmcp::transport::auth::AuthClient;
@@ -35,7 +36,7 @@ type Client = RunningService<RoleClient, ClientConfig>;
 pub struct HostOptions {
     /// The `mcp.toml` to read and write.
     pub config_path: PathBuf,
-    /// Where OAuth tokens are kept.
+    /// Where OAuth tokens and server secrets are kept.
     pub tokens: Arc<dyn TokenStore>,
     /// How long `login` waits for the browser to come back.
     pub login_timeout: Duration,
@@ -166,7 +167,7 @@ impl McpHost {
     pub async fn add(&self, params: McpAddParams) -> Result<()> {
         let name = params.name.trim().to_string();
         validate_new_name(&name)?;
-        let mut entry = ServerEntry::from_target(&params.target, &params.env)?;
+        let mut entry = ServerEntry::from_target_with_headers(&params.target, &params.env, &params.headers)?;
         if params.sandbox || !params.sandbox_rw.is_empty() || !params.sandbox_ro.is_empty() || params.sandbox_no_net {
             if entry.transport() != "stdio" {
                 bail!("sandbox options only apply to a local command, and `{}` is a remote URL", params.target);
@@ -189,14 +190,15 @@ impl McpHost {
         }
         file.servers.insert(name.clone(), entry.clone());
         file.save(&self.options.config_path)?;
-        // A stale login under this name must not be reused for a new server.
+        // A stale OAuth login under this name must not be reused for a new server.
+        // Keep named server secrets (`secrets__<name>`) because users may store them before `mcp add`.
         self.options.tokens.clear(&name).await.ok();
         let slot = self.connect(&name, entry).await;
         self.replace(name, Some(slot)).await;
         Ok(())
     }
 
-    /// Remove a server from `mcp.toml`, stop it and forget its login.
+    /// Remove a server from `mcp.toml`, stop it and forget its login and stored secrets.
     pub async fn remove(&self, name: &str) -> Result<()> {
         let _changing = self.changes.lock().await;
         let mut file = McpFile::load(&self.options.config_path)?;
@@ -208,7 +210,43 @@ impl McpHost {
         if let Err(e) = self.options.tokens.clear(name).await {
             tracing::warn!("could not forget the login of `{name}`: {e:#}");
         }
+        if let Err(e) = ServerSecrets::new(self.options.tokens.clone()).clear_all(name).await {
+            tracing::warn!("could not forget the secrets of `{name}`: {e:#}");
+        }
         Ok(())
+    }
+
+    /// Store a named secret for `server` and reconnect it if it is configured and enabled.
+    pub async fn secret_set(&self, server: &str, key: &str, value: &str) -> Result<()> {
+        let _changing = self.changes.lock().await;
+        ServerSecrets::new(self.options.tokens.clone()).set(server, key, value).await?;
+        self.reconnect_if_enabled(server).await;
+        Ok(())
+    }
+
+    /// List stored secret key names (never values) for `server`.
+    pub async fn secret_list(&self, server: &str) -> Result<Vec<String>> {
+        ServerSecrets::new(self.options.tokens.clone()).list_keys(server).await
+    }
+
+    /// Remove a stored secret for `server` and reconnect it if it is configured and enabled.
+    pub async fn secret_clear(&self, server: &str, key: &str) -> Result<bool> {
+        let _changing = self.changes.lock().await;
+        let removed = ServerSecrets::new(self.options.tokens.clone()).clear(server, key).await?;
+        if removed {
+            self.reconnect_if_enabled(server).await;
+        }
+        Ok(removed)
+    }
+
+    /// Reconnect `server` when it is present and enabled in `mcp.toml`. Caller holds `self.changes`.
+    async fn reconnect_if_enabled(&self, server: &str) {
+        let Ok(file) = McpFile::load(&self.options.config_path) else { return };
+        let Some(entry) = file.servers.get(server).cloned() else { return };
+        if entry.enabled {
+            let slot = self.connect(server, entry).await;
+            self.replace(server.to_string(), Some(slot)).await;
+        }
     }
 
     /// Enable (and connect) or disable (and stop) a server, and record it in `mcp.toml`.
@@ -239,7 +277,7 @@ impl McpHost {
             (slot.entry.clone(), slot.challenge.clone())
         };
         let (url, client_id) = match entry.target() {
-            Ok(Target::Http { url, client_id }) => (url, client_id),
+            Ok(Target::Http { url, client_id, .. }) => (url, client_id),
             Ok(Target::Stdio { .. }) => {
                 bail!("`{name}` is a local command, so there is nothing to log in to. Only remote (https) servers use a login.")
             }
@@ -423,11 +461,21 @@ impl Connector {
             Ok(target) => target,
             Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}"))),
         };
+        let secrets = ServerSecrets::new(self.tokens.clone());
         let connected = match &target {
             Target::Stdio { command, args, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } => {
-                self.connect_stdio(command, args, env, *sandbox, sandbox_rw, sandbox_ro, *sandbox_no_net).await
+                match resolve_map(name, env, &secrets).await {
+                    Ok(resolved_env) => {
+                        self.connect_stdio(command, args, &resolved_env, *sandbox, sandbox_rw, sandbox_ro, *sandbox_no_net)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Target::Http { url, .. } => self.connect_http(name, url).await,
+            Target::Http { url, headers, .. } => match resolve_map(name, headers, &secrets).await {
+                Ok(resolved_headers) => self.connect_http(name, url, &resolved_headers).await,
+                Err(e) => Err(e),
+            },
         };
         let client = match connected {
             Ok(client) => client,
@@ -587,7 +635,12 @@ impl Connector {
         outcome
     }
 
-    async fn connect_http(&self, name: &str, url: &str) -> Result<Client, ConnectError> {
+    async fn connect_http(
+        &self,
+        name: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Client, ConnectError> {
         let credentials = ServerCredentials { store: self.tokens.clone(), key: name.to_string(), url: url.to_string() };
         let mut manager = oauth::manager(url, credentials)
             .await
@@ -599,17 +652,111 @@ impl Connector {
             Ok(Err(e)) => return Err(ConnectError::Failed(format!("cannot use the stored login for {url}: {e}"))),
             Err(_) => return Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
         }
-        let http = AuthClient::new(reqwest::Client::default(), manager);
+        let (reqwest_client, redirect_error) = build_http_client(name, url, headers)?;
+        let http = AuthClient::new(reqwest_client, manager);
         let transport = StreamableHttpClientTransport::with_client(http, StreamableHttpClientTransportConfig::with_uri(url));
         match tokio::time::timeout(CONNECT_TIMEOUT, client_config().serve(transport)).await {
             Ok(Ok(client)) => Ok(client),
             Ok(Err(e)) if e.is_authorization_required() => {
                 Err(ConnectError::NeedsLogin { challenge: e.auth_challenge().map(str::to_string) })
             }
-            Ok(Err(e)) => Err(ConnectError::Failed(format!("cannot connect to {url}: {}", error_chain(&e)))),
+            Ok(Err(e)) => {
+                if let Some(reason) = redirect_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    return Err(ConnectError::Failed(format!("cannot connect to {url}: {reason}")));
+                }
+                Err(ConnectError::Failed(format!("cannot connect to {url}: {}", plain_connect_error(&error_chain(&e)))))
+            }
             Err(_) => Err(ConnectError::Failed(format!("{url} did not answer within {} s", CONNECT_TIMEOUT.as_secs()))),
         }
     }
+}
+
+async fn resolve_map(
+    server: &str,
+    map: &BTreeMap<String, String>,
+    secrets: &ServerSecrets,
+) -> std::result::Result<BTreeMap<String, String>, ConnectError> {
+    let mut resolved = BTreeMap::new();
+    for (k, v) in map {
+        let expanded = resolve_template(server, k, v, secrets)
+            .await
+            .map_err(|e| ConnectError::Failed(format!("{e:#}")))?;
+        resolved.insert(k.clone(), expanded);
+    }
+    Ok(resolved)
+}
+
+/// Why a redirect was refused, kept so the connect error can say it in plain words.
+type RedirectRefusal = Arc<StdMutex<Option<String>>>;
+
+/// Only follow redirects within the initial origin (scheme + host + port) so custom headers
+/// such as `X-Api-Key` and credentials can never be sent to another host or port.
+fn same_origin_redirect_policy(
+    server: &str,
+    initial_url: &str,
+) -> Result<(reqwest::redirect::Policy, RedirectRefusal), ConnectError> {
+    let parsed = reqwest::Url::parse(initial_url).map_err(|e| {
+        ConnectError::Failed(format!(
+            "`{initial_url}` is not a valid URL for MCP server `{server}`: {e}. Fix `url` in mcp.toml and run `omakai daemon restart`."
+        ))
+    })?;
+    let expected_origin = parsed.origin();
+    let server = server.to_string();
+    let recorded = Arc::new(StdMutex::new(None));
+    let recorded_in_policy = recorded.clone();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            let msg = format!("too many redirects while connecting to MCP server `{server}`. Check `url` in mcp.toml.");
+            *recorded_in_policy.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+            attempt.error(msg)
+        } else if attempt.url().origin() != expected_origin {
+            let target_origin = attempt.url().origin().ascii_serialization();
+            let msg = format!(
+                "refused cross-origin redirect from `{}` to `{target_origin}` so custom headers and credentials are not leaked. Update `url` for `{server}` in mcp.toml or re-add it with: omakai mcp add {server} <new-url>",
+                expected_origin.ascii_serialization(),
+            );
+            *recorded_in_policy.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+            attempt.error(msg)
+        } else {
+            attempt.follow()
+        }
+    });
+    Ok((policy, recorded))
+}
+
+/// Build a `reqwest::Client` that refuses cross-origin redirects and carries custom headers
+/// marked sensitive so their values never leak into debug output or logs.
+fn build_http_client(
+    server: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(reqwest::Client, RedirectRefusal), ConnectError> {
+    let (policy, redirect_error) = same_origin_redirect_policy(server, url)?;
+    let mut builder = reqwest::Client::builder().redirect(policy);
+    if !headers.is_empty() {
+        let mut header_map = HeaderMap::new();
+        for (k, v) in headers {
+            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+                ConnectError::Failed(format!(
+                    "invalid HTTP header name `{k}` for MCP server `{server}`. Fix it in mcp.toml and run `omakai daemon restart`."
+                ))
+            })?;
+            let mut value = HeaderValue::from_str(v).map_err(|_| {
+                ConnectError::Failed(format!(
+                    "resolved value for HTTP header `{k}` on MCP server `{server}` is not a valid HTTP header value (contains line breaks or unsupported characters). Update the secret with `omakai mcp secret set {server} <key>` or fix the header in mcp.toml."
+                ))
+            })?;
+            value.set_sensitive(true);
+            header_map.insert(name, value);
+        }
+        builder = builder.default_headers(header_map);
+    }
+    let client = builder.build().map_err(|e| {
+        ConnectError::Failed(format!(
+            "cannot build HTTP client for MCP server `{server}`: {e}. Check your server settings in mcp.toml and run `omakai daemon restart`."
+        ))
+    })?;
+    Ok((client, redirect_error))
 }
 
 /// Close the connection of a slot that ended up unusable, keeping its explanation.
@@ -633,6 +780,28 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// A connection error without the transport's own wording: the client library names its
+/// Rust types and the step it was in, which says nothing to the person reading the list.
+fn plain_connect_error(text: &str) -> String {
+    if text.contains("error sending request") {
+        return "the server did not answer. Check the address and that the server is running".into();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    // Drop `[some::rust::Type<...>]`.
+    while let Some(start) = rest.find('[') {
+        let Some(len) = rest[start..].find(']') else { break };
+        let inner = &rest[start + 1..start + len];
+        out.push_str(&rest[..start]);
+        if !inner.contains("::") {
+            out.push_str(&rest[start..=start + len]);
+        }
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl std::fmt::Debug for McpHost {
@@ -725,4 +894,21 @@ fn sensitive_sandbox_masks() -> Vec<PathBuf> {
         }
     }
     masks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_connect_error;
+
+    #[test]
+    fn a_connection_error_names_no_rust_types() {
+        let raw = "Send message error Transport [rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<reqwest::Client>>] error: Client error: error sending request for url (http://127.0.0.1:9/mcp), when send initialize request";
+        let plain = plain_connect_error(raw);
+        assert_eq!(plain, "the server did not answer. Check the address and that the server is running");
+
+        let other = plain_connect_error("Transport [a::b::C<d::E>] error: unexpected status 500 [retry later]");
+        assert_eq!(other, "Transport error: unexpected status 500 [retry later]");
+        assert_eq!(plain_connect_error("plain words"), "plain words");
+        assert_eq!(plain_connect_error("an [unclosed bracket"), "an [unclosed bracket");
+    }
 }

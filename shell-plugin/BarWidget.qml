@@ -262,7 +262,7 @@ BarWidget {
     "/status               what is running",
     "/yolo on|off          stop or resume asking for approval",
     "/keep always|smart    keep the model loaded, or let it sleep",
-    "/skills               what Omakai knows how to do",
+    "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
     "/triggers             what runs on a schedule",
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
     "/mcp list             MCP servers",
@@ -280,7 +280,7 @@ BarWidget {
     if (name === "new") { resetConversation(); return true }
     if (name === "help") { showOutput("/help", commandHelp.join("\n")); return true }
     var argv = name === "keep" ? ["model", "keep"].concat(args)
-      : name === "skills" ? ["skill", "list"]
+      : name === "skills" ? (args.length === 0 ? ["skill", "list"] : ["skill"].concat(args))
       : name === "triggers" ? ["trigger", "list"]
       : cliCommands.indexOf(name) >= 0 ? [name].concat(args)
       : null

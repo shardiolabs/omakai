@@ -4,24 +4,24 @@
 
 **Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval and sleep switches, and your triggers.
 
-**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer.
+**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view.
 
 ## Slash commands
 
-A line that starts with `/` is a command, in the chat and in the widget. Every `omakai` command works this way: `/yolo on` runs `omakai yolo on` and shows what it printed. In the chat, `Tab` finishes a command and `/help` lists them all.
+A line that starts with `/` is a command, in the chat and in the widget. Every `omakai` command works this way: `/yolo on` runs `omakai yolo on` and shows what it printed. In the chat, typing `/` opens a list of the commands that fit, each with what it does, and after a command the words that may follow it. `↑` and `↓` choose, `Tab` fills in the highlighted one, and `Enter` runs it, or fills it in when it takes more words. `/help` lists them all.
 
 | Command | Does |
 |---|---|
 | `/model` | pick another model (`/model use <name>`, `/model stop`) |
-| `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/new` | start a new session |
-| `/sessions` | open an earlier session (chat only) |
+| `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/status` | what is running |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
-| `/skills` | list the skills |
-| `/triggers` | list the triggers (`/trigger run <name>`, `log`, `enable`, `disable`, `remove`) |
-| `/mcp list` | MCP servers |
+| `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
+| `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
+| `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
+| `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
@@ -43,9 +43,9 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
 
-Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read, a request from a channel. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
+Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
-After an MCP tool (or a `find_tools` search that returns MCP tool metadata) has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
+After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
 Commands that need `sudo` open in a terminal window, where you type the password yourself.
 
@@ -59,9 +59,9 @@ omakai yolo off    # ask again
 omakai yolo        # show which
 ```
 
-The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
+The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
-Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel approvals <name> yolo` (skip asking), `ask` (ask again), or `read-only` (refuse all changes).
+Yolo covers the [channels](channels.md) too: while it is on, a request from a chat is not asked about either. A channel set to `read-only` still refuses every change. Each channel also has its own mode: `omakai channel approvals <name> yolo` (skip asking in that chat only), `ask` (ask, unless yolo is on), or `read-only` (refuse all changes).
 
 ## Sessions
 
@@ -70,6 +70,23 @@ omakai sessions          # recent sessions
 omakai -c                # continue the last one
 omakai cancel            # stop what is running
 ```
+
+Each session remembers where it was started: at the desktop (the chat, a one-shot or the widget), in a channel, or by a trigger. `omakai sessions`, `/sessions` and `-c` only look at the ones started at the desktop, so a message from a channel or a trigger that ran in between does not change which conversation `-c` continues.
+
+```
+omakai sessions --all                    # every session, and where each came from
+omakai --resume <id>                     # open any of them in the chat
+omakai --resume <id> "what did you do?"  # or ask once in it
+```
+
+```
+$ omakai sessions --all
+1a2b3c4d5e6f01  2m  1 turn   trigger           Tidy the downloads folder
+1a2b3c4d5e6e00  1h  3 turns  channel:telegram  Turn the lights off
+1a2b3c4d5e6d00  2h  2 turns  desktop           Switch to a dark theme
+```
+
+The columns are the id, how long ago it was used, its turns, where it came from (`desktop`, `channel:<name>` or `trigger`) and its first line. `omakai sessions --json` prints one object per line, with the same value under `origin`. A session keeps its origin for good; continuing it from somewhere else does not change it. Sessions from a version that kept no origin read as `desktop`, except the conversation each channel was in when Omakai was updated, which is given to that channel.
 
 ## When something is wrong
 

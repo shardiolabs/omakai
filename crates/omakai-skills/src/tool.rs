@@ -52,11 +52,23 @@ impl Tool for LoadSkill {
                 "load_skill needs a `name` argument: a skill name from the skill list. Example: {{\"name\": \"{example}\"}}"
             ));
         };
+
+        let wanted = normalize(asked);
+        if self.source.is_disabled(asked) {
+            return ToolOutput::error(format!(
+                "The skill '{asked}' is disabled. Re-enable it with: omakai skill enable {asked}"
+            ));
+        }
+        if self.source.is_disabled(&wanted) {
+            return ToolOutput::error(format!(
+                "The skill '{wanted}' is disabled. Re-enable it with: omakai skill enable {wanted}"
+            ));
+        }
+
         if index.is_empty() {
             return ToolOutput::error("No skills are installed, so there is nothing to load. Continue without a skill.");
         }
 
-        let wanted = normalize(asked);
         let Some(meta) = index.iter().find(|s| s.name == asked).or_else(|| index.iter().find(|s| s.name == wanted)) else {
             let names: Vec<&str> = index.iter().map(|s| s.name.as_str()).collect();
             let close = closest(&wanted, &names);

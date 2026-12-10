@@ -125,3 +125,77 @@ fn unquote(value: &str) -> String {
         None => value.to_string(),
     }
 }
+
+/// Replace the `name:` field inside the YAML front matter with `new_name`, keeping the rest
+/// of the file untouched.
+pub(crate) fn rewrite_name(text: &str, new_name: &str) -> Result<String, String> {
+    if !valid_name(new_name) {
+        return Err(format!("the name `{new_name}` is not valid: {NAME_RULE}"));
+    }
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let mut lines = body.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return Err("the file is empty".into());
+    };
+    if first.trim_end() != "---" {
+        return Err("the file must start with a `---` line".into());
+    }
+    let eol = if first.ends_with("\r\n") { "\r\n" } else { "\n" };
+
+    let mut out = String::with_capacity(text.len() + new_name.len());
+    out.push_str(bom);
+    out.push_str(first);
+
+    let mut in_front = true;
+    let mut replaced = false;
+    let mut skipping_continuation = false;
+    let mut is_block = false;
+    for line in lines {
+        if !in_front {
+            out.push_str(line);
+            continue;
+        }
+        let trimmed_eol = line.trim_end_matches(['\n', '\r']);
+        if trimmed_eol == "---" {
+            in_front = false;
+            out.push_str(line);
+            continue;
+        }
+        if skipping_continuation {
+            let continues = trimmed_eol.starts_with([' ', '\t']) || (is_block && trimmed_eol.trim().is_empty());
+            if continues {
+                continue;
+            }
+            skipping_continuation = false;
+        }
+        if !replaced
+            && !trimmed_eol.trim().is_empty()
+            && !trimmed_eol.starts_with([' ', '\t', '#'])
+            && let Some((key, rest)) = trimmed_eol.split_once(':')
+            && key.trim() == "name"
+        {
+            out.push_str(&format!("name: {new_name}{eol}"));
+            let first_val = rest.trim();
+            is_block = first_val.starts_with(['>', '|'])
+                && first_val[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'));
+            skipping_continuation = true;
+            replaced = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if in_front {
+        return Err("the front matter is not closed: add a `---` line after `description:`".into());
+    }
+    if !replaced {
+        return Err("the front matter has no `name:`".into());
+    }
+    let check = parse(&out)?;
+    if check.name != new_name {
+        return Err(format!("could not update skill name to `{new_name}`"));
+    }
+    Ok(out)
+}

@@ -66,31 +66,61 @@ pub fn validate_navigation_url(raw: &str) -> Result<String> {
     }
 }
 
-fn is_local_or_unspecified_host(host: &str) -> bool {
-    if is_loopback_host(host) {
-        return true;
-    }
+/// Said when a page was opened, redirected or moved onto the DevTools endpoint after the
+/// check before navigating had passed.
+pub(crate) const DEVTOOLS_PAGE_BLOCKED: &str =
+    "Blocked: the page is on the browser's own DevTools address, which Omakai does not read or control.";
+
+/// True for every host spelling a browser resolves to this machine without asking DNS:
+/// loopback and unspecified addresses (also IPv4-mapped IPv6) and the `localhost` names.
+/// The URL parser has already turned decimal, hex, octal and short IPv4 forms into dotted quads.
+fn is_this_machine_host(host: &str) -> bool {
     let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
-    bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        Err(_) => {
+            // Browsers resolve `localhost` and every name under it to loopback, with or
+            // without the trailing root dot.
+            let name = bare.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+    }
 }
 
-/// Validate a navigation URL and also block navigating to the browser's own CDP endpoint port
-/// (including loopback and unspecified bind addresses like `0.0.0.0` and `[::]`).
+/// The one place that decides whether `url` is the browser's own DevTools (CDP) endpoint.
+/// A page there lists every tab's debugger address and can open or close tabs, outside
+/// the approval path. Used before navigating and again on the URL a tab really ends up on.
+///
+/// The port must be the CDP port; the host must be this machine under any spelling, or
+/// the host `cdp_url` names (which matters for a remote endpoint).
+pub(crate) fn is_devtools_endpoint(url: &str, cdp_url: &str) -> bool {
+    let (Ok(page), Ok(cdp)) = (reqwest::Url::parse(url.trim()), reqwest::Url::parse(cdp_url.trim())) else {
+        return false;
+    };
+    // Only these schemes get their host normalised by the parser and can reach an HTTP endpoint.
+    if !matches!(page.scheme(), "http" | "https" | "ws" | "wss") {
+        return false;
+    }
+    let cdp_port = cdp.port_or_known_default().unwrap_or(9222);
+    if page.port_or_known_default() != Some(cdp_port) {
+        return false;
+    }
+    let Some(host) = page.host_str() else { return false };
+    is_this_machine_host(host) || cdp.host_str().is_some_and(|cdp_host| host.eq_ignore_ascii_case(cdp_host))
+}
+
+/// Validate a navigation URL and also block navigating to the browser's own DevTools endpoint.
 pub(crate) fn validate_navigation_url_for_cdp(raw: &str, cdp_url: &str) -> Result<String> {
     let valid = validate_navigation_url(raw)?;
-    if valid == "about:blank" {
-        return Ok(valid);
-    }
-    if let (Ok(nav), Ok(cdp)) = (reqwest::Url::parse(&valid), reqwest::Url::parse(cdp_url.trim())) {
-        let cdp_port = cdp.port_or_known_default().unwrap_or(9222);
-        let nav_port = nav.port_or_known_default();
-        if nav_port == Some(cdp_port)
-            && let (Some(nav_host), Some(cdp_host)) = (nav.host_str(), cdp.host_str())
-            && ((is_local_or_unspecified_host(nav_host) && is_local_or_unspecified_host(cdp_host))
-                || nav_host.eq_ignore_ascii_case(cdp_host))
-        {
-            bail!("blocked: navigating to the browser's own DevTools endpoint on port {cdp_port} is not allowed");
-        }
+    if is_devtools_endpoint(&valid, cdp_url) {
+        bail!(
+            "blocked: that address is the browser's own DevTools endpoint, which Omakai does not open. Use a different address."
+        );
     }
     Ok(valid)
 }
@@ -162,6 +192,27 @@ impl CdpClient {
 
     pub(crate) fn validate_nav_url(&self, raw: &str) -> Result<String> {
         validate_navigation_url_for_cdp(raw, &self.config.cdp_url)
+    }
+
+    /// Whether `url` (a live page URL or a history entry) is this browser's DevTools endpoint.
+    pub(crate) fn is_devtools_url(&self, url: &str) -> bool {
+        is_devtools_endpoint(url, &self.config.cdp_url)
+    }
+
+    /// Move a tab that ended up on the DevTools endpoint to `about:blank` and return the
+    /// error to give the model. Nothing from that page is included.
+    pub(crate) async fn leave_devtools_page(&self, target: &TargetInfo, cancel: &CancellationToken) -> String {
+        let moved = self.send_cdp(target, "Page.navigate", json!({ "url": "about:blank" }), cancel).await.is_ok();
+        if moved {
+            self.replace_tab_url(&target.id, "about:blank");
+            format!("{DEVTOOLS_PAGE_BLOCKED} The tab was moved to about:blank. Open a different page with browser__navigate.")
+        } else {
+            // Forget the tab so nothing acts on it until browser__tabs lists it again.
+            self.remove_tab_snapshot(&target.id);
+            format!(
+                "{DEVTOOLS_PAGE_BLOCKED} The tab could not be moved away. Run browser__tabs, then close it with browser__history close."
+            )
+        }
     }
 
     /// Check synchronously whether a browser process launched by Omakai is still alive.
@@ -410,22 +461,7 @@ impl CdpClient {
 
     /// List open page targets.
     pub(crate) async fn list_pages(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<Vec<TargetInfo>> {
-        let base = self.ensure_browser(allow_launch, cancel).await?;
-        let resp = self
-            .http()?
-            .get(format!("{base}/json/list"))
-            .send()
-            .await
-            .with_context(|| format!("cannot list browser tabs from {base}"))?;
-        if !resp.status().is_success() {
-            bail!("browser DevTools returned HTTP {} when listing tabs", resp.status().as_u16());
-        }
-        let targets: Vec<TargetInfo> = resp.json().await.with_context(|| {
-            format!(
-                "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
-            )
-        })?;
-        let pages: Vec<TargetInfo> = targets.into_iter().filter(|t| t.kind == "page").collect();
+        let pages = self.fetch_pages(allow_launch, cancel).await?;
         if let Ok(mut guard) = self.snapshot_cache.lock() {
             guard.retain(|id, _| pages.iter().any(|p| &p.id == id));
             for p in &pages {
@@ -446,6 +482,35 @@ impl CdpClient {
             }
         }
         Ok(pages)
+    }
+
+    /// The tab the agent is on, for a look that must change nothing: the refs the agent
+    /// holds and its choice of tab stay as they are. Never launches a browser.
+    pub(crate) async fn peek_active_page(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let pages = self.fetch_pages(false, cancel).await?;
+        let wanted = self.active_id_sync();
+        let found = pages.iter().find(|p| Some(&p.id) == wanted.as_ref()).or(pages.first());
+        found.cloned().ok_or_else(|| anyhow!("no browser tabs are open"))
+    }
+
+    /// The open tabs as the browser reports them, with nothing remembered.
+    async fn fetch_pages(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<Vec<TargetInfo>> {
+        let base = self.ensure_browser(allow_launch, cancel).await?;
+        let resp = self
+            .http()?
+            .get(format!("{base}/json/list"))
+            .send()
+            .await
+            .with_context(|| format!("cannot list browser tabs from {base}"))?;
+        if !resp.status().is_success() {
+            bail!("browser DevTools returned HTTP {} when listing tabs", resp.status().as_u16());
+        }
+        let targets: Vec<TargetInfo> = resp.json().await.with_context(|| {
+            format!(
+                "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
+            )
+        })?;
+        Ok(targets.into_iter().filter(|t| t.kind == "page").collect())
     }
 
     /// Look up one tab by id without activating or switching to it (strictly read-only).
@@ -676,11 +741,14 @@ impl CdpClient {
 
     /// Refresh a tab's cached URL from the live page (clearing stale refs), or drop the cache
     /// entry if the live URL cannot be read so subsequent calls never rely on a stale host.
-    pub(crate) async fn refresh_tab_url(&self, target: &TargetInfo, cancel: &CancellationToken) {
+    /// Fails, after moving the tab away, when the action left the tab on the DevTools endpoint.
+    pub(crate) async fn refresh_tab_url(&self, target: &TargetInfo, cancel: &CancellationToken) -> Result<(), String> {
         match self.read_live_url(target, cancel).await {
+            Ok(url) if self.is_devtools_url(&url) => return Err(self.leave_devtools_page(target, cancel).await),
             Ok(url) => self.replace_tab_url(&target.id, &url),
             Err(_) => self.remove_tab_snapshot(&target.id),
         }
+        Ok(())
     }
 
     /// Stop any Chromium process launched by Omakai itself. Never touches an external browser.
@@ -782,6 +850,57 @@ mod tests {
         assert!(validate_navigation_url_for_cdp("http://[::]:9222/json", cdp).is_err());
         assert!(validate_navigation_url_for_cdp("http://127.0.0.1:8080/app", cdp).is_ok());
         assert!(validate_navigation_url_for_cdp("https://example.com:9222/", cdp).is_ok());
+    }
+
+    #[test]
+    fn devtools_endpoint_check_reads_live_urls_too() {
+        let cdp = "http://127.0.0.1:9222";
+        assert!(is_devtools_endpoint("http://localhost:9222/json/list", cdp));
+        assert!(is_devtools_endpoint("  http://tab.localhost:9222/devtools/inspector.html?ws=x  ", cdp));
+        assert!(is_devtools_endpoint("ws://127.0.0.1:9222/devtools/page/1", cdp));
+        for other in ["about:blank", "", "not a url", "https://example.com/", "http://localhost:9223/", "chrome://version"] {
+            assert!(!is_devtools_endpoint(other, cdp), "{other}");
+        }
+    }
+
+    #[test]
+    fn navigation_url_blocks_every_loopback_spelling_on_cdp_port() {
+        let spellings = [
+            "http://foo.localhost:9222/json/list",
+            "http://a.b.LOCALHOST:9222/json/list",
+            "http://LOCALHOST.:9222/json/list",
+            "http://foo.localhost.:9222/json/list",
+            "http://127.0.0.2:9222/json/list",
+            "http://127.1:9222/json/list",
+            "http://2130706433:9222/json/list",
+            "http://0x7f.0.0.1:9222/json/list",
+            "http://0177.0.0.1:9222/json/list",
+            "http://0:9222/json/list",
+            "http://[::ffff:127.0.0.1]:9222/json/list",
+            "http://[::ffff:0.0.0.0]:9222/json/list",
+            "http://[0:0:0:0:0:0:0:1]:9222/json/list",
+            "http://0.0.0.0:9222/json/list",
+            "http://[::]:9222/json/list",
+            "https://localhost:9222/",
+        ];
+        // The spelling of the configured endpoint must not decide what is blocked.
+        for cdp in ["http://127.0.0.1:9222", "http://localhost:9222", "http://[::1]:9222", "http://devbox.example:9222"] {
+            let missed: Vec<&str> =
+                spellings.iter().copied().filter(|nav| validate_navigation_url_for_cdp(nav, cdp).is_ok()).collect();
+            assert!(missed.is_empty(), "cdp_url {cdp} let through: {missed:?}");
+        }
+        let cdp = "http://127.0.0.1:9222";
+        for fine in [
+            "http://foo.localhost:8080/app",
+            "http://localhost.example.com:9222/",
+            "https://notlocalhost:9222/",
+            "http://192.168.1.10:9222/",
+            "http://localhost/",
+        ] {
+            assert!(validate_navigation_url_for_cdp(fine, cdp).is_ok(), "{fine}");
+        }
+        // A remote endpoint (allow_remote) is still blocked by its own name.
+        assert!(validate_navigation_url_for_cdp("http://DEVBOX.example:9222/json", "http://devbox.example:9222").is_err());
     }
 
     #[test]

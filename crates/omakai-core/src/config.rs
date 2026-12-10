@@ -287,6 +287,9 @@ pub struct SkillsConfig {
     /// Also load the skills Omarchy ships for coding agents. Off by default: they are long
     /// and written for large models, and they crowd the index a small model has to read.
     pub include_omarchy: bool,
+    /// Skill names disabled by the user. Excluded from the prompt index and `load_skill`.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -409,5 +412,20 @@ model = "c"
         let p = dir.path().join("config.toml");
         std::fs::write(&p, "[agent]\nmax_stepz = 3\n").unwrap();
         assert!(Config::load_from(&p).is_err());
+    }
+
+    #[test]
+    fn skills_disabled_defaults_empty_and_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[skills]\ninclude_omarchy = true\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.skills.include_omarchy);
+        assert!(c.skills.disabled.is_empty());
+
+        std::fs::write(&p, "[skills]\ndisabled = [\"find-files\", \"omarchy-themes\"]\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(!c.skills.include_omarchy);
+        assert_eq!(c.skills.disabled, ["find-files", "omarchy-themes"]);
     }
 }

@@ -17,4 +17,5 @@ tracing.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true

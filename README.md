@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/ge
 
 It installs the latest release, or builds from source when there is none (that needs `git` and Rust). You also need one source for a model: a running [CapyCTL](https://github.com/edurdias/capyctl) with a recipe, Omarchy's local models, or any OpenAI-compatible endpoint.
 
-The installer sets up the user service, the bar widget, the menu entries and a keybinding (`SUPER + ALT + O`). To build it yourself or see what it changes, read [docs/install.md](docs/install.md). `install/uninstall.sh` takes it all back.
+The installer sets up the user service, the bar widget, the menu entries and a keybinding (`SUPER + ALT + O`). To build it yourself or see what it changes, read [docs/install.md](docs/install.md). `~/.local/share/omakai/share/install/uninstall.sh` takes it all back.
 
 ## Use
 

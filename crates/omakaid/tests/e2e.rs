@@ -139,7 +139,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
 
     let Reply::Status { status } = client.call(1, Call::Status).await else { panic!("expected status") };
     assert_eq!(status.state, State::Idle);
-    let Reply::Skills { skills } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
+    let Reply::Skills { skills, .. } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
     assert!(skills.iter().any(|s| s.name == "demo"));
 
     client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), unattended: None, asking: None })).await;
@@ -187,7 +187,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     assert_eq!(&m2[..m1.len()], &m1[..]);
     assert!(m1[0]["content"].as_str().unwrap().contains("demo: A demo skill."));
 
-    let Reply::Sessions { sessions } = client.call(4, Call::SessionsList { limit: 5 }).await else { panic!() };
+    let Reply::Sessions { sessions } = client.call(4, Call::SessionsList { limit: 5, all: false }).await else { panic!() };
     assert_eq!(sessions[0].id, session);
     let Reply::Status { status } = client.call(5, Call::Status).await else { panic!() };
     assert_eq!(status.state, State::Idle);

@@ -3,7 +3,8 @@
 //! No open ports or webhooks needed. Strictly locked to a single numeric `chat_id` so
 //! messages or button taps from any other user or chat are silently ignored.
 
-use crate::{Channel, ChannelError, Inbound, store};
+use crate::multipart::Form;
+use crate::{Channel, ChannelError, Inbound, Preview, store};
 use async_trait::async_trait;
 use omakai_proto::Decision;
 use reqwest::StatusCode;
@@ -330,6 +331,35 @@ impl Channel for Telegram {
             .send()
             .await
             .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Self::classify_http(status, &body));
+        }
+        Ok(())
+    }
+
+    async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        // Telegram takes 1024 characters under a picture.
+        let caption: String = preview.caption().chars().take(1000).collect();
+        let (content_type, body) = Form::new()
+            .text("chat_id", &self.chat_id.to_string())
+            .text("caption", &caption)
+            .file("photo", "page.jpg", "image/jpeg", &preview.jpeg)
+            .finish();
+        let resp = self
+            .http
+            .post(self.url("sendPhoto"))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                ChannelError::Temporary(format!(
+                    "cannot reach Telegram: {}",
+                    sanitize_err(&e, &self.token)
+                ))
+            })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();

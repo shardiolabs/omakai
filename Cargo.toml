@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
@@ -19,6 +19,7 @@ omakai-omarchy = { path = "crates/omakai-omarchy" }
 omakai-agent = { path = "crates/omakai-agent" }
 omakai-channels = { path = "crates/omakai-channels" }
 omakai-vault = { path = "crates/omakai-vault" }
+omakai-testkit = { path = "crates/omakai-testkit" }
 
 anyhow = "1"
 thiserror = "2"

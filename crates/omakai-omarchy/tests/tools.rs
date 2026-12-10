@@ -4,7 +4,6 @@ use omakai_core::{CancellationToken, Config, Risk, Tool, ToolCtx};
 use omakai_omarchy::{Catalog, Options, core_tools_with};
 use omakai_proto::{Approval, Decision};
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,9 +40,7 @@ impl Machine {
     }
 
     fn stub(&self, name: &str, script: &str) -> &Self {
-        let path = self.bin().join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        omakai_testkit::write_executable(&self.bin().join(name), script);
         self
     }
 
@@ -339,7 +336,8 @@ async fn catalog_is_read_from_omarchy_commands_json() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/commands.json");
     machine.stub(
         "omarchy",
-        &format!("#!/bin/sh\n[ \"$1 $2\" = 'commands --json' ] || exit 9\necho 'a warning' >&2\ncat {}\n", fixture.display()),
+        // Warnings on stderr, before and after the document, are not part of it.
+        &format!("#!/bin/sh\n[ \"$1 $2\" = 'commands --json' ] || exit 9\necho 'a warning' >&2\ncat {}\necho 'a late warning' >&2\n", fixture.display()),
     );
     machine.stub("omarchy-theme-list", "#!/bin/sh\necho Nord\necho Gruvbox\n");
     let mut options = machine.options();
@@ -625,13 +623,16 @@ async fn notify_approval_is_none_when_unavailable_or_unanswered() {
     let started = Instant::now();
     assert_eq!(omakai_omarchy::notify_approval_with(&approval(), &machine.options(), Duration::from_millis(400)).await, None);
     assert!(started.elapsed() < Duration::from_secs(5));
-    for _ in 0..50 {
-        if dismissed.exists() {
+    // Wait for what the stub wrote, not for the file: the shell creates it before `echo` runs.
+    let mut summary = String::new();
+    for _ in 0..100 {
+        summary = std::fs::read_to_string(&dismissed).unwrap_or_default();
+        if !summary.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(std::fs::read_to_string(&dismissed).unwrap().trim(), "Omakai: allow omarchy? (ap-17)");
+    assert_eq!(summary.trim(), "Omakai: allow omarchy? (ap-17)");
 
     // The sender fails (no notification server): None.
     machine.stub("omarchy-notification-send", "#!/bin/sh\nexit 1\n");
@@ -693,8 +694,6 @@ async fn shell_child_sets_no_new_privs_on_linux() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shell_sandbox_wraps_with_bwrap_and_reports_missing_binary() {
-    use std::os::unix::fs::PermissionsExt;
-
     let machine = Machine::new();
     let args_log = machine.dir.path().join("shell-bwrap.args");
     let fake_bwrap = machine.dir.path().join("fake-bwrap");
@@ -713,8 +712,7 @@ exit 2
 "#,
         log = args_log.display()
     );
-    std::fs::write(&fake_bwrap, script).unwrap();
-    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bwrap, &script);
 
     let mut config = Config::default();
     config.sandbox.shell = true;

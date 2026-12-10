@@ -4,6 +4,7 @@
 pub mod app;
 mod draw;
 pub mod picker;
+pub mod skills;
 pub mod vault;
 
 use anyhow::{Context, Result};
