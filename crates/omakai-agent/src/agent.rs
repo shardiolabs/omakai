@@ -623,7 +623,7 @@ impl Agent {
                         let reason = if let Some(site) = &decision.site {
                             // The answer covers more than this step, so the question says so.
                             format!(
-                                "{} (Yes also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
+                                "{} (Allowing also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
                                 decision.reason
                             )
                         } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {

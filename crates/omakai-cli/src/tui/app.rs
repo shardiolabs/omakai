@@ -561,7 +561,9 @@ impl App {
             let decision = match key.code {
                 // An always-ask command the window was too small to show whole cannot be allowed.
                 KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
-                KeyCode::Char('s' | 'S') if !approval.always_ask => Some(Decision::AllowSession),
+                // What always asks cannot be allowed for the session. A web site can be
+                // allowed for good, and the question says so.
+                KeyCode::Char('s' | 'S') if !approval.always_ask || approval.site.is_some() => Some(Decision::AllowSession),
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -1631,6 +1633,15 @@ mod tests {
         let about_a_site = Approval { site: Some("shop.example".into()), ..approval("a") };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval: about_a_site } });
         assert_eq!(app.approval_prompt().map(|(_, keys)| keys).as_deref(), Some("[y]es  [s] always  [n]o"));
+        // A site question always asks, and `s` still answers it; any other question that
+        // always asks ignores `s`.
+        let (mut app, id) = running();
+        let about_a_site = Approval { site: Some("shop.example".into()), always_ask: true, ..approval("a") };
+        event(&mut app, id, Event::ApprovalRequested { approval: about_a_site });
+        std::thread::sleep(APPROVAL_GRACE);
+        let sent = app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "a".into(), decision: Decision::AllowSession });
     }
 
     #[test]

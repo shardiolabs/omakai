@@ -33,12 +33,14 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             frame = client.next_frame() => frame?,
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line, approval.always_ask) {
+                    // A question about a web site can be answered for good, although it always asks.
+                    let once_only = approval.always_ask && approval.site.is_none();
+                    match parse_answer(&line, once_only) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
                         }
                         None => {
-                            if approval.always_ask {
+                            if once_only {
                                 eprint!("Please answer y or n (this action always asks): ");
                             } else {
                                 eprint!("Please answer y, s or n: ");
