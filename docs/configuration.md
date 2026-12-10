@@ -48,7 +48,7 @@ stop_timeout_secs = 60
 
 [approvals]
 timeout_secs = 120             # an unanswered request counts as a no
-notify = true                  # also ask through a desktop notification
+notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 yolo = false                   # allow everything that would ask
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
 
@@ -60,9 +60,14 @@ disabled = []                  # skill names to leave out of new chats (updated 
 call_timeout_secs = 60
 dpop = false                   # DPoP proof-of-possession for servers that ask for it
 
+[vault]
+enabled = false                # expose deferred vault__list, vault__request, and vault__exec tools
+timeout_secs = 60
+output_bytes = 8000
+
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
-                               # (does not apply to `hyprctl` or `omarchy`)
+                               # (does not apply to `hyprctl`, `omarchy`, or `vault__exec`)
 # bwrap_binary = "/usr/bin/bwrap"  # unset by default (searches PATH); set an explicit path if needed
 rw_paths = []                  # extra existing absolute paths mounted read-write in the `shell` sandbox (`/` is refused)
 ro_paths = []                  # extra existing absolute paths mounted read-only in the `shell` sandbox
@@ -99,6 +104,7 @@ Three older settings are still read, so that a file written for an earlier versi
 | Your model recipes | `~/.config/omakai/recipes/` |
 | Your triggers | `~/.config/omakai/triggers/` |
 | Your channels and their keys | `~/.config/omakai/channels/` |
+| Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
 | Sessions and state | `~/.local/state/omakai/` |
 | The browser profile Omakai launches | `~/.local/state/omakai/browser-profile` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |

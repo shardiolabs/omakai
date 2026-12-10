@@ -109,7 +109,7 @@ fn rest() -> HostOptions {
 }
 
 fn ctx() -> ToolCtx {
-    ToolCtx { session: "s".into(), cwd: Path::new("/").into(), cancel: CancellationToken::new() }
+    ToolCtx::new("s", Path::new("/").into(), CancellationToken::new())
 }
 
 #[tokio::test]

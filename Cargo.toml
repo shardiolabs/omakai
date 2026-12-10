@@ -18,6 +18,7 @@ omakai-skills = { path = "crates/omakai-skills" }
 omakai-omarchy = { path = "crates/omakai-omarchy" }
 omakai-agent = { path = "crates/omakai-agent" }
 omakai-channels = { path = "crates/omakai-channels" }
+omakai-vault = { path = "crates/omakai-vault" }
 omakai-testkit = { path = "crates/omakai-testkit" }
 
 anyhow = "1"

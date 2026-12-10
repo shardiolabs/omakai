@@ -197,7 +197,7 @@ impl Fixture {
 }
 
 fn ctx() -> ToolCtx {
-    ToolCtx { session: "s".into(), cwd: Path::new("/").into(), cancel: CancellationToken::new() }
+    ToolCtx::new("s", Path::new("/").into(), CancellationToken::new())
 }
 
 /// Do what the user's browser does: open the login address, follow the redirect to the

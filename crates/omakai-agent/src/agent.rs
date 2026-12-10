@@ -538,7 +538,7 @@ impl Agent {
         call: &ToolCall,
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
-        let decision = tool.risk(&args);
+        let decision = tool.risk_in_session(&args, turn.session);
         let started = Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone() };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);
@@ -643,7 +643,14 @@ impl Agent {
             }
         }
 
-        let ctx = ToolCtx { session: turn.session.to_string(), cwd: turn.cwd.clone(), cancel: turn.cancel.clone() };
+        let ctx = ToolCtx {
+            session: turn.session.to_string(),
+            cwd: turn.cwd.clone(),
+            cancel: turn.cancel.clone(),
+            events: Some(turn.events.clone()),
+            unattended: turn.unattended.is_some(),
+            read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
+        };
         let output = tokio::select! {
             output = tool.call(args, &ctx) => output,
             _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),

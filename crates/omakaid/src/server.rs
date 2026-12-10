@@ -235,6 +235,27 @@ impl Daemon {
                 }
             }
 
+            Call::SecretRespond { request_id, submitted, saved, entry_name, username, ephemeral_secret } => {
+                let outcome = if submitted {
+                    omakai_core::SecretOutcome::Submitted {
+                        entry_name: entry_name.unwrap_or_default(),
+                        saved,
+                        username,
+                        ephemeral_secret,
+                    }
+                } else {
+                    omakai_core::SecretOutcome::Cancelled
+                };
+                if p.hub.resolve_secret(&request_id, outcome) {
+                    Ok(Reply::Ok)
+                } else {
+                    Err(Failure::new(
+                        "not_found",
+                        format!("No pending secret request {request_id}. It may have timed out or been answered already."),
+                    ))
+                }
+            }
+
             Call::Prime { session } => {
                 // A question is coming: load a sleeping model now, then read ahead.
                 let (keeper, hub, agent) = (p.keeper.clone(), p.hub.clone(), p.agent.clone());
@@ -488,9 +509,8 @@ impl Daemon {
 /// The reply for a skill list. Disabled skills travel in their own field: a client older than
 /// that field treats everything in `skills` as in use.
 fn skills_reply(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Reply {
-    if !config.browser.enabled {
-        skills.retain(|s| s.name != crate::BROWSER_SKILL);
-    }
+    let hidden = crate::hidden_skills(config);
+    skills.retain(|s| !hidden.iter().any(|h| h.name == s.name));
     let (skills, disabled) = skills.into_iter().partition(|s| s.enabled);
     Reply::Skills { skills, disabled }
 }
