@@ -21,6 +21,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |
+| `crates/omakai-testkit` | Helpers shared by the tests of the other crates (writing a stub script that can be run at once). Dev-dependency only. |
 | `skills/` | Bundled skills, one directory each with a `SKILL.md`. |
 | `recipes/` | Model recipes that ship with Omakai: a CapyCTL `deployment.yaml` and an `omakai.toml` saying what it needs and how to download it. |
 | `shell-plugin/` | The bar widget (Quickshell QML). |
@@ -44,7 +45,7 @@ Tests must pass on Linux and macOS and must not need Omarchy, a GPU, a model or 
 
 **Tools.** The model sees six tools, always in this order: `omarchy`, `hyprctl`, `shell`, `load_skill`, `find_tools`, `call_tool`. MCP tools are reached through the last two and are never added to the list.
 
-**Risk.** Every tool call is classified `ReadOnly`, `Ask` or `Deny` in `crates/omakai-omarchy/src/policy.rs`. New behaviour must not make something run unasked that used to ask. Unattended runs (triggers) never ask: they refuse anything outside their allow-list, and yolo does not apply to them. A turn from a channel asks in the chat even with yolo on, unless that channel was set to yolo; a client cannot set this for itself (`PromptParams.asking` is never read from the socket).
+**Risk.** Every tool call is classified `ReadOnly`, `Ask` or `Deny` in `crates/omakai-omarchy/src/policy.rs`. New behaviour must not make something run unasked that used to ask. Unattended runs (triggers) never ask: they refuse anything outside their allow-list, and yolo does not apply to them. A turn from a channel asks in the chat unless yolo is on or that channel was set to yolo, and a read-only channel refuses every change whatever yolo says; a client cannot set this for itself (`PromptParams.asking` is never read from the socket).
 
 **One model request at a time.** A local server has one slot. Read-ahead calls queue and are never cancelled mid-flight; a turn waits for one in progress.
 

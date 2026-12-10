@@ -24,4 +24,5 @@ futures.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true

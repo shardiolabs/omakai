@@ -127,6 +127,8 @@ pub struct PresetOptions {
     /// Words added to a local server's command line.
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// HTTP headers for a remote server.
+    pub headers: Vec<(String, String)>,
     pub sandbox: bool,
     pub sandbox_rw: Vec<String>,
     pub sandbox_ro: Vec<String>,
@@ -192,7 +194,7 @@ impl Preset {
     /// the preset cannot work without is missing: a server added without its key would only
     /// fail later, and adding it again would be refused because the name is taken.
     pub fn build_params(&self, options: PresetOptions) -> Result<McpAddParams> {
-        let PresetOptions { name, args, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } = options;
+        let PresetOptions { name, args, env, headers, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } = options;
         let name = name.as_deref().map(str::trim).unwrap_or(self.id).to_string();
         validate_new_name(&name)?;
         let add = self.add_command(Some(&name));
@@ -205,6 +207,9 @@ impl Preset {
                     self.id
                 );
             }
+        }
+        if self.transport() == "stdio" && !headers.is_empty() {
+            bail!("`{}` is a local server, so it takes no --header; use --env KEY=VALUE instead. Run: {add}", self.id);
         }
         if let Auth::Env(var) = self.auth
             && !env.iter().any(|(key, value)| key == var && !value.is_empty())
@@ -222,7 +227,7 @@ impl Preset {
             target.push(' ');
             target.push_str(&quote(arg));
         }
-        Ok(McpAddParams { name, target, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net })
+        Ok(McpAddParams { name, target, env, headers, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net })
     }
 }
 
@@ -330,6 +335,12 @@ mod tests {
             let err = linear.build_params(bad).unwrap_err().to_string();
             assert!(err.contains("Run: omakai mcp add --preset linear"), "{err}");
         }
+
+        let header = vec![("X-Team".to_string(), "docs".to_string())];
+        let params = linear.build_params(PresetOptions { headers: header.clone(), ..Default::default() }).unwrap();
+        assert_eq!(params.headers, header);
+        let err = find_preset("memory").unwrap().build_params(PresetOptions { headers: header, ..Default::default() }).unwrap_err().to_string();
+        assert!(err.contains("--header") && err.contains("Run: omakai mcp add --preset memory"), "{err}");
 
         let err = linear.build_params(options(Some("-bad"), &[], &[])).unwrap_err().to_string();
         assert!(err.contains("server name"), "{err}");

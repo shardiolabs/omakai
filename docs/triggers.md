@@ -15,6 +15,8 @@ Omakai shows what would be affected, proposes the exact command, and schedules i
 | Command | One fixed shell command, without the model | Chores that are the same every time |
 | Prompt | A request to Omakai, in a new session | Jobs that need judgment each time |
 
+A prompt trigger's sessions are left out of `omakai sessions` and `omakai -c`. `omakai sessions --all` lists them as `trigger`, and `omakai --resume <id>` opens one to see what it did.
+
 ## Commands
 
 ```

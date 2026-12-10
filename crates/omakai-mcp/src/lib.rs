@@ -12,4 +12,6 @@ mod tool;
 pub use config::{McpFile, ServerEntry, Target};
 pub use host::{HostOptions, McpHost};
 pub use presets::{Auth, Preset, PresetOptions, catalog, find_preset};
-pub use tokens::{FileTokenStore, KeyringOrFile, MemoryTokenStore, SecretToolStore, TokenStore, default_token_store};
+pub use tokens::{
+    FileTokenStore, KeyringOrFile, MemoryTokenStore, SecretToolStore, ServerSecrets, TokenStore, default_token_store,
+};

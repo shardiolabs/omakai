@@ -71,18 +71,21 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
-    /// List skills or create one
+    /// Manage skills: list, show, enable, disable, install, remove, new, reload
     Skill {
         #[command(subcommand)]
         action: Option<SkillCmd>,
     },
-    /// List recent sessions
+    /// List recent sessions started at the desktop
     Sessions {
         /// One JSON SessionInfo per line
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Also list the sessions channels and triggers started, and where each came from
+        #[arg(long)]
+        all: bool,
     },
     /// Answer a pending approval (allow unless --deny)
     Approve {
@@ -214,7 +217,7 @@ pub enum McpCmd {
         json: bool,
     },
     /// Add a server: a URL for a remote one, a command line for a local one, or a preset
-    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server\n  omakai mcp add --preset linear\n  omakai mcp add --preset filesystem ~/Documents\n  omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>")]
+    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server\n  omakai mcp add --preset linear\n  omakai mcp add --preset filesystem ~/Documents\n  omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>")]
     Add {
         /// A ready-made connector from `omakai mcp catalog`, instead of a URL or command line
         #[arg(long, value_name = "ID")]
@@ -228,6 +231,9 @@ pub enum McpCmd {
         /// Environment for a local server, KEY=VALUE; repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// HTTP header for a remote server, KEY=VALUE; repeat for more
+        #[arg(long, value_name = "KEY=VALUE")]
+        header: Vec<String>,
         /// Run a local server inside Linux `bwrap` (bubblewrap) with `/` read-only
         #[arg(long)]
         sandbox: bool,
@@ -241,11 +247,26 @@ pub enum McpCmd {
         #[arg(long)]
         no_net: bool,
     },
+    /// Store, list or clear secrets for MCP servers (referenced as `${secret:<key>}`)
+    Secret {
+        #[command(subcommand)]
+        action: McpSecretCmd,
+    },
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
     /// Sign in to a remote server in the browser
     Login { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum McpSecretCmd {
+    /// Store a secret for a server (reads hidden input from terminal or a line from stdin)
+    Set { server: String, key: String },
+    /// List stored secret key names (never values) for a server
+    List { server: String },
+    /// Forget a stored secret for a server
+    Clear { server: String, key: String },
 }
 
 #[derive(Subcommand)]
@@ -291,10 +312,35 @@ pub enum ChannelCmd {
 
 #[derive(Subcommand)]
 pub enum SkillCmd {
+    /// List installed skills, their state and where they come from
     List {
         /// One JSON SkillInfo per line
         #[arg(long)]
         json: bool,
+    },
+    /// Show metadata, companion files and full body of one skill
+    Show {
+        name: String,
+        /// Print the protocol SkillDetail as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a disabled skill
+    Enable { name: String },
+    /// Disable a skill without deleting it
+    Disable { name: String },
+    /// Remove a user skill from ~/.config/omakai/skills/
+    Remove { name: String },
+    /// Install a skill from a local SKILL.md file, directory or raw SKILL.md https:// URL
+    Install {
+        /// Path to a SKILL.md file, a skill directory, or an https:// URL
+        source: String,
+        /// Install under a different skill name
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite an existing skill of the same name
+        #[arg(long)]
+        force: bool,
     },
     /// Create ~/.config/omakai/skills/<name>/SKILL.md from a template
     New { name: String },
@@ -405,7 +451,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Model { action } => commands::model(action).await?,
         Cmd::Mcp { action } => commands::mcp(action).await?,
         Cmd::Skill { action } => commands::skill(action).await?,
-        Cmd::Sessions { json, limit } => commands::sessions(json, limit).await?,
+        Cmd::Sessions { json, limit, all } => commands::sessions(json, limit, all).await?,
         Cmd::Approve { id, deny, session } => {
             let decision = match (deny, session) {
                 (true, _) => Decision::Deny,

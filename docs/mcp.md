@@ -7,10 +7,14 @@ omakai mcp list
 omakai mcp catalog             # ready-made servers
 omakai mcp add --preset linear
 omakai mcp add docs https://example.com/mcp
+omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'
 omakai mcp add files -- npx -y files-server
 omakai mcp add files "npx -y files-server" --env ROOT=/srv/files
 omakai mcp add files "node /srv/mcp/files-server.js" --sandbox --sandbox-rw ~/workspace --no-net
 omakai mcp login docs          # sign in to a remote server in the browser
+omakai mcp secret set docs token
+omakai mcp secret list docs
+omakai mcp secret clear docs token
 omakai mcp disable docs
 omakai mcp enable docs
 omakai mcp remove docs
@@ -22,7 +26,47 @@ MCP tools are not put in the model's prompt. Omakai searches them when a request
 
 Because MCP tool outputs and tool descriptions come from an external server, once an MCP tool (or `find_tools` listing MCP tools) returns data in a session, Omakai asks for approval before any further state-changing action for the rest of that session — even with `yolo` on (on the desktop or on a channel), and `s` / `always` applies once only. Triggers are unaffected (allow-listed commands still run; anything else is still refused). Note that MCP tools a server marks read-only (`read_only_hint`) still run without asking unless overridden below. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable this check.
 
-Remote servers that need it are signed in to with OAuth; tokens are kept on this machine.
+## Headers and secrets
+
+Remote servers that support OAuth are signed in to with `omakai mcp login <name>`. Tokens are kept in the keyring (through `secret-tool`) when there is one, else in a `0600` file under `~/.local/state/omakai/mcp-tokens/`.
+
+A remote server that wants an API key or another header takes `--header KEY=VALUE` on `omakai mcp add`, once per header. Headers are for remote servers only; a local command takes `--env`.
+
+A value given to `--header` or `--env` as plain text is stored as plain text in `~/.config/omakai/mcp.toml`. The file is written `0600`, but the key is there for anything that can read your files, and it was on the command line. To keep a key out of `mcp.toml`, store it as a secret and refer to it:
+
+```
+omakai mcp secret set docs token
+omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'
+```
+
+`omakai mcp secret set` asks for the value without showing it, or reads one line from stdin; the value is never an argument. It needs a terminal: in the chat, `/mcp secret set` answers with the command to run instead. Secrets are kept where the OAuth tokens are, one set per server. The order does not matter: a server whose secret is missing says so in `omakai mcp list`, with the command to store it, and connects as soon as the secret is stored. A secret stored for a server that is not there yet is kept, and `omakai mcp secret set` says so, in case the name was mistyped.
+
+```
+omakai mcp secret list docs    # the names, never the values
+omakai mcp secret clear docs token
+```
+
+Use single quotes around the header so the shell leaves `${...}` alone. The same can be written in `mcp.toml`:
+
+```toml
+[servers.docs]
+url = "https://example.com/mcp"
+
+[servers.docs.headers]
+Authorization = "Bearer ${secret:token}"
+X-Tenant = "${env:DOCS_TENANT}"
+```
+
+Two forms are replaced when the server connects, in `headers` and in `env`:
+
+- `${secret:<key>}`: the secret stored under that name for this server.
+- `${env:<NAME>}`: a variable from the daemon's environment.
+
+Any other `${...}` is left as it is, so a value such as `p${w0rd!}x` works unchanged. To send the text `${secret:...}` or `${env:...}` itself, double the `$`: `$${secret:...}`.
+
+Secret values are not shown by `omakai mcp list`, in errors or in the log. Removing a server forgets its login and its secrets.
+
+A redirect to another host or port is refused, so a header is never sent anywhere but the server you added. If a server has moved, add it again with its new URL.
 
 ## Per-server approval overrides
 
@@ -36,7 +80,7 @@ always_ask = ["read_file"]
 deny = ["delete_file"]
 ```
 
-`deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai daemon restart` to apply the change.
+`deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
 
 ## The catalog
 

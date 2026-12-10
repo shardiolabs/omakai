@@ -1,9 +1,9 @@
 use crate::hub::Hub;
 use anyhow::{Context, Result};
-use omakai_agent::Agent;
+use omakai_agent::{Agent, Origin};
 use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchProgress};
 use omakai_mcp::McpHost;
-use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request, SkillInfo};
+use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request};
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
@@ -18,7 +18,8 @@ pub struct Parts {
     pub agent: Arc<Agent>,
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
-    pub skills: Arc<dyn SkillSource>,
+    pub browser: Arc<omakai_browser::BrowserHost>,
+    pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
 
@@ -38,7 +39,7 @@ struct ChannelHost(Weak<Daemon>);
 
 #[async_trait::async_trait]
 impl omakai_channels::Host for ChannelHost {
-    async fn prompt(&self, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
+    async fn prompt(&self, channel: &str, params: omakai_proto::PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String> {
         let Some(daemon) = self.0.upgrade() else {
             return Err("Omakai is shutting down. Check `omakai daemon status` or restart with `omakai daemon restart`.".into());
         };
@@ -52,7 +53,8 @@ impl omakai_channels::Host for ChannelHost {
                 }
             }
         });
-        let result = daemon.prompt(0, params, &out, cancel).await;
+        // Only this call, made inside the daemon by a channel's own loop, names a channel.
+        let result = daemon.prompt(0, Origin::Channel(channel.to_string()), params, &out, cancel).await;
         drop(out);
         let _ = forward.await;
         result.map_err(|f| f.message)
@@ -60,6 +62,16 @@ impl omakai_channels::Host for ChannelHost {
 
     fn answer(&self, approval_id: &str, decision: omakai_proto::Decision) -> bool {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
+    }
+
+    async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
+        let daemon = self.0.upgrade()?;
+        let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
+        Some(omakai_channels::Preview {
+            title: shot.title,
+            host: shot.host,
+            jpeg: shot.jpeg,
+        })
     }
 }
 
@@ -207,7 +219,13 @@ impl Daemon {
                 Ok(Reply::Ok)
             }
 
-            Call::Prompt(params) => self.prompt(id, params, out, closed).await,
+            Call::Prompt(params) => {
+                // A turn from the socket is the desktop's, or a trigger's when it says nobody
+                // is there to approve. That flag only restricts the client that sets it, and
+                // nothing a client sends can make its session a channel's.
+                let origin = if params.unattended.is_some() { Origin::Trigger } else { Origin::Desktop };
+                self.prompt(id, origin, params, out, closed).await
+            }
 
             Call::Approve { approval_id, decision } => {
                 if p.hub.resolve(&approval_id, decision) {
@@ -240,7 +258,7 @@ impl Daemon {
                 }
             }
 
-            Call::SessionsList { limit } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit)? }),
+            Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
 
             Call::ModelList => Ok(Reply::Models { models: p.models.list().await? }),
@@ -327,15 +345,36 @@ impl Daemon {
                 result?;
                 Ok(Reply::McpServers { servers: p.mcp.list().await })
             }
+            Call::McpSecretSet { server, key, value } => {
+                p.mcp.secret_set(&server, &key, &value).await?;
+                Ok(Reply::Ok)
+            }
+            Call::McpSecretList { server } => {
+                let keys = p.mcp.secret_list(&server).await?;
+                Ok(Reply::McpSecrets { keys })
+            }
+            Call::McpSecretClear { server, key } => {
+                let removed = p.mcp.secret_clear(&server, &key).await?;
+                Ok(Reply::McpSecretCleared { removed })
+            }
 
-            Call::SkillsList => Ok(Reply::Skills {
-                skills: p
-                    .skills
-                    .index()
-                    .into_iter()
-                    .map(|s| SkillInfo { name: s.name, description: s.description, path: s.path.display().to_string() })
-                    .collect(),
-            }),
+            Call::SkillsList => Ok(skills_reply(&p.config, p.skills.list_all())),
+            Call::SkillShow { name } => {
+                let skill = p.skills.show(&name).map_err(|e| Failure::new("not_found", format!("{e:#}")))?;
+                Ok(Reply::Skill { skill })
+            }
+            Call::SkillSetEnabled { name, enabled } => {
+                let skills = p.skills.set_enabled(&name, enabled).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(skills_reply(&p.config, skills))
+            }
+            Call::SkillRemove { name } => {
+                let skills = p.skills.remove(&name).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(skills_reply(&p.config, skills))
+            }
+            Call::SkillInstall(params) => {
+                let skill = p.skills.install(params).await.map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
+                Ok(Reply::Skill { skill })
+            }
 
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),
 
@@ -354,9 +393,12 @@ impl Daemon {
         }
     }
 
+    /// Run a turn. `origin` is where it came from, as the caller inside the daemon knows
+    /// it: a session the turn starts keeps it for good.
     async fn prompt(
         self: &Arc<Self>,
         id: u64,
+        origin: Origin,
         params: omakai_proto::PromptParams,
         out: &mpsc::Sender<Frame>,
         closed: CancellationToken,
@@ -405,7 +447,7 @@ impl Daemon {
         let turn = {
             let agent = p.agent.clone();
             let cancel = cancel.clone();
-            tokio::spawn(async move { agent.run_turn(params, tx, cancel).await })
+            tokio::spawn(async move { agent.run_turn_from(origin, params, tx, cancel).await })
         };
 
         while let Some(event) = events.recv().await {
@@ -439,6 +481,18 @@ impl Daemon {
             Err(e) => Err(Failure::new("internal", format!("the turn crashed: {e}"))),
         }
     }
+}
+
+/// The skills a client is shown: one that belongs to a feature turned off in the
+/// configuration is left out, as it is left out of what the model sees.
+/// The reply for a skill list. Disabled skills travel in their own field: a client older than
+/// that field treats everything in `skills` as in use.
+fn skills_reply(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Reply {
+    if !config.browser.enabled {
+        skills.retain(|s| s.name != crate::BROWSER_SKILL);
+    }
+    let (skills, disabled) = skills.into_iter().partition(|s| s.enabled);
+    Reply::Skills { skills, disabled }
 }
 
 /// Bind the socket under an exclusive lockfile: private directory, private socket, and
