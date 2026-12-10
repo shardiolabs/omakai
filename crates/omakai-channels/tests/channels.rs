@@ -124,6 +124,7 @@ impl Host for Daemon {
             title: "Example Domain".into(),
             host: "example.org".into(),
             jpeg: vec![0xff, 0xd8, 0xff],
+            live_url: None,
         })
     }
 }
@@ -770,6 +771,7 @@ fn page() -> Preview {
         title: "Example Domain".into(),
         host: "example.org".into(),
         jpeg: vec![0xff, 0xd8, 0x00, 0x0d, 0x0a, 0xff, 0xd9],
+        live_url: None,
     }
 }
 
@@ -851,4 +853,36 @@ async fn telegram_sends_the_picture_as_a_photo_with_its_caption() {
         b"name=\"caption\"\r\n\r\nExample Domain\nexample.org\r\n"
     ));
     assert!(contains(body, b"name=\"photo\"; filename=\"page.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\x00\x0d\x0a\xff\xd9\r\n"));
+}
+
+#[tokio::test]
+async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_https() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":99}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+
+    // Plain http:// live_url is NOT offered on Telegram (requires Tailscale / https://).
+    let mut p_http = page();
+    p_http.live_url = Some("http://127.0.0.1:18443/s/tok".into());
+    chat.send_preview(&p_http).await.unwrap();
+
+    // Second preview in the same turn edits message 99 in place via editMessageMedia.
+    let mut p_https = page();
+    p_https.title = "Second Page".into();
+    p_https.live_url = Some("https://box.tailnet.ts.net:8443/s/tok".into());
+    chat.send_preview(&p_https).await.unwrap();
+
+    // A new turn starts a fresh card.
+    chat.begin_turn();
+    chat.send_preview(&p_https).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].0.starts_with("POST /bot123:abc/sendPhoto "));
+    assert!(!contains(&seen[0].1, b"Open browser"), "non-https live_url must not render on Telegram");
+    assert!(seen[1].0.starts_with("POST /bot123:abc/editMessageMedia "));
+    assert!(contains(&seen[1].1, b"name=\"message_id\"\r\n\r\n99\r\n"));
+    assert!(contains(&seen[1].1, b"Open browser"));
+    assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
 }

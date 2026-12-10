@@ -67,11 +67,25 @@ impl omakai_channels::Host for ChannelHost {
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
         let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
+        let live_url = daemon.parts.browser.live_url();
         Some(omakai_channels::Preview {
             title: shot.title,
             host: shot.host,
             jpeg: shot.jpeg,
+            live_url,
         })
+    }
+
+    fn set_browser_activity(&self, status: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.set_live_activity(status);
+        }
+    }
+
+    fn set_browser_turn(&self, cancel: Option<CancellationToken>) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.set_active_turn(cancel);
+        }
     }
 }
 

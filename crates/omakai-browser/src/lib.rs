@@ -4,8 +4,10 @@
 //! behind `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
 
 mod cdp;
+mod live;
 mod preview;
 mod scripts;
+mod tailscale;
 mod tools;
 mod ws;
 
@@ -14,6 +16,7 @@ pub use preview::Preview;
 
 use async_trait::async_trait;
 use cdp::CdpClient;
+use live::LiveServer;
 use omakai_core::{Config, Tool, ToolProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +25,7 @@ pub struct BrowserHost {
     enabled: bool,
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
+    live: Option<Arc<LiveServer>>,
 }
 
 impl BrowserHost {
@@ -33,7 +37,8 @@ impl BrowserHost {
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        Arc::new(Self { enabled: config.browser.enabled, cdp, tools })
+        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone()) } else { None };
+        Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live })
     }
 
     /// A picture of the page the agent is on, for a client that cannot show the browser
@@ -45,8 +50,30 @@ impl BrowserHost {
         preview::capture(&self.cdp, cancel).await
     }
 
-    /// Stop any managed Chromium process launched by Omakai itself.
+    /// Live viewer URL when `--tailscale` or `[browser]` live streaming is enabled and running.
+    pub fn live_url(&self) -> Option<String> {
+        self.live.as_ref().map(|server| server.viewer_url())
+    }
+
+    /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").
+    pub fn set_live_activity(&self, status: &str) {
+        if let Some(live) = &self.live {
+            live.set_activity(status);
+        }
+    }
+
+    /// Register or clear the active turn's cancel token so the viewer's "Stop task" button works.
+    pub fn set_active_turn(&self, cancel: Option<omakai_core::CancellationToken>) {
+        if let Some(live) = &self.live {
+            live.set_active_turn(cancel);
+        }
+    }
+
+    /// Stop any managed Chromium process launched by Omakai itself and tear down live streaming.
     pub async fn shutdown(&self) {
+        if let Some(live) = &self.live {
+            live.shutdown();
+        }
         self.cdp.shutdown().await;
     }
 }
