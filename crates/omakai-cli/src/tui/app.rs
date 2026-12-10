@@ -846,7 +846,7 @@ mod tests {
     }
 
     fn approval(id: &str) -> Approval {
-        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false }
+        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, site: None }
     }
 
     /// An app with a turn in flight; returns the turn's request id.
@@ -1237,7 +1237,7 @@ mod tests {
     fn a_letter_typed_ahead_never_answers_an_approval() {
         let mut app = App::new(false, None);
         app.input = "ye".into();
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, site: None };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
         assert_eq!(app.approvals.len(), 1);

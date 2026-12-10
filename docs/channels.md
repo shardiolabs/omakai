@@ -41,7 +41,7 @@ These work for every kind of channel:
 | You send | What happens |
 |---|---|
 | Any request | Omakai does it and answers |
-| `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation) |
+| `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web domain, `yes` covers that domain until the answer arrives and `always` remembers it across conversations; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
 

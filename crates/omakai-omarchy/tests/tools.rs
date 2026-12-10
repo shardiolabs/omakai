@@ -543,6 +543,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "this Omarchy command can change the desktop or system".into(),
         always_ask: false,
+        site: None,
     }
 }
 

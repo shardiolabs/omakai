@@ -174,6 +174,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "changes the desktop".into(),
         always_ask: false,
+        site: None,
     }
 }
 

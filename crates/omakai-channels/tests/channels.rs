@@ -65,7 +65,7 @@ impl Host for Daemon {
         }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true };
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, site: params.text.contains("site").then(|| "shop.example".to_string()) };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
@@ -634,5 +634,38 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Allow)]);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_question_about_a_site_says_what_each_answer_covers() {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "wa".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        read_only: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    write.send(Ok(Inbound::text("change the site"))).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt.starts_with("Let Omakai browse shop.example?"), "{prompt}");
+    assert!(prompt.contains("`rm x`") && prompt.contains("yes for this request, always to remember shop.example, or no"), "{prompt}");
+
+    write.send(Ok(Inbound::text("Always"))).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::AllowSession)]);
     stop.cancel();
 }

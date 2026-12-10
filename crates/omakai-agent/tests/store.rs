@@ -211,3 +211,23 @@ fn database_and_parent_directory_have_private_permissions() {
     assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn allowed_sites_persist_across_reopen_and_can_be_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(!store.is_site_allowed("example.org"));
+        store.allow_site("example.org").unwrap();
+        store.allow_site("docs.test").unwrap();
+        assert!(store.is_site_allowed("example.org"));
+        assert_eq!(store.list_allowed_sites().unwrap().len(), 2);
+    }
+    let reopened = Store::open(&db).unwrap();
+    assert!(reopened.is_site_allowed("example.org"));
+    assert!(reopened.is_site_allowed("docs.test"));
+    assert!(reopened.revoke_site("example.org").unwrap());
+    assert!(!reopened.is_site_allowed("example.org"));
+    assert!(!reopened.revoke_site("example.org").unwrap());
+}
