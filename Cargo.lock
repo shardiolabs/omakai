@@ -1686,6 +1686,7 @@ dependencies = [
  "futures",
  "omakai-channels",
  "omakai-core",
+ "omakai-mcp",
  "omakai-proto",
  "omakai-testkit",
  "omakai-vault",
