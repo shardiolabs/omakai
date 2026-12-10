@@ -26,6 +26,7 @@ struct Inner {
     keep: KeepMode,
     asleep: Option<String>,
     loading: bool,
+    artifacts_url: Option<String>,
 }
 
 pub struct Hub {
@@ -117,6 +118,12 @@ impl Hub {
         self.touch();
     }
 
+    /// Advertise the daemon's built-in loopback artifact server URL in [`Status`].
+    pub fn set_artifacts_url(&self, url: Option<String>) {
+        self.lock().artifacts_url = url;
+        self.touch();
+    }
+
     /// Whether any turn or read-ahead prime is running.
     pub fn busy(&self) -> bool {
         self.active_work.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.lock().busy.is_empty()
@@ -193,6 +200,7 @@ impl Hub {
             yolo: self.yolo(),
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
+            artifacts_url: inner.artifacts_url.clone(),
         }
     }
 }

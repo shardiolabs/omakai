@@ -26,6 +26,7 @@ The installer sets up the user service, the bar widget, the menu entries and a k
 | Chat window | `SUPER + ALT + O`, or `omakai` in a terminal |
 | One question | `omakai "switch to a dark theme"` |
 | Continue the last chat | `omakai -c` |
+| Spaces & Artifacts | `/spaces`, `/artifacts`, `Ctrl+O` in chat, or `omakai space` |
 | From your phone | WhatsApp or Telegram: `omakai channel add whatsapp` or `omakai channel add telegram --chat-id <ID>` |
 
 Omakai asks before it changes anything. Answer in the popup, the chat, or the notification.
@@ -36,6 +37,7 @@ omakai model                      pick a model
 omakai model keep always|smart    keep the model loaded, or let it sleep while unused
 omakai yolo on|off                stop or resume asking for approval
 omakai skill list                 what it knows how to do
+omakai space list                 persistent project workspaces and artifacts
 omakai trigger list               what it does on a schedule
 omakai channel                    chats that reach it (WhatsApp, Telegram)
 omakai vault                      local credential vault (metadata and secrets)
@@ -48,6 +50,7 @@ omakai doctor                     check the setup
 - [Using Omakai](docs/usage.md): chat, approvals, yolo, sessions
 - [Models](docs/models.md): sources, switching, sleeping and speed
 - [Skills](docs/skills.md): what ships, and teaching it new ones
+- [Spaces and Artifacts](docs/spaces.md): persistent workspaces, versioned artifacts, and the preview panel
 - [Triggers](docs/triggers.md): chores on a schedule
 - [Channels](docs/channels.md): reach it from WhatsApp or Telegram
 - [MCP servers](docs/mcp.md)

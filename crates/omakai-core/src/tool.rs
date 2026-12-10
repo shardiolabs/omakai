@@ -60,8 +60,11 @@ pub struct ToolCtx {
     /// Working directory of the client that sent the prompt.
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
+    /// Active Space bound to this turn, if any.
+    pub space: Option<String>,
     /// Turn event channel, allowing interactive tools (such as `vault__request`) to emit
-    /// structured prompts to the active client without breaking the 6-tool prompt.
+    /// structured prompts to the active client, and tools such as `artifact__write` to
+    /// stream UI events, without breaking the 6-tool prompt.
     pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
     /// True when the turn is running unattended (e.g. a scheduled trigger) with nobody to prompt.
     pub unattended: bool,
@@ -72,7 +75,7 @@ pub struct ToolCtx {
 
 impl ToolCtx {
     pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
-        Self { session: session.into(), cwd, cancel, events: None, unattended: false, read_only: false }
+        Self { session: session.into(), cwd, cancel, space: None, events: None, unattended: false, read_only: false }
     }
 }
 

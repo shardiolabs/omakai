@@ -142,7 +142,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     let Reply::Skills { skills, .. } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
     assert!(skills.iter().any(|s| s.name == "demo"));
 
-    client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), unattended: None, asking: None })).await;
+    client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), space: None, unattended: None, asking: None })).await;
     let mut text = String::new();
     let mut tool_ok = None;
     let mut cached = 0;

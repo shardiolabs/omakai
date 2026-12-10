@@ -135,6 +135,7 @@ fn status(state: State) -> Status {
         keep: Default::default(),
         yolo: false,
         asleep: None,
+        artifacts_url: None,
     }
 }
 
@@ -694,7 +695,7 @@ fn skill_and_session_lists_have_json() {
             source: "bundled".into(),
         },
     ];
-    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into() }];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into(), space: None }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
         // As the daemon sends it: the disabled skills in their own field.
@@ -716,7 +717,7 @@ fn skill_and_session_lists_have_json() {
 /// A daemon with one session of each origin, the desktop's the oldest. Like the real
 /// one, it lists only desktop sessions unless asked for all.
 fn daemon_with_every_origin() -> Fake {
-    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into() };
+    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into(), space: None };
     let sessions = [
         session("t3", "Tidy downloads", 3, "trigger"),
         session("c2", "Lights off", 2, "channel:telegram"),
@@ -970,7 +971,7 @@ fn a_prompt_may_contain_command_names() {
 fn one_shot_continue_uses_the_last_session() {
     let fake = Fake::start(|r| match r.call {
         Call::SessionsList { limit: 1, all: false } => {
-            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() }] })]
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into(), space: None }] })]
         }
         _ => turn(r.id),
     });
@@ -1170,4 +1171,114 @@ fn doctor_without_the_daemon_is_exit_1() {
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0);
     assert!(run.stdout.lines().nth(1).unwrap().contains("omakai model"), "{}", run.stdout);
+}
+
+/// The chat and the bar widget run commands with no input. Asking for a Space's instructions
+/// that way prints them; only text given as words or piped in replaces them.
+#[test]
+fn space_instructions_are_printed_not_erased_when_nothing_is_piped_in() {
+    let fake = Fake::down();
+    let data_dir = fake.dir.path().join("data");
+    let space = |args: &[&str], stdin: Stdio| {
+        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+            .arg("space")
+            .args(args)
+            .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+            .env("OMAKAI_CONFIG_DIR", fake.config())
+            .env("OMAKAI_DATA_DIR", &data_dir)
+            .current_dir(fake.dir.path())
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        Run::from(out)
+    };
+    let made = space(&["new", "trip", "--instructions", "Keep prices in JPY."], Stdio::null());
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    for _ in 0..2 {
+        let shown = space(&["instructions", "trip"], Stdio::null());
+        assert_eq!((shown.code, shown.stdout.trim()), (0, "Keep prices in JPY."), "{}", shown.stderr);
+    }
+    let set = space(&["instructions", "trip", "Use", "USD."], Stdio::null());
+    assert!(set.stdout.contains("Updated instructions"), "{}", set.stdout);
+    assert_eq!(space(&["instructions", "trip"], Stdio::null()).stdout.trim(), "Use USD.");
+}
+
+#[test]
+fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_stdout() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let spaces_root = data_dir.join("spaces");
+    let store = omakai_spaces::Spaces::new(spaces_root.clone());
+    store
+        .write_artifact("demo", "report", "html", Some("Report"), "<h1>Report</h1>", None)
+        .unwrap();
+
+    let server = rt.block_on(omakai_spaces::ArtifactServer::start_spaces(spaces_root, 0)).unwrap();
+    let base_url = server.base_url();
+    let token = server.token().to_string();
+    let addr = server.addr();
+
+    let fake_base = base_url.clone();
+    let fake = Fake::start(move |r| {
+        let mut s = status(State::Idle);
+        s.artifacts_url = Some(fake_base.clone());
+        vec![ok(r.id, Reply::Status { status: s })]
+    });
+    fake.stub("chromium", "printf '%s\\n' \"$@\" > \"$STUB_LOG\"");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["artifact", "open", "demo", "report"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_DATA_DIR", &data_dir)
+        .env("PATH", fake.dir.path().join("bin"))
+        .env("STUB_LOG", fake.dir.path().join("log"))
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let run = Run::from(out);
+    assert_eq!(run.code, 0, "stderr={}", run.stderr);
+    assert!(!run.stdout.contains(&token), "stdout leaked master token: {}", run.stdout);
+    assert!(!run.stdout.contains("/t/"), "stdout leaked /t/ path: {}", run.stdout);
+
+    // The browser is detached, so `omakai` returns before the stub has run. On a loaded machine
+    // the stub can take seconds to start; wait for a whole line, not just a created file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let argv = loop {
+        let log = fake.log();
+        if log.ends_with('\n') || std::time::Instant::now() >= deadline {
+            break log;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let launched = argv.trim();
+    assert!(
+        launched.starts_with(&format!("--app=http://{addr}/open/")),
+        "expected ticket URL in browser argv, got: {launched}"
+    );
+    assert!(!launched.contains(&token), "browser argv leaked master token: {launched}");
+    assert!(!launched.contains("/t/"), "browser argv leaked /t/ path: {launched}");
+
+    // Redeem the launched ticket URL once -> 302 to bound viewer; second attempt -> 403.
+    let ticket_path = launched.strip_prefix(&format!("--app=http://{addr}")).unwrap().to_string();
+    let (first, second) = rt.block_on(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let get = |path: String| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let r1 = get(ticket_path.clone()).await;
+        let r2 = get(ticket_path).await;
+        (r1, r2)
+    });
+    assert!(first.starts_with("HTTP/1.1 302 Found"), "{first}");
+    assert!(first.contains(&format!("Location: /t/{token}/view/demo/report.html\r\n")), "{first}");
+    assert!(first.contains("Cache-Control: no-store"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "{second}");
 }

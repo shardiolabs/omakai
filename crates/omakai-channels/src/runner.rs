@@ -212,6 +212,7 @@ impl Runner {
             session: self.session(),
             text: text.to_string(),
             cwd: std::env::var("HOME").ok(),
+            space: None,
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly

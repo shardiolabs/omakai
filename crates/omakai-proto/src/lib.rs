@@ -122,6 +122,9 @@ pub struct PromptParams {
     pub text: String,
     /// Working directory of the client, for the shell tool.
     pub cwd: Option<String>,
+    /// Optional Space name to attach to this turn/session (injects space instructions & artifacts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     /// Nobody is there to approve (a trigger): only these commands may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<Unattended>,
@@ -305,6 +308,8 @@ pub enum Event {
     Metrics { metrics: TurnMetrics },
     Progress { stage: String, message: String },
     AuthUrl { url: String },
+    /// An artifact inside a Space was created or updated during the turn.
+    ArtifactUpdated { artifact: ArtifactInfo },
     Status { status: Status },
 }
 
@@ -416,6 +421,9 @@ pub struct Status {
     /// The model that is asleep and loads on demand, when one is.
     #[serde(default)]
     pub asleep: Option<String>,
+    /// Loopback base URL (`http://127.0.0.1:<port>`) served by `omakaid` for Space artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -567,6 +575,9 @@ pub struct SessionInfo {
     /// field sends none, which reads as `desktop`.
     #[serde(default = "desktop_origin")]
     pub origin: String,
+    /// Space bound to this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 /// The origin of a session started at the desktop: the chat, a one-shot or the bar widget.
@@ -574,6 +585,42 @@ pub const ORIGIN_DESKTOP: &str = "desktop";
 
 fn desktop_origin() -> String {
     ORIGIN_DESKTOP.into()
+}
+
+/// A named local project workspace (instructions, optional default cwd, and versioned artifacts).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpaceInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub artifacts: u32,
+    /// Unix seconds.
+    pub updated_at: i64,
+    pub path: String,
+}
+
+/// One versioned deliverable stored inside a Space (`artifacts/<name>.<format>`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArtifactInfo {
+    pub space: String,
+    pub name: String,
+    pub title: String,
+    /// Normalized file extension, e.g. `md`, `html`, `svg`, `csv`, `txt`, `json`.
+    pub format: String,
+    pub version: u32,
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Unix seconds.
+    pub updated_at: i64,
+    pub bytes: u64,
+    /// Always `None` now: a preview URL carries the daemon's token, so it is never sent with an
+    /// artifact. Kept so that older clients and daemons still parse each other's messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -601,7 +648,7 @@ mod tests {
 
     #[test]
     fn request_wire_shape() {
-        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), cwd: None, unattended: None, asking: None }) };
+        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), cwd: None, space: None, unattended: None, asking: None }) };
         let v: serde_json::Value = serde_json::from_str(&encode(&r)).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "prompt");

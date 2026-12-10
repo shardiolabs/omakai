@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn session_rows_say_where_a_session_came_from_only_when_asked() {
-        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into() };
+        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into(), space: None };
         let sessions = [s("s1", "desktop"), s("s2", "channel:telegram")];
         assert_eq!(session_rows(&sessions[..1], 100, false), ["s1  now  1 turn  Dark theme"]);
         assert_eq!(

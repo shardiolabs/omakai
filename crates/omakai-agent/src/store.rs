@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS sessions(
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
     cut_seq       INTEGER NOT NULL DEFAULT 0,
     tainted       INTEGER NOT NULL DEFAULT 0,
-    origin        TEXT NOT NULL DEFAULT 'desktop'  -- desktop, channel:<name> or trigger
+    origin        TEXT NOT NULL DEFAULT 'desktop',  -- desktop, channel:<name> or trigger
+    space         TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages(
@@ -74,6 +75,8 @@ pub struct SessionRecord {
     pub created_at: i64,
     /// Unix seconds.
     pub updated_at: i64,
+    /// Space bound to this session, if any.
+    pub space: Option<String>,
 }
 
 /// Where a session was started. The daemon decides it from how the first turn arrived;
@@ -186,6 +189,9 @@ impl Store {
         if origin_added {
             conn.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'desktop'", [])?;
         }
+        if !columns.iter().any(|col| col == "space") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN space TEXT", [])?;
+        }
         let has_failed = conn
             .prepare("PRAGMA table_info(messages)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -229,6 +235,7 @@ impl Store {
                     origin,
                     created_at: now / 1000,
                     updated_at: now / 1000,
+                    space: None,
                 });
             }
         }
@@ -239,7 +246,7 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted, origin FROM sessions WHERE id = ?1",
+                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted, origin, space FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -251,11 +258,14 @@ impl Store {
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)? != 0,
                         r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted, origin)) = row else { return Ok(None) };
+        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted, origin, space)) = row else {
+            return Ok(None);
+        };
         let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
         Ok(Some(SessionRecord {
             id: id.to_string(),
@@ -267,12 +277,24 @@ impl Store {
             origin,
             created_at: created / 1000,
             updated_at: updated / 1000,
+            space,
         }))
     }
 
     /// Permanently mark a session as having received untrusted external content.
     pub fn mark_tainted(&self, session: &str) -> Result<()> {
         self.conn().execute("UPDATE sessions SET tainted = 1 WHERE id = ?1", params![session])?;
+        Ok(())
+    }
+
+    /// Bind or clear the Space associated with a session.
+    pub fn set_space(&self, session: &str, space: Option<&str>) -> Result<()> {
+        let changed = self
+            .conn()
+            .execute("UPDATE sessions SET space = ?2 WHERE id = ?1", params![session, space])?;
+        if changed == 0 {
+            bail!("session {session} does not exist");
+        }
         Ok(())
     }
 
@@ -399,11 +421,19 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user'),
-                    s.origin
+                    s.origin,
+                    s.space
              FROM sessions s WHERE ?2 OR s.origin = ?3 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit, all, omakai_core::proto::ORIGIN_DESKTOP], |r| {
-            Ok(SessionInfo { id: r.get(0)?, title: r.get(1)?, updated_at: r.get::<_, i64>(2)? / 1000, turns: r.get(3)?, origin: r.get(4)? })
+            Ok(SessionInfo {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                updated_at: r.get::<_, i64>(2)? / 1000,
+                turns: r.get(3)?,
+                origin: r.get(4)?,
+                space: r.get(5)?,
+            })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
@@ -453,7 +483,14 @@ impl Store {
                 }
             }
         }
-        let info = SessionInfo { id: record.id, title: record.title, updated_at: record.updated_at, turns, origin: record.origin };
+        let info = SessionInfo {
+            id: record.id,
+            title: record.title,
+            updated_at: record.updated_at,
+            turns,
+            origin: record.origin,
+            space: record.space,
+        };
         Ok((info, entries))
     }
 }

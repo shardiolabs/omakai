@@ -17,6 +17,7 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
+    pub spaces: SpacesConfig,
     pub vault: VaultConfig,
 }
 
@@ -325,6 +326,25 @@ pub struct SandboxConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct SpacesConfig {
+    /// Let the model read and write artifacts: offer the `spaces` skill and the deferred
+    /// `space__*` and `artifact__*` tools. Off by default, so a setup that does not use
+    /// Spaces sends the model nothing it did not send before. The `omakai space` and
+    /// `omakai artifact` commands work either way.
+    pub tools: bool,
+    /// Host the token-authenticated loopback HTTP server for Space artifact previews in `omakaid`.
+    /// On by default; set `false` to disable the daemon HTTP listener.
+    pub artifact_server: bool,
+}
+
+impl Default for SpacesConfig {
+    fn default() -> Self {
+        Self { tools: false, artifact_server: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VaultConfig {
     /// Expose deferred credential vault tools (`vault__list`, `vault__request`, `vault__exec`). Off by default.
     pub enabled: bool,
@@ -370,6 +390,16 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.model.provider, "capyctl");
         assert!(!c.cloud.enabled);
+        assert!(c.spaces.artifact_server);
+    }
+
+    #[test]
+    fn spaces_artifact_server_can_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[spaces]\nartifact_server = false\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(!c.spaces.artifact_server);
     }
 
     #[test]

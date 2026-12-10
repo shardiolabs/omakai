@@ -1315,6 +1315,7 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
         session: None,
         text: prompt.to_string(),
         cwd: std::env::var("HOME").ok(),
+        space: None,
         unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
         asking: None,
     };
@@ -1341,6 +1342,261 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
         triggers::summarise(true, text.trim())
     };
     Ok(Outcome { ok: !refused && finished, summary, output: log })
+}
+
+// ---- spaces & artifacts ----
+
+use crate::{ArtifactCmd, SpaceCmd};
+
+pub fn space(action: Option<SpaceCmd>) -> Result<()> {
+    let store = omakai_spaces::Spaces::default_dir();
+    match action {
+        None | Some(SpaceCmd::List { .. }) => {
+            let json = matches!(action, Some(SpaceCmd::List { json: true }));
+            let list = store.list_spaces()?;
+            if json {
+                for s in list {
+                    say(&serde_json::to_string(&s)?);
+                }
+            } else if list.is_empty() {
+                say("No spaces yet. Create one with: omakai space new <name> --description \"...\"");
+            } else {
+                let rows: Vec<Vec<String>> = list
+                    .into_iter()
+                    .map(|s| vec![s.name, format!("{} artifacts", s.artifacts), s.description])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SpaceCmd::New { name, description, cwd, instructions }) => {
+            let info = store
+                .create_space(&name, &description, cwd, instructions.as_deref())
+                .map_err(|e| Usage(format!("{e:#}")))?;
+            say(&format!("Space `{}` ready at {}", info.name, info.path));
+            say(&format!("Use it in chat with: omakai --space {}   (or `/space {}` inside chat)", info.name, info.name));
+        }
+        Some(SpaceCmd::Show { name, json }) => {
+            let detail = store
+                .get_space(&name)
+                .map_err(|e| Usage(format!("{e:#}")))?
+                .ok_or_else(|| Usage(format!("Space `{name}` was not found. List spaces with: omakai space list")))?;
+            if json {
+                say(&serde_json::json!({
+                    "space": detail.info,
+                    "instructions": detail.instructions,
+                    "artifacts": detail.artifacts,
+                })
+                .to_string());
+                return Ok(());
+            }
+            say(&format!("◆ {}", detail.info.name));
+            if !detail.info.description.is_empty() {
+                say(&format!("  {}", detail.info.description));
+            }
+            if let Some(cwd) = &detail.info.cwd {
+                say(&format!("  cwd: {cwd}"));
+            }
+            say(&format!("  path: {}", detail.info.path));
+            if !detail.instructions.trim().is_empty() {
+                say("");
+                say("Instructions:");
+                say(detail.instructions.trim());
+            }
+            say("");
+            if detail.artifacts.is_empty() {
+                say("Artifacts: (none yet)");
+            } else {
+                say("Artifacts:");
+                let rows: Vec<Vec<String>> = detail
+                    .artifacts
+                    .into_iter()
+                    .map(|a| vec![format!("{}.{}", a.name, a.format), format!("v{}", a.version), a.title])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SpaceCmd::Instructions { name, text }) => {
+            let new_text = if !text.is_empty() {
+                Some(text.join(" "))
+            } else if !std::io::stdin().is_terminal() {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                // Nothing piped in is a request to print: the chat and the bar widget run
+                // commands with no input, and that must not erase the instructions.
+                (!buf.trim().is_empty()).then_some(buf)
+            } else {
+                None
+            };
+            if let Some(inst) = new_text {
+                store.set_instructions(&name, &inst).map_err(|e| Usage(format!("{e:#}")))?;
+                say(&format!("Updated instructions for space `{name}`."));
+            } else {
+                let detail = store
+                    .get_space(&name)
+                    .map_err(|e| Usage(format!("{e:#}")))?
+                    .ok_or_else(|| Usage(format!("Space `{name}` was not found.")))?;
+                if detail.instructions.trim().is_empty() {
+                    say(&format!("Space `{name}` has no instructions yet. Set them with: omakai space instructions {name} \"...\""));
+                } else {
+                    say(detail.instructions.trim_end());
+                }
+            }
+        }
+        Some(SpaceCmd::Remove { name }) => {
+            if !store.remove_space(&name).map_err(|e| Usage(format!("{e:#}")))? {
+                return Err(Usage(format!("Space `{name}` was not found. List spaces with: omakai space list")).into());
+            }
+            say(&format!("Removed space `{name}` and its artifacts."));
+        }
+    }
+    Ok(())
+}
+
+pub async fn artifact(action: Option<ArtifactCmd>) -> Result<()> {
+    let store = omakai_spaces::Spaces::default_dir();
+    match action {
+        None | Some(ArtifactCmd::List { .. }) => {
+            let (space, json) = match action {
+                Some(ArtifactCmd::List { space, json }) => (space, json),
+                _ => (None, false),
+            };
+            let items = match space {
+                Some(sp) => store.list_artifacts(&sp).map_err(|e| Usage(format!("{e:#}")))?,
+                None => {
+                    let mut all = Vec::new();
+                    for sp in store.list_spaces()? {
+                        all.extend(store.list_artifacts(&sp.name)?);
+                    }
+                    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+                    all
+                }
+            };
+            if json {
+                for a in items {
+                    say(&serde_json::to_string(&a)?);
+                }
+            } else if items.is_empty() {
+                say("No artifacts yet. Ask Omakai to create one, or open a Space with: omakai space new <name>");
+            } else {
+                let rows: Vec<Vec<String>> = items
+                    .into_iter()
+                    .map(|a| vec![a.space, format!("{}.{}", a.name, a.format), format!("v{}", a.version), a.title])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(ArtifactCmd::Show { space, name, version }) => {
+            let art = store.read_artifact(&space, &name, version)?;
+            say(&art.content);
+        }
+        Some(ArtifactCmd::History { space, name }) => {
+            let versions = store.artifact_versions(&space, &name)?;
+            let labels: Vec<String> = versions.into_iter().map(|v| format!("v{v}")).collect();
+            say(&format!("{space}/{name}: {}", labels.join("  ")));
+        }
+        Some(ArtifactCmd::Diff { space, name, from, to }) => {
+            let diff = store.diff_artifact(&space, &name, from, to)?;
+            say(diff.trim_end());
+        }
+        Some(ArtifactCmd::Open { space, name, serve }) => {
+            let info = store
+                .find_artifact(&space, &name)?
+                .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`. List with: omakai artifact list {space}")))?;
+            let filename = format!("{}.{}", info.name, info.format);
+            // Prefer the running daemon's built-in loopback artifact server in chromeless web-app mode,
+            // using a single-use `/open/<ticket>` launch URL so the daemon token never appears in argv or stdout.
+            if !serve
+                && let Ok(mut client) = Client::connect().await
+                && let Ok(Reply::Status { status }) = client.call(Call::Status).await
+                && let Some(base) = status.artifacts_url
+            {
+                match omakai_spaces::request_panel_action(&base, &info.space, &filename, omakai_spaces::PanelMode::Focus).await {
+                    Ok(omakai_spaces::PanelAction::Navigated { .. }) => {
+                        say(&format!("Switched artifact panel to {}/{filename}.", info.space));
+                        return Ok(());
+                    }
+                    Ok(omakai_spaces::PanelAction::Open { url }) => {
+                        let _ = omakai_spaces::open_webapp(&url);
+                        say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                        return Ok(());
+                    }
+                    _ => {
+                        if let Ok(ticket_url) = omakai_spaces::request_launch_ticket(&base, &info.space, &filename).await {
+                            let _ = omakai_spaces::open_webapp(&ticket_url);
+                            say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let needs_server = serve || (info.format == "html" && store.references_sibling(&space, &info));
+            if needs_server {
+                let server = omakai_spaces::ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await?;
+                let ticket_url = server.issue_viewer_ticket(&info.space, &filename)?;
+                let _ = omakai_spaces::open_webapp(&ticket_url);
+                say(&format!("Opened {}/{filename} in artifact panel on http://{}.", info.space, server.addr()));
+                say("Press Ctrl+C to stop serving.");
+                let _ = tokio::signal::ctrl_c().await;
+            } else {
+                let _ = omakai_spaces::open_default(&info.path);
+                say(&format!("Opened {}", info.path));
+            }
+        }
+        Some(ArtifactCmd::Serve { space, open, port }) => {
+            let dir = store.artifacts_dir(&space).map_err(|e| Usage(format!("{e:#}")))?;
+            if !dir.is_dir() {
+                return Err(Usage(format!("Space `{space}` has no artifacts yet. Create one first.")).into());
+            }
+            let server = omakai_spaces::ArtifactServer::start(dir, port).await?;
+            match open {
+                Some(ref name) => {
+                    let info = store
+                        .find_artifact(&space, name)?
+                        .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`.")))?;
+                    let filename = format!("{}.{}", info.name, info.format);
+                    let ticket_url = server.issue_artifact_ticket(&filename)?;
+                    open_desktop_target(&ticket_url);
+                    say(&format!(
+                        "Serving space `{space}` artifacts on http://{} (127.0.0.1 only, no-store); opened {filename}.",
+                        server.addr()
+                    ));
+                }
+                None => {
+                    let url = server.base_url();
+                    say(&format!("Serving space `{space}` artifacts on {url} (127.0.0.1 only, no-store)."));
+                }
+            }
+            say("Press Ctrl+C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Some(ArtifactCmd::Remove { space, name }) => {
+            if !store.remove_artifact(&space, &name)? {
+                return Err(Usage(format!("No artifact `{name}` in space `{space}`.")).into());
+            }
+            say(&format!("Removed `{space}/{name}` and its history."));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort desktop opener (`xdg-open` on Linux, `open` on macOS).
+pub fn open_desktop_target(target: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    if let Some(bin) = find_in_path(opener) {
+        let _ = Command::new(bin)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 #[cfg(test)]

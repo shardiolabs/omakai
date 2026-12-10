@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, Kind, MENU_ROWS, Menu, Overlay, SessionList};
 use super::mcp::{McpModal, McpTab};
 use super::picker::Picker;
+use super::spaces::{ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
 use super::skills::{SkillsModal, SkillsView};
 use super::vault::{self, AddField, SecretPromptField, SecretPromptModal, VaultMode, VaultOverlay};
 use crate::render;
@@ -24,6 +25,7 @@ fn row_style(kind: Kind) -> Style {
         Kind::Assistant | Kind::Blank => Style::new(),
         Kind::Tool => dim(),
         Kind::ToolFailed => dim().fg(Color::Red),
+        Kind::Artifact => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         Kind::Notice => dim().add_modifier(Modifier::ITALIC),
         Kind::Error => Style::new().fg(Color::Red),
     }
@@ -142,13 +144,24 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), header_rule);
 
-    let (width, height) = (usize::from(transcript.width), usize::from(transcript.height));
+    let (chat_area, sidebar_area) = if app.sidebar_open && transcript.width >= 60 {
+        let [left, right] = Layout::horizontal([Constraint::Min(32), Constraint::Length(28)]).areas(transcript);
+        (left, Some(right))
+    } else {
+        (transcript, None)
+    };
+
+    let (width, height) = (usize::from(chat_area.width), usize::from(chat_area.height));
     app.clamp_scroll(width, height);
     let rows = app.visible(width, height);
     // Short transcripts sit at the bottom, next to the input.
-    let top = transcript.height.saturating_sub(u16::try_from(rows.len()).unwrap_or(u16::MAX));
+    let top = chat_area.height.saturating_sub(u16::try_from(rows.len()).unwrap_or(u16::MAX));
     let lines: Vec<Line> = rows.into_iter().map(|r| Line::styled(r.text, row_style(r.kind))).collect();
-    frame.render_widget(Paragraph::new(lines), Rect { y: transcript.y + top, height: transcript.height - top, ..transcript });
+    frame.render_widget(Paragraph::new(lines), Rect { y: chat_area.y + top, height: chat_area.height - top, ..chat_area });
+
+    if let Some(area) = sidebar_area {
+        space_sidebar(frame, area, app);
+    }
 
     if let Some((_, keys)) = approval {
         let mut lines: Vec<Line> = question_rows.iter().map(|row| Line::styled(row.clone(), Style::new().fg(Color::Yellow))).collect();
@@ -209,6 +222,26 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         Overlay::Sessions(list) => {
             let inner = popup(frame, transcript, " Sessions ", list.sessions.len() + 2);
             sessions(frame, inner, list);
+        }
+        Overlay::Spaces(ov) => {
+            let rows = match &ov.mode {
+                SpaceMode::List { .. } => ov.spaces.len().max(3) + 3,
+                SpaceMode::New(_) => 7,
+            };
+            let title = match &ov.mode {
+                SpaceMode::List { .. } => " Spaces ",
+                SpaceMode::New(_) => " New Space ",
+            };
+            let inner = popup(frame, transcript, title, rows);
+            spaces_overlay(frame, inner, ov);
+        }
+        Overlay::Artifacts(ov) => {
+            let title = match &ov.space_filter {
+                Some(sp) => format!(" Artifacts · {sp} "),
+                None => " Artifacts ".into(),
+            };
+            let inner = popup(frame, transcript, &title, ov.artifacts.len().max(3) + 3);
+            artifacts_overlay(frame, inner, ov);
         }
         Overlay::Vault(v) => {
             let (title, rows) = match &v.mode {
@@ -345,6 +378,100 @@ fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
     let lines = list_lines(render::session_rows(&list.sessions, now, origins), list.selected, |_| false, rows);
     frame.render_widget(Paragraph::new(lines), rows);
     frame.render_widget(Paragraph::new(Line::styled("↑↓ move · Enter open · Esc close", dim())), footer);
+}
+
+fn space_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+    let title = match &app.space {
+        Some(sp) => format!(" ◆ {sp} "),
+        None => " Artifacts ".into(),
+    };
+    let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 4 {
+        return;
+    }
+    let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    if app.sidebar_artifacts.is_empty() {
+        frame.render_widget(Paragraph::new(Line::styled("No artifacts yet.", dim())), body);
+    } else {
+        let rows: Vec<String> = app
+            .sidebar_artifacts
+            .iter()
+            .map(|a| format!("{}.{} (v{})", a.name, a.format, a.version))
+            .collect();
+        let lines = list_lines(rows, app.sidebar_selected, |_| false, body);
+        frame.render_widget(Paragraph::new(lines), body);
+    }
+    let hint = "Alt+↑↓ · Ctrl+O toggle";
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(hint, usize::from(foot.width)), dim())), foot);
+}
+
+fn spaces_overlay(frame: &mut Frame, area: Rect, ov: &SpaceOverlay) {
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    match &ov.mode {
+        SpaceMode::List { .. } => {
+            if ov.spaces.is_empty() {
+                frame.render_widget(Paragraph::new(Line::styled("No spaces yet. Press [n] to create one.", dim())), body);
+            } else {
+                let rows: Vec<String> = ov
+                    .spaces
+                    .iter()
+                    .map(|s| {
+                        let mark = if ov.active.as_deref() == Some(s.name.as_str()) { "◆" } else { "◇" };
+                        let desc = if s.description.is_empty() { String::new() } else { format!(" · {}", s.description) };
+                        format!("{mark} {:<16}  {} artifacts{desc}", s.name, s.artifacts)
+                    })
+                    .collect();
+                let lines = list_lines(rows, ov.selected, |_| false, body);
+                frame.render_widget(Paragraph::new(lines), body);
+            }
+        }
+        SpaceMode::New(form) => {
+            let fields = [
+                (NewSpaceField::Name, "Name", form.name.as_str(), "lowercase slug, e.g. japan-trip"),
+                (NewSpaceField::Description, "Desc", form.description.as_str(), "optional short summary"),
+                (NewSpaceField::Instructions, "Rules", form.instructions.as_str(), "optional INSTRUCTIONS.md"),
+            ];
+            let mut lines = Vec::new();
+            for (field, label, val, placeholder) in fields {
+                let focused = form.focus == field;
+                let prefix = if focused { "› " } else { "  " };
+                let shown = if val.is_empty() { placeholder } else { val };
+                let style = if focused {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else if val.is_empty() {
+                    dim()
+                } else {
+                    Style::new()
+                };
+                lines.push(Line::styled(render::truncate(&format!("{prefix}{label:<6} {shown}"), usize::from(body.width)), style));
+            }
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+    }
+    let foot_style = match &ov.mode {
+        SpaceMode::New(f) if f.error.is_some() => Style::new().fg(Color::Red),
+        _ => dim(),
+    };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&ov.footer(), usize::from(footer.width)), foot_style)), footer);
+}
+
+fn artifacts_overlay(frame: &mut Frame, area: Rect, ov: &ArtifactOverlay) {
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    if ov.artifacts.is_empty() {
+        frame.render_widget(Paragraph::new(Line::styled("No artifacts yet. Ask Omakai to create one.", dim())), body);
+    } else {
+        let rows: Vec<String> = ov
+            .artifacts
+            .iter()
+            .map(|a| format!("{:<14} {:<18} v{:<3} {}", a.space, format!("{}.{}", a.name, a.format), a.version, a.title))
+            .collect();
+        let lines = list_lines(rows, ov.selected, |_| false, body);
+        frame.render_widget(Paragraph::new(lines), body);
+    }
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&ov.footer(), usize::from(footer.width)), dim())), footer);
 }
 
 fn vault_popup(frame: &mut Frame, area: Rect, overlay: &VaultOverlay) {

@@ -12,6 +12,7 @@ use crate::render::{self, DIM, RESET};
 pub struct Turn {
     pub text: String,
     pub session: Option<String>,
+    pub space: Option<String>,
     pub json: bool,
     /// Nobody is there to approve: only what this allows may run.
     pub unattended: Option<omakai_proto::Unattended>,
@@ -20,7 +21,7 @@ pub struct Turn {
 /// Run the turn and return the process exit code.
 pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-    let id = client.send(Call::Prompt(PromptParams { session: turn.session, text: turn.text, cwd, unattended: turn.unattended, asking: None })).await?;
+    let id = client.send(Call::Prompt(PromptParams { session: turn.session, text: turn.text, cwd, space: turn.space, unattended: turn.unattended, asking: None })).await?;
     let mut out = Output { mid_line: false, printed: false, colour: std::io::stderr().is_terminal() };
     let interactive = !turn.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut answers: Option<mpsc::UnboundedReceiver<String>> = None;
@@ -307,6 +308,12 @@ impl Output {
             Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
             Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),
             Event::AuthUrl { url } => self.note(&format!("Open to sign in: {url}")),
+            Event::ArtifactUpdated { artifact } => {
+                self.note(&format!(
+                    "◆ artifact {}/{}.{} (v{}) — {}",
+                    artifact.space, artifact.name, artifact.format, artifact.version, artifact.path
+                ));
+            }
             // Calm output: successful tools, reasoning, metrics and status changes stay quiet.
             _ => {}
         }

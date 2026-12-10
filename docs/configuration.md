@@ -56,6 +56,10 @@ ask_after_untrusted = true     # keep asking after reading MCP or browser tool o
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
 disabled = []                  # skill names to leave out of new chats (updated by `omakai skill disable`)
 
+[spaces]
+tools = false                  # let the model read and write artifacts (the spaces skill and the space__ and artifact__ tools)
+artifact_server = true         # host the token-authenticated loopback preview server in omakaid
+
 [mcp]
 call_timeout_secs = 60
 dpop = false                   # DPoP proof-of-possession for servers that ask for it
@@ -110,6 +114,7 @@ Three older settings are still read, so that a file written for an earlier versi
 | Your channels and their keys | `~/.config/omakai/channels/` |
 | Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
 | Sessions and state | `~/.local/state/omakai/` |
+| Spaces and artifacts | `~/.local/share/omakai/spaces/` |
 | The browser profile Omakai launches | `~/.local/state/omakai/browser-profile` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |
 | Bundled model recipes | `~/.local/share/omakai/share/recipes` |

@@ -18,6 +18,9 @@ pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
 /// The bundled skill that is only offered while `[vault] enabled = true`.
 pub(crate) const VAULT_SKILL: &str = "vault";
 
+/// The bundled skill that is only offered while `[spaces] tools = true`.
+pub(crate) const SPACES_SKILL: &str = "spaces";
+
 /// A bundled skill left out because its feature is turned off in the configuration.
 pub(crate) struct Hidden {
     pub(crate) name: &'static str,
@@ -35,11 +38,14 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.vault.enabled {
         hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
     }
+    if !config.spaces.tools {
+        hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
+    }
     hidden
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
@@ -110,6 +116,7 @@ pub struct Built {
     config: Config,
     agent: Arc<omakai_agent::Agent>,
     keeper: Arc<keeper::Keeper>,
+    _artifact_server: Option<omakai_spaces::ArtifactServer>,
 }
 
 /// Wire every crate together from the directories in `paths`.
@@ -136,16 +143,44 @@ pub async fn build(config: Config) -> Result<Built> {
         adopt_channel_sessions(&store);
     }
     let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
+    let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
+    let artifact_server = if config.spaces.artifact_server {
+        match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
+            Ok(srv) => {
+                tracing::info!(addr = %srv.addr(), "serving Space artifacts on loopback");
+                Some(srv)
+            }
+            Err(e) => {
+                tracing::warn!("could not start loopback artifact server: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
+    hub.set_artifacts_url(artifacts_url.clone());
+    let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
+    // With the Space tools off, the model is offered nothing about Spaces: the answers of
+    // `find_tools` stay what they were.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![mcp.clone(), browser.clone(), vault];
+    if config.spaces.tools {
+        deferred.push(spaces_host);
+    }
+    let spaces_for_ctx = spaces.clone();
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone(), vault],
+        deferred,
         skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
         context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+        space_context: Some(Arc::new(move |name: &str| {
+            spaces_for_ctx.context_block(name).unwrap_or_default()
+        })),
     }));
 
     let keeper = {
@@ -156,7 +191,7 @@ pub async fn build(config: Config) -> Result<Built> {
     };
     let daemon =
         Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
-    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper })
+    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
 impl Built {
@@ -254,6 +289,11 @@ mod tests {
         config.vault.enabled = true;
         assert_eq!(names(&config), [VAULT_SKILL, "other"]);
         config.browser.enabled = true;
+        // The Space tools are off until asked for, and their skill says how to turn them on.
+        assert!(!config.spaces.tools);
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(SPACES_SKILL).unwrap_err().to_string().contains("is disabled"));
+        config.spaces.tools = true;
         assert!(hidden_skills(&config).is_empty());
     }
 }

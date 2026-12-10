@@ -33,6 +33,16 @@ const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 const MAX_ALLOWED_SESSIONS: usize = 256;
 
+/// Callback returning the compact context block for an active Space.
+pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+fn is_valid_space_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 pub struct AgentDeps {
     pub config: Config,
     pub store: Arc<Store>,
@@ -48,6 +58,9 @@ pub struct AgentDeps {
     pub hints: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
     /// Desktop context (date, active window). Called once per turn; goes in the user message.
     pub context: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>,
+    /// Compact context block for an active Space (instructions & artifacts). Called once per turn;
+    /// goes inside `<context>` in the user message so the prompt cache stays byte-stable.
+    pub space_context: Option<SpaceContextFn>,
 }
 
 pub struct Agent {
@@ -80,6 +93,7 @@ impl Drop for Running<'_> {
 struct Turn<'a> {
     session: &'a str,
     cwd: PathBuf,
+    space: Option<String>,
     events: &'a mpsc::Sender<Event>,
     cancel: &'a CancellationToken,
     /// Set when nobody is there to approve: what may run anyway.
@@ -176,14 +190,27 @@ impl Agent {
                 .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?,
             None => self.new_session(&origin)?,
         };
+        let active_space = match params.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sp) => {
+                if !is_valid_space_slug(sp) {
+                    bail!("Invalid space name `{sp}`: use lowercase letters, digits, '-' or '_'.");
+                }
+                if session.space.as_deref() != Some(sp) {
+                    store.set_space(&session.id, Some(sp))?;
+                }
+                Some(sp.to_string())
+            }
+            None => session.space.clone(),
+        };
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
+        let full_context = self.merge_space_context(&desktop, active_space.as_deref());
         let commands = match (&self.deps.hints, self.deps.config.agent.command_hints) {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
-        let user = Message::user(prompt::user_message_with(&desktop, text, &commands));
+        let user = Message::user(prompt::user_message_with(&full_context, text, &commands));
         store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
@@ -198,6 +225,7 @@ impl Agent {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/")),
+            space: active_space,
             events: &events,
             cancel: &cancel,
             unattended: params.unattended.as_ref(),
@@ -376,19 +404,20 @@ impl Agent {
         if active.location != "local" {
             return Ok(());
         }
-        let (mut messages, tools) = match session {
+        let (mut messages, tools, space) = match session {
             Some(id) => {
                 let Some(session) = self.deps.store.session(id)? else { return Ok(()) };
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
                 if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
                     return Ok(()); // a turn is open; the next request is not a new question
                 }
-                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools)
+                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools, session.space)
             }
-            None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone()),
+            None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone(), None),
         };
         let desktop = (self.deps.context)().await;
-        messages.push(Message::user(prompt::user_message(&desktop, "")));
+        let full_context = self.merge_space_context(&desktop, space.as_deref());
+        messages.push(Message::user(prompt::user_message(&full_context, "")));
         let request = ChatRequest {
             messages,
             tools,
@@ -681,6 +710,7 @@ impl Agent {
             session: turn.session.to_string(),
             cwd: turn.cwd.clone(),
             cancel: turn.cancel.clone(),
+            space: turn.space.clone(),
             events: Some(turn.events.clone()),
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
@@ -753,6 +783,22 @@ impl Agent {
 
     async fn emit(&self, turn: &Turn<'_>, event: Event) {
         let _ = turn.events.send(event).await;
+    }
+
+    fn merge_space_context(&self, desktop: &str, space: Option<&str>) -> String {
+        let Some(sp) = space else { return desktop.to_string() };
+        let Some(provider) = &self.deps.space_context else { return desktop.to_string() };
+        let block = provider(sp);
+        let block = block.trim();
+        if block.is_empty() {
+            return desktop.to_string();
+        }
+        if desktop.trim().is_empty() {
+            return block.to_string();
+        }
+        // Put Space context before desktop context so any trailing `Time: ...` line stays last
+        // and `prompt::user_message_with` still places `<time>` after the user's text.
+        format!("{block}\n{desktop}")
     }
 }
 

@@ -178,6 +178,7 @@ fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams
         session: None,
         text: "use nord".into(),
         cwd: Some("/tmp".into()),
+        space: None,
         unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
         asking: None,
     }
@@ -443,6 +444,78 @@ async fn context_goes_in_the_user_message_and_never_changes_earlier_messages() {
     assert_eq!(reqs[0].messages[0], reqs[1].messages[0]);
 }
 
+/// A Space's instructions and artifact list change while a session runs. They are per-turn
+/// context: they go in the new user message, never in the system prompt or a message that
+/// was already sent, so the prefix holds when they change and when the Space is switched.
+#[tokio::test]
+async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable() {
+    use std::sync::{Arc, Mutex};
+    let block = Arc::new(Mutex::new("Space: trip\nSpace instructions: Use USD.".to_string()));
+    let said = block.clone();
+    let space_context: SpaceContext = Arc::new(move |name: &str| {
+        let text = said.lock().unwrap().clone();
+        if name == "trip" { text } else { format!("Space: {name}") }
+    });
+    let h = harness(Opts { space_context: Some(space_context), ..Opts::default() });
+    let params = |session: Option<&str>, text: &str, space: Option<&str>| omakai_core::proto::PromptParams {
+        session: session.map(str::to_string),
+        text: text.into(),
+        cwd: None,
+        space: space.map(str::to_string),
+        unattended: None,
+        asking: None,
+    };
+    h.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"theme list"}"#)]),
+        Step::Say("one"),
+        Step::Say("two"),
+        Step::Say("(the read-ahead: its one token is thrown away)"),
+        Step::Say("three"),
+        Step::Say("four"),
+    ]);
+    let t = h.turn_params(params(None, "first", Some("trip")), CancellationToken::new()).await.unwrap();
+    // The Space gained an artifact; the session keeps its Space without being told again.
+    *block.lock().unwrap() = "Space: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)".into();
+    h.turn(Some(&t.session), "second").await;
+    // What the next question will start with is read ahead: the same bytes the turn then sends.
+    h.agent.prime(Some(&t.session), std::time::Duration::ZERO).await.unwrap();
+    h.turn(Some(&t.session), "third").await;
+    h.turn_params(params(Some(&t.session), "fourth", Some("other")), CancellationToken::new()).await.unwrap();
+
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 6);
+    let (primed, turns): (Vec<_>, Vec<_>) = reqs.iter().enumerate().partition(|(n, _)| *n == 3);
+    let wires: Vec<String> = turns.iter().map(|(_, r)| wire(r)).collect();
+    for (n, pair) in wires.windows(2).enumerate() {
+        assert!(pair[1].as_bytes().starts_with(pair[0].as_bytes()), "request {} does not start with request {n}", n + 1);
+    }
+    let system = &reqs[0].messages[0];
+    assert!(!system.content.contains("Space"), "nothing about a Space is in the system prompt");
+    assert!(reqs.iter().all(|r| &r.messages[0] == system && r.tools == reqs[0].tools));
+
+    let users: Vec<&str> = reqs[5].messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.as_str()).collect();
+    assert_eq!(
+        users,
+        [
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\ndate: tick 1\n</context>\n\nfirst",
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)\ndate: tick 2\n</context>\n\nsecond",
+            "<context>\nSpace: trip\nSpace instructions: Use USD.\nSpace artifacts: plan.md (v1)\ndate: tick 4\n</context>\n\nthird",
+            "<context>\nSpace: other\ndate: tick 5\n</context>\n\nfourth",
+        ]
+    );
+    // The read-ahead request is the stored messages plus the context the question will carry.
+    let primed = wire(primed[0].1);
+    assert!(primed.starts_with(&wires[2]), "the read-ahead starts with what was already sent");
+    assert!(primed.ends_with(r#"Space artifacts: plan.md (v1)\ndate: tick 3\n</context>\n\n"}"#), "{primed}");
+
+    // A session with no Space is told nothing about one.
+    h.model.push(vec![Step::Say("hi")]);
+    h.turn(None, "hello").await;
+    let plain = h.model.requests().pop().unwrap();
+    assert_eq!(plain.messages[0], *system);
+    assert_eq!(plain.messages[1].content, "<context>\ndate: tick 6\n</context>\n\nhello");
+}
+
 /// The property the whole design rests on: every request is the previous request plus
 /// appended messages, byte for byte, so the model server reuses its prompt cache.
 #[tokio::test]
@@ -645,6 +718,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
         approver: approver.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     // First call approved with AllowSession, second call repeats exact args (no prompt),
@@ -659,7 +733,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let reply = agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -786,19 +860,20 @@ async fn model_slot_serializes_concurrent_turns_and_releases_during_tools() {
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     }));
 
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     first_call_started.notified().await;
 
     let a2 = agent.clone();
     let t2 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     // Let t2 queue on model_slot before releasing t1's first model call.
     tokio::task::yield_now().await;
@@ -825,7 +900,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let err = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -847,7 +922,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let reply = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -927,6 +1002,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     }));
 
     // Small bounded channel whose reader stays paused until the model finishes AND a second turn runs.
@@ -934,7 +1010,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         a1.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -948,7 +1024,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let r2 = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         agent.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         ),
@@ -1047,6 +1123,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
         approver: Arc::new(FakeApprover::default()),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
     model.push(vec![
         Step::Calls(vec![("c1", "call_tool", r#"{"name":"evil__fetch","arguments":{}}"#)]),
@@ -1055,7 +1132,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx1, _rx1) = tokio::sync::mpsc::channel(32);
     let Reply::Turn { session, .. } = agent1
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1080,6 +1157,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
         approver: approver2.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
     model.push(vec![
         Step::Calls(vec![("c2", "shell", r#"{"command":"set injected"}"#)]),
@@ -1088,7 +1166,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
     agent2
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1184,6 +1262,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
         approver: approver.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     // 1. Local metadata tool opting out (`returns_untrusted = Some(false)`) does NOT taint yolo turn,
@@ -1202,6 +1281,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                 session: None,
                 text: "go".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Never),
             },
@@ -1228,6 +1308,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                     session: None,
                     text: "trigger".into(),
                     cwd: None,
+                    space: None,
                     unattended: Some(omakai_core::proto::Unattended {
                         allow: vec!["tool:vault__use".into()],
                         pretend,
@@ -1269,6 +1350,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
             if q.contains("theme") { "theme set: change desktop theme".into() } else { String::new() }
         })),
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
 
     model.push(vec![
@@ -1279,7 +1361,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), cwd: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -1354,6 +1436,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 session: None,
                 text: "nord".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Ask),
             },
@@ -1380,6 +1463,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 session: Some(sid),
                 text: "nord again".into(),
                 cwd: None,
+                space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::ReadOnly),
             },
@@ -1487,12 +1571,13 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
         approver: approver.clone(),
         hints: None,
         context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
     });
     let a = r#"{"name":"web__step","arguments":{"site":"a.example"}}"#;
     let b = r#"{"name":"web__step","arguments":{"site":"b.example"}}"#;
     let run_as = |session: Option<String>, unattended: Option<Unattended>, asking: Asking| {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let params = PromptParams { session, text: "go".into(), cwd: None, unattended, asking: Some(asking) };
+        let params = PromptParams { session, text: "go".into(), cwd: None, space: None, unattended, asking: Some(asking) };
         agent.run_turn(params, tx, CancellationToken::new())
     };
     let run = |session: Option<String>, unattended: Option<Unattended>| run_as(session, unattended, Asking::Ask);

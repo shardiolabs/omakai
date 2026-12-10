@@ -11,9 +11,10 @@ import qs.Ui
 //
 //   state     omakai watch --json          one Status object per line; it exits
 //                                          when the daemon goes, so it is restarted
-//   ask       omakai ask --json [--session <id>] -- <text>
+//   ask       omakai ask --json [--session <id>] [--space <name>] -- <text>
 //                                          one Event object per line, then a
-//                                          final "turn" or "error" line
+//                                          final "turn" or "error" line; --space
+//                                          when a Space is picked in Settings
 //   approve   omakai approve <id> [--deny]
 //   models    omakai model list --json     one RecipeInfo object per line, from
 //                                          every provider (capyctl, omarchy, endpoint)
@@ -25,7 +26,16 @@ import qs.Ui
 //                                          (/keep, /skills, /triggers and /connectors
 //                                          are shorter names: omakai model keep,
 //                                          skill, trigger list and mcp)
+//                                          (/spaces and /artifacts are omakai space
+//                                          list and artifact list; /space <name> and
+//                                          /space off pick the Space that ask uses)
 //   triggers  omakai trigger list --json   one object per line
+//   spaces    omakai space list --json     one SpaceInfo object per line
+//   artifacts omakai artifact list <space> --json
+//                                          one ArtifactInfo object per line, for the
+//                                          Space picked in Settings
+//   open      omakai artifact open <space> <name>
+//                                          shows an artifact in the preview panel
 //   secret    omakai vault respond <id> [--cancel | --name <n> --kind <k> ...]
 //                                          answers a Secure Store request; the secret
 //                                          goes to the command's stdin, never its argv
@@ -59,6 +69,7 @@ BarWidget {
   readonly property bool yolo: status && status.yolo === true
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
+  property var lastArtifact: null
 
   // The session the popup is talking in, so a second question follows the
   // first. A popup opened again starts a new one.
@@ -70,6 +81,9 @@ BarWidget {
   // What a slash command printed; shown instead of an answer.
   property string output: ""
   property var triggers: []
+  property var spaces: []
+  property var spaceArtifacts: []
+  property string activeSpace: ""
   // Models that cannot run on this machine are listed only on request.
   property bool showUnfit: false
   readonly property var fitModels: models.filter(function(m) { return !m.unfit_reason || m.active === true })
@@ -96,7 +110,7 @@ BarWidget {
     view = name
     popupOpen = true
     if (link !== "ok" && !watchProc.running) startWatch()
-    if (name === "menu") { refreshModels(); refreshTriggers() }
+    if (name === "menu") { refreshModels(); refreshTriggers(); refreshSpaces() }
   }
 
   onPopupOpenChanged: {
@@ -225,8 +239,10 @@ BarWidget {
     activity = ""
     askError = ""
     answered = false
+    lastArtifact = null
     var args = ["ask", "--json"]
     if (session !== "") args.push("--session", session)
+    if (activeSpace !== "") args.push("--space", activeSpace)
     askProc.command = cli(args.concat(["--", words]))
     askProc.running = true
     return true
@@ -234,6 +250,7 @@ BarWidget {
 
   function resetConversation() {
     session = ""
+    lastArtifact = null
     question = ""
     answer = ""
     output = ""
@@ -273,9 +290,13 @@ BarWidget {
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
     "/mcp                  MCP servers (also: /connectors, /mcp catalog, /mcp add --preset <id>)",
     "/channel list         chats that reach Omakai, such as WhatsApp",
+    "/spaces               your Spaces (also: /space new, show, instructions, remove)",
+    "/space <name>         ask in that Space from now on; /space off stops",
+    "/artifacts            artifacts in your Spaces (also: /artifact show, history, diff, open, remove)",
     "/doctor               check the setup"
   ]
-  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "doctor", "cancel", "model", "sessions", "daemon"]
+  readonly property var spaceWords: ["list", "new", "show", "instructions", "remove"]
+  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -285,10 +306,20 @@ BarWidget {
     if ((name === "model" || name === "models") && args.length === 0) { showView("menu"); return true }
     if (name === "new") { resetConversation(); return true }
     if (name === "help") { showOutput("/help", commandHelp.join("\n")); return true }
+    // A word after /space that is not one of the command's own is the Space to ask in.
+    if ((name === "space" || name === "spaces") && args.length > 0 && spaceWords.indexOf(args[0]) < 0) {
+      var off = args[0] === "off"
+      activeSpace = off ? "" : args[0]
+      refreshArtifacts(activeSpace)
+      showOutput("/" + line, off ? "No active Space." : "Active Space: " + args[0] + ".")
+      return true
+    }
     var argv = name === "keep" ? ["model", "keep"].concat(args)
       : name === "skills" ? (args.length === 0 ? ["skill", "list"] : ["skill"].concat(args))
       : name === "triggers" ? ["trigger", "list"]
       : name === "connectors" ? ["mcp"].concat(args)
+      : name === "spaces" ? ["space"].concat(args)
+      : name === "artifacts" ? ["artifact", "list"]
       : cliCommands.indexOf(name) >= 0 ? [name].concat(args)
       : null
     if (argv === null) { showOutput("/" + line, "Unknown command /" + name + ". Type /help for the list."); return false }
@@ -308,12 +339,61 @@ BarWidget {
     askError = ""
     activity = ""
     answered = false
+    lastArtifact = null
     output = String(text || "")
   }
 
   function refreshTriggers() {
     if (link !== "ok" || triggersProc.running) return
     triggersProc.running = true
+  }
+
+  function refreshSpaces() {
+    if (link !== "ok" || spacesProc.running) return
+    spacesProc.running = true
+  }
+
+  function refreshArtifacts(spaceName) {
+    if (!spaceName || spaceName === "") {
+      spaceArtifacts = []
+      return
+    }
+    if (link !== "ok" || artifactsProc.running) return
+    artifactsProc.command = cli(["artifact", "list", String(spaceName), "--json"])
+    artifactsProc.running = true
+  }
+
+  function selectSpace(name) {
+    var next = String(name || "")
+    activeSpace = (activeSpace === next) ? "" : next
+    refreshArtifacts(activeSpace)
+  }
+
+  function openArtifact(art) {
+    if (!art || !art.space || !art.name) return
+    // `omakai artifact open` launches the chromeless web-app panel via omakaid's built-in loopback server.
+    run(["artifact", "open", String(art.space), String(art.name)])
+  }
+
+  function readSpaces(text) {
+    var lines = String(text || "").split("\n")
+    var list = []
+    for (var i = 0; i < lines.length && list.length < 20; i++) {
+      var one = parse(lines[i])
+      if (one && typeof one.name === "string" && one.name !== "") list.push(one)
+    }
+    spaces = list
+    if (activeSpace !== "") refreshArtifacts(activeSpace)
+  }
+
+  function readArtifacts(text) {
+    var lines = String(text || "").split("\n")
+    var list = []
+    for (var i = 0; i < lines.length && list.length < 20; i++) {
+      var one = parse(lines[i])
+      if (one && typeof one.name === "string" && one.name !== "") list.push(one)
+    }
+    spaceArtifacts = list
   }
 
   function readTriggers(text) {
@@ -391,6 +471,13 @@ BarWidget {
       break
     case "progress":
       activity = String(value.message || value.stage || "")
+      break
+    case "artifact_updated":
+      if (value.artifact && value.artifact.name) {
+        lastArtifact = value.artifact
+        activity = "Saved artifact " + String(value.artifact.name) + "." + String(value.artifact.format || "md") + " (v" + String(value.artifact.version || 1) + ")"
+        refreshSpaces()
+      }
       break
     case "turn":
       // The last line of a turn. Its text only matters when nothing streamed.
@@ -585,6 +672,23 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.readTriggers(text)
+    }
+  }
+
+  Process {
+    id: spacesProc
+    command: root.cli(["space", "list", "--json"])
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readSpaces(text)
+    }
+  }
+
+  Process {
+    id: artifactsProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readArtifacts(text)
     }
   }
 
@@ -1207,6 +1311,12 @@ BarWidget {
               onClicked: root.stopAsking()
             }
             Button {
+              visible: root.lastArtifact !== null
+              text: root.lastArtifact ? "Open " + String(root.lastArtifact.name) + "." + String(root.lastArtifact.format || "md") : "Open"
+              bordered: true
+              onClicked: root.openArtifact(root.lastArtifact)
+            }
+            Button {
               text: root.answered ? "Continue in chat" : "Open chat"
               bordered: true
               onClicked: root.openChat()
@@ -1289,6 +1399,43 @@ BarWidget {
           detail: root.alwaysOn ? "Always on: uses memory all the time" : "Sleeps while unused, wakes when you open this"
           checked: root.alwaysOn
           onToggled: root.run(["model", "keep", root.alwaysOn ? "smart" : "always"])
+        }
+
+        Item { width: 1; height: Style.space(6) }
+        PanelSectionHeader {
+          text: root.activeSpace !== "" ? "SPACES  ·  ◆ " + root.activeSpace : "SPACES"
+          foreground: root.textColor
+        }
+
+        Label {
+          width: parent.width
+          visible: root.spaces.length === 0
+          text: "No spaces yet. Create one with: omakai space new <name>"
+          color: root.dimColor
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: root.spaces
+
+          MenuRow {
+            required property var modelData
+            title: "◆ " + String(modelData.name)
+            detail: String(modelData.artifacts || 0) + " artifacts" + (modelData.description ? " · " + String(modelData.description) : "")
+            checked: root.activeSpace === String(modelData.name)
+            onTriggered: root.selectSpace(modelData.name)
+          }
+        }
+
+        Repeater {
+          model: root.spaceArtifacts
+
+          MenuRow {
+            required property var modelData
+            title: "  " + String(modelData.name) + "." + String(modelData.format || "md") + " (v" + String(modelData.version || 1) + ")"
+            detail: String(modelData.title || "")
+            onTriggered: root.openArtifact(modelData)
+          }
         }
 
         Item { width: 1; height: Style.space(6) }

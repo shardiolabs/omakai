@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SecretRequest, SessionInfo, State,
+    ActiveModel, Approval, ArtifactInfo, Call, Decision, Event, Frame, PromptParams, Reply, Request, SecretRequest, SessionInfo,
+    State,
     Status, StopReason, TranscriptEntry,
 };
 
@@ -13,6 +14,7 @@ use super::mcp::{McpModal, McpOutcome};
 use super::picker::{Outcome, Picker};
 use super::skills::{SkillsModal, SkillsOutcome};
 use super::vault::{AddForm, SecretPromptModal, SecretPromptOutcome, VaultOutcome, VaultOverlay, detect_pasted_secret};
+use super::spaces::{ArtifactOutcome, ArtifactOverlay, SpaceOutcome, SpaceOverlay};
 use crate::client::LOST;
 use crate::render;
 
@@ -45,6 +47,10 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("mcp", "manage the MCP servers; or: /mcp list, catalog, add, remove, enable, disable, login, secret list|clear", Runs::Native),
     ("connectors", "the same as /mcp", Runs::Native),
     ("vault", "open credential vault; or: /vault add [name], list, check, remove", Runs::Native),
+    ("space", "switch or create a Space; or: /space <name>, /space off", Runs::Native),
+    ("spaces", "browse and switch Spaces", Runs::Native),
+    ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
+    ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
@@ -73,6 +79,13 @@ const MCP_WORDS: &[(&str, &str)] = &[
     ("login", "login <name>: sign in in the browser"),
     ("secret", "secret list <server>, secret clear <server> <key>"),
 ];
+const SPACE_WORDS: &[(&str, &str)] = &[
+    ("list", "every Space and how many artifacts it holds"),
+    ("new", "new <name>: create one; --description and --instructions say more"),
+    ("show", "show <name>: its instructions and artifacts"),
+    ("instructions", "instructions <name>: print them, or replace them with the words after"),
+    ("remove", "remove <name> and its artifacts"),
+];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
     (
@@ -82,6 +95,19 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("list", "every entry, without its secret"),
             ("check", "check <name> --origin <URL>: whether the entry is bound to that site"),
             ("remove", "remove <name> and its secret"),
+        ],
+    ),
+    ("space", SPACE_WORDS),
+    ("spaces", SPACE_WORDS),
+    (
+        "artifact",
+        &[
+            ("list", "list [space]: artifacts in one Space, or in all"),
+            ("show", "show <space> <name>: print it"),
+            ("history", "history <space> <name>: its saved versions"),
+            ("diff", "diff <space> <name>: what the last change did"),
+            ("open", "open <space> <name> in the preview panel"),
+            ("remove", "remove <space> <name> and its history"),
         ],
     ),
     ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
@@ -129,6 +155,7 @@ pub enum Entry {
     User(String),
     Assistant(String),
     Tool { call_id: String, tool: String, summary: String, done: Option<bool>, preview: String },
+    Artifact(ArtifactInfo),
     Notice(String),
     Error(String),
     /// What an `omakai` command run from a slash command printed.
@@ -141,6 +168,7 @@ pub enum Kind {
     Assistant,
     Tool,
     ToolFailed,
+    Artifact,
     Notice,
     Error,
     Blank,
@@ -204,6 +232,16 @@ pub enum Overlay {
     Skills(SkillsModal),
     Vault(VaultOverlay),
     SecretPrompt(SecretPromptModal),
+    Spaces(SpaceOverlay),
+    Artifacts(ArtifactOverlay),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRequest {
+    pub space: String,
+    pub name: String,
+    /// `true` for `Ctrl+O` toggle (collapse if already open); `false` for explicit artifact selection (focus in place).
+    pub toggle: bool,
 }
 
 #[derive(Debug, Default)]
@@ -249,6 +287,22 @@ pub struct App {
     pub to_run: Vec<Vec<String>>,
     /// Local vault operations run inside the CLI process (secrets never cross the socket).
     pub vault_actions: Vec<VaultAction>,
+    /// Active Space attached to this chat, if any.
+    pub space: Option<String>,
+    /// Sibling artifacts in the active Space, displayed in the slim Muse-style sidebar list.
+    pub sidebar_artifacts: Vec<ArtifactInfo>,
+    /// Whether the slim right-hand Space & Artifact list sidebar is shown (`Ctrl+A`).
+    pub sidebar_open: bool,
+    /// Selected artifact row inside the slim sidebar.
+    pub sidebar_selected: usize,
+    /// Most recently viewed or updated artifact `(space, name)` so `Ctrl+O` opens it directly.
+    last_artifact: Option<(String, String)>,
+    /// Built-in loopback base URL reported by `omakaid` (`Status.artifacts_url`).
+    pub artifacts_url: Option<String>,
+    /// Preview Panel requests queued for the terminal loop (`Ctrl+O` toggle or `/artifacts` open).
+    pub to_open_artifact: Vec<PanelRequest>,
+    /// Override spaces root in unit tests.
+    spaces_root: Option<std::path::PathBuf>,
     /// `--resume`: the session to open at the start.
     pub resume: Option<String>,
     /// The daemon closed the connection; the next request tries to connect again.
@@ -265,6 +319,24 @@ pub struct App {
 impl App {
     pub fn new(continue_last: bool, cwd: Option<String>) -> Self {
         Self { continue_last, cwd, next_id: 1, ..Self::default() }
+    }
+
+    pub fn with_space(mut self, space: Option<String>) -> Self {
+        self.space = space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_spaces_root(mut self, root: std::path::PathBuf) -> Self {
+        self.spaces_root = Some(root);
+        self
+    }
+
+    fn spaces_store(&self) -> omakai_spaces::Spaces {
+        match &self.spaces_root {
+            Some(root) => omakai_spaces::Spaces::new(root.clone()),
+            None => omakai_spaces::Spaces::default_dir(),
+        }
     }
 
     /// The requests to send right after connecting.
@@ -407,6 +479,56 @@ impl App {
                 }
                 return vec![];
             }
+            Overlay::Spaces(ov) => {
+                match ov.on_key(key) {
+                    SpaceOutcome::Stay => {}
+                    SpaceOutcome::Close => self.overlay = Overlay::None,
+                    SpaceOutcome::Select(name) => {
+                        self.activate_space(&name);
+                        self.overlay = Overlay::None;
+                        self.notice(format!("Active space: {name}."));
+                    }
+                    SpaceOutcome::ClearActive => {
+                        self.space = None;
+                        self.sidebar_artifacts.clear();
+                        self.sidebar_open = false;
+                        self.sidebar_selected = 0;
+                        self.overlay = Overlay::None;
+                        self.notice("Cleared active space.");
+                    }
+                    SpaceOutcome::Create { name, description, instructions } => {
+                        let store = self.spaces_store();
+                        let inst = (!instructions.is_empty()).then_some(instructions.as_str());
+                        match store.create_space(&name, &description, None, inst) {
+                            Ok(_) => {
+                                self.activate_space(&name);
+                                self.overlay = Overlay::None;
+                                self.notice(format!("Created and switched to space `{name}`."));
+                            }
+                            Err(e) => {
+                                if let Overlay::Spaces(ov) = &mut self.overlay
+                                    && let super::spaces::SpaceMode::New(ref mut form) = ov.mode
+                                {
+                                    form.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        }
+                    }
+                    SpaceOutcome::Delete(name) => {
+                        let store = self.spaces_store();
+                        let _ = store.remove_space(&name);
+                        if self.space.as_deref() == Some(name.as_str()) {
+                            self.space = None;
+                            self.sidebar_artifacts.clear();
+                            self.sidebar_open = false;
+                        }
+                        let list = store.list_spaces().unwrap_or_default();
+                        self.overlay = Overlay::Spaces(SpaceOverlay::new(list, self.space.clone()));
+                        self.notice(format!("Deleted space `{name}`."));
+                    }
+                }
+                return vec![];
+            }
             Overlay::Mcp(modal) => {
                 return match modal.on_key(key) {
                     McpOutcome::Stay => vec![],
@@ -465,6 +587,28 @@ impl App {
                             self.input.push(' ');
                         }
                         self.input.push_str(&reference);
+                    }
+                }
+                return vec![];
+            }
+            Overlay::Artifacts(ov) => {
+                match ov.on_key(key) {
+                    ArtifactOutcome::Stay => {}
+                    ArtifactOutcome::Close => self.overlay = Overlay::None,
+                    ArtifactOutcome::Preview { space, name } | ArtifactOutcome::OpenExternal { space, name } => {
+                        self.last_artifact = Some((space.clone(), name.clone()));
+                        self.to_open_artifact.push(PanelRequest { space, name, toggle: false });
+                        self.overlay = Overlay::None;
+                    }
+                    ArtifactOutcome::Delete { space, name } => {
+                        let store = self.spaces_store();
+                        let _ = store.remove_artifact(&space, &name);
+                        if let Some(ref sp) = self.space {
+                            self.sidebar_artifacts = store.list_artifacts(sp).unwrap_or_default();
+                            self.sidebar_selected = self.sidebar_selected.min(self.sidebar_artifacts.len().saturating_sub(1));
+                        }
+                        self.open_artifacts_overlay();
+                        self.notice(format!("Removed artifact `{space}/{name}`."));
                     }
                 }
                 return vec![];
@@ -575,7 +719,40 @@ impl App {
                 return vec![self.request(Call::Approve { approval_id, decision })];
             }
         }
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Char('a') if ctrl => self.toggle_artifact_sidebar(),
+            KeyCode::Char('o') if ctrl => {
+                if self.sidebar_open
+                    && let Some(art) = self.sidebar_artifacts.get(self.sidebar_selected)
+                {
+                    self.last_artifact = Some((art.space.clone(), art.name.clone()));
+                    self.to_open_artifact.push(PanelRequest {
+                        space: art.space.clone(),
+                        name: art.name.clone(),
+                        toggle: true,
+                    });
+                } else if let Some((ref sp, ref name)) = self.last_artifact {
+                    self.to_open_artifact.push(PanelRequest {
+                        space: sp.clone(),
+                        name: name.clone(),
+                        toggle: true,
+                    });
+                } else if let Some(first) = self.sidebar_artifacts.first() {
+                    self.last_artifact = Some((first.space.clone(), first.name.clone()));
+                    self.to_open_artifact.push(PanelRequest {
+                        space: first.space.clone(),
+                        name: first.name.clone(),
+                        toggle: true,
+                    });
+                } else {
+                    // Still allow Ctrl+O to collapse an already-open Preview Panel even when no artifact is selected.
+                    self.to_open_artifact.push(PanelRequest { space: String::new(), name: String::new(), toggle: true });
+                }
+            }
+            KeyCode::Char(']') if ctrl => self.cycle_sidebar_artifact(1),
+            KeyCode::Up if alt => self.cycle_sidebar_artifact(-1),
+            KeyCode::Down if alt => self.cycle_sidebar_artifact(1),
             KeyCode::Up | KeyCode::Down => self.move_in_menu(key.code == KeyCode::Down),
             KeyCode::Esc => return self.cancel_turn(),
             KeyCode::Enter => return self.enter(),
@@ -666,7 +843,14 @@ impl App {
         self.scroll = 0;
         self.streamed = false;
         self.entries.push(Entry::User(text.clone()));
-        let request = self.request(Call::Prompt(PromptParams { session: self.session.clone(), text, cwd: self.cwd.clone(), unattended: None, asking: None }));
+        let request = self.request(Call::Prompt(PromptParams {
+            session: self.session.clone(),
+            text,
+            cwd: self.cwd.clone(),
+            space: self.space.clone(),
+            unattended: None,
+            asking: None,
+        }));
         self.turn = Some(request.id);
         vec![request]
     }
@@ -821,6 +1005,40 @@ impl App {
                 vec![req]
             }
             "sessions" => vec![self.request(Call::SessionsList { limit: 20, all: args.iter().any(|a| a == "--all") })],
+            "space" | "spaces" => {
+                if let Some(arg) = args.first().map(String::as_str) {
+                    match arg {
+                        "off" | "none" | "clear" => {
+                            self.space = None;
+                            self.sidebar_artifacts.clear();
+                            self.sidebar_open = false;
+                            self.sidebar_selected = 0;
+                            self.notice("Cleared active space.");
+                        }
+                        "list" | "new" | "show" | "instructions" | "remove" => {
+                            self.run_cli(command, cli(&["space"]));
+                        }
+                        slug => {
+                            if let Err(e) = omakai_spaces::check_slug(slug) {
+                                self.entries.push(Entry::Error(format!("{e:#}")));
+                            } else {
+                                let store = self.spaces_store();
+                                let _ = store.ensure_space(slug);
+                                self.activate_space(slug);
+                                self.notice(format!("Active space: {slug}."));
+                            }
+                        }
+                    }
+                } else {
+                    let list = self.spaces_store().list_spaces().unwrap_or_default();
+                    self.overlay = Overlay::Spaces(SpaceOverlay::new(list, self.space.clone()));
+                }
+                vec![]
+            }
+            "artifacts" => {
+                self.open_artifacts_overlay();
+                vec![]
+            }
             "quit" | "q" | "exit" => {
                 self.quit = true;
                 self.cancel_turn()
@@ -849,6 +1067,66 @@ impl App {
         self.entries.push(Entry::User(format!("/{typed}")));
         self.scroll = 0;
         self.to_run.push(argv);
+    }
+
+    fn open_artifacts_overlay(&mut self) {
+        let store = self.spaces_store();
+        let items = match &self.space {
+            Some(sp) => store.list_artifacts(sp).unwrap_or_default(),
+            None => {
+                let mut all = Vec::new();
+                for sp in store.list_spaces().unwrap_or_default() {
+                    all.extend(store.list_artifacts(&sp.name).unwrap_or_default());
+                }
+                all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+                all
+            }
+        };
+        self.overlay = Overlay::Artifacts(ArtifactOverlay::new(self.space.clone(), items));
+    }
+
+    fn activate_space(&mut self, name: &str) {
+        self.space = Some(name.to_string());
+        let store = self.spaces_store();
+        self.sidebar_artifacts = store.list_artifacts(name).unwrap_or_default();
+        self.sidebar_selected = 0;
+        if let Some(first) = self.sidebar_artifacts.first() {
+            self.last_artifact = Some((first.space.clone(), first.name.clone()));
+        }
+    }
+
+    fn cycle_sidebar_artifact(&mut self, delta: isize) {
+        let store = self.spaces_store();
+        if let Some(ref sp) = self.space {
+            self.sidebar_artifacts = store.list_artifacts(sp).unwrap_or_default();
+        }
+        if self.sidebar_artifacts.is_empty() {
+            return;
+        }
+        let n = self.sidebar_artifacts.len() as isize;
+        self.sidebar_selected = ((self.sidebar_selected as isize + delta).rem_euclid(n)) as usize;
+        if let Some(art) = self.sidebar_artifacts.get(self.sidebar_selected) {
+            self.last_artifact = Some((art.space.clone(), art.name.clone()));
+        }
+    }
+
+    fn toggle_artifact_sidebar(&mut self) {
+        if self.sidebar_open {
+            self.sidebar_open = false;
+            return;
+        }
+        let store = self.spaces_store();
+        if let Some(ref sp) = self.space {
+            self.sidebar_artifacts = store.list_artifacts(sp).unwrap_or_default();
+        } else {
+            let mut all = Vec::new();
+            for sp in store.list_spaces().unwrap_or_default() {
+                all.extend(store.list_artifacts(&sp.name).unwrap_or_default());
+            }
+            self.sidebar_artifacts = all;
+        }
+        self.sidebar_selected = self.sidebar_selected.min(self.sidebar_artifacts.len().saturating_sub(1));
+        self.sidebar_open = true;
     }
 
     // ---- frames ----
@@ -936,6 +1214,9 @@ impl App {
         self.yolo = status.yolo;
         self.keep = status.keep;
         self.asleep = status.asleep;
+        if status.artifacts_url.is_some() {
+            self.artifacts_url = status.artifacts_url;
+        }
         // Surface pending secret requests from other sessions (for example a WhatsApp channel turn)
         // so opening `omakai` on the desktop lets the user answer them immediately.
         for req in &status.pending_secrets {
@@ -1008,6 +1289,15 @@ impl App {
                 }
                 self.notice(format!("Open to sign in: {url}"));
             }
+            Event::ArtifactUpdated { artifact } => {
+                let store = self.spaces_store();
+                self.sidebar_artifacts = store.list_artifacts(&artifact.space).unwrap_or_default();
+                self.last_artifact = Some((artifact.space.clone(), artifact.name.clone()));
+                if let Some(pos) = self.sidebar_artifacts.iter().position(|a| a.name == artifact.name && a.space == artifact.space) {
+                    self.sidebar_selected = pos;
+                }
+                self.entries.push(Entry::Artifact(artifact));
+            }
             Event::Status { status } => self.on_status(status),
         }
     }
@@ -1065,6 +1355,9 @@ impl App {
                     return vec![];
                 }
                 self.session = Some(session.id);
+                if self.space.is_none() && session.space.is_some() {
+                    self.space = session.space;
+                }
                 self.entries = entries.into_iter().map(from_transcript).collect();
                 self.approvals.clear();
                 self.cache = None;
@@ -1151,6 +1444,13 @@ impl App {
                     let line = if tail.is_empty() { format!("{mark} {what}") } else { format!("{mark} {what} — {tail}") };
                     push(kind, render::truncate(&line, width));
                 }
+                Entry::Artifact(art) => {
+                    let line = format!(
+                        "◆ Artifact: {}/{}.{} (v{}) — {}  [Ctrl+O toggle preview · /artifacts]",
+                        art.space, art.name, art.format, art.version, art.title
+                    );
+                    push(Kind::Artifact, render::truncate(&line, width));
+                }
                 Entry::Notice(text) => {
                     for line in render::wrap(text, width) {
                         push(Kind::Notice, line);
@@ -1208,6 +1508,9 @@ impl App {
             Some((_, 0)) | None => {}
             Some((connected, total)) => second.push(format!("MCP {connected}/{total} connected")),
         }
+        if let Some(ref sp) = self.space {
+            second.push(format!("◆ space: {sp}"));
+        }
         match self.vault_status {
             Some((0, _)) | None => {}
             Some((count, true)) => second.push(format!("vault {count}")),
@@ -1236,6 +1539,9 @@ impl App {
             }
             .to_string(),
         );
+        if let Some(ref sp) = self.space {
+            parts.push(format!("◆ {sp}"));
+        }
         if let Some((cached, prompt)) = self.cache {
             parts.push(format!("cache {cached}/{prompt}"));
         }
@@ -1362,6 +1668,7 @@ mod tests {
             keep: Default::default(),
             yolo: false,
             asleep: None,
+            artifacts_url: None,
         }
     }
 
@@ -1402,7 +1709,7 @@ mod tests {
         let mut app = App::new(false, Some("/home/me".into()));
         let sent = type_text(&mut app, "  hello  ");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), cwd: Some("/home/me".into()), unattended: None, asking: None }));
+        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), cwd: Some("/home/me".into()), space: None, unattended: None, asking: None }));
         assert!(app.busy());
         assert_eq!(app.input, "");
         assert_eq!(app.entries, [Entry::User("hello".into())]);
@@ -1587,14 +1894,14 @@ mod tests {
 
     fn sessions() -> Vec<SessionInfo> {
         vec![
-            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1, origin: "desktop".into() },
-            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4, origin: "desktop".into() },
+            SessionInfo { id: "s2".into(), title: "Newest".into(), updated_at: 2, turns: 1, origin: "desktop".into(), space: None },
+            SessionInfo { id: "s1".into(), title: "Older".into(), updated_at: 1, turns: 4, origin: "desktop".into(), space: None },
         ]
     }
 
     fn transcript(id: &str) -> Reply {
         Reply::Transcript {
-            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() },
+            session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into(), space: None },
             entries: vec![
                 TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None, failed: false },
                 TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()), failed: false },
@@ -1879,6 +2186,7 @@ mod tests {
                 Runs::Alias(front) => front.to_vec(),
                 _ if *name == "skills" => vec!["skill"],
                 _ if *name == "connectors" => vec!["mcp"],
+                _ if *name == "spaces" => vec!["space"],
                 _ => vec![*name],
             };
             let command = path.iter().fold(&cli, |at, word| at.find_subcommand(word).unwrap_or_else(|| panic!("omakai has no `{}`", path.join(" "))));
@@ -1928,6 +2236,65 @@ mod tests {
         let first = app.on_reconnect();
         assert_eq!(first.iter().map(|r| r.call.clone()).collect::<Vec<_>>(), [Call::Status, Call::Subscribe]);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("again")));
+    }
+
+    #[test]
+    fn space_overlay_artifact_events_and_drawer_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = omakai_spaces::Spaces::new(dir.path().to_path_buf());
+        store
+            .create_space("japan-trip", "Tokyo + Kyoto", None, Some("Use USD & JPY."))
+            .unwrap();
+        let w1 = store
+            .write_artifact("japan-trip", "itinerary", "md", Some("Itinerary"), "# Day 1\nTokyo\n", None)
+            .unwrap();
+        let w2 = store
+            .write_artifact("japan-trip", "itinerary", "md", Some("Itinerary"), "# Day 1\nTokyo\n# Day 2\nKyoto\n", None)
+            .unwrap();
+        assert_eq!(w1.info.version, 1);
+        assert_eq!(w2.info.version, 2);
+
+        let mut app = App::new(false, None).with_spaces_root(dir.path().to_path_buf());
+
+        // `/space` opens the Space switcher overlay and Enter selects `japan-trip` without crowding chat.
+        assert!(type_text(&mut app, "/space").is_empty());
+        assert!(matches!(app.overlay, Overlay::Spaces(_)));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.space.as_deref(), Some("japan-trip"));
+        assert!(app.header()[1].contains("◆ space: japan-trip"));
+        assert!(!app.sidebar_open, "chat stays full-width unless user toggles Ctrl+A");
+
+        // Sending a prompt attaches `space: Some("japan-trip")`.
+        let sent = type_text(&mut app, "update itinerary");
+        assert!(matches!(&sent[0].call, Call::Prompt(p) if p.space.as_deref() == Some("japan-trip")));
+
+        // `Event::ArtifactUpdated` adds an inline Artifact card without popping a raw text box over chat.
+        event(&mut app, sent[0].id, Event::ArtifactUpdated { artifact: w2.info.clone() });
+        assert!(matches!(app.entries.last(), Some(Entry::Artifact(a)) if a.name == "itinerary" && a.version == 2));
+        assert!(!app.sidebar_open);
+
+        // Ctrl+O toggles the artifact in the right-side Preview Panel; `/artifacts` Enter focuses in place; Ctrl+A toggles the slim sidebar list.
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.to_open_artifact,
+            vec![PanelRequest { space: "japan-trip".to_string(), name: "itinerary".to_string(), toggle: true }]
+        );
+        app.to_open_artifact.clear();
+
+        assert!(type_text(&mut app, "/artifacts").is_empty());
+        assert!(matches!(app.overlay, Overlay::Artifacts(_)));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(
+            app.to_open_artifact,
+            vec![PanelRequest { space: "japan-trip".to_string(), name: "itinerary".to_string(), toggle: false }]
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_artifacts.len(), 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(!app.sidebar_open);
     }
 
     #[test]

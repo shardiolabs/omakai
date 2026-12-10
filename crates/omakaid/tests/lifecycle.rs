@@ -167,6 +167,7 @@ async fn disconnect_mid_approval_clears_pending_and_lock_prevents_second_daemon(
                 session: None,
                 text: "trigger approval".into(),
                 cwd: Some(home.path().display().to_string()),
+                space: None,
                 unattended: None,
                 asking: None,
             }),

@@ -19,6 +19,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-browser` | Native CDP browser navigation (`browser__*` deferred tools). |
 | `crates/omakai-mcp` | MCP host: stdio and HTTP servers, OAuth. |
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
+| `crates/omakai-spaces` | Persistent local Spaces (instructions + project context) and versioned Artifacts (`space__*`, `artifact__*`), plus a loopback HTTP server so sibling HTML/JSON/SVG artifacts reach each other. |
 | `crates/omakai-vault` | Optional local origin-bound credential vault (`vault__list`, `vault__request`, `vault__exec`), keyring/file secret storage, TOTP, output redaction. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |

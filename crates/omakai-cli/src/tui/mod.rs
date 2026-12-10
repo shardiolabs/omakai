@@ -7,22 +7,25 @@ pub mod mcp;
 pub mod picker;
 pub mod skills;
 pub mod vault;
+pub mod spaces;
 
+use std::collections::HashMap;
 use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
 use omakai_proto::{ActiveModel, Call, Event, Frame, RecipeInfo, Reply};
+use omakai_spaces::{ArtifactServer, PanelAction, PanelMode, Spaces, request_launch_ticket, request_panel_action};
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::client::{Client, DaemonError, LOST};
-use app::{App, VaultAction, VaultEvent};
+use app::{App, PanelRequest, VaultAction, VaultEvent};
 use omakai_vault::Vault;
 use picker::{Outcome, Picker};
 
 /// Run the full-screen chat until the user quits.
-pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String>) -> Result<()> {
+pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String>, space: Option<String>) -> Result<()> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-    let mut app = App::new(continue_last, cwd);
+    let mut app = App::new(continue_last, cwd).with_space(space);
     app.resume = resume;
     let vault_enabled = omakai_core::Config::load().map(|c| c.vault.enabled).unwrap_or(false);
     let vault_count = Vault::default_paths().list().map(|entries| entries.len()).unwrap_or(0);
@@ -44,6 +47,9 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
     let mut connected = true;
     // What `omakai` commands run for slash commands printed.
     let (printed, mut outputs) = tokio::sync::mpsc::channel::<String>(8);
+    // TUI-scoped loopback servers for HTML artifacts so sibling files (e.g. ./data.json) load
+    // without file:// CORS errors; dropped automatically when the chat exits.
+    let mut artifact_servers: HashMap<String, ArtifactServer> = HashMap::new();
     // Local vault operations run directly in the CLI process so secrets never cross the socket.
     let (vault_tx, mut vault_rx) = tokio::sync::mpsc::channel::<VaultEvent>(8);
     while !app.quit {
@@ -105,6 +111,12 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 let _ = printed.send(run_omakai(argv).await).await;
             });
         }
+        let to_open: Vec<PanelRequest> = std::mem::take(&mut app.to_open_artifact);
+        let daemon_base = app.artifacts_url.clone();
+        for req in to_open {
+            let msg = open_tui_artifact(&mut artifact_servers, daemon_base.as_deref(), &req).await;
+            app.on_command_output(msg);
+        }
         for action in app.vault_actions.drain(..) {
             let tx = vault_tx.clone();
             tokio::spawn(async move {
@@ -113,6 +125,103 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
         }
     }
     Ok(())
+}
+
+async fn open_tui_artifact(
+    servers: &mut HashMap<String, ArtifactServer>,
+    daemon_base: Option<&str>,
+    req: &PanelRequest,
+) -> String {
+    let mode = if req.toggle { PanelMode::Toggle } else { PanelMode::Focus };
+    let resolved = if req.space.is_empty() || req.name.is_empty() {
+        None
+    } else {
+        let store = Spaces::default_dir();
+        match store.find_artifact(&req.space, &req.name) {
+            Ok(Some(info)) => Some(info),
+            Ok(None) => return format!("Artifact `{}/{}` was not found.", req.space, req.name),
+            Err(e) => return format!("{e:#}"),
+        }
+    };
+    let (space, filename) = match &resolved {
+        Some(info) => (info.space.clone(), format!("{}.{}", info.name, info.format)),
+        None => (String::new(), String::new()),
+    };
+
+    // Prefer omakaid's built-in loopback server with the chromeless `/view/<space>/<file>` shell
+    // so Ctrl+O cleanly toggles the live panel open/collapsed and `/artifacts` switches in place.
+    if let Some(base) = daemon_base {
+        match request_panel_action(base, &space, &filename, mode).await {
+            Ok(PanelAction::Closed) => return "Collapsed artifact preview panel.".into(),
+            Ok(PanelAction::Navigated { .. }) => {
+                return format!("Switched preview panel to {space}/{filename}.");
+            }
+            Ok(PanelAction::Open { url }) => {
+                return match omakai_spaces::open_webapp(&url) {
+                    Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                    Err(e) => format!("Could not open preview panel: {e:#}"),
+                };
+            }
+            Ok(PanelAction::None) => {
+                return "No artifact to preview yet. Open one with /artifacts.".into();
+            }
+            Err(_) if !space.is_empty() => {
+                return match request_launch_ticket(base, &space, &filename).await {
+                    Ok(ticket_url) => match omakai_spaces::open_webapp(&ticket_url) {
+                        Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                        Err(e) => format!("Could not open preview panel: {e:#}"),
+                    },
+                    Err(e) => format!("Could not reach preview panel server: {e:#}"),
+                };
+            }
+            Err(e) => return format!("Could not reach preview panel server: {e:#}"),
+        }
+    }
+
+    // Fallback when connected to an older daemon without `artifacts_url`: host a TUI-scoped server.
+    if let Some(srv) = servers.get("__spaces__") {
+        let base = srv.base_url();
+        match request_panel_action(&base, &space, &filename, mode).await {
+            Ok(PanelAction::Closed) => return "Collapsed artifact preview panel.".into(),
+            Ok(PanelAction::Navigated { .. }) => {
+                return format!("Switched preview panel to {space}/{filename}.");
+            }
+            Ok(PanelAction::Open { url }) => {
+                return match omakai_spaces::open_webapp(&url) {
+                    Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                    Err(e) => format!("Could not open preview panel: {e:#}"),
+                };
+            }
+            Ok(PanelAction::None) => {
+                return "No artifact to preview yet. Open one with /artifacts.".into();
+            }
+            Err(_) => {}
+        }
+    }
+
+    let Some(info) = resolved else {
+        return "No artifact to preview yet. Open one with /artifacts.".into();
+    };
+    let store = Spaces::default_dir();
+    if !servers.contains_key("__spaces__") {
+        match ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await {
+            Ok(srv) => {
+                servers.insert("__spaces__".to_string(), srv);
+            }
+            Err(e) => return format!("Could not start local artifact panel: {e:#}"),
+        }
+    }
+    if let Some(srv) = servers.get("__spaces__") {
+        return match srv.issue_viewer_ticket(&info.space, &filename) {
+            Ok(ticket_url) => match omakai_spaces::open_webapp(&ticket_url) {
+                Ok(_) => format!("Opened {space}/{filename} in preview panel (Ctrl+O to collapse)."),
+                Err(e) => format!("Could not open preview panel: {e:#}"),
+            },
+            Err(e) => format!("Could not open preview panel: {e:#}"),
+        };
+    }
+    let _ = omakai_spaces::open_default(&info.path);
+    format!("Opened {}", info.path)
 }
 
 async fn run_vault_action(action: VaultAction) -> VaultEvent {
