@@ -232,8 +232,7 @@ async fn a_machine_without_omarchy_models_just_lists_the_rest() {
 
     // Nor does a broken one get in the way.
     let broken = w.tmp.path().join("omarchy-models");
-    std::fs::write(&broken, "#!/bin/bash\necho 'Error: no engine' >&2\nexit 1\n").unwrap();
-    common::make_executable(&broken);
+    omakai_testkit::write_executable(&broken, "#!/bin/bash\necho 'Error: no engine' >&2\nexit 1\n");
     w.config.omarchy_models.binary = broken.to_string_lossy().to_string();
     let m = w.manager().await;
     assert_eq!(m.list().await.unwrap().len(), 1);

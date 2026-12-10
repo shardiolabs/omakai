@@ -19,7 +19,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | list the skills |
-| `/triggers` | list the triggers (`/trigger run <name>`, `log`, `enable`, `disable`, `remove`) |
+| `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |
@@ -42,7 +42,7 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
 
-After an MCP tool (or a `find_tools` search that returns MCP tool metadata) has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
+After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
 Commands that need `sudo` open in a terminal window, where you type the password yourself.
 
@@ -56,9 +56,9 @@ omakai yolo off    # ask again
 omakai yolo        # show which
 ```
 
-The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
+The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
-Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel approvals <name> yolo` (skip asking), `ask` (ask again), or `read-only` (refuse all changes).
+Yolo covers the [channels](channels.md) too: while it is on, a request from a chat is not asked about either. A channel set to `read-only` still refuses every change. Each channel also has its own mode: `omakai channel approvals <name> yolo` (skip asking in that chat only), `ask` (ask, unless yolo is on), or `read-only` (refuse all changes).
 
 ## Sessions
 

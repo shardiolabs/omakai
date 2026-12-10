@@ -395,7 +395,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else {
-                "Before anything changes this computer, Omakai asks in the chat and waits for your yes."
+                "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
             let key = match key_file {
                 Some(path) => std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,

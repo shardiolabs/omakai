@@ -530,7 +530,6 @@ mod tests {
     /// A stand-in `secret-tool` that keeps secrets as files, or fails when told to.
     #[cfg(unix)]
     fn fake_secret_tool(dir: &Path, working: bool) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("secret-tool");
         let script = if working {
             format!(
@@ -540,8 +539,7 @@ mod tests {
         } else {
             "#!/bin/sh\necho 'Cannot autolaunch D-Bus without X11 $DISPLAY' >&2\nexit 1\n".to_string()
         };
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        omakai_testkit::write_executable(&path, &script);
         path
     }
 
