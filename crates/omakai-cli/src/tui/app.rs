@@ -46,6 +46,62 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
 ];
+/// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
+/// Only the ones that work from the chat; a test checks each against the `omakai` command.
+const SKILL_WORDS: &[(&str, &str)] = &[
+    ("list", "every skill and where it comes from"),
+    ("show", "one skill in full: show <name>"),
+    ("enable", "enable <name>"),
+    ("disable", "disable <name>"),
+    ("install", "install <file, directory or URL>"),
+    ("remove", "remove <name>"),
+    ("new", "new <name>: start one from a template"),
+    ("reload", "read the skill files again"),
+];
+const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
+    ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
+    ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
+    ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
+    ("skill", SKILL_WORDS),
+    ("skills", SKILL_WORDS),
+    (
+        "trigger",
+        &[
+            ("list", "every trigger and its next run"),
+            ("run", "run <name> now"),
+            ("log", "log <name>: what the last runs printed"),
+            ("show", "show <name> in full"),
+            ("enable", "enable <name>"),
+            ("disable", "disable <name>: pause it"),
+            ("remove", "remove <name>"),
+        ],
+    ),
+    (
+        "mcp",
+        &[
+            ("list", "servers and their state"),
+            ("add", "add <name> <URL or command>"),
+            ("remove", "remove <name>"),
+            ("enable", "enable <name>"),
+            ("disable", "disable <name>"),
+            ("login", "login <name>: sign in in the browser"),
+            ("secret", "secret list <server>, secret clear <server> <key>"),
+        ],
+    ),
+    (
+        "channel",
+        &[
+            ("list", "every channel and whether it is connected"),
+            ("enable", "enable <name>"),
+            ("disable", "disable <name>"),
+            ("remove", "remove <name>: disconnect and delete its key"),
+            ("approvals", "approvals <name> ask, yolo or read-only"),
+        ],
+    ),
+    ("daemon", &[("status", "is the service running"), ("restart", "restart the service")]),
+];
+/// Most rows the command menu takes above the input.
+pub const MENU_ROWS: usize = 8;
 const SCROLL_STEP: usize = 8;
 /// How long a new approval ignores the keyboard. None in tests, which press at once.
 const APPROVAL_GRACE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 0 } else { 800 });
@@ -77,6 +133,16 @@ pub enum Kind {
 pub struct Row {
     pub kind: Kind,
     pub text: String,
+}
+
+/// The commands that fit what is typed, shown above the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    /// `(what Tab puts in the input, what it does)`.
+    pub items: Vec<(String, &'static str)>,
+    /// The highlighted row. None after a command name until a word is typed or an arrow is
+    /// pressed, so Enter can still run the command alone.
+    pub selected: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -137,6 +203,8 @@ pub struct App {
     /// When the approval now shown appeared. Keys pressed in the moment after are for
     /// whatever the user was doing, not an answer.
     approval_shown: Option<std::time::Instant>,
+    /// The menu row chosen with the arrows. Any edit of the input forgets it.
+    menu_pick: Option<usize>,
 }
 
 impl App {
@@ -267,18 +335,24 @@ impl App {
             }
         }
         match key.code {
+            KeyCode::Up | KeyCode::Down => self.move_in_menu(key.code == KeyCode::Down),
             KeyCode::Esc => return self.cancel_turn(),
-            KeyCode::Enter => return self.submit(),
+            KeyCode::Enter => return self.enter(),
             KeyCode::Tab => self.complete(),
             KeyCode::Backspace => {
                 self.input.pop();
+                self.menu_pick = None;
             }
             KeyCode::PageUp => self.scroll += SCROLL_STEP,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(SCROLL_STEP),
-            KeyCode::Char('u') if ctrl => self.input.clear(),
+            KeyCode::Char('u') if ctrl => {
+                self.input.clear();
+                self.menu_pick = None;
+            }
             // While an approval waits, the keyboard answers it; do not type into the box.
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && self.approvals.is_empty() => {
                 self.input.push(c);
+                self.menu_pick = None;
             }
             _ => {}
         }
@@ -289,6 +363,7 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() {
             self.input.extend(text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
+            self.menu_pick = None;
         }
     }
 
@@ -333,23 +408,71 @@ impl App {
         vec![request]
     }
 
-    /// The slash commands that start with what is typed so far, for the hint line.
-    pub fn completions(&self) -> Vec<&'static str> {
-        let Some(typed) = self.input.strip_prefix('/') else { return vec![] };
-        if typed.contains(' ') {
-            return vec![];
+    /// The commands, or the words after one, that start with what is typed so far.
+    pub fn menu(&self) -> Option<Menu> {
+        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() {
+            return None;
         }
-        COMMANDS.iter().map(|(name, _, _)| *name).filter(|name| name.starts_with(typed)).collect()
+        let typed = self.input.strip_prefix('/')?;
+        let (items, default): (Vec<(String, &'static str)>, Option<usize>) = match typed.split_once(' ') {
+            None => {
+                let items: Vec<_> = COMMANDS.iter().filter(|(name, _, _)| name.starts_with(typed)).map(|(name, what, _)| (format!("/{name}"), *what)).collect();
+                // `/skill` is complete as it is, although `/skills` also starts with it.
+                let exact = items.iter().position(|(text, _)| text[1..] == *typed);
+                (items, Some(exact.unwrap_or(0)))
+            }
+            Some((name, word)) if !word.contains(' ') => {
+                let words = SUBCOMMANDS.iter().find(|(command, _)| *command == name).map_or(&[][..], |(_, words)| *words);
+                let items = words.iter().filter(|(w, _)| w.starts_with(word)).map(|(w, what)| (format!("/{name} {w}"), *what)).collect();
+                (items, (!word.is_empty()).then_some(0))
+            }
+            Some(_) => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.menu_pick.map(|pick| pick.min(items.len() - 1)).or(default);
+        Some(Menu { items, selected })
     }
 
-    /// Tab: finish the command being typed when only one fits.
+    /// Up and Down walk the menu, round and round.
+    fn move_in_menu(&mut self, down: bool) {
+        let Some(menu) = self.menu() else { return };
+        let n = menu.items.len();
+        self.menu_pick = Some(match (menu.selected, down) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(at), true) => (at + 1) % n,
+            (Some(at), false) => (at + n - 1) % n,
+        });
+    }
+
+    /// Tab: put the highlighted row in the input, ready for what comes after it.
     fn complete(&mut self) {
-        let fitting = self.completions();
-        // `/skill` is complete as it is, although `/skills` also starts with it.
-        let typed = self.input.trim_start_matches('/').to_string();
-        if let Some(only) = fitting.iter().find(|c| **c == typed).or(if fitting.len() == 1 { fitting.first() } else { None }) {
-            self.input = format!("/{only} ");
+        if let Some(Menu { items, selected: Some(at) }) = self.menu() {
+            self.input = format!("{} ", items[at].0);
+            self.menu_pick = None;
         }
+    }
+
+    /// Enter: run what is typed. A half-typed command becomes the highlighted one first; when
+    /// that one takes more words, it is only filled in, so nothing runs half said.
+    fn enter(&mut self) -> Vec<Request> {
+        if let Some(Menu { items, selected: Some(at) }) = self.menu() {
+            let chosen = &items[at].0;
+            if self.input.trim_end() != chosen {
+                let alone = !chosen.contains(' ') && !SUBCOMMANDS.iter().any(|(command, _)| *command == &chosen[1..]);
+                if !alone {
+                    return {
+                        self.complete();
+                        vec![]
+                    };
+                }
+                self.input = chosen.clone();
+            }
+        }
+        self.menu_pick = None;
+        self.submit()
     }
 
     /// The loop ran an `omakai` command for a slash command: show what it printed.
@@ -770,11 +893,10 @@ impl App {
         if self.scroll > 0 {
             parts.push("scrolled · PgDn".into());
         }
-        let fitting = self.completions();
         parts.push(if self.busy() {
             "Esc stops".into()
-        } else if !fitting.is_empty() {
-            format!("{}{}", fitting.iter().map(|c| format!("/{c}")).collect::<Vec<_>>().join("  "), if fitting.len() == 1 { "  (Tab)" } else { "" })
+        } else if self.menu().is_some() {
+            "↑↓ choose · Tab fills in · Enter runs".into()
         } else {
             HELP.into()
         });
@@ -1217,20 +1339,137 @@ mod tests {
         assert!(matches!(app.entries.last(), Some(Entry::Notice(text)) if text.contains("/help")));
     }
 
+    fn menu_names(app: &App) -> Vec<String> {
+        app.menu().map(|m| m.items.into_iter().map(|(text, _)| text).collect()).unwrap_or_default()
+    }
+
     #[test]
-    fn typing_a_slash_shows_what_fits_and_tab_finishes_it() {
+    fn typing_a_slash_opens_a_menu_and_tab_fills_in_the_highlighted_row() {
         let mut app = App::new(false, None);
+        app.input = "/".into();
+        assert_eq!(menu_names(&app).len(), COMMANDS.len());
         app.input = "/tr".into();
-        assert_eq!(app.completions(), ["trigger", "triggers"]);
-        assert!(app.status_line().contains("/trigger  /triggers"), "{}", app.status_line());
+        assert_eq!(menu_names(&app), ["/trigger", "/triggers"]);
+        assert_eq!(app.menu().unwrap().selected, Some(0));
+        assert!(app.status_line().contains("Tab fills in"), "{}", app.status_line());
+        // The arrows go round, and typing starts from the top again.
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.menu().unwrap().selected, Some(1));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.menu().unwrap().selected, Some(0));
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.menu().unwrap().selected, Some(1));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/triggers ");
+        assert_eq!(app.menu(), None);
+        app.input = "/tr".into();
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('i')));
+        assert_eq!(app.menu().unwrap().selected, Some(0));
+
         app.input = "/yo".into();
-        assert!(app.status_line().contains("/yolo  (Tab)"), "{}", app.status_line());
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input, "/yolo ");
-        assert!(app.completions().is_empty());
         app.input.clear();
         type_text(&mut app, "/help");
         assert!(matches!(app.entries.last(), Some(Entry::Output(text)) if text.contains("/doctor") && text.contains("/keep")));
+        // Not a command: no menu, and the arrows do nothing.
+        app.input = "hello /tr".into();
+        assert_eq!(app.menu(), None);
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.input, "hello /tr");
+    }
+
+    #[test]
+    fn after_a_command_the_menu_offers_its_words() {
+        let mut app = App::new(false, None);
+        app.input = "/yolo ".into();
+        assert_eq!(menu_names(&app), ["/yolo on", "/yolo off"]);
+        // Nothing is highlighted yet, so Enter still runs the command alone.
+        assert_eq!(app.menu().unwrap().selected, None);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.to_run, [vec!["yolo".to_string()]]);
+        app.to_run.clear();
+
+        app.input = "/trigger r".into();
+        assert_eq!(menu_names(&app), ["/trigger run", "/trigger remove"]);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/trigger remove ");
+        // The name of the trigger is the user's to type.
+        assert_eq!(app.menu(), None);
+
+        app.input = "/skills ".into();
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.menu().unwrap().selected, Some(SKILL_WORDS.len() - 1));
+        app.input = "/status ".into();
+        assert_eq!(app.menu(), None);
+        app.input = "/bogus x".into();
+        assert_eq!(app.menu(), None);
+    }
+
+    #[test]
+    fn enter_runs_a_half_typed_command_only_when_it_needs_nothing_more() {
+        let mut app = App::new(false, None);
+        // `/doctor` takes no words: it runs.
+        app.input = "/doc".into();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.to_run, [vec!["doctor".to_string()]]);
+        assert_eq!(app.entries.first(), Some(&Entry::User("/doctor".into())));
+        app.to_run.clear();
+        // `/trigger` takes more: it is filled in and its words are offered.
+        app.input = "/tri".into();
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.input, "/trigger ");
+        assert!(app.to_run.is_empty());
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.input, "/trigger run ");
+        assert!(app.to_run.is_empty());
+        // A whole command runs as typed, also when a longer one starts the same way.
+        app.input = "/trigger l".into();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input, "/trigger list ");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.to_run, [vec!["trigger".to_string(), "list".to_string()]]);
+        app.to_run.clear();
+        app.input = "/skill".into();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.to_run, [vec!["skill".to_string()]]);
+    }
+
+    #[test]
+    fn the_menu_stays_away_while_an_approval_or_a_window_is_open() {
+        let (mut app, id) = running();
+        app.input = "/yo".into();
+        event(&mut app, id, Event::ApprovalRequested { approval: approval("a") });
+        assert_eq!(app.menu(), None);
+        let mut app = App::new(false, None);
+        app.input = "/yo".into();
+        app.overlay = Overlay::Sessions(SessionList::default());
+        assert_eq!(app.menu(), None);
+    }
+
+    #[test]
+    fn every_word_in_the_menu_is_a_word_of_the_omakai_command() {
+        use clap::CommandFactory;
+        let cli = crate::Cli::command();
+        for (name, words) in SUBCOMMANDS {
+            let (_, _, runs) = COMMANDS.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("/{name} is not a command"));
+            let path: Vec<&str> = match runs {
+                Runs::Alias(front) => front.to_vec(),
+                _ if *name == "skills" => vec!["skill"],
+                _ => vec![*name],
+            };
+            let command = path.iter().fold(&cli, |at, word| at.find_subcommand(word).unwrap_or_else(|| panic!("omakai has no `{}`", path.join(" "))));
+            // `yolo on` and `keep always` are values, not commands of their own.
+            if command.has_subcommands() {
+                for (word, _) in *words {
+                    assert!(command.find_subcommand(word).is_some(), "omakai {} has no `{word}`", path.join(" "));
+                }
+            }
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub struct Parts {
     pub agent: Arc<Agent>,
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
+    pub browser: Arc<omakai_browser::BrowserHost>,
     pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
@@ -61,6 +62,16 @@ impl omakai_channels::Host for ChannelHost {
 
     fn answer(&self, approval_id: &str, decision: omakai_proto::Decision) -> bool {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
+    }
+
+    async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
+        let daemon = self.0.upgrade()?;
+        let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
+        Some(omakai_channels::Preview {
+            title: shot.title,
+            host: shot.host,
+            jpeg: shot.jpeg,
+        })
     }
 }
 

@@ -191,6 +191,7 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                     json!({ "executionContextId": 42 })
                 }
                 "Page.reload" => json!({}),
+                "Page.captureScreenshot" => json!({ "data": "/9hwYWdl" }),
                 "Page.getNavigationHistory" => json!({
                     "currentIndex": 1,
                     "entries": [
@@ -674,6 +675,9 @@ async fn unmanaged_browser_requires_attach_existing_and_asks_for_read_only_tools
     let opt_in_host = BrowserHost::with_profile(&opt_in, dir.path().join("p2"));
     assert_eq!(find_tool(&opt_in_host, "browser__tabs").await.risk(&json!({})).risk, Risk::Ask);
     assert_eq!(find_tool(&opt_in_host, "browser__snapshot").await.risk(&json!({})).risk, Risk::Ask);
+    // Reading the user's own browser asks first, so no picture of it is taken unasked.
+    assert!(opt_in_host.preview(&CancellationToken::new()).await.is_none());
+    assert!(!mock.state.lock().unwrap().cdp_calls.iter().any(|(m, _)| m == "Page.captureScreenshot"));
 }
 
 #[tokio::test]
@@ -900,6 +904,23 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
     for decision in [click.risk(&json!({ "ref": 1 })), press.risk(&json!({ "scroll": "down" })), history.risk(&json!({ "action": "close" }))] {
         assert!(decision.always_ask && decision.risk == Risk::Ask);
     }
+    // A picture of the managed browser's page can be shown: the host, never the full address.
+    let shot = host
+        .preview(&CancellationToken::new())
+        .await
+        .expect("a preview of the managed browser's page");
+    assert_eq!(shot.title, "Title for https://first.example/");
+    assert_eq!(shot.host, "first.example");
+    assert_eq!(shot.jpeg, b"\xff\xd8page");
+    let asked = mock1
+        .state
+        .lock()
+        .unwrap()
+        .cdp_calls
+        .iter()
+        .filter(|(m, _)| m == "Page.captureScreenshot")
+        .count();
+    assert_eq!(asked, 1);
 
     // Kill the managed browser process (simulate crash) -> risk() immediately flips back to Ask!
     host.shutdown().await;
@@ -908,6 +929,9 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
     assert_eq!(navigate.risk(&json!({ "url": "https://first.example/" })).site, None);
     assert_eq!(click.risk(&json!({ "ref": 1 })).site, None);
     assert_eq!(press.risk(&json!({ "scroll": "down" })).site, None);
+    // What still answers on the port is now a browser Omakai did not launch: no picture of it.
+    assert!(host.preview(&CancellationToken::new()).await.is_none());
+    assert_eq!(mock1.state.lock().unwrap().cdp_calls.iter().filter(|(m, _)| m == "Page.captureScreenshot").count(), 1);
 
     // Also stop mock1 and verify relaunch reuses `--user-data-dir` with intact profile data.
     mock1.stop().await;

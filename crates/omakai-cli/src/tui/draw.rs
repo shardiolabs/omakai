@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Kind, Overlay, SessionList};
+use super::app::{App, Kind, MENU_ROWS, Menu, Overlay, SessionList};
 use super::picker::Picker;
 use super::skills::{SkillsModal, SkillsView};
 use crate::render;
@@ -62,13 +62,24 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     // The header shrinks with the window: the cube goes first, then the text.
     let header_rows = if area.height >= 20 && area.width >= 40 { 6 } else if area.height >= 10 { 2 } else { 0 };
     let roomy = header_rows > 0;
-    let [header, header_rule, transcript, approval_area, rule, input, status] = Layout::vertical([
+    let menu = app.menu();
+    // The menu never takes the whole of a small window.
+    let menu_rows = menu.as_ref().map_or(0, |m| m.items.len().min(MENU_ROWS).min(usize::from(area.height.saturating_sub(header_rows + 4))));
+    // The whole of what is typed stays in view: the box grows a row at a time, up to a third
+    // of the window, and past that it shows the end.
+    let mut input_rows = input_lines(&app.input, usize::from(area.width).saturating_sub(3));
+    let most = usize::from(area.height / 3).max(1);
+    if input_rows.len() > most {
+        input_rows.drain(..input_rows.len() - most);
+    }
+    let [header, header_rule, transcript, approval_area, menu_area, rule, input, status] = Layout::vertical([
         Constraint::Length(header_rows),
         Constraint::Length(if roomy { 1 } else { 0 }),
         Constraint::Min(1),
         Constraint::Length(if approval.is_some() { u16::try_from(question_rows.len()).unwrap_or(1) + 1 } else { 0 }),
+        Constraint::Length(u16::try_from(menu_rows).unwrap_or(0)),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(u16::try_from(input_rows.len()).unwrap_or(1)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -115,23 +126,25 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Paragraph::new(lines), approval_area);
     }
 
+    if let Some(menu) = &menu {
+        frame.render_widget(Paragraph::new(menu_lines(menu, menu_area)), menu_area);
+    }
+
     frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), rule);
 
-    // Show the end of a long input so the cursor stays visible.
-    let room = usize::from(input.width).saturating_sub(3);
-    let mut shown = app.input.as_str();
-    while shown.width() > room {
-        let mut chars = shown.chars();
-        chars.next();
-        shown = chars.as_str();
-    }
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled("> ", dim()), Span::raw(shown)])), input);
+    let typed: Vec<Line> = input_rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| Line::from(vec![Span::styled(if i == 0 { "> " } else { "  " }, dim()), Span::raw(row.clone())]))
+        .collect();
+    frame.render_widget(Paragraph::new(typed), input);
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(&app.status_line(), usize::from(status.width)), dim())), status);
 
     match &app.overlay {
         Overlay::None => {
-            let x = input.x + 2 + u16::try_from(shown.width()).unwrap_or(0);
-            frame.set_cursor_position((x, input.y));
+            let last = input_rows.last().map_or(0, |row| row.width());
+            let x = input.x + 2 + u16::try_from(last).unwrap_or(0);
+            frame.set_cursor_position((x, input.y + input.height.saturating_sub(1)));
         }
         Overlay::Models(p) => {
             let inner = popup(frame, transcript, " Model ", p.recipes.len() + 2);
@@ -154,6 +167,46 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             }
         },
     }
+}
+
+/// What is typed, cut into rows of `width` cells. Cut by cell and not by word, so every
+/// space typed is shown and the cursor sits after the last character.
+fn input_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let (mut row, mut used) = (String::new(), 0);
+    for c in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(c);
+        used += w;
+    }
+    rows.push(row);
+    rows
+}
+
+/// The command menu: each command and what it does, the highlighted one marked and bold. It
+/// scrolls to keep the highlighted row in view.
+fn menu_lines(menu: &Menu, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.height);
+    let first = (menu.selected.unwrap_or(0) + 1).saturating_sub(room);
+    let name_width = menu.items.iter().map(|(text, _)| text.width()).max().unwrap_or(0);
+    menu.items
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(room)
+        .map(|(i, (text, what))| {
+            let chosen = menu.selected == Some(i);
+            let name = format!("{} {text:<name_width$}  ", if chosen { '›' } else { ' ' });
+            let what = render::truncate(what, usize::from(area.width).saturating_sub(name.width()));
+            let style = if chosen { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
+            Line::from(vec![Span::styled(name, style), Span::styled(what, dim())])
+        })
+        .collect()
 }
 
 /// A bordered box centred in `area` with room for `rows` lines; returns its inside.
@@ -348,6 +401,56 @@ mod tests {
         let lines = screen(&mut app, 50, 8);
         assert_eq!(lines[3], "Allow shell rm x?  deletes");
         assert_eq!(lines[4], "[y]es  [s]ession  [n]o");
+    }
+
+    #[test]
+    fn a_long_prompt_wraps_and_the_box_grows_to_show_all_of_it() {
+        let mut app = App::new(false, None);
+        app.entries.push(Entry::User("hello".into()));
+        app.input = "one two three four five six seven eight nine ten".into();
+        let lines = screen(&mut app, 23, 12);
+        assert_eq!(lines[6], "> hello");
+        assert_eq!(lines[7], "─".repeat(23));
+        assert_eq!(lines[8], "> one two three four f");
+        assert_eq!(lines[9], "  ive six seven eight");
+        assert_eq!(lines[10], "  nine ten");
+        assert!(lines[11].starts_with("no model"), "{}", lines[11]);
+        // Past a third of the window it shows the end, where the cursor is.
+        app.input = "x".repeat(205);
+        let lines = screen(&mut app, 23, 12);
+        assert_eq!(lines.iter().filter(|l| l.contains("xxxx")).count(), 4);
+        assert_eq!(lines[10], format!("  {}", "x".repeat(5)));
+        assert_eq!(input_lines("", 10), [""]);
+        assert_eq!(input_lines("日本語の", 4), ["日本", "語の"]);
+        for (w, h) in [(4, 3), (1, 1), (2, 9)] {
+            assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
+        }
+    }
+
+    #[test]
+    fn the_command_menu_sits_above_the_input() {
+        let mut app = App::new(false, None);
+        app.entries.push(Entry::User("hello".into()));
+        app.input = "/tr".into();
+        let lines = screen(&mut app, 60, 10);
+        assert_eq!(lines[5], "› /trigger   /trigger list, run, log, show, enable, disable…");
+        assert_eq!(lines[6], "  /triggers  list the triggers");
+        assert_eq!(lines[7], "─".repeat(60));
+        assert_eq!(lines[8], "> /tr");
+        // A long list scrolls with the highlighted row, and a small window keeps its input.
+        app.input = "/".into();
+        for _ in 0..12 {
+            app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Down, crossterm::event::KeyModifiers::NONE));
+        }
+        let lines = screen(&mut app, 60, 24);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("  /") || l.starts_with("› /")).count(), MENU_ROWS);
+        assert!(lines.iter().any(|l| l.starts_with("› /mcp ")), "{lines:?}");
+        for (w, h) in [(40, 8), (20, 6), (4, 3), (1, 1)] {
+            let lines = screen(&mut app, w, h);
+            assert_eq!(lines.len(), usize::from(h));
+        }
+        let small = screen(&mut app, 40, 8);
+        assert_eq!(small[6], "> /");
     }
 
     #[test]
