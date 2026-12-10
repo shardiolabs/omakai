@@ -96,8 +96,8 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask even with yolo on: the person is not at the desktop.
-    Always,
+    /// Ask in the chat the turn came from, unless yolo is on.
+    Ask,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
