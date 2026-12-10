@@ -403,14 +403,17 @@ fn sanitize_err(err: &reqwest::Error, token: &str) -> String {
 }
 
 /// Markdown as the model writes it, rendered into Telegram's HTML subset (`<b>`, `<i>`, `<s>`,
-/// `<code>`, `<pre>`, `<a href="...">`). HTML escaping is deterministic and avoids MarkdownV2's
-/// strict punctuation escaping rules.
+/// `<code>`, `<pre>`, `<a href="...">`). Pipe tables become readable mobile blocks, and HTML
+/// escaping is deterministic so it avoids MarkdownV2's strict punctuation escaping rules.
 pub fn to_telegram_html(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut in_fence = false;
     let mut fence_lines: Vec<String> = Vec::new();
+    let mut i = 0;
 
-    for line in text.lines() {
+    while i < lines.len() {
+        let line = lines[i];
         if line.trim_start().starts_with("```") {
             if in_fence {
                 out.push(format!("<pre>{}</pre>", escape_html(&fence_lines.join("\n"))));
@@ -419,10 +422,17 @@ pub fn to_telegram_html(text: &str) -> String {
             } else {
                 in_fence = true;
             }
+            i += 1;
             continue;
         }
         if in_fence {
             fence_lines.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some((rendered, next_i)) = try_render_html_table(&lines, i) {
+            out.extend(rendered);
+            i = next_i;
             continue;
         }
         let trimmed = line.trim_start();
@@ -433,11 +443,78 @@ pub fn to_telegram_html(text: &str) -> String {
         } else {
             out.push(render_inline(line));
         }
+        i += 1;
     }
     if in_fence {
         out.push(format!("<pre>{}</pre>", escape_html(&fence_lines.join("\n"))));
     }
     out.join("\n")
+}
+
+fn split_md_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    (cells.len() >= 2).then_some(cells)
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let Some(cells) = split_md_table_row(line) else { return false };
+    cells.iter().all(|c| !c.is_empty() && c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
+fn try_render_html_table(lines: &[&str], start: usize) -> Option<(Vec<String>, usize)> {
+    let headers = split_md_table_row(lines.get(start)?)?;
+    if !is_md_table_separator(lines.get(start + 1)?) {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut rows = Vec::new();
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.is_empty() || !line.contains('|') {
+            break;
+        }
+        if let Some(cells) = split_md_table_row(line) {
+            rows.push(cells);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if headers.len() == 2 {
+            let k = render_inline(row.first().map(String::as_str).unwrap_or(""));
+            let v = render_inline(row.get(1).map(String::as_str).unwrap_or(""));
+            out.push(format!("• <b>{k}</b>: {v}"));
+        } else {
+            if idx > 0 {
+                out.push(String::new());
+            }
+            let title = render_inline(row.first().map(String::as_str).unwrap_or(""));
+            out.push(format!("<b>{title}</b>"));
+            let mut details = Vec::new();
+            for (h, val) in headers.iter().skip(1).zip(row.iter().skip(1)) {
+                let v = val.trim();
+                if v.is_empty() || v == "-" || v == "—" {
+                    continue;
+                }
+                details.push(format!("{}: {}", render_inline(h), render_inline(v)));
+            }
+            if !details.is_empty() {
+                out.push(details.join(" · "));
+            }
+        }
+    }
+    Some((out, i))
 }
 
 fn escape_html(text: &str) -> String {
@@ -633,5 +710,12 @@ mod tests {
         );
         // Unclosed fence still emits balanced HTML.
         assert_eq!(to_telegram_html("```\nline 1"), "<pre>line 1</pre>");
+        let table = "| Model | Context | Input | Speed |\n|---|---|---|---|\n| Qwen3.5 9B | 32K | $0.09 | 85 tok/s |\n| Gemma 4 | 128K | $0.09 | — |";
+        assert_eq!(
+            to_telegram_html(table),
+            "<b>Qwen3.5 9B</b>\nContext: 32K · Input: $0.09 · Speed: 85 tok/s\n\n<b>Gemma 4</b>\nContext: 128K · Input: $0.09"
+        );
+        let pair = "| Key | Value |\n|---|---|\n| Host | `shardio.ai` |";
+        assert_eq!(to_telegram_html(pair), "• <b>Host</b>: <code>shardio.ai</code>");
     }
 }

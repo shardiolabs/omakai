@@ -270,29 +270,107 @@ impl Channel for WhatsApp {
 }
 
 /// Markdown as the model writes it, in WhatsApp's own marks: `**bold**` is `*bold*`, a
-/// heading is a bold line, a link is its text and address. Code is left as it is.
+/// heading is a bold line, a link is its text and address, and pipe tables become readable
+/// mobile blocks. Code is left as it is.
 pub fn to_whatsapp(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut fenced = false;
-    for line in text.lines() {
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
             out.push(line.to_string());
+            i += 1;
             continue;
         }
         if fenced {
             out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some((rendered, next_i)) = try_render_whatsapp_table(&lines, i) {
+            out.extend(rendered);
+            i = next_i;
             continue;
         }
         let heading = line.trim_start().trim_start_matches('#');
-        let line = if line.trim_start().starts_with('#') && heading.starts_with(' ') {
+        let formatted = if line.trim_start().starts_with('#') && heading.starts_with(' ') {
             format!("*{}*", heading.trim().trim_matches('*'))
         } else {
             inline(line)
         };
-        out.push(line);
+        out.push(formatted);
+        i += 1;
     }
     out.join("\n")
+}
+
+fn split_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    (cells.len() >= 2).then_some(cells)
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let Some(cells) = split_table_row(line) else { return false };
+    cells.iter().all(|c| !c.is_empty() && c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
+fn try_render_whatsapp_table(lines: &[&str], start: usize) -> Option<(Vec<String>, usize)> {
+    let headers = split_table_row(lines.get(start)?)?;
+    if !is_table_separator(lines.get(start + 1)?) {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut rows = Vec::new();
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.is_empty() || !line.contains('|') {
+            break;
+        }
+        if let Some(cells) = split_table_row(line) {
+            rows.push(cells);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if headers.len() == 2 {
+            let k = inline(row.first().map(String::as_str).unwrap_or(""));
+            let v = inline(row.get(1).map(String::as_str).unwrap_or(""));
+            out.push(format!("• *{k}*: {v}"));
+        } else {
+            if idx > 0 {
+                out.push(String::new());
+            }
+            let title = inline(row.first().map(String::as_str).unwrap_or(""));
+            out.push(format!("*{title}*"));
+            let mut details = Vec::new();
+            for (h, val) in headers.iter().skip(1).zip(row.iter().skip(1)) {
+                let v = val.trim();
+                if v.is_empty() || v == "-" || v == "—" {
+                    continue;
+                }
+                details.push(format!("{}: {}", inline(h), inline(v)));
+            }
+            if !details.is_empty() {
+                out.push(details.join(" · "));
+            }
+        }
+    }
+    Some((out, i))
 }
 
 fn inline(line: &str) -> String {
@@ -378,5 +456,12 @@ mod tests {
         assert_eq!(to_whatsapp("See [the docs](https://example.org/a) now"), "See the docs (https://example.org/a) now");
         assert_eq!(to_whatsapp("```\nls **x**\n```"), "```\nls **x**\n```");
         assert_eq!(to_whatsapp("run `a **b**` [x]"), "run `a **b**` [x]");
+        let table = "| Model | Context | Input | Speed |\n|---|---|---|---|\n| Qwen3.5 9B | 32K | $0.09 | 85 tok/s |\n| Gemma 4 | 128K | $0.09 | — |";
+        assert_eq!(
+            to_whatsapp(table),
+            "*Qwen3.5 9B*\nContext: 32K · Input: $0.09 · Speed: 85 tok/s\n\n*Gemma 4*\nContext: 128K · Input: $0.09"
+        );
+        let pair = "| Key | Value |\n|---|---|\n| Host | `shardio.ai` |";
+        assert_eq!(to_whatsapp(pair), "• *Host*: `shardio.ai`");
     }
 }
