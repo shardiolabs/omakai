@@ -108,6 +108,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ChannelCmd>,
     },
+    /// Manage local origin-bound credentials outside the model context: list, add, remove, check
+    Vault {
+        #[command(subcommand)]
+        action: Option<VaultCmd>,
+    },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
     Prime {
@@ -311,6 +316,69 @@ pub enum ChannelCmd {
 }
 
 #[derive(Subcommand)]
+pub enum VaultCmd {
+    /// List configured vault entries (metadata only; never prints secrets)
+    List {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a vault entry; reads the secret from stdin or a hidden prompt
+    #[command(after_help = "Examples:\n  omakai vault add github --kind token --env GITHUB_TOKEN --origin https://api.github.com\n  omakai vault add example --kind login --origin https://example.com --username alice\n  omakai vault add github-2fa --kind totp --origin https://github.com --env GITHUB_TOTP")]
+    Add {
+        /// Entry name (lowercase letters, digits, hyphens, underscores)
+        name: String,
+        /// Credential kind: token, api_key, login, or totp
+        #[arg(long, default_value = "token")]
+        kind: String,
+        /// Exact web origin (https://<host>[:port]) this credential is bound to
+        #[arg(long)]
+        origin: Option<String>,
+        /// Optional non-secret username or account identifier
+        #[arg(long)]
+        username: Option<String>,
+        /// Environment variable name to inject when running `vault__exec`
+        #[arg(long, value_name = "VAR")]
+        env: Option<String>,
+        /// Short note shown when listing vault entries
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Remove a vault entry and clear its stored secret
+    Remove { name: String },
+    /// Check whether a vault entry's bound origin matches a URL
+    Check {
+        name: String,
+        #[arg(long)]
+        origin: String,
+    },
+    /// Print the current 6-digit TOTP 2FA code for a `totp` vault entry (never shown to the model)
+    Totp { name: String },
+    /// Answer a pending secret request from another client (used by the bar widget; reads secret from stdin)
+    #[command(hide = true)]
+    Respond {
+        request_id: String,
+        #[arg(long)]
+        cancel: bool,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "token")]
+        kind: String,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, value_name = "VAR")]
+        env: Option<String>,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Use once for this session only instead of saving to the vault
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum SkillCmd {
     /// List installed skills, their state and where they come from
     List {
@@ -463,6 +531,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Yolo { mode } => commands::yolo(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,
+        Cmd::Vault { action } => commands::vault(action).await?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,

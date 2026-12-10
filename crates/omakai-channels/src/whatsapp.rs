@@ -7,7 +7,7 @@
 //! it, and it can only write back to them.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview};
+use crate::{Channel, ChannelError, Inbound, Preview, markdown};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,7 +27,6 @@ const MAX_LEN: usize = 3500;
 /// The service takes 1024 characters under a picture.
 const MAX_CAPTION: usize = 1000;
 
-/// What survives a restart: where to continue reading, and whom to answer.
 /// What survives a restart: where to continue reading, whom to answer, and recently seen
 /// message ids so restarts do not replay messages.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +186,18 @@ impl WhatsApp {
         Err(send_error(status, &response.text().await.unwrap_or_default()))
     }
 
+    /// Send `body` to the person as it is. `send` converts the model's Markdown first; an
+    /// approval question does not go through that.
+    async fn send_text(&self, body: &str) -> Result<(), ChannelError> {
+        // Hold `send_lock` across pace + post so concurrent sends never overlap on the wire.
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary("nobody has written to this agent yet, so there is nobody to answer".into()));
+        };
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": body } })).await
+    }
+
     /// Hand the service a picture; the id it gives back goes into a message.
     async fn upload(&self, mime: &str, bytes: &[u8]) -> Result<String, ChannelError> {
         let (content_type, body) = Form::new()
@@ -280,13 +291,14 @@ impl Channel for WhatsApp {
     }
 
     async fn send(&self, text: &str) -> Result<(), ChannelError> {
-        // Hold `send_lock` across pace + post so concurrent sends never overlap on the wire.
-        let _sending = self.send_lock.lock().await;
-        let Some(user) = self.state.lock().await.cursor.user.clone() else {
-            return Err(ChannelError::Temporary("nobody has written to this agent yet, so there is nobody to answer".into()));
-        };
-        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
-        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": to_whatsapp(text) } })).await
+        self.send_text(&to_whatsapp(text)).await
+    }
+
+    /// The question holds the command being approved, and the person must read exactly
+    /// what will run: converted, a `**`, a link or a line with `|` in the command would
+    /// arrive as something else. The service has no buttons, so the answer is typed.
+    async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
+        self.send_text(text).await
     }
 
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
@@ -316,27 +328,46 @@ impl Channel for WhatsApp {
 }
 
 /// Markdown as the model writes it, in WhatsApp's own marks: `**bold**` is `*bold*`, a
-/// heading is a bold line, a link is its text and address. Code is left as it is.
+/// heading is a bold line, a link is its text and address, and pipe tables become readable
+/// mobile blocks. Code is left as it is. Only for what the model wrote: an approval
+/// question is sent as it is.
 pub fn to_whatsapp(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut fenced = false;
-    for line in text.lines() {
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
             out.push(line.to_string());
+            i += 1;
             continue;
         }
         if fenced {
             out.push(line.to_string());
+            i += 1;
             continue;
         }
-        let heading = line.trim_start().trim_start_matches('#');
-        let line = if line.trim_start().starts_with('#') && heading.starts_with(' ') {
-            format!("*{}*", heading.trim().trim_matches('*'))
-        } else {
-            inline(line)
-        };
-        out.push(line);
+        if let Some((table, end)) = markdown::table(&lines, i) {
+            match table {
+                Some(table) => out.extend(table.lines(inline, |cell| format!("*{cell}*"))),
+                // Rows that do not fit the header: as written, so that no cell is lost.
+                None => out.extend(lines[i..end].iter().map(|line| line.to_string())),
+            }
+            i = end;
+            continue;
+        }
+        out.push(match markdown::heading(line) {
+            Some(title) => {
+                let title = inline(title);
+                // WhatsApp cannot put one mark inside another: a title with marks of its
+                // own keeps those and goes without the bold.
+                if title.contains('*') { title } else { format!("*{title}*") }
+            }
+            None => inline(line),
+        });
+        i += 1;
     }
     out.join("\n")
 }
@@ -344,38 +375,29 @@ pub fn to_whatsapp(text: &str) -> String {
 fn inline(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
-    let mut code = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == '`' {
-            code = !code;
+            // Code goes through whole, with its backticks; a run that is never closed is
+            // only backticks.
+            let end = match markdown::code_span(&chars, i) {
+                Some((_, _, after)) => after,
+                None => i + markdown::backticks(&chars, i),
+            };
+            out.extend(&chars[i..end]);
+            i = end;
+        } else if (c == '*' || c == '~') && chars.get(i + 1) == Some(&c) {
             out.push(c);
-        } else if code {
-            out.push(c);
-        } else if c == '*' && chars.get(i + 1) == Some(&'*') {
-            out.push('*');
-            i += 1;
-        } else if c == '~' && chars.get(i + 1) == Some(&'~') {
-            out.push('~');
-            i += 1;
-        } else if c == '[' {
+            i += 2;
+        } else if let Some((label, address, after)) = markdown::link(&chars, i) {
             // [text](address) becomes "text (address)"; anything else in brackets stays.
-            let close = chars[i..].iter().position(|&c| c == ']').map(|p| i + p);
-            let link = close.filter(|&p| chars.get(p + 1) == Some(&'(')).and_then(|p| chars[p + 2..].iter().position(|&c| c == ')').map(|end| (p, p + 2 + end)));
-            match link {
-                Some((close, end)) => {
-                    let label: String = chars[i + 1..close].iter().collect();
-                    let address: String = chars[close + 2..end].iter().collect();
-                    out.push_str(&if label == address { address } else { format!("{label} ({address})") });
-                    i = end;
-                }
-                None => out.push(c),
-            }
+            out.push_str(&if label == address { address } else { format!("{label} ({address})") });
+            i = after;
         } else {
             out.push(c);
+            i += 1;
         }
-        i += 1;
     }
     out
 }
@@ -424,5 +446,45 @@ mod tests {
         assert_eq!(to_whatsapp("See [the docs](https://example.org/a) now"), "See the docs (https://example.org/a) now");
         assert_eq!(to_whatsapp("```\nls **x**\n```"), "```\nls **x**\n```");
         assert_eq!(to_whatsapp("run `a **b**` [x]"), "run `a **b**` [x]");
+        let table = "| Model | Context | Input | Speed |\n|---|---|---|---|\n| Qwen3.5 9B | 32K | $0.09 | 85 tok/s |\n| Gemma 4 | 128K | $0.09 | — |";
+        assert_eq!(
+            to_whatsapp(table),
+            "*Qwen3.5 9B*\nContext: 32K · Input: $0.09 · Speed: 85 tok/s\n\n*Gemma 4*\nContext: 128K · Input: $0.09"
+        );
+    }
+
+    #[test]
+    fn a_two_column_table_keeps_what_its_header_says() {
+        let pair = "| Key | Value |\n|---|---|\n| Host | `example.org` |\n| Port | — |";
+        assert_eq!(to_whatsapp(pair), "• Key: Host · Value: `example.org`\n• Key: Port");
+        let change = "| Before | After |\n|---|---|\n| **nord** | gruvbox |";
+        assert_eq!(to_whatsapp(change), "• Before: *nord* · After: gruvbox");
+    }
+
+    #[test]
+    fn a_table_cell_keeps_a_pipe_in_code_and_an_escaped_one() {
+        let table = "| Command | Means | Note |\n|---|---|---|\n| `ls | wc -l` | count | a \\| b |";
+        assert_eq!(to_whatsapp(table), "*`ls | wc -l`*\nMeans: count · Note: a | b");
+    }
+
+    #[test]
+    fn a_table_with_uneven_rows_is_sent_as_written() {
+        let uneven = "Sizes:\n| Name | Size |\n|---|---|\n| a | 1 | **extra** |\n| b | 2 |\ndone";
+        assert_eq!(to_whatsapp(uneven), uneven);
+        let no_first = "| Name | Size |\n|---|---|\n| | 1 |";
+        assert_eq!(to_whatsapp(no_first), no_first);
+    }
+
+    #[test]
+    fn links_code_and_headings_keep_their_edges() {
+        assert_eq!(
+            to_whatsapp("See [Rust](https://example.org/Rust_(language)) now"),
+            "See Rust (https://example.org/Rust_(language)) now"
+        );
+        assert_eq!(to_whatsapp("Use ``a ` **b**`` and `c`"), "Use ``a ` **b**`` and `c`");
+        assert_eq!(to_whatsapp("an open ``tick and **bold**"), "an open ``tick and *bold*");
+        assert_eq!(to_whatsapp("# *a* and *b*"), "*a* and *b*");
+        assert_eq!(to_whatsapp("## **Summary**"), "*Summary*");
+        assert_eq!(to_whatsapp("Edit __init__.py"), "Edit __init__.py");
     }
 }

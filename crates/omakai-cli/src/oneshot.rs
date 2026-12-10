@@ -3,7 +3,7 @@
 use std::io::{IsTerminal, Write};
 
 use anyhow::Result;
-use omakai_proto::{Approval, Call, Decision, Event, Frame, PromptParams, Reply, StopReason, encode};
+use omakai_proto::{Approval, Call, Decision, Event, Frame, PromptParams, Reply, SecretRequest, StopReason, encode};
 use tokio::sync::mpsc;
 
 use crate::client::{Client, DaemonError, LOST, unexpected};
@@ -33,12 +33,16 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             frame = client.next_frame() => frame?,
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line) {
+                    match parse_answer(&line, approval.always_ask) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
                         }
                         None => {
-                            eprint!("Please answer y, s or n: ");
+                            if approval.always_ask {
+                                eprint!("Please answer y or n (this action always asks): ");
+                            } else {
+                                eprint!("Please answer y, s or n: ");
+                            }
                             waiting = Some(approval);
                         }
                     }
@@ -70,7 +74,11 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
+                        if approval.always_ask {
+                            eprint!("Allow {}? ({})  [y]es (once) / [n]o: ", approval.summary, approval.reason);
+                        } else {
+                            eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
+                        }
                         answers.get_or_insert_with(stdin_lines);
                         waiting = Some(approval);
                     }
@@ -90,6 +98,26 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                                 _ => "Allowed elsewhere.",
                             });
                         }
+                    }
+                    Event::SecretRequested { request } if interactive => {
+                        out.end_line();
+                        handle_secret_request_interactive(client, request, &mut out).await?;
+                    }
+                    Event::SecretRequested { request } => {
+                        out.note(&format!(
+                            "Cancelled secret prompt `{}`: entering a secret needs an interactive terminal.",
+                            request.name
+                        ));
+                        client
+                            .send(Call::SecretRespond {
+                                request_id: request.id,
+                                submitted: false,
+                                saved: false,
+                                entry_name: None,
+                                username: None,
+                                ephemeral_secret: None,
+                            })
+                            .await?;
                     }
                     other => out.event(other),
                 }
@@ -135,10 +163,89 @@ fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
-fn parse_answer(line: &str) -> Option<Decision> {
+async fn handle_secret_request_interactive(client: &mut Client, request: SecretRequest, out: &mut Output) -> Result<()> {
+    let mut header = format!("Secure Store — {}", request.prompt);
+    if let Some(ref origin) = request.origin {
+        header.push_str(&format!(" ({origin})"));
+    }
+    eprintln!("{header}");
+    let prompt = format!("Enter secret for `{}` (hidden; press Enter empty to cancel): ", request.name);
+    let secret = tokio::task::spawn_blocking(move || read_hidden_line(&prompt)).await.unwrap_or_default();
+    if secret.is_empty() {
+        out.note("Cancelled secret prompt.");
+        client
+            .send(Call::SecretRespond {
+                request_id: request.id,
+                submitted: false,
+                saved: false,
+                entry_name: None,
+                username: None,
+                ephemeral_secret: None,
+            })
+            .await?;
+        return Ok(());
+    }
+    let kind = match request.kind.as_str() {
+        "login" => omakai_vault::VaultKind::Login,
+        "api_key" | "api-key" => omakai_vault::VaultKind::ApiKey,
+        "totp" => omakai_vault::VaultKind::Totp,
+        _ => omakai_vault::VaultKind::Token,
+    };
+    let entry = omakai_vault::VaultEntry {
+        kind,
+        origin: request.origin.clone(),
+        username: request.username.clone(),
+        env_var: request.env_var.clone(),
+        description: request.prompt.clone(),
+    };
+    let vault = omakai_vault::Vault::default_paths();
+    match vault.add(&request.name, entry, &secret).await {
+        Ok(()) => {
+            out.note(&format!("Stored `{}` in the secure vault (hidden from the model).", request.name));
+            client
+                .send(Call::SecretRespond {
+                    request_id: request.id,
+                    submitted: true,
+                    saved: true,
+                    entry_name: Some(request.name),
+                    username: request.username,
+                    ephemeral_secret: None,
+                })
+                .await?;
+        }
+        Err(e) => {
+            out.note(&format!("Could not save secret: {e:#}"));
+            client
+                .send(Call::SecretRespond {
+                    request_id: request.id,
+                    submitted: false,
+                    saved: false,
+                    entry_name: None,
+                    username: None,
+                    ephemeral_secret: None,
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn read_hidden_line(prompt: &str) -> String {
+    use std::io::BufRead;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let _ = std::process::Command::new("stty").arg("-echo").status();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let _ = std::process::Command::new("stty").arg("echo").status();
+    eprintln!();
+    line.trim().to_string()
+}
+
+fn parse_answer(line: &str, always_ask: bool) -> Option<Decision> {
     match line.trim().to_lowercase().as_str() {
         "y" | "yes" => Some(Decision::Allow),
-        "s" | "session" => Some(Decision::AllowSession),
+        "s" | "session" if !always_ask => Some(Decision::AllowSession),
         // Just pressing Enter is the safe answer.
         "n" | "no" | "" => Some(Decision::Deny),
         _ => None,
@@ -226,11 +333,14 @@ mod tests {
 
     #[test]
     fn answers() {
-        assert_eq!(parse_answer("y\n"), Some(Decision::Allow));
-        assert_eq!(parse_answer(" YES "), Some(Decision::Allow));
-        assert_eq!(parse_answer("s"), Some(Decision::AllowSession));
-        assert_eq!(parse_answer("n"), Some(Decision::Deny));
-        assert_eq!(parse_answer(""), Some(Decision::Deny));
-        assert_eq!(parse_answer("maybe"), None);
+        assert_eq!(parse_answer("y\n", false), Some(Decision::Allow));
+        assert_eq!(parse_answer(" YES ", false), Some(Decision::Allow));
+        assert_eq!(parse_answer("s", false), Some(Decision::AllowSession));
+        assert_eq!(parse_answer("s", true), None);
+        assert_eq!(parse_answer("session", true), None);
+        assert_eq!(parse_answer("y", true), Some(Decision::Allow));
+        assert_eq!(parse_answer("n", false), Some(Decision::Deny));
+        assert_eq!(parse_answer("", false), Some(Decision::Deny));
+        assert_eq!(parse_answer("maybe", false), None);
     }
 }

@@ -19,6 +19,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-browser` | Native CDP browser navigation (`browser__*` deferred tools). |
 | `crates/omakai-mcp` | MCP host: stdio and HTTP servers, OAuth. |
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
+| `crates/omakai-vault` | Optional local origin-bound credential vault (`vault__list`, `vault__request`, `vault__exec`), keyring/file secret storage, TOTP, output redaction. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |
 | `crates/omakai-testkit` | Helpers shared by the tests of the other crates (writing a stub script that can be run at once). Dev-dependency only. |
@@ -63,7 +64,7 @@ A comparison is only valid on the same tasks, with the same model and the same g
 
 ## The bar widget
 
-`shell-plugin/BarWidget.qml` has no logic of its own: it runs the `omakai` CLI (`watch --json`, `ask --json`, `approve`, `model list --json`, `model use`, `trigger list --json`) and shows the result. The comment at the top of the file lists the commands; keep it true.
+`shell-plugin/BarWidget.qml` has no logic of its own: it runs the `omakai` CLI (`watch --json`, `ask --json`, `approve`, `model list --json`, `model use`, `trigger list --json`, `vault respond`) and shows the result. The comment at the top of the file lists the commands; keep it true.
 
 - It matches daemon states by their text (`waiting_approval`, `thinking`, `loading`, `asleep`, `model_down`). A new `State` needs its icon, tooltip and colour there in the same change, and an unknown state must still show something sensible.
 - The daemon or the CLI may be missing or may start later. Each such case is a state the widget shows with what to run, not an error or an empty bar.

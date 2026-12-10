@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, VaultCmd, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -586,6 +586,185 @@ fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
         "read-only" | "read_only" => Ok("read_only"),
         other => Err(format!("`omakai channel approvals <name>` takes ask, yolo or read-only, not `{other}`.")),
     }
+}
+
+pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
+    use omakai_vault::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, validate_totp_seed};
+    let vault = Vault::default_paths();
+    match action {
+        None | Some(VaultCmd::List { .. }) => {
+            let json = matches!(action, Some(VaultCmd::List { json: true }));
+            let entries = vault.list()?;
+            if json {
+                for (name, meta) in entries {
+                    say_json(&serde_json::json!({
+                        "name": name,
+                        "kind": meta.kind,
+                        "origin": meta.origin,
+                        "username": meta.username,
+                        "env_var": meta.env_var,
+                        "description": meta.description,
+                    }));
+                }
+            } else if entries.is_empty() {
+                say("No vault entries configured. Add one with: omakai vault add <name> --env <VAR>");
+            } else {
+                for (name, meta) in entries {
+                    let mut parts = vec![format!("{name:<18} {:<8}", meta.kind.as_str())];
+                    if let Some(origin) = meta.origin {
+                        parts.push(format!("origin={origin}"));
+                    }
+                    if let Some(username) = meta.username {
+                        parts.push(format!("user={username}"));
+                    }
+                    if let Some(env_var) = meta.env_var {
+                        parts.push(format!("env={env_var}"));
+                    }
+                    if !meta.description.is_empty() {
+                        parts.push(format!("- {}", meta.description));
+                    }
+                    say(&parts.join("  "));
+                }
+            }
+        }
+        Some(VaultCmd::Add { name, kind, origin, username, env, description }) => {
+            let kind = match kind.as_str() {
+                "token" => VaultKind::Token,
+                "api_key" | "api-key" => VaultKind::ApiKey,
+                "login" => VaultKind::Login,
+                "totp" => VaultKind::Totp,
+                other => {
+                    return Err(Usage(format!(
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
+                    ))
+                    .into());
+                }
+            };
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let origin = match origin {
+                Some(raw) => Some(canonicalize_origin(&raw, true).map_err(|e| Usage(format!("{e:#}")))?),
+                None => None,
+            };
+            if kind == VaultKind::Login && origin.is_none() {
+                return Err(Usage(
+                    "A `login` vault entry requires `--origin https://<host>` so it can never be filled on another site.".into(),
+                )
+                .into());
+            }
+            if let Some(ref var) = env {
+                check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let prompt = if kind == VaultKind::Totp {
+                "Enter base32 TOTP secret or otpauth:// URI and press Enter (not shown): "
+            } else {
+                "Enter secret and press Enter (it is not shown): "
+            };
+            let secret = ask_key(prompt)?;
+            if secret.is_empty() {
+                return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if kind == VaultKind::Totp {
+                validate_totp_seed(&secret).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let entry = VaultEntry { kind, origin, username, env_var: env, description };
+            vault.add(&name, entry, &secret).await?;
+            say(&format!("Stored `{name}` in the vault. Secret values are kept outside vault.toml and never shown to the model."));
+            say("To let the model use `vault__list` and `vault__exec`, set `[vault] enabled = true` in ~/.config/omakai/config.toml and restart omakaid.");
+        }
+        Some(VaultCmd::Remove { name }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            if !vault.remove(&name).await? {
+                return Err(Usage(format!("There is no vault entry `{name}`. List entries with: omakai vault list")).into());
+            }
+            say(&format!("Removed `{name}` and cleared its stored secret."));
+        }
+        Some(VaultCmd::Check { name, origin }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let matched = vault.check_origin(&name, &origin)?;
+            if matched {
+                let canonical = canonicalize_origin(&origin, false)?;
+                say(&format!("Matches: `{name}` is bound to `{canonical}`."));
+            } else {
+                return Err(anyhow!("Mismatch: vault entry `{name}` is not bound to `{origin}`."));
+            }
+        }
+        Some(VaultCmd::Totp { name }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let (code, remaining) = vault.totp_code(&name).await?;
+            say(&format!("{code}  (valid for {remaining}s)"));
+        }
+        Some(VaultCmd::Respond { request_id, cancel, name, kind, origin, username, env, prompt, once }) => {
+            let mut client = Client::connect().await?;
+            if cancel {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: false,
+                        saved: false,
+                        entry_name: None,
+                        username: None,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+                return Ok(());
+            }
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let kind = match kind.as_str() {
+                "login" => VaultKind::Login,
+                "api_key" | "api-key" => VaultKind::ApiKey,
+                "totp" => VaultKind::Totp,
+                "token" | "" => VaultKind::Token,
+                other => {
+                    return Err(Usage(format!(
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
+                    ))
+                    .into());
+                }
+            };
+            let origin = match origin.filter(|s| !s.trim().is_empty()) {
+                Some(raw) => Some(canonicalize_origin(&raw, true).map_err(|e| Usage(format!("{e:#}")))?),
+                None => None,
+            };
+            if kind == VaultKind::Login && origin.is_none() {
+                return Err(Usage("A `login` vault entry requires `--origin https://<host>`.".into()).into());
+            }
+            let env_var = env.filter(|s| !s.trim().is_empty());
+            if let Some(ref var) = env_var {
+                check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let username = username.filter(|s| !s.trim().is_empty());
+            let secret = ask_key("Enter secret (not shown): ")?;
+            if secret.is_empty() {
+                return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if once {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: false,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: Some(secret),
+                    })
+                    .await?;
+            } else {
+                let entry = VaultEntry { kind, origin, username: username.clone(), env_var, description: prompt };
+                vault.add(&name, entry, &secret).await?;
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: true,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_env(pair: &str) -> Result<(String, String)> {

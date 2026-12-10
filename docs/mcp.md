@@ -140,6 +140,40 @@ The programs that must be installed: Node.js (`npx`) for `filesystem`, `memory`,
 The window shows no environment values, and hides the password and the query string of a URL in a server's target. With words after it the command runs as in a terminal: `/mcp list`, `/mcp catalog`, `/mcp add --preset linear`.
 
 The bar widget has no such window: there `/mcp` and `/connectors` print the list of servers, and `/mcp catalog` and `/mcp add --preset <id>` work as above.
+## Resources and prompts
+
+Some servers offer more than tools: resources (files, notes or records to read) and prompts (ready-made instructions). For a server that says it has them, Omakai adds up to four tools, found and run like the server's own:
+
+| Tool | What it does |
+|---|---|
+| `<name>__list_resources` | Lists the server's resources and resource templates |
+| `<name>__read_resource` | Reads one resource by its URI |
+| `<name>__list_prompts` | Lists the server's prompts and their arguments |
+| `<name>__get_prompt` | Fetches one prompt by name |
+
+The two list tools run without asking, like a tool the server marks read-only. Reading a resource or fetching a prompt asks for approval, because the model chooses the address or the arguments that are sent to the server. `always_ask` and `deny` apply to them too, under the names `list_resources`, `read_resource`, `list_prompts` and `get_prompt`. What they return is treated like any other MCP output: it is cut to the usual size, binary content is left out, and it counts as data from outside (see above).
+
+A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. A tool's read-only mark comes from the server, so it can change this way too: when it does, the daemon's log has a warning that names the tool. To keep a tool asking whatever the server says, put it in `always_ask`.
+
+## When a server stops
+
+If a server that was connected stops or loses its connection, Omakai connects it again in the background. Nothing watches the connection: the stop is noticed the next time Omakai looks at the server, which is when the model searches for tools or calls one of the server's, or when you run `omakai mcp list`. Until then a stopped server still shows as `connected`. Your requests do not wait for the reconnection: the tools of the other servers stay available, and the stopped server's tools come back once it is connected. A local server is started again with the same command and the same sandbox.
+
+It waits 1 second before the first try and twice as long before each next one (1, 2, 4, 8, 16 seconds). After 5 tries in a row it gives up and the server stays in `error`. A try that connects still counts until the connection has stayed up for a minute, so a server that starts and stops again at once is given up on in the same way instead of being started over and over. `omakai mcp list` says where it stands:
+
+```
+docs  error  http  0 tools  https://example.com/mcp (the server stopped. Reconnecting in the background. To restart it now: omakai mcp enable docs)
+```
+
+To connect it again yourself, at any time and after it gave up:
+
+```
+omakai mcp enable docs
+```
+
+A server that never connected, was disabled, or needs a login is not retried.
+
+A call that was in progress when the connection dropped is repeated only when that is safe: when the tool only reads and is not in `always_ask`, or when the call had not been sent yet. A tool that can change something is never run a second time. Omakai then reports that the call lost its connection and may have run already; check what it changed before asking for it again. The first try, the reconnection and the repeat share one `call_timeout_secs`: a call never takes longer than that, repeated or not.
 
 ## Sandboxing local servers
 

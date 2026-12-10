@@ -26,6 +26,9 @@ import qs.Ui
 //                                          are shorter names: omakai model keep,
 //                                          skill, trigger list and mcp)
 //   triggers  omakai trigger list --json   one object per line
+//   secret    omakai vault respond <id> [--cancel | --name <n> --kind <k> ...]
+//                                          answers a Secure Store request; the secret
+//                                          goes to the command's stdin, never its argv
 //
 // Everything the CLI prints is untrusted text: it is only ever bound to
 // Text.PlainText, and it reaches a command line only as an argv entry.
@@ -48,6 +51,9 @@ BarWidget {
   readonly property string phase: link !== "ok" ? link
     : (status && typeof status.state === "string" ? status.state : "idle")
   readonly property var approvals: status && status.pending_approvals instanceof Array ? status.pending_approvals : []
+  readonly property var secretRequests: status && status.pending_secrets instanceof Array ? status.pending_secrets : []
+  property string pendingSecretInput: ""
+  property string secretError: ""
   // The model that is asleep to free its memory; it loads when the popup opens.
   readonly property string asleepName: status && typeof status.asleep === "string" ? status.asleep : ""
   readonly property bool yolo: status && status.yolo === true
@@ -377,6 +383,12 @@ BarWidget {
     case "approval_resolved":
       activity = ""
       break
+    case "secret_requested":
+      activity = "Waiting for secret in secure store"
+      break
+    case "secret_resolved":
+      activity = ""
+      break
     case "progress":
       activity = String(value.message || value.stage || "")
       break
@@ -394,6 +406,27 @@ BarWidget {
 
   function approve(id, allow) {
     run(allow ? ["approve", String(id)] : ["approve", String(id), "--deny"])
+  }
+
+  function respondSecret(req, secret, username, save) {
+    if (secretProc.running) return
+    secretError = ""
+    var args = ["vault", "respond", String(req.id || ""), "--name", String(req.name || ""), "--kind", String(req.kind || "token")]
+    if (req.origin) { args.push("--origin"); args.push(String(req.origin)) }
+    if (username && String(username).trim() !== "") { args.push("--username"); args.push(String(username).trim()) }
+    if (req.env_var) { args.push("--env"); args.push(String(req.env_var)) }
+    if (req.prompt) { args.push("--prompt"); args.push(String(req.prompt)) }
+    if (!save) args.push("--once")
+    pendingSecretInput = String(secret || "")
+    secretProc.stdinEnabled = true
+    secretProc.command = cli(args)
+    secretProc.running = true
+  }
+
+  function cancelSecret(id) {
+    pendingSecretInput = ""
+    secretError = ""
+    run(["vault", "respond", String(id), "--cancel"])
   }
 
   function refreshModels() {
@@ -574,6 +607,30 @@ BarWidget {
       root.switchingTo = ""
       if (exitCode !== 0) root.modelError = "Could not switch to " + wanted + ". Run: omakai model use " + wanted
       root.refreshModels()
+    }
+  }
+
+  // Secret value goes over stdin only, never argv, and is cleared right after write.
+  Process {
+    id: secretProc
+    stdinEnabled: true
+    stderr: StdioCollector {
+      id: secretErr
+      waitForEnd: true
+    }
+    onStarted: {
+      if (root.pendingSecretInput !== "") {
+        write(root.pendingSecretInput + "\n")
+        root.pendingSecretInput = ""
+      }
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) {
+      root.pendingSecretInput = ""
+      if (exitCode !== 0) {
+        var msg = String(secretErr.text || "").trim()
+        root.secretError = msg !== "" ? msg.slice(0, 240) : "Could not save secret to vault."
+      }
     }
   }
 
@@ -872,7 +929,7 @@ BarWidget {
 
             Label {
               width: parent.width
-              text: "Omakai wants to run"
+              text: approval.modelData.always_ask ? "Omakai wants to run (always asks)" : "Omakai wants to run"
               color: root.dimColor
               font.pixelSize: Style.font.caption
             }
@@ -901,6 +958,116 @@ BarWidget {
                 text: "Deny"
                 bordered: true
                 onClicked: root.approve(approval.modelData.id, false)
+              }
+            }
+          }
+        }
+      }
+
+      // Pending Secure Store requests, answerable with a masked prompt right in the popup.
+      Repeater {
+        model: root.link === "ok" ? root.secretRequests : []
+
+        Rectangle {
+          id: secretCard
+          required property var modelData
+          property bool saveToVault: true
+          width: column.width
+          height: secretBody.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.10)
+          border.width: 1
+          border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
+
+          Column {
+            id: secretBody
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(6)
+
+            Label {
+              width: parent.width
+              text: "Secure Store"
+              color: Commons.Color.accent
+              font.bold: true
+              font.pixelSize: Style.font.caption
+            }
+            Label {
+              width: parent.width
+              text: String(secretCard.modelData.prompt || ("Enter secret for " + String(secretCard.modelData.name || "vault")))
+              font.bold: true
+            }
+            Label {
+              width: parent.width
+              visible: text !== ""
+              text: {
+                var parts = []
+                if (secretCard.modelData.origin) parts.push(String(secretCard.modelData.origin))
+                if (secretCard.modelData.env_var) parts.push("$" + String(secretCard.modelData.env_var))
+                return parts.join(" · ")
+              }
+              color: root.dimColor
+              font.pixelSize: Style.font.bodySmall
+            }
+            TextField {
+              id: secretUserInput
+              width: parent.width
+              visible: String(secretCard.modelData.kind || "") === "login" || Boolean(secretCard.modelData.username)
+              text: String(secretCard.modelData.username || "")
+              placeholderText: "Username or email (optional)"
+            }
+            TextField {
+              id: secretValueInput
+              width: parent.width
+              echoMode: TextInput.Password
+              placeholderText: String(secretCard.modelData.kind || "") === "login" ? "Enter password (masked)" : "Enter secret (masked)"
+              onAccepted: {
+                if (text.trim() !== "") {
+                  var val = text
+                  text = ""
+                  root.respondSecret(secretCard.modelData, val, secretUserInput.text, secretCard.saveToVault)
+                }
+              }
+            }
+            Button {
+              text: secretCard.saveToVault ? "[x] Save to secure credentials store" : "[ ] Use once (session only)"
+              bordered: true
+              fontSize: Style.font.bodySmall
+              onClicked: secretCard.saveToVault = !secretCard.saveToVault
+            }
+            Label {
+              width: parent.width
+              visible: root.secretError !== ""
+              text: root.secretError
+              color: Commons.Color.urgent
+              font.pixelSize: Style.font.bodySmall
+            }
+            Row {
+              spacing: Style.space(6)
+
+              Button {
+                text: secretCard.saveToVault ? "Save & Continue" : "Use Once"
+                bordered: true
+                selected: true
+                onClicked: {
+                  if (secretValueInput.text.trim() !== "") {
+                    var val = secretValueInput.text
+                    secretValueInput.text = ""
+                    root.respondSecret(secretCard.modelData, val, secretUserInput.text, secretCard.saveToVault)
+                  } else {
+                    root.secretError = "Enter a secret or press Cancel."
+                  }
+                }
+              }
+              Button {
+                text: "Cancel"
+                bordered: true
+                onClicked: {
+                  secretValueInput.text = ""
+                  root.cancelSecret(secretCard.modelData.id)
+                }
               }
             }
           }

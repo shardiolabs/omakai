@@ -6,6 +6,7 @@ mod draw;
 pub mod mcp;
 pub mod picker;
 pub mod skills;
+pub mod vault;
 
 use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind};
@@ -14,7 +15,8 @@ use omakai_proto::{ActiveModel, Call, Event, Frame, RecipeInfo, Reply};
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::client::{Client, DaemonError, LOST};
-use app::App;
+use app::{App, VaultAction, VaultEvent};
+use omakai_vault::Vault;
 use picker::{Outcome, Picker};
 
 /// Run the full-screen chat until the user quits.
@@ -22,6 +24,9 @@ pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
     let mut app = App::new(continue_last, cwd);
     app.resume = resume;
+    let vault_enabled = omakai_core::Config::load().map(|c| c.vault.enabled).unwrap_or(false);
+    let vault_count = Vault::default_paths().list().map(|entries| entries.len()).unwrap_or(0);
+    app.set_vault_status(vault_count, vault_enabled);
     for request in app.start() {
         client.send_request(&request).await?;
     }
@@ -39,6 +44,8 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
     let mut connected = true;
     // What `omakai` commands run for slash commands printed.
     let (printed, mut outputs) = tokio::sync::mpsc::channel::<String>(8);
+    // Local vault operations run directly in the CLI process so secrets never cross the socket.
+    let (vault_tx, mut vault_rx) = tokio::sync::mpsc::channel::<VaultEvent>(8);
     while !app.quit {
         terminal.draw(|frame| draw::chat(frame, app)).context("Drawing the chat failed")?;
         let requests = tokio::select! {
@@ -59,6 +66,7 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 app.on_command_output(output);
                 vec![]
             }
+            Some(event) = vault_rx.recv() => app.on_vault_event(event),
             event = keys.next() => match event {
                 Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.on_key(key),
                 Some(Ok(TermEvent::Paste(text))) => {
@@ -97,8 +105,53 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 let _ = printed.send(run_omakai(argv).await).await;
             });
         }
+        for action in app.vault_actions.drain(..) {
+            let tx = vault_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(run_vault_action(action).await).await;
+            });
+        }
     }
     Ok(())
+}
+
+async fn run_vault_action(action: VaultAction) -> VaultEvent {
+    let vault = Vault::default_paths();
+    let enabled = omakai_core::Config::load().map(|c| c.vault.enabled).unwrap_or(false);
+    match action {
+        VaultAction::Open { add_name } => match vault.list() {
+            Ok(entries) => VaultEvent::Loaded { entries, enabled, add_name },
+            Err(e) => VaultEvent::Error(format!("Cannot read vault: {e:#}")),
+        },
+        VaultAction::Refresh => match vault.list() {
+            Ok(entries) => VaultEvent::Refreshed { entries, enabled },
+            Err(e) => VaultEvent::Error(format!("Cannot read vault: {e:#}")),
+        },
+        VaultAction::Save { name, entry, secret } => match vault.add(&name, entry, &secret).await {
+            Ok(()) => match vault.list() {
+                Ok(entries) => VaultEvent::Saved { name, entries, enabled },
+                Err(e) => VaultEvent::Error(format!("Saved `{name}`, but could not reload list: {e:#}")),
+            },
+            Err(e) => VaultEvent::Error(format!("{e:#}")),
+        },
+        VaultAction::SaveForRequest { request_id, name, entry, secret } => {
+            let username = entry.username.clone();
+            match vault.add(&name, entry, &secret).await {
+                Ok(()) => match vault.list() {
+                    Ok(entries) => VaultEvent::SavedForRequest { request_id, name, username, entries, enabled },
+                    Err(e) => VaultEvent::Error(format!("Saved `{name}`, but could not reload list: {e:#}")),
+                },
+                Err(e) => VaultEvent::Error(format!("{e:#}")),
+            }
+        }
+        VaultAction::Remove { name } => match vault.remove(&name).await {
+            Ok(_) => match vault.list() {
+                Ok(entries) => VaultEvent::Removed { name, entries, enabled },
+                Err(e) => VaultEvent::Error(format!("Removed `{name}`, but could not reload list: {e:#}")),
+            },
+            Err(e) => VaultEvent::Error(format!("{e:#}")),
+        },
+    }
 }
 
 /// Run this same program with `argv`, away from the terminal the chat owns, and return

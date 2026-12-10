@@ -55,6 +55,7 @@ Bundled, `~/.agents/skills`, and Omarchy skills are never deleted by `remove`; u
 | `find-files` | Finding files by name, content, size or date |
 | `manage-triggers` | Chores on a schedule |
 | `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |
+| `vault` | Using a stored token, key or login without showing it to the model (listed only when `[vault] enabled = true`) |
 | `create-skill` | Teaching Omakai a new skill |
 | `omakai-self` | Omakai's own commands and settings |
 | `quick-reference` | The most common commands; always in view, not loaded on request |

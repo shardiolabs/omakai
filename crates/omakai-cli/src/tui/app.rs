@@ -5,17 +5,18 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SessionInfo, State, Status, StopReason,
-    TranscriptEntry,
+    ActiveModel, Approval, Call, Decision, Event, Frame, PromptParams, Reply, Request, SecretRequest, SessionInfo, State,
+    Status, StopReason, TranscriptEntry,
 };
 
 use super::mcp::{McpModal, McpOutcome};
 use super::picker::{Outcome, Picker};
 use super::skills::{SkillsModal, SkillsOutcome};
+use super::vault::{AddForm, SecretPromptModal, SecretPromptOutcome, VaultOutcome, VaultOverlay, detect_pasted_secret};
 use crate::client::LOST;
 use crate::render;
 
-const HELP: &str = "/help  /model  /new  /sessions  /quit";
+const HELP: &str = "/help  /model  /vault  /new  /sessions  /quit";
 
 /// Every slash command: `(name, what it does, how it runs)`. `Native` ones are handled by
 /// the chat itself; the rest are the `omakai` command of the same name, run as it is with
@@ -43,6 +44,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
     ("mcp", "manage the MCP servers; or: /mcp list, catalog, add, remove, enable, disable, login, secret list|clear", Runs::Native),
     ("connectors", "the same as /mcp", Runs::Native),
+    ("vault", "open credential vault; or: /vault add [name], list, check, remove", Runs::Native),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
@@ -72,6 +74,15 @@ const MCP_WORDS: &[(&str, &str)] = &[
 ];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
+    (
+        "vault",
+        &[
+            ("add", "add [name]: type a secret into a masked form"),
+            ("list", "every entry, without its secret"),
+            ("check", "check <name> --origin <URL>: whether the entry is bound to that site"),
+            ("remove", "remove <name> and its secret"),
+        ],
+    ),
     ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
     ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
     ("skill", SKILL_WORDS),
@@ -153,6 +164,31 @@ pub struct SessionList {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum VaultAction {
+    Open { add_name: Option<String> },
+    Refresh,
+    Save { name: String, entry: omakai_vault::VaultEntry, secret: String },
+    SaveForRequest { request_id: String, name: String, entry: omakai_vault::VaultEntry, secret: String },
+    Remove { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VaultEvent {
+    Loaded { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool, add_name: Option<String> },
+    Refreshed { entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    Saved { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    SavedForRequest {
+        request_id: String,
+        name: String,
+        username: Option<String>,
+        entries: Vec<(String, omakai_vault::VaultEntry)>,
+        enabled: bool,
+    },
+    Removed { name: String, entries: Vec<(String, omakai_vault::VaultEntry)>, enabled: bool },
+    Error(String),
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Overlay {
     #[default]
@@ -161,6 +197,8 @@ pub enum Overlay {
     Sessions(SessionList),
     Mcp(McpModal),
     Skills(SkillsModal),
+    Vault(VaultOverlay),
+    SecretPrompt(SecretPromptModal),
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +208,7 @@ pub struct App {
     pub input: String,
     pub overlay: Overlay,
     pub approvals: VecDeque<Approval>,
+    pub secret_requests: VecDeque<SecretRequest>,
     /// Rows scrolled up from the bottom; 0 follows the newest text.
     pub scroll: usize,
     pub quit: bool,
@@ -184,6 +223,8 @@ pub struct App {
     pub skills: Option<usize>,
     /// MCP servers: `(connected, configured)`.
     pub mcp: Option<(usize, usize)>,
+    /// Vault summary for the header: `(entry_count, tools_enabled)`.
+    pub vault_status: Option<(usize, bool)>,
     cwd: Option<String>,
     next_id: u64,
     /// Request id of the running turn.
@@ -201,6 +242,8 @@ pub struct App {
     continue_last: bool,
     /// `omakai` commands asked for with a slash command, for the terminal loop to run.
     pub to_run: Vec<Vec<String>>,
+    /// Local vault operations run inside the CLI process (secrets never cross the socket).
+    pub vault_actions: Vec<VaultAction>,
     /// `--resume`: the session to open at the start.
     pub resume: Option<String>,
     /// The daemon closed the connection; the next request tries to connect again.
@@ -208,6 +251,8 @@ pub struct App {
     /// When the approval now shown appeared. Keys pressed in the moment after are for
     /// whatever the user was doing, not an answer.
     approval_shown: Option<std::time::Instant>,
+    /// Set by the last draw: the always-ask approval now shown did not fit the window.
+    pub approval_hidden: bool,
     /// The menu row chosen with the arrows. Any edit of the input forgets it.
     menu_pick: Option<usize>,
 }
@@ -239,6 +284,72 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    pub fn set_vault_status(&mut self, count: usize, enabled: bool) {
+        self.vault_status = Some((count, enabled));
+    }
+
+    pub fn on_vault_event(&mut self, event: VaultEvent) -> Vec<Request> {
+        match event {
+            VaultEvent::Loaded { entries, enabled, add_name } => {
+                self.set_vault_status(entries.len(), enabled);
+                self.overlay = Overlay::Vault(match add_name {
+                    Some(name) => VaultOverlay::open_add(entries, enabled, AddForm::with_name(name)),
+                    None => VaultOverlay::new(entries, enabled),
+                });
+            }
+            VaultEvent::Refreshed { entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.set_entries(entries);
+                }
+            }
+            VaultEvent::Saved { name, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.on_saved(&name, entries);
+                } else {
+                    self.notice(format!("Stored `{name}` in the vault."));
+                }
+            }
+            VaultEvent::SavedForRequest { request_id, name, username, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                self.secret_requests.retain(|r| r.id != request_id);
+                if matches!(self.overlay, Overlay::SecretPrompt(_)) {
+                    self.overlay = Overlay::None;
+                }
+                self.notice(format!("Stored `{name}` in the secure vault (hidden from the model). Resuming…"));
+                return vec![self.request(Call::SecretRespond {
+                    request_id,
+                    submitted: true,
+                    saved: true,
+                    entry_name: Some(name),
+                    username,
+                    ephemeral_secret: None,
+                })];
+            }
+            VaultEvent::Removed { name, entries, enabled } => {
+                self.set_vault_status(entries.len(), enabled);
+                if let Overlay::Vault(overlay) = &mut self.overlay {
+                    overlay.enabled = enabled;
+                    overlay.on_removed(&name, entries);
+                } else {
+                    self.notice(format!("Removed `{name}` from the vault."));
+                }
+            }
+            VaultEvent::Error(msg) => match &mut self.overlay {
+                Overlay::Vault(overlay) => overlay.on_error(msg),
+                Overlay::SecretPrompt(modal) => {
+                    modal.saving = false;
+                    modal.error = Some(msg);
+                }
+                _ => self.entries.push(Entry::Error(msg)),
+            },
+        }
+        vec![]
     }
 
     fn request(&mut self, call: Call) -> Request {
@@ -333,6 +444,60 @@ impl App {
                     }
                 };
             }
+            Overlay::Vault(vault) => {
+                match vault.on_key(key) {
+                    VaultOutcome::Stay => {}
+                    VaultOutcome::Close => self.overlay = Overlay::None,
+                    VaultOutcome::Save { name, entry, secret } => {
+                        self.vault_actions.push(VaultAction::Save { name, entry, secret });
+                    }
+                    VaultOutcome::Remove { name } => {
+                        self.vault_actions.push(VaultAction::Remove { name });
+                    }
+                    VaultOutcome::UseInChat { reference } => {
+                        self.overlay = Overlay::None;
+                        if !self.input.is_empty() && !self.input.ends_with(' ') {
+                            self.input.push(' ');
+                        }
+                        self.input.push_str(&reference);
+                    }
+                }
+                return vec![];
+            }
+            Overlay::SecretPrompt(modal) => {
+                return match modal.on_key(key) {
+                    SecretPromptOutcome::Stay => vec![],
+                    SecretPromptOutcome::Cancel { request_id } => {
+                        self.overlay = Overlay::None;
+                        self.secret_requests.retain(|r| r.id != request_id);
+                        vec![self.request(Call::SecretRespond {
+                            request_id,
+                            submitted: false,
+                            saved: false,
+                            entry_name: None,
+                            username: None,
+                            ephemeral_secret: None,
+                        })]
+                    }
+                    SecretPromptOutcome::SaveAndRespond { request_id, name, entry, secret } => {
+                        self.vault_actions.push(VaultAction::SaveForRequest { request_id, name, entry, secret });
+                        vec![]
+                    }
+                    SecretPromptOutcome::UseOnce { request_id, name, username, secret } => {
+                        self.overlay = Overlay::None;
+                        self.secret_requests.retain(|r| r.id != request_id);
+                        self.notice(format!("Provided `{name}` for this session only (not saved to disk). Resuming…"));
+                        vec![self.request(Call::SecretRespond {
+                            request_id,
+                            submitted: true,
+                            saved: false,
+                            entry_name: Some(name),
+                            username,
+                            ephemeral_secret: Some(secret),
+                        })]
+                    }
+                };
+            }
             Overlay::Skills(modal) => {
                 return match modal.on_key(key) {
                     SkillsOutcome::Stay => vec![],
@@ -363,13 +528,35 @@ impl App {
             }
             Overlay::None => {}
         }
+        // Inline Secure Store card: Enter/a opens the masked modal; Esc/n cancels the request.
+        if let Some(req) = self.secret_requests.front().filter(|_| self.input.is_empty() && self.approvals.is_empty()).cloned() {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('a' | 'A' | 'y' | 'Y') => {
+                    self.overlay = Overlay::SecretPrompt(SecretPromptModal::new(req));
+                    return vec![];
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    self.secret_requests.pop_front();
+                    return vec![self.request(Call::SecretRespond {
+                        request_id: req.id,
+                        submitted: false,
+                        saved: false,
+                        entry_name: None,
+                        username: None,
+                        ephemeral_secret: None,
+                    })];
+                }
+                _ => {}
+            }
+        }
         // Only with an empty input, and not in the instant it appears: a letter typed ahead
         // must never answer an approval.
         let settled = self.approval_shown.is_none_or(|shown| shown.elapsed() >= APPROVAL_GRACE);
         if let Some(approval) = self.approvals.front().filter(|_| self.input.is_empty() && settled) {
             let decision = match key.code {
-                KeyCode::Char('y' | 'Y') => Some(Decision::Allow),
-                KeyCode::Char('s' | 'S') => Some(Decision::AllowSession),
+                // An always-ask command the window was too small to show whole cannot be allowed.
+                KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
+                KeyCode::Char('s' | 'S') if !approval.always_ask => Some(Decision::AllowSession),
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -396,8 +583,13 @@ impl App {
                 self.input.clear();
                 self.menu_pick = None;
             }
-            // While an approval waits, the keyboard answers it; do not type into the box.
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && self.approvals.is_empty() => {
+            // While an approval or secret card waits, the keyboard answers it; do not type into the box.
+            KeyCode::Char(c)
+                if !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && self.approvals.is_empty()
+                    && self.secret_requests.is_empty() =>
+            {
                 self.input.push(c);
                 self.menu_pick = None;
             }
@@ -407,8 +599,25 @@ impl App {
     }
 
     /// Pasted text goes in as typed; line breaks become spaces so a paste never submits.
+    /// High-confidence standalone secrets pasted into the chat input are intercepted into
+    /// the masked Vault overlay instead of leaking into the prompt or SQLite transcript.
     pub fn on_paste(&mut self, text: &str) {
-        if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() {
+        if let Overlay::Vault(vault) = &mut self.overlay {
+            vault.on_paste(text);
+            return;
+        }
+        if let Overlay::SecretPrompt(modal) = &mut self.overlay {
+            modal.on_paste(text);
+            return;
+        }
+        if matches!(self.overlay, Overlay::None) && self.approvals.is_empty() && self.secret_requests.is_empty() {
+            if let Some((suggested_name, suggested_env)) = detect_pasted_secret(text) {
+                let enabled = self.vault_status.map(|(_, on)| on).unwrap_or(false);
+                let form = AddForm::with_intercepted_secret(text.trim().to_string(), suggested_name, suggested_env);
+                self.overlay = Overlay::Vault(VaultOverlay::open_add(vec![], enabled, form));
+                self.vault_actions.push(VaultAction::Refresh);
+                return;
+            }
             self.input.extend(text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
             self.menu_pick = None;
         }
@@ -457,7 +666,8 @@ impl App {
 
     /// The commands, or the words after one, that start with what is typed so far.
     pub fn menu(&self) -> Option<Menu> {
-        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() {
+        // An approval or a secret card has the keyboard: the menu would only cover it.
+        if !matches!(self.overlay, Overlay::None) || !self.approvals.is_empty() || !self.secret_requests.is_empty() {
             return None;
         }
         let typed = self.input.strip_prefix('/')?;
@@ -546,6 +756,18 @@ impl App {
             // `/model` alone opens the picker; with words after it, it is the command.
             ("model" | "models", _) if !args.is_empty() => {
                 self.run_cli(command, cli(&["model"]));
+                return vec![];
+            }
+            // `/vault` and `/vault add [name]` open the native masked overlay; other subcommands run the CLI.
+            ("vault", _) => {
+                match args.first().map(String::as_str) {
+                    None => self.vault_actions.push(VaultAction::Open { add_name: None }),
+                    Some("add") => {
+                        let add_name = args.get(1).cloned().unwrap_or_default();
+                        self.vault_actions.push(VaultAction::Open { add_name: Some(add_name) });
+                    }
+                    Some(_) => self.run_cli(command, cli(&["vault"])),
+                }
                 return vec![];
             }
             // `/skills` alone opens the modal; with words after it, it runs `omakai skill ...`.
@@ -690,6 +912,10 @@ impl App {
     fn end_turn(&mut self) {
         self.turn = None;
         self.approvals.clear();
+        self.secret_requests.clear();
+        if matches!(self.overlay, Overlay::SecretPrompt(_)) {
+            self.overlay = Overlay::None;
+        }
         for entry in &mut self.entries {
             if let Entry::Tool { done: done @ None, .. } = entry {
                 *done = Some(false);
@@ -703,6 +929,19 @@ impl App {
         self.yolo = status.yolo;
         self.keep = status.keep;
         self.asleep = status.asleep;
+        // Surface pending secret requests from other sessions (for example a WhatsApp channel turn)
+        // so opening `omakai` on the desktop lets the user answer them immediately.
+        for req in &status.pending_secrets {
+            if !self.secret_requests.iter().any(|r| r.id == req.id) {
+                self.secret_requests.push_back(req.clone());
+            }
+        }
+        let active_ids: std::collections::HashSet<&str> =
+            status.pending_secrets.iter().map(|r| r.id.as_str()).collect();
+        self.secret_requests.retain(|r| active_ids.contains(r.id.as_str()));
+        if matches!(&self.overlay, Overlay::SecretPrompt(m) if !active_ids.contains(m.request.id.as_str())) {
+            self.overlay = Overlay::None;
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -740,6 +979,17 @@ impl App {
                 }
             }
             Event::ApprovalResolved { approval_id, .. } => self.approvals.retain(|a| a.id != approval_id),
+            Event::SecretRequested { request } => {
+                if !self.secret_requests.iter().any(|r| r.id == request.id) {
+                    self.secret_requests.push_back(request);
+                }
+            }
+            Event::SecretResolved { request_id, .. } => {
+                self.secret_requests.retain(|r| r.id != request_id);
+                if matches!(&self.overlay, Overlay::SecretPrompt(m) if m.request.id == request_id) {
+                    self.overlay = Overlay::None;
+                }
+            }
             Event::Metrics { metrics } => self.cache = Some((metrics.cached_tokens, metrics.prompt_tokens)),
             Event::Progress { stage, message } => match &mut self.overlay {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),
@@ -950,6 +1200,11 @@ impl App {
             Some((_, 0)) | None => {}
             Some((connected, total)) => second.push(format!("MCP {connected}/{total} connected")),
         }
+        match self.vault_status {
+            Some((0, _)) | None => {}
+            Some((count, true)) => second.push(format!("vault {count}")),
+            Some((count, false)) => second.push(format!("vault {count} (off)")),
+        }
         second.push(match &self.session {
             Some(id) => format!("session {id}"),
             None => "new session".to_string(),
@@ -966,7 +1221,7 @@ impl App {
                 (_, Some(State::ModelDown)) => render::state(State::ModelDown),
                 (false, Some(State::Asleep)) => render::state(State::Asleep),
                 (_, Some(State::Loading)) => render::state(State::Loading),
-                (true, _) if !self.approvals.is_empty() => render::state(State::WaitingApproval),
+                (true, _) if !self.approvals.is_empty() || !self.secret_requests.is_empty() => render::state(State::WaitingApproval),
                 (true, _) => render::state(State::Thinking),
                 // Another client's turn may be running; this chat itself is idle.
                 (false, Some(_)) => render::state(State::Idle),
@@ -989,6 +1244,40 @@ impl App {
         parts.join(" · ")
     }
 
+    /// The inline Secure Store card, when a running tool asks for a secret.
+    pub fn secret_card(&self) -> Option<(String, String)> {
+        if !self.approvals.is_empty() {
+            return None;
+        }
+        let req = self.secret_requests.front()?;
+        let mut meta = Vec::new();
+        if let Some(origin) = &req.origin {
+            meta.push(origin.clone());
+        }
+        if let Some(var) = &req.env_var {
+            meta.push(format!("${var}"));
+        }
+        if let Some(user) = &req.username {
+            meta.push(user.clone());
+        }
+        let detail = if meta.is_empty() {
+            req.prompt.clone()
+        } else {
+            format!("{}  ·  {}", req.prompt, meta.join(" · "))
+        };
+        let keys = if self.input.is_empty() {
+            "[Enter] Add secret   [Esc] Cancel".to_string()
+        } else {
+            "Clear what you typed (Ctrl+U), then: [Enter] Add secret   [Esc] Cancel".to_string()
+        };
+        Some((detail, keys))
+    }
+
+    /// Whether the active inline approval requires one-time confirmation (e.g. `vault__exec`).
+    pub fn approval_always_ask(&self) -> bool {
+        self.approvals.front().is_some_and(|a| a.always_ask)
+    }
+
     /// The inline approval prompt, when one is waiting.
     pub fn approval_prompt(&self) -> Option<(String, String)> {
         let approval = self.approvals.front()?;
@@ -996,12 +1285,20 @@ impl App {
             0 => String::new(),
             n => format!("  (+{n} more)"),
         };
+        let choices = if approval.always_ask { "[y]es (once)  [n]o" } else { "[y]es  [s]ession  [n]o" };
         let keys = if self.input.is_empty() {
-            format!("[y]es  [s]ession  [n]o{more}")
+            format!("{choices}{more}")
         } else {
-            format!("Clear what you typed (Ctrl+U), then: [y]es  [s]ession  [n]o{more}")
+            format!("Clear what you typed (Ctrl+U), then: {choices}{more}")
         };
-        Some((format!("Allow {}?  {}", approval.summary, approval.reason), keys))
+        let tag = if approval.tool == "vault__exec" {
+            "[VAULT · always asks] "
+        } else if approval.always_ask {
+            "[always asks] "
+        } else {
+            ""
+        };
+        Some((format!("{tag}Allow {}?  {}", approval.summary, approval.reason), keys))
     }
 }
 
@@ -1046,6 +1343,7 @@ mod tests {
             state,
             model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
             pending_approvals: vec![],
+            pending_secrets: vec![],
             busy_sessions: vec![],
             keep: Default::default(),
             yolo: false,
@@ -1699,6 +1997,211 @@ mod tests {
         let Overlay::Mcp(modal) = &app.overlay else { panic!() };
         assert_eq!(modal.tab, super::super::mcp::McpTab::Configured);
         assert!(modal.footer().contains("omakai mcp login linear"), "{}", modal.footer());
+    }
+
+    #[test]
+    fn always_ask_approval_hides_and_ignores_session_allow() {
+        let (mut app, id) = running();
+        let vault_approval = Approval {
+            id: "v1".into(),
+            session: "s1".into(),
+            tool: "vault__exec".into(),
+            summary: "vault exec [github -> $GITHUB_TOKEN] curl ...".into(),
+            reason: "injects secret".into(),
+            always_ask: true,
+        };
+        event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });
+        let (question, keys) = app.approval_prompt().unwrap();
+        assert!(question.starts_with("[VAULT · always asks] Allow vault exec"));
+        assert_eq!(keys, "[y]es (once)  [n]o");
+        // Pressing `s` must be ignored for always_ask approvals.
+        assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
+        assert_eq!(app.approvals.len(), 1);
+        let sent = app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "v1".into(), decision: Decision::Allow });
+    }
+
+    #[test]
+    fn slash_vault_opens_overlay_inserts_safe_reference_and_runs_subcommands() {
+        let mut app = App::new(false, None);
+        assert!(type_text(&mut app, "/vault").is_empty());
+        assert_eq!(app.vault_actions, [VaultAction::Open { add_name: None }]);
+        app.vault_actions.clear();
+
+        let entry = omakai_vault::VaultEntry {
+            kind: omakai_vault::VaultKind::Token,
+            origin: Some("https://api.github.com".into()),
+            username: None,
+            env_var: Some("GITHUB_TOKEN".into()),
+            description: String::new(),
+        };
+        app.on_vault_event(VaultEvent::Loaded {
+            entries: vec![("github".into(), entry)],
+            enabled: true,
+            add_name: None,
+        });
+        assert!(matches!(app.overlay, Overlay::Vault(_)));
+        assert!(app.header()[1].contains("vault 1"));
+
+        // Pressing Enter inserts a non-secret reference into the chat input and closes the overlay.
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.input, "Use vault entry `github` ($GITHUB_TOKEN) ");
+
+        // `/vault add mykey` opens directly into the Add form.
+        app.input.clear();
+        assert!(type_text(&mut app, "/vault add mykey").is_empty());
+        assert_eq!(app.vault_actions, [VaultAction::Open { add_name: Some("mykey".into()) }]);
+
+        // `/vault check ...` runs via CLI.
+        assert!(type_text(&mut app, "/vault check github --origin https://api.github.com").is_empty());
+        assert_eq!(
+            app.to_run.last().unwrap(),
+            &vec!["vault", "check", "github", "--origin", "https://api.github.com"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pasting_a_secret_into_chat_intercepts_into_masked_vault_overlay() {
+        let mut app = App::new(false, None);
+        app.set_vault_status(0, true);
+        let secret = "ghp_1234567890abcdef1234567890";
+        app.on_paste(secret);
+        assert!(app.input.is_empty(), "secret must never land in the chat input box");
+        assert_eq!(app.vault_actions, [VaultAction::Refresh]);
+        let Overlay::Vault(ref overlay) = app.overlay else { panic!("expected vault overlay") };
+        let super::super::vault::VaultMode::Add(ref form) = overlay.mode else { panic!("expected add form") };
+        assert_eq!(form.name, "github");
+        assert_eq!(form.env_var, "GITHUB_TOKEN");
+        assert_eq!(form.value(super::super::vault::AddField::Secret), "•".repeat(secret.len()));
+    }
+
+    #[test]
+    fn secret_request_card_opens_masked_modal_saves_locally_and_resumes_turn() {
+        let (mut app, id) = running();
+        let req = SecretRequest {
+            id: "sec-1".into(),
+            session: "s1".into(),
+            name: "hotmail".into(),
+            kind: "login".into(),
+            origin: Some("https://login.live.com".into()),
+            username: Some("alice@example.com".into()),
+            env_var: None,
+            prompt: "Sign in to login.live.com".into(),
+        };
+        event(&mut app, id, Event::SecretRequested { request: req });
+        let (detail, keys) = app.secret_card().unwrap();
+        assert!(detail.contains("Sign in to login.live.com"));
+        assert!(detail.contains("https://login.live.com"));
+        assert!(keys.contains("[Enter] Add secret"));
+
+        // Press Enter on the card -> opens SecretPrompt modal focused immediately on Password.
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(app.overlay, Overlay::SecretPrompt(_)));
+
+        // Type password directly and hit Enter (default: Save checked -> stored locally, never sent over socket).
+        for c in "MySecretPass123!".chars() {
+            assert!(app.on_key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.vault_actions.len(), 1);
+        let VaultAction::SaveForRequest { request_id, name, entry, secret } = app.vault_actions.pop().unwrap() else {
+            panic!("expected SaveForRequest");
+        };
+        assert_eq!(request_id, "sec-1");
+        assert_eq!(name, "hotmail");
+        assert_eq!(entry.origin.as_deref(), Some("https://login.live.com"));
+        assert_eq!(secret, "MySecretPass123!");
+
+        // Once saved locally, TUI sends SecretRespond with ephemeral_secret = None.
+        let sent = app.on_vault_event(VaultEvent::SavedForRequest {
+            request_id: "sec-1".into(),
+            name: "hotmail".into(),
+            username: Some("alice@example.com".into()),
+            entries: vec![("hotmail".into(), entry)],
+            enabled: true,
+        });
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.secret_requests.is_empty());
+        assert_eq!(
+            sent[0].call,
+            Call::SecretRespond {
+                request_id: "sec-1".into(),
+                submitted: true,
+                saved: true,
+                entry_name: Some("hotmail".into()),
+                username: Some("alice@example.com".into()),
+                ephemeral_secret: None,
+            }
+        );
+    }
+
+    #[test]
+    fn secret_request_can_be_used_once_without_saving_or_cancelled() {
+        let (mut app, id) = running();
+        let req = SecretRequest {
+            id: "sec-2".into(),
+            session: "s1".into(),
+            name: "api".into(),
+            kind: "token".into(),
+            origin: Some("https://api.example.com".into()),
+            username: None,
+            env_var: Some("API_TOKEN".into()),
+            prompt: "API token".into(),
+        };
+        event(&mut app, id, Event::SecretRequested { request: req });
+        app.on_key(key(KeyCode::Enter));
+        // Toggle save off with Ctrl+T, type token, press Enter.
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        for c in "one-time-tok".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(
+            sent[0].call,
+            Call::SecretRespond {
+                request_id: "sec-2".into(),
+                submitted: true,
+                saved: false,
+                entry_name: Some("api".into()),
+                username: None,
+                ephemeral_secret: Some("one-time-tok".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn pending_secrets_from_status_surface_in_chat_for_other_sessions() {
+        let mut app = App::new(false, None);
+        app.start();
+        let req = SecretRequest {
+            id: "sec-chan-1".into(),
+            session: "whatsapp-sess".into(),
+            name: "github".into(),
+            kind: "token".into(),
+            origin: Some("https://api.github.com".into()),
+            username: None,
+            env_var: Some("GITHUB_TOKEN".into()),
+            prompt: "GitHub API token".into(),
+        };
+        let mut st = status(State::WaitingApproval);
+        st.pending_secrets = vec![req];
+        app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: st } });
+        assert_eq!(app.secret_requests.len(), 1);
+        assert_eq!(app.secret_requests[0].id, "sec-chan-1");
+
+        // Pressing Enter opens the Secure Store modal for that remote channel's request.
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.overlay, Overlay::SecretPrompt(_)));
+
+        // When another client resolves it and Status clears pending_secrets, the TUI clears it too.
+        app.on_frame(Frame::Event { id: 2, event: Event::Status { status: status(State::Idle) } });
+        assert!(app.secret_requests.is_empty());
+        assert_eq!(app.overlay, Overlay::None);
     }
 
     #[test]
