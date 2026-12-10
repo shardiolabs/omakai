@@ -22,6 +22,9 @@ import qs.Ui
 //   chat      omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai
 //   /command  omakai <command> <words>     a line typed with a leading slash; its
 //                                          output is shown as plain text
+//                                          (/keep, /skills, /triggers and /connectors
+//                                          are shorter names: omakai model keep,
+//                                          skill, trigger list and mcp)
 //   triggers  omakai trigger list --json   one object per line
 //   secret    omakai vault respond <id> [--cancel | --name <n> --kind <k> ...]
 //                                          answers a Secure Store request; the secret
@@ -274,7 +277,7 @@ BarWidget {
     "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
     "/triggers             what runs on a schedule",
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
-    "/mcp list             MCP servers",
+    "/mcp                  MCP servers (also: /connectors, /mcp catalog, /mcp add --preset <id>)",
     "/channel list         chats that reach Omakai, such as WhatsApp",
     "/space [name]         list or switch active Space",
     "/artifact list        list artifacts in your Spaces",
@@ -293,6 +296,7 @@ BarWidget {
     var argv = name === "keep" ? ["model", "keep"].concat(args)
       : name === "skills" ? (args.length === 0 ? ["skill", "list"] : ["skill"].concat(args))
       : name === "triggers" ? ["trigger", "list"]
+      : name === "connectors" ? ["mcp"].concat(args)
       : cliCommands.indexOf(name) >= 0 ? [name].concat(args)
       : null
     if (argv === null) { showOutput("/" + line, "Unknown command /" + name + ". Type /help for the list."); return false }

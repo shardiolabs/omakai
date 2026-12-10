@@ -3,6 +3,7 @@
 
 pub mod app;
 mod draw;
+pub mod mcp;
 pub mod picker;
 pub mod skills;
 pub mod spaces;
@@ -55,7 +56,12 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
         terminal.draw(|frame| draw::chat(frame, app)).context("Drawing the chat failed")?;
         let requests = tokio::select! {
             frame = client.next_frame(), if connected => match frame {
-                Ok(Some(frame)) => app.on_frame(frame),
+                Ok(Some(frame)) => {
+                    if let Frame::Event { event: Event::AuthUrl { ref url }, .. } = frame {
+                        crate::commands::open_browser(url);
+                    }
+                    app.on_frame(frame)
+                }
                 Ok(None) | Err(_) => {
                     connected = false;
                     app.on_disconnect();

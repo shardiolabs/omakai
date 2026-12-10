@@ -231,13 +231,24 @@ pub enum McpCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Add a server: a URL for a remote one, a command line for a local one
-    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server")]
+    /// List the ready-made connectors that `add --preset` knows
+    Catalog {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a server: a URL for a remote one, a command line for a local one, or a preset
+    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server\n  omakai mcp add --preset linear\n  omakai mcp add --preset filesystem ~/Documents\n  omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>")]
     Add {
-        name: String,
-        /// URL or command line; quote it, or put it after `--`
-        #[arg(required = true, num_args = 1..)]
-        target: Vec<String>,
+        /// A ready-made connector from `omakai mcp catalog`, instead of a URL or command line
+        #[arg(long, value_name = "ID")]
+        preset: Option<String>,
+        /// With --preset: the server name, when it should not be the preset's
+        #[arg(long = "name", value_name = "NAME", requires = "preset")]
+        preset_name: Option<String>,
+        /// A name, then a URL or command line (quote it, or put it after `--`); with --preset, what the preset asks for
+        #[arg(value_name = "NAME-AND-TARGET")]
+        args: Vec<String>,
         /// Environment for a local server, KEY=VALUE; repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
