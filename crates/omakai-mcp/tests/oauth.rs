@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use omakai_core::{CancellationToken, Config, Risk, ToolCtx, ToolProvider};
-use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore, TokenStore};
+use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore, ReconnectPolicy, TokenStore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -185,7 +185,13 @@ impl Fixture {
     }
 
     async fn start(&self, login_timeout: Duration) -> Arc<McpHost> {
-        let options = HostOptions { config_path: self.path.clone(), tokens: self.tokens.clone(), login_timeout };
+        let options = HostOptions {
+            config_path: self.path.clone(),
+            tokens: self.tokens.clone(),
+            login_timeout,
+            reconnect: ReconnectPolicy::default(),
+            tools_refresh_interval: Duration::from_secs(1),
+        };
         McpHost::start_with(&Config::default(), options).await.unwrap()
     }
 }

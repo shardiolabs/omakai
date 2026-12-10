@@ -1,7 +1,7 @@
 //! The host against a real MCP server (examples/mcp_test_server.rs) run as a child process.
 
 use omakai_core::{CancellationToken, Config, Risk, Tool, ToolCtx, ToolProvider};
-use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore};
+use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore, ReconnectPolicy};
 use omakai_proto::{McpAddParams, McpServerInfo};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,9 @@ impl Fixture {
             config_path: self.path.clone(),
             tokens: Arc::new(MemoryTokenStore::new()),
             login_timeout: Duration::from_secs(5),
+            // What a server that drops does next is covered in tests/lifecycle.rs.
+            reconnect: ReconnectPolicy { max_attempts: 0, ..ReconnectPolicy::default() },
+            tools_refresh_interval: Duration::from_millis(50),
         }
     }
 
