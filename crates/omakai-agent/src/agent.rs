@@ -9,7 +9,7 @@ use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
 use omakai_core::{
     Approver, CancellationToken, ChatRequest, Config, Message, ModelEvent, ModelManager, Risk, Role, SkillSource, Tool,
     ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
@@ -101,6 +101,8 @@ struct Turn<'a> {
     asking: Option<omakai_core::proto::Asking>,
     /// True once this session has read untrusted external content.
     tainted: AtomicBool,
+    /// Web sites the user allowed for this turn only.
+    sites: Mutex<HashSet<String>>,
 }
 
 impl Turn<'_> {
@@ -129,6 +131,16 @@ impl Agent {
     /// The sessions started at the desktop, or with `all` every session.
     pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         self.deps.store.list(limit, all)
+    }
+
+    /// The web sites the person allowed with "always", newest first.
+    pub fn allowed_sites(&self) -> Result<Vec<SiteInfo>> {
+        self.deps.store.list_allowed_sites()
+    }
+
+    /// Stop allowing a site. False when it was not allowed.
+    pub fn forget_site(&self, site: &str) -> Result<bool> {
+        self.deps.store.revoke_site(site)
     }
 
     /// `Reply::Transcript`
@@ -219,6 +231,7 @@ impl Agent {
             unattended: params.unattended.as_ref(),
             asking: params.asking,
             tainted: AtomicBool::new(session.tainted),
+            sites: Mutex::default(),
         };
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
@@ -619,18 +632,30 @@ impl Agent {
                         decision.summary
                     )));
                 } else {
-                    let yolo_allowed = !force_ask
-                        && match turn.asking {
-                            Some(omakai_core::proto::Asking::ReadOnly) => false,
-                            Some(omakai_core::proto::Asking::Never) => true,
-                            // Yolo covers a channel that asks as it covers the desktop.
-                            Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
-                        };
-                    let session_allowed = !force_ask && self.is_allowed(turn.session, &key);
+                    let yolo_would_allow = match turn.asking {
+                        Some(omakai_core::proto::Asking::ReadOnly) => false,
+                        Some(omakai_core::proto::Asking::Never) => true,
+                        // Yolo covers a channel that asks as it covers the desktop.
+                        Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
+                    };
+                    let yolo_allowed = !force_ask && yolo_would_allow;
+                    let session_would_allow = self.is_allowed(turn.session, &key);
+                    let session_allowed = !force_ask && session_would_allow;
+                    // The one thing that outlasts `force_ask`: the person was asked about this
+                    // site by name and said the agent may move around in it.
+                    let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
                     if yolo_allowed {
                         tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                    } else if site_allowed {
+                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
                     } else if !session_allowed {
-                        let reason = if tainted && !decision.always_ask {
+                        let reason = if let Some(site) = &decision.site {
+                            // The answer covers more than this step, so the question says so.
+                            format!(
+                                "{} (Allowing also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
+                                decision.reason
+                            )
+                        } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {
                             format!(
                                 "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
                                 decision.reason
@@ -644,7 +669,10 @@ impl Agent {
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
-                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Ask),
+                            // A question about a site is for a person: nothing that answers
+                            // in their place (yolo) may be what allows the site.
+                            always_ask: force_ask || decision.site.is_some() || turn.asking == Some(omakai_core::proto::Asking::Ask),
+                            site: decision.site.clone(),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();
@@ -654,9 +682,15 @@ impl Agent {
                         };
                         self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
                         match answer {
-                            Decision::Allow => {}
+                            Decision::Allow => {
+                                if let Some(site) = &decision.site {
+                                    turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone());
+                                }
+                            }
                             Decision::AllowSession => {
-                                if !force_ask {
+                                if let Some(site) = &decision.site {
+                                    self.remember_site(turn, site);
+                                } else if !force_ask {
                                     self.remember(turn.session, key);
                                 }
                             }
@@ -723,6 +757,20 @@ impl Agent {
             allowed.remove(&evict);
         }
         allowed.entry(session.to_string()).or_default().insert(key);
+    }
+
+    fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
+        turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
+    }
+
+    /// Keep a site the person allowed with "always". The store is the only record, so the
+    /// list a person sees is the whole truth and removing a site there takes effect at once.
+    /// If it cannot be written, the answer still counts for this request.
+    fn remember_site(&self, turn: &Turn<'_>, site: &str) {
+        if let Err(e) = self.deps.store.allow_site(site) {
+            tracing::warn!(site, "cannot remember the allowed site; it is allowed for this request only: {e:#}");
+            turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.to_string());
+        }
     }
 
     fn mark_tainted(&self, turn: &Turn<'_>) {

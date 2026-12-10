@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
@@ -148,6 +148,10 @@ pub(crate) struct CachedRef {
     pub(crate) kind: String,
     pub(crate) label: String,
     pub(crate) href: String,
+    /// A field that takes a secret, or anything in a form that has one.
+    pub(crate) guarded: bool,
+    /// Where the element's form is sent; empty when it has no form or the form names no address.
+    pub(crate) action: String,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +172,11 @@ pub(crate) struct CdpClient {
     managed_child: std::sync::Mutex<Option<tokio::process::Child>>,
     launch_lock: Mutex<()>,
     next_id: AtomicU64,
+    /// The person in the live viewer has the browser; tool calls wait.
+    takeover: AtomicBool,
+    takeover_notify: Notify,
+    /// Held (shared) by every running tool call, so a takeover can wait for them.
+    driving: tokio::sync::RwLock<()>,
 }
 
 impl CdpClient {
@@ -187,7 +196,219 @@ impl CdpClient {
             managed_child: std::sync::Mutex::new(None),
             launch_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
+            takeover: AtomicBool::new(false),
+            takeover_notify: Notify::new(),
+            driving: tokio::sync::RwLock::new(()),
         }
+    }
+
+    pub(crate) fn is_taken_over(&self) -> bool {
+        self.takeover.load(Ordering::Acquire)
+    }
+
+    /// Hand the browser to the person in the live viewer. Returns once no tool call is in
+    /// the middle of acting on the page, so the agent and the person never drive it at the
+    /// same time; false (and nothing changed) when a call does not finish within `wait`.
+    pub(crate) async fn take_over(&self, wait: Duration) -> bool {
+        self.takeover.store(true, Ordering::Release);
+        match tokio::time::timeout(wait, self.driving.write()).await {
+            Ok(_idle) => true,
+            Err(_) => {
+                self.release_takeover();
+                false
+            }
+        }
+    }
+
+    /// Give the browser back to the agent.
+    pub(crate) fn release_takeover(&self) {
+        self.takeover.store(false, Ordering::Release);
+        self.takeover_notify.notify_waiters();
+    }
+
+    /// Every browser tool call holds this while it runs. It waits while the person has
+    /// control in the live viewer, and a takeover waits for the calls that hold it.
+    pub(crate) async fn enter_tool(&self, cancel: &CancellationToken) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        loop {
+            while self.is_taken_over() {
+                let notified = self.takeover_notify.notified();
+                if !self.is_taken_over() {
+                    break;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
+                    _ = notified => {}
+                }
+            }
+            let driving = tokio::select! {
+                _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
+                guard = self.driving.read() => guard,
+            };
+            // A takeover that began while this call waited for the lock goes first.
+            if !self.is_taken_over() {
+                return Ok(driving);
+            }
+        }
+    }
+
+    /// The page the person in the live viewer acts on: the tab the agent is on, in the
+    /// browser Omakai launched, and only a web page. Looking it up changes nothing the
+    /// agent remembers.
+    async fn managed_active_page(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
+        if self.uses_external_browser() {
+            bail!("remote control is only available for Omakai's managed browser");
+        }
+        let page = self.peek_active_page(cancel).await?;
+        self.person_may_act_on(&page.url)?;
+        Ok(page)
+    }
+
+    /// The person acts only where the agent may be and the picture shows something: a web
+    /// page, never the DevTools endpoint, a file or a browser page.
+    pub(crate) fn person_may_act_on(&self, url: &str) -> Result<()> {
+        if self.is_devtools_url(url) {
+            bail!("{DEVTOOLS_PAGE_BLOCKED}");
+        }
+        if crate::preview::host_of(url).is_none() {
+            bail!("there is no web page to act on");
+        }
+        Ok(())
+    }
+
+    /// After the person's input may have moved the page: the agent's refs for the tab are
+    /// stale, and a tab that landed on the DevTools endpoint is moved away, as after the
+    /// agent's own click.
+    async fn after_person_input(&self, page: &TargetInfo, cancel: &CancellationToken) {
+        let _ = self.refresh_tab_url(page, cancel).await;
+    }
+
+    async fn viewport_size(&self, page: &TargetInfo, cancel: &CancellationToken) -> (f64, f64) {
+        if let Ok(v) = self.send_cdp(page, "Page.getLayoutMetrics", json!({}), cancel).await {
+            let vp = v.get("cssLayoutViewport").or_else(|| v.get("layoutViewport"));
+            if let Some(vp) = vp {
+                let w = vp.get("clientWidth").and_then(Value::as_f64).unwrap_or(0.0);
+                let h = vp.get("clientHeight").and_then(Value::as_f64).unwrap_or(0.0);
+                if w > 10.0 && h > 10.0 {
+                    return (w, h);
+                }
+            }
+        }
+        (1280.0, 800.0)
+    }
+
+    /// Forward a normalized (0..1, 0..1) tap/click from the live viewer to the managed browser.
+    pub(crate) async fn dispatch_click(&self, nx: f64, ny: f64, cancel: &CancellationToken) -> Result<()> {
+        let page = self.managed_active_page(cancel).await?;
+        let (w, h) = self.viewport_size(&page, cancel).await;
+        let x = (nx.clamp(0.0, 1.0) * w).round();
+        let y = (ny.clamp(0.0, 1.0) * h).round();
+        let _ = self
+            .send_cdp(&page, "Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }), cancel)
+            .await;
+        self.send_cdp(
+            &page,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            cancel,
+        )
+        .await?;
+        self.send_cdp(
+            &page,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            cancel,
+        )
+        .await?;
+        self.after_person_input(&page, cancel).await;
+        Ok(())
+    }
+
+    /// Forward a vertical scroll delta from the live viewer to the managed browser.
+    pub(crate) async fn dispatch_scroll(&self, delta_y: f64, cancel: &CancellationToken) -> Result<()> {
+        let page = self.managed_active_page(cancel).await?;
+        let (w, h) = self.viewport_size(&page, cancel).await;
+        let dy = delta_y.clamp(-1200.0, 1200.0);
+        self.send_cdp(
+            &page,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": (w / 2.0).round(), "y": (h / 2.0).round(), "deltaX": 0, "deltaY": dy }),
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Insert text into the currently focused element in the managed browser.
+    pub(crate) async fn dispatch_text(&self, text: &str, cancel: &CancellationToken) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let page = self.managed_active_page(cancel).await?;
+        self.send_cdp(&page, "Input.insertText", json!({ "text": text }), cancel).await?;
+        Ok(())
+    }
+
+    /// Dispatch a special key (Enter, Backspace, Tab, Escape, arrows) in the managed browser.
+    pub(crate) async fn dispatch_key(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        let page = self.managed_active_page(cancel).await?;
+        let (code, vk, text) = match key {
+            "Enter" => ("Enter", 13, Some("\r")),
+            "Backspace" => ("Backspace", 8, None),
+            "Tab" => ("Tab", 9, None),
+            "Escape" => ("Escape", 27, None),
+            "ArrowLeft" => ("ArrowLeft", 37, None),
+            "ArrowUp" => ("ArrowUp", 38, None),
+            "ArrowRight" => ("ArrowRight", 39, None),
+            "ArrowDown" => ("ArrowDown", 40, None),
+            _ => bail!("unsupported key `{key}`"),
+        };
+        for event_type in ["keyDown", "keyUp"] {
+            let mut params = json!({
+                "type": event_type,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            });
+            if let Some(t) = text
+                && event_type == "keyDown"
+            {
+                params["text"] = json!(t);
+            }
+            self.send_cdp(&page, "Input.dispatchKeyEvent", params, cancel).await?;
+        }
+        if key == "Enter" {
+            self.after_person_input(&page, cancel).await;
+        }
+        Ok(())
+    }
+
+    /// Navigate back one entry in the managed browser tab's history.
+    pub(crate) async fn dispatch_back(&self, cancel: &CancellationToken) -> Result<()> {
+        let page = self.managed_active_page(cancel).await?;
+        let hist = self.send_cdp(&page, "Page.getNavigationHistory", json!({}), cancel).await?;
+        let current = hist.get("currentIndex").and_then(Value::as_i64).unwrap_or(0);
+        let entries = hist.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+        let prev_idx = current - 1;
+        let Some(entry) = usize::try_from(prev_idx).ok().and_then(|i| entries.get(i)) else {
+            return Ok(());
+        };
+        if entry.get("url").and_then(Value::as_str).is_some_and(|u| self.is_devtools_url(u)) {
+            bail!("{DEVTOOLS_PAGE_BLOCKED}");
+        }
+        if let Some(entry_id) = entry.get("id").and_then(Value::as_i64) {
+            self.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), cancel).await?;
+            self.after_person_input(&page, cancel).await;
+        }
+        Ok(())
+    }
+
+    /// Reload the active page in the managed browser.
+    pub(crate) async fn dispatch_reload(&self, cancel: &CancellationToken) -> Result<()> {
+        let page = self.managed_active_page(cancel).await?;
+        self.send_cdp(&page, "Page.reload", json!({}), cancel).await?;
+        self.after_person_input(&page, cancel).await;
+        Ok(())
     }
 
     pub(crate) fn validate_nav_url(&self, raw: &str) -> Result<String> {

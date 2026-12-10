@@ -145,6 +145,7 @@ fn reply_name(reply: &Reply) -> &'static str {
         Reply::Status { .. } => "status",
         Reply::Turn { .. } => "turn",
         Reply::Sessions { .. } => "sessions",
+        Reply::Sites { .. } => "sites",
         Reply::Transcript { .. } => "transcript",
         Reply::Models { .. } => "models",
         Reply::Model { .. } => "model",

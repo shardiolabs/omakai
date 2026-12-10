@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -53,6 +54,7 @@ pub struct WhatsApp {
     cursor_file: PathBuf,
     state: Mutex<State>,
     send_lock: Mutex<()>,
+    live_link_sent: AtomicBool,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -153,6 +155,7 @@ impl WhatsApp {
             cursor_file,
             state: Mutex::new(State { cursor, ..State::default() }),
             send_lock: Mutex::new(()),
+            live_link_sent: AtomicBool::new(false),
         }
     }
 
@@ -301,6 +304,10 @@ impl Channel for WhatsApp {
         self.send_text(text).await
     }
 
+    fn begin_turn(&self) {
+        self.live_link_sent.store(false, Ordering::Release);
+    }
+
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
         let _sending = self.send_lock.lock().await;
         let Some(user) = self.state.lock().await.cursor.user.clone() else {
@@ -310,7 +317,13 @@ impl Channel for WhatsApp {
         };
         let id = self.upload("image/jpeg", &preview.jpeg).await?;
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
-        let caption: String = preview.caption().chars().take(MAX_CAPTION).collect();
+        let base_caption = preview.caption();
+        let include_live = preview.live_url.is_some() && !self.live_link_sent.swap(true, Ordering::AcqRel);
+        let full_caption = match (&preview.live_url, include_live) {
+            (Some(url), true) => format!("{base_caption}\nOpen browser: {url}"),
+            _ => base_caption,
+        };
+        let caption: String = full_caption.chars().take(MAX_CAPTION).collect();
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": { "id": id, "caption": caption } })).await
     }
 

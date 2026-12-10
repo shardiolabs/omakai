@@ -264,6 +264,17 @@ pub struct BrowserConfig {
     pub timeout_secs: u64,
     /// Largest page snapshot / tool result returned to the model, in bytes.
     pub output_bytes: usize,
+    /// Offer a live view of the managed browser to channels, reached over Tailscale Serve
+    /// HTTPS on the tailnet (`omakaid --tailscale`). Off by default.
+    pub tailscale: bool,
+    /// HTTPS port `tailscale serve` listens on when `tailscale = true`.
+    pub tailscale_port: u16,
+    /// Loopback address the live view listens on. Empty means `127.0.0.1:18443`. An
+    /// address another machine could reach is refused.
+    pub live_bind: String,
+    /// The `https://` address of the user's own proxy in front of `live_bind`, instead of
+    /// Tailscale. Setting it turns the live view on. Empty by default.
+    pub live_public_url: String,
 }
 
 impl Default for BrowserConfig {
@@ -278,6 +289,10 @@ impl Default for BrowserConfig {
             allow_remote: false,
             timeout_secs: 20,
             output_bytes: 16_000,
+            tailscale: false,
+            tailscale_port: 8443,
+            live_bind: String::new(),
+            live_public_url: String::new(),
         }
     }
 }

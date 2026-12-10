@@ -34,8 +34,9 @@ impl Channel for Chat {
     }
 
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        let link = preview.live_url.as_ref().map(|url| format!(" <{url}>")).unwrap_or_default();
         let _ = self.sent.send(format!(
-            "[picture, {} bytes] {}",
+            "[picture, {} bytes] {}{link}",
             preview.jpeg.len(),
             preview.caption()
         ));
@@ -61,6 +62,10 @@ struct Daemon {
     pictures: Mutex<u32>,
     /// The next picture takes this long: a page that does not paint.
     slow_picture: Mutex<Option<Duration>>,
+    /// The daemon has a live view of the browser to offer.
+    offer_live: Mutex<bool>,
+    /// The channel turns the live view was told about, as they began and ended.
+    live_turns: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -108,7 +113,7 @@ impl Host for Daemon {
         }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true };
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, site: params.text.contains("site").then(|| "shop.example".to_string()) };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
@@ -134,7 +139,23 @@ impl Host for Daemon {
             title: "Example Domain".into(),
             host: "example.org".into(),
             jpeg: vec![0xff, 0xd8, 0xff],
+            live_url: None,
         })
+    }
+
+    fn browser_turn_started(&self, channel: &str, _cancel: CancellationToken, may_control: bool) {
+        self.live_turns.lock().unwrap().push(format!("started {channel} control={may_control}"));
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        self.live_turns.lock().unwrap().push(format!("ended {channel}"));
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        // As the daemon does: a link only while a turn of that channel runs.
+        let turns = self.live_turns.lock().unwrap();
+        let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
+        (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
     }
 }
 
@@ -223,6 +244,34 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
 }
 
 #[tokio::test]
+async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
+    let mut s = start(false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("browse on");
+    // While the turn runs its picture carries the link. The last picture is sent when the
+    // turn is over, and so is the live view: no link that would lead nowhere.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "echo: browse on");
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
+    // A turn that never opens a page still ends its live view.
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_the_channel_stopping_ends_its_live_view() {
+    let s = start(false);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
+}
+
+#[tokio::test]
 async fn a_slow_picture_never_holds_up_a_stop_and_a_stopped_turn_shows_nothing() {
     let mut s = start(false);
     *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
@@ -275,6 +324,8 @@ async fn a_channel_with_previews_off_gets_text_only() {
     s.say("browse");
     assert_eq!(s.next().await, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 0);
+    // No pictures, so no live view either: the daemon is never told of the turn.
+    assert!(s.daemon.live_turns.lock().unwrap().is_empty());
     s.stop.cancel();
 }
 
@@ -628,6 +679,8 @@ async fn read_only_channel_denies_all_approvals_automatically() {
     write.send(Ok(Inbound::text("please change it"))).unwrap();
     let blocked = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert!(blocked.contains("Blocked (read-only channel)"), "{blocked}");
+    // Its live view may watch and stop, never take control: that would be a change.
+    assert_eq!(daemon.live_turns.lock().unwrap()[0], "started ro control=false");
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Not done.");
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Deny)]);
@@ -773,6 +826,41 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 }
 
 #[tokio::test]
+async fn a_question_about_a_site_says_what_each_answer_covers() {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "wa".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        read_only: false,
+        previews: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    write.send(Ok(Inbound::text("change the site"))).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt.starts_with("Let Omakai browse shop.example?"), "{prompt}");
+    assert!(prompt.contains("`rm x`") && prompt.contains("yes for this request, always to remember shop.example, or no"), "{prompt}");
+    assert!(prompt.ends_with("omakai site remove shop.example"), "{prompt}");
+
+    write.send(Ok(Inbound::text("Always"))).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::AllowSession)]);
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400() {
     use omakai_channels::telegram::Telegram;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -887,6 +975,7 @@ fn page() -> Preview {
         title: "Example Domain".into(),
         host: "example.org".into(),
         jpeg: vec![0xff, 0xd8, 0x00, 0x0d, 0x0a, 0xff, 0xd9],
+        live_url: None,
     }
 }
 
@@ -1031,4 +1120,36 @@ async fn whatsapp_asks_for_approval_with_the_command_exactly_as_it_is() {
         })
         .collect();
     assert_eq!(texts, [serde_json::json!(approval_question()), serde_json::json!("*Done.*")]);
+}
+
+#[tokio::test]
+async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_https() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":99}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+
+    // Plain http:// live_url is NOT offered on Telegram (requires Tailscale / https://).
+    let mut p_http = page();
+    p_http.live_url = Some("http://127.0.0.1:18443/s/tok".into());
+    chat.send_preview(&p_http).await.unwrap();
+
+    // Second preview in the same turn edits message 99 in place via editMessageMedia.
+    let mut p_https = page();
+    p_https.title = "Second Page".into();
+    p_https.live_url = Some("https://box.tailnet.ts.net:8443/s/tok".into());
+    chat.send_preview(&p_https).await.unwrap();
+
+    // A new turn starts a fresh card.
+    chat.begin_turn();
+    chat.send_preview(&p_https).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].0.starts_with("POST /bot123:abc/sendPhoto "));
+    assert!(!contains(&seen[0].1, b"Open browser"), "non-https live_url must not render on Telegram");
+    assert!(seen[1].0.starts_with("POST /bot123:abc/editMessageMedia "));
+    assert!(contains(&seen[1].1, b"name=\"message_id\"\r\n\r\n99\r\n"));
+    assert!(contains(&seen[1].1, b"Open browser"));
+    assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
 }
