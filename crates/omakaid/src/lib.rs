@@ -15,20 +15,55 @@ use std::sync::Arc;
 /// The bundled skill that is only offered while `[browser] enabled = true`.
 pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
 
-/// Hides feature-gated skills (such as `browser-navigation` while `[browser] enabled = false`)
-/// so disabled features add nothing to the fixed system prompt or skill index.
+/// The bundled skill that is only offered while `[vault] enabled = true`.
+pub(crate) const VAULT_SKILL: &str = "vault";
+
+/// A bundled skill left out because its feature is turned off in the configuration.
+pub(crate) struct Hidden {
+    pub(crate) name: &'static str,
+    /// Whether loading it says it is disabled, rather than that it does not exist.
+    says_disabled: bool,
+}
+
+/// The skills that belong to a feature this configuration has turned off. The model's
+/// skill source and `omakai skill list` both leave these out, so the two cannot disagree.
+pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
+    let mut hidden = Vec::new();
+    if !config.browser.enabled {
+        hidden.push(Hidden { name: BROWSER_SKILL, says_disabled: false });
+    }
+    if !config.vault.enabled {
+        hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
+    }
+    hidden
+}
+
+/// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
+/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
-    hidden: &'static str,
+    hidden: Vec<Hidden>,
+}
+
+impl FilteredSkills {
+    fn hidden(&self, name: &str) -> Option<&Hidden> {
+        self.hidden.iter().find(|h| h.name == name)
+    }
 }
 
 impl SkillSource for FilteredSkills {
     fn index(&self) -> Vec<SkillMeta> {
-        self.inner.index().into_iter().filter(|s| s.name != self.hidden).collect()
+        self.inner.index().into_iter().filter(|s| self.hidden(&s.name).is_none()).collect()
     }
 
     fn load(&self, name: &str) -> Result<String> {
-        if name == self.hidden {
+        if let Some(hidden) = self.hidden(name) {
+            if hidden.says_disabled {
+                anyhow::bail!(
+                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
+                );
+            }
             anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
         }
         self.inner.load(name)
@@ -40,7 +75,7 @@ impl SkillSource for FilteredSkills {
 
     fn is_disabled(&self, name: &str) -> bool {
         // A hidden skill is reported as missing, not as one the user could enable.
-        name != self.hidden && self.inner.is_disabled(name)
+        self.hidden(name).is_none() && self.inner.is_disabled(name)
     }
 
     fn refresh_if_changed(&self) -> Result<bool> {
@@ -89,11 +124,9 @@ pub async fn build(config: Config) -> Result<Built> {
     let browser = omakai_browser::BrowserHost::new(&config);
     let skills = omakai_skills::Skills::from_config(&config)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
-    let model_skills: Arc<dyn SkillSource> = if config.browser.enabled {
-        skills.clone()
-    } else {
-        Arc::new(FilteredSkills { inner: skills.clone(), hidden: BROWSER_SKILL })
-    };
+    let hidden = hidden_skills(&config);
+    let model_skills: Arc<dyn SkillSource> =
+        if hidden.is_empty() { skills.clone() } else { Arc::new(FilteredSkills { inner: skills.clone(), hidden }) };
 
     let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
     core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
@@ -102,12 +135,13 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
+    let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone()],
+        deferred: vec![mcp.clone(), browser.clone(), vault],
         skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
@@ -174,5 +208,52 @@ pub(crate) async fn prime(
     let _work = hub.track_work();
     if let Err(e) = agent.prime(session.as_deref(), wait).await {
         tracing::warn!("could not prime the model: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Two;
+
+    impl SkillSource for Two {
+        fn index(&self) -> Vec<SkillMeta> {
+            [BROWSER_SKILL, VAULT_SKILL, "other"]
+                .into_iter()
+                .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
+                .collect()
+        }
+        fn load(&self, name: &str) -> Result<String> {
+            Ok(format!("body of {name}"))
+        }
+        fn reload(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn names(config: &Config) -> Vec<String> {
+        FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(config) }.index().into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn a_feature_that_is_off_hides_its_skill_from_the_model() {
+        let mut config = Config::default();
+        config.browser.enabled = false;
+        config.vault.enabled = false;
+        assert_eq!(names(&config), ["other"]);
+
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        // The vault says how to turn it on; the browser skill reads as one that does not exist.
+        let vault = filtered.load(VAULT_SKILL).unwrap_err().to_string();
+        assert!(vault.contains("is disabled") && vault.contains("config.toml"), "{vault}");
+        let browser = filtered.load(BROWSER_SKILL).unwrap_err().to_string();
+        assert!(browser.contains("No skill named"), "{browser}");
+        assert_eq!(filtered.load("other").unwrap(), "body of other");
+
+        config.vault.enabled = true;
+        assert_eq!(names(&config), [VAULT_SKILL, "other"]);
+        config.browser.enabled = true;
+        assert!(hidden_skills(&config).is_empty());
     }
 }

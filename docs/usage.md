@@ -21,6 +21,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
+| `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
@@ -41,6 +42,8 @@ Omakai sorts every action into one of three kinds:
 | Dangerous by design (for example a download piped into a shell) | Refused, always |
 
 When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
+
+Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 

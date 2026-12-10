@@ -229,7 +229,12 @@ impl Runner {
                     // Only what the chat acts on: the text arrives whole at the end.
                     if matches!(
                         event,
-                        Event::Session { .. } | Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. } | Event::ToolStarted { .. } | Event::ToolFinished { .. }
+                        Event::Session { .. }
+                            | Event::ApprovalRequested { .. }
+                            | Event::ApprovalResolved { .. }
+                            | Event::SecretRequested { .. }
+                            | Event::ToolStarted { .. }
+                            | Event::ToolFinished { .. }
                     ) {
                         let _ = notes.send(Note::Event(event)).await;
                     }
@@ -249,6 +254,14 @@ impl Runner {
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
+            Note::Event(Event::SecretRequested { request }) => {
+                let _ = self
+                    .say(&format!(
+                        "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
+                        request.prompt
+                    ))
+                    .await;
+            }
             Note::Event(Event::ApprovalRequested { approval }) => {
                 // The question goes first: a picture still on its way would hold the line
                 // to the service. The page is shown before the answer instead.

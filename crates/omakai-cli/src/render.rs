@@ -188,6 +188,14 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         let list: Vec<String> = s.pending_approvals.iter().map(|a| format!("{} {}", a.id, a.summary)).collect();
         out.push(format!("approve  {}", list.join(" · ")));
     }
+    if !s.pending_secrets.is_empty() {
+        let list: Vec<String> = s
+            .pending_secrets
+            .iter()
+            .map(|r| format!("{} {} ({})", r.id, r.name, r.prompt))
+            .collect();
+        out.push(format!("secret   {}", list.join(" · ")));
+    }
     if !s.busy_sessions.is_empty() {
         out.push(format!("busy     {}", s.busy_sessions.join(" ")));
     }
