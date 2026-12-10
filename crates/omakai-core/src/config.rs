@@ -262,6 +262,23 @@ pub struct BrowserConfig {
     pub timeout_secs: u64,
     /// Largest page snapshot / tool result returned to the model, in bytes.
     pub output_bytes: usize,
+    /// Expose the live browser viewer over Tailscale Serve HTTPS (`omakaid --tailscale`).
+    /// Off by default; Telegram only offers live browser streaming when Tailscale or an
+    /// explicit HTTPS `live_public_url` is configured.
+    pub tailscale: bool,
+    /// HTTPS port exposed by `tailscale serve` when `tailscale = true` (default 8443).
+    pub tailscale_port: u16,
+    /// Local address the live browser preview server binds (e.g. `127.0.0.1:18443`).
+    /// Empty defaults to `127.0.0.1:18443` when `tailscale = true`, or disables live streaming
+    /// when `live_public_url` is also empty.
+    pub live_bind: String,
+    /// Reachable public base URL for live preview links (e.g. `https://host.tailnet.ts.net:8443`).
+    /// Filled automatically when `tailscale = true`.
+    pub live_public_url: String,
+    /// Optional PEM TLS certificate for direct HTTPS on `live_bind` (paired with `live_tls_key`).
+    pub live_tls_cert: Option<PathBuf>,
+    /// Optional PEM TLS private key for direct HTTPS on `live_bind` (paired with `live_tls_cert`).
+    pub live_tls_key: Option<PathBuf>,
 }
 
 impl Default for BrowserConfig {
@@ -276,6 +293,12 @@ impl Default for BrowserConfig {
             allow_remote: false,
             timeout_secs: 20,
             output_bytes: 16_000,
+            tailscale: false,
+            tailscale_port: 8443,
+            live_bind: String::new(),
+            live_public_url: String::new(),
+            live_tls_cert: None,
+            live_tls_key: None,
         }
     }
 }

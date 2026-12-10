@@ -54,6 +54,8 @@ struct Turn {
     /// The page changed again too soon after a picture: the answer must not arrive while
     /// the chat still shows the page before.
     preview_due: bool,
+    /// True once this turn has used any browser tool.
+    used_browser: bool,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -197,8 +199,10 @@ impl Runner {
             return;
         }
 
+        self.channel.begin_turn();
         self.channel.working().await;
         let cancel = CancellationToken::new();
+        self.host.set_browser_turn(Some(cancel.clone()));
         let params = PromptParams {
             session: self.session(),
             text: text.to_string(),
@@ -234,7 +238,7 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false });
+        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false, used_browser: false });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
@@ -301,17 +305,27 @@ impl Runner {
                     turn.asking = None;
                 }
             }
-            Note::Event(Event::ToolStarted { call_id, tool, .. }) => {
-                if self.previews
-                    && PAGE_CHANGING.contains(&tool.as_str())
-                    && let Some(turn) = turn
-                {
-                    turn.browsing.insert(call_id);
+            Note::Event(Event::ToolStarted { call_id, tool, summary }) => {
+                if tool.starts_with("browser__") {
+                    self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
+                    if let Some(turn) = turn {
+                        turn.used_browser = true;
+                        if self.previews && PAGE_CHANGING.contains(&tool.as_str()) {
+                            turn.browsing.insert(call_id);
+                        }
+                    }
                 }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
-                if !turn.browsing.remove(&call_id) || !ok {
+                if !turn.browsing.remove(&call_id) {
+                    if turn.used_browser {
+                        self.host.set_browser_activity("Thinking...");
+                    }
+                    return;
+                }
+                self.host.set_browser_activity("Reading page...");
+                if !ok {
                     return;
                 }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
@@ -325,6 +339,8 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
+                self.host.set_browser_turn(None);
+                self.host.set_browser_activity("Completed");
                 if let Some(mut done) = turn.take() {
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {
@@ -476,4 +492,31 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn browser_activity_label(tool: &str, summary: &str) -> String {
+    match tool {
+        "browser__navigate" => {
+            if let Some(url) = summary.split_whitespace().last().filter(|u| u.starts_with("http"))
+                && let Ok(parsed) = reqwest::Url::parse(url)
+                && let Some(host) = parsed.host_str()
+            {
+                return format!("Opening {host}...");
+            }
+            "Navigating...".into()
+        }
+        "browser__click" => "Clicking on page...".into(),
+        "browser__type" => "Typing on page...".into(),
+        "browser__press" => {
+            if summary.contains("scroll") {
+                "Scrolling page...".into()
+            } else {
+                "Pressing key...".into()
+            }
+        }
+        "browser__history" => "Navigating history...".into(),
+        "browser__snapshot" => "Reading page...".into(),
+        "browser__tabs" => "Checking tabs...".into(),
+        _ => "Browsing...".into(),
+    }
 }

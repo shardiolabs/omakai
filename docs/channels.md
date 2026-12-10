@@ -53,7 +53,7 @@ A question about a change is never reformatted. It shows the command exactly as 
 
 ## Seeing the browser
 
-With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer.
+With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer. On Telegram, updates during one turn edit a single preview card in place.
 
 Pictures are off until you ask for them: set `previews = true` in the channel's file, then run `omakai skill reload`.
 
@@ -61,6 +61,21 @@ Pictures are off until you ask for them: set `previews = true` in the channel's 
 - A picture never holds up the chat. One that takes longer than ten seconds to take and send is dropped, a question for approval goes before it, and a turn you stop shows nothing more.
 - Pictures come only from the browser Omakai started itself. A browser of your own that Omakai is attached to (`attach_existing = true`) is never pictured.
 - The picture is only for you: the model does not see it.
+
+### Live view and takeover (`--tailscale`)
+
+To watch the managed browser live from your phone and step in when needed (for example to sign in or handle a checkout), start the daemon with Tailscale enabled:
+
+```
+omakaid --tailscale
+```
+
+Or set `tailscale = true` under `[browser]` in `~/.config/omakai/config.toml`. Omakai binds a local viewer on `127.0.0.1:18443`, reads your node's MagicDNS hostname from `tailscale status --json`, and runs `tailscale serve --bg --https=8443` so traffic stays on your tailnet with Tailscale's automatic HTTPS certificates (grant operator access once with `sudo tailscale set --operator=$USER` if Tailscale asks).
+
+- Without `--tailscale` (and without an explicit `https://` `live_public_url`), live streaming stays off and Telegram sends plain preview photos with no live button.
+- With `--tailscale`, Telegram attaches an **Open browser** button to the preview card (opening the live viewer inside Telegram), and WhatsApp includes the link once per turn.
+- Inside the live viewer, frames stream only while the viewer is open. **Take control** pauses Omakai's browser tool calls and lets you tap, swipe to scroll, navigate back/reload, and type directly into the managed browser until you tap **Resume agent**. **Stop task** cancels the active turn immediately.
+- Live streaming and remote control only work on Omakai's managed browser (`attach_existing` is refused).
 
 ## Manage
 

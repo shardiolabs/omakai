@@ -42,6 +42,9 @@ pub struct Preview {
     /// The page's host only: a full address can hold a token.
     pub host: String,
     pub jpeg: Vec<u8>,
+    /// Optional live viewer URL served by `omakaid` (only set when `--tailscale` or live
+    /// browser streaming is enabled).
+    pub live_url: Option<String>,
 }
 
 impl Preview {
@@ -85,6 +88,9 @@ pub trait Channel: Send + Sync {
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
         Ok(())
     }
+    /// Called at the start of each new turn so channels can reset per-turn state (such as
+    /// tracking a single in-place browser preview card).
+    fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
     /// Longest message the service takes, in characters.
@@ -105,4 +111,8 @@ pub trait Host: Send + Sync {
     async fn browser_preview(&self) -> Option<Preview> {
         None
     }
+    /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").
+    fn set_browser_activity(&self, _status: &str) {}
+    /// Register or clear the active turn's cancel token for the live viewer's "Stop task" button.
+    fn set_browser_turn(&self, _cancel: Option<CancellationToken>) {}
 }
