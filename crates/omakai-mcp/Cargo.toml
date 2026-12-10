@@ -28,6 +28,7 @@ rmcp = { version = "3.12", default-features = false, features = [
 reqwest = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true
 # The test MCP server (examples/mcp_test_server.rs) is built with rmcp's server side.
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io"] }

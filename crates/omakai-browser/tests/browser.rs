@@ -796,8 +796,6 @@ async fn ref_verification_rejects_uncached_or_stale_refs() {
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let profile_dir = dir.path().join("profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
@@ -816,8 +814,7 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         pid_file.display(),
         launch_log.display()
     );
-    std::fs::write(&fake_bin, script).unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bin, &script);
 
     let mut config = enabled_config(&format!("http://{addr}"));
     config.browser.auto_launch = true;
@@ -878,13 +875,10 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
 #[cfg(unix)]
 #[tokio::test]
 async fn non_cdp_port_fails_fast_without_launching_and_cancel_cleans_up_launch() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("should-not-run");
     let fake_bin = dir.path().join("fake-slow-browser");
-    std::fs::write(&fake_bin, format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", marker.display())).unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bin, &format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", marker.display()));
 
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_addr = occupied.local_addr().unwrap();

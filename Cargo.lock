@@ -1645,6 +1645,7 @@ dependencies = [
  "getrandom 0.3.4",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",
@@ -1681,6 +1682,7 @@ dependencies = [
  "futures",
  "omakai-channels",
  "omakai-proto",
+ "omakai-testkit",
  "ratatui",
  "serde",
  "serde_json",
@@ -1716,6 +1718,7 @@ dependencies = [
  "libc",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "rmcp",
  "serde",
@@ -1737,6 +1740,7 @@ dependencies = [
  "futures",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",
@@ -1756,6 +1760,7 @@ dependencies = [
  "libc",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -1786,6 +1791,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "omakai-testkit"
+version = "0.3.1"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
