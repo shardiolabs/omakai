@@ -1,6 +1,6 @@
 # Skills
 
-A skill is a short instruction file. Omakai sees only each skill's name and one-line description until a request fits; then it loads the rest. This keeps a small model's prompt short and its knowledge wide.
+A skill is a short instruction file. Omakai sees only each skill's name and one-line description until a request fits; then it loads the rest. The one exception is `quick-reference`, which it reads at the start of every chat. This keeps a small model's prompt short and its knowledge wide.
 
 ```
 omakai skill list
@@ -21,6 +21,7 @@ omakai skill list
 | `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |
 | `create-skill` | Teaching Omakai a new skill |
 | `omakai-self` | Omakai's own commands and settings |
+| `quick-reference` | The most common commands; always in view, not loaded on request |
 
 ## Teach it something
 
@@ -53,7 +54,7 @@ description: What it does and the words someone would use to ask for it.
 What makes a skill work:
 
 - The description decides whether the skill is ever loaded. Say when to use it, in under 160 characters.
-- The body is short imperative steps with exact commands, under 1,000 words.
+- The body is short imperative steps with exact commands, under 6,000 bytes (about 900 words). What is past that is cut off when the skill is loaded.
 - Commands are written as tool calls: `shell: ...`, `omarchy: ...`, `hyprctl: ...`.
 - No passwords or keys in a skill.
 

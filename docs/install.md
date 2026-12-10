@@ -30,9 +30,10 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 
 | Option | Effect |
 |---|---|
+| `--now` | Install (the default) |
 | `--check` | Change nothing; list what is missing |
 | `--from-dir <path>` | Install a local build |
-| `--from-release <url>` | Install a release tarball |
+| `--from-release <url-or-file>` | Install a release tarball, from an `https://` URL or a local file |
 | `--bind "<keys>"` | Use other keys for the chat (default `SUPER + ALT + O`) |
 | `--no-bind` | Add no keybinding |
 | `--no-model` | Skip choosing a model at the end |
@@ -43,10 +44,13 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 |---|---|
 | `omakai`, `omakaid` | `~/.local/bin` |
 | Skills | `~/.local/share/omakai/share/skills` |
+| Model recipes | `~/.local/share/omakai/share/recipes` |
+| The uninstaller | `~/.local/share/omakai/share/install/uninstall.sh` |
 | User service | `~/.config/systemd/user/omakai.service` |
 | Bar widget | `~/.config/omarchy/plugins/omakai.assistant` |
 | Menu entries | a marked block in `~/.config/omarchy/extensions/omarchy-menu.jsonc` |
 | Window rules and keybinding | a marked block in `~/.config/hypr/bindings.lua` |
+| A line for Omakai in Omarchy's Agents panel | `~/.local/share/omakai/agents-panel/`, and `omakai-agents-panel.service` and `.timer` in `~/.config/systemd/user` |
 
 A file the installer edits only gains a marked block, and is copied to `<file>.bak` once before the first change.
 
@@ -65,7 +69,7 @@ omakai status
 ## Remove
 
 ```
-install/uninstall.sh
+~/.local/share/omakai/share/install/uninstall.sh
 ```
 
-It removes what the installer wrote and puts originals back. Your settings, skills and triggers in `~/.config/omakai` stay.
+From a checkout, `install/uninstall.sh` does the same. It removes what the installer wrote and puts originals back. Your settings, skills and triggers in `~/.config/omakai` stay.
