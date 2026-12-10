@@ -66,6 +66,10 @@ A site cannot be allowed in a browser Omakai did not launch (`attach_existing`):
 
 Because web pages are untrusted external content, once any browser tool runs in a session, Omakai asks for approval before every later state-changing action for the rest of that session, even with `yolo` on (on the desktop or on a channel), and "allow for the session" (`s`) applies once only. The steps listed above on a site you allowed are the one exception; a command on your computer is asked about as before. Triggers can still run allow-listed non-interactive commands (`browser__tabs` and `browser__snapshot` on a managed browser, or an explicitly allow-listed `browser__navigate`), while `browser__click`, `browser__type`, `browser__press`, and `browser__history` are never allowed unattended. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable session tainting (interactive browser actions still ask every time, except on an allowed site).
 
+## From a chat
+
+When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page. With `omakaid --tailscale` the picture can also carry a link to a live view of the page; see "Live view and takeover" there.
+
 ## Connecting to a browser
 
 Browser navigation is **off by default**. Enable it under `[browser]` in `~/.config/omakai/config.toml` and choose how Omakai connects to `http://127.0.0.1:9222`:
@@ -88,4 +92,8 @@ headless = false         # set true for headless automation
 allow_remote = false     # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000
+tailscale = false        # live view for channels on your tailnet; same as `omakaid --tailscale`
+tailscale_port = 8443    # HTTPS port `tailscale serve` uses
+live_bind = ""           # where the live view listens; loopback only, 127.0.0.1:18443 when empty
+live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
 ```

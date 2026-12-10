@@ -71,7 +71,31 @@ impl omakai_channels::Host for ChannelHost {
             title: shot.title,
             host: shot.host,
             jpeg: shot.jpeg,
+            // The runner asks for the link of its own turn.
+            live_url: None,
         })
+    }
+
+    fn set_browser_activity(&self, status: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.set_live_activity(status);
+        }
+    }
+
+    fn browser_turn_started(&self, channel: &str, cancel: CancellationToken, may_control: bool) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_started(channel, cancel, may_control);
+        }
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_ended(channel);
+        }
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_url(channel)
     }
 }
 

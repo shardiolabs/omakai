@@ -53,7 +53,7 @@ A question about a change is never reformatted. It shows the command exactly as 
 
 ## Seeing the browser
 
-With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer.
+With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer. On Telegram the pictures of one turn replace each other in a single message.
 
 Pictures are off until you ask for them: set `previews = true` in the channel's file, then run `omakai skill reload`.
 
@@ -61,6 +61,27 @@ Pictures are off until you ask for them: set `previews = true` in the channel's 
 - A picture never holds up the chat. One that takes longer than ten seconds to take and send is dropped, a question for approval goes before it, and a turn you stop shows nothing more.
 - Pictures come only from the browser Omakai started itself. A browser of your own that Omakai is attached to (`attach_existing = true`) is never pictured.
 - The picture is only for you: the model does not see it.
+
+### Live view and takeover (`--tailscale`)
+
+A picture is one moment. To watch Omakai's browser as it works from your phone, and to step in yourself (to sign in, say, or to pay), start the daemon with Tailscale:
+
+```
+omakaid --tailscale
+```
+
+Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops; after a crash, remove it with `tailscale serve --https=8443 off`.
+
+- On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
+- **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
+- **Stop task** stops the request the link came with, like sending `stop`.
+- A link is for one request. It stops working when that request ends or is stopped, and after 15 minutes at the latest; the next request gets a new one.
+- A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
+- Only the browser Omakai started itself is shown, and only web pages.
+
+**Who can use the link.** The link is the only key. It travels through Telegram or WhatsApp, and there is no second check. While it works, anyone who has it and can reach the address sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. With `--tailscale` the address is reachable only from devices on your tailnet, including those of people you share it with. Do not forward the picture or the link.
+
+Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network.
 
 ## Manage
 
