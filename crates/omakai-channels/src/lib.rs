@@ -5,6 +5,7 @@
 //! takes pictures.
 
 mod manager;
+mod markdown;
 mod multipart;
 pub mod runner;
 pub mod store;
@@ -76,7 +77,9 @@ pub trait Channel: Send + Sync {
     async fn receive(&self) -> Result<Vec<Inbound>, ChannelError>;
     async fn send(&self, text: &str) -> Result<(), ChannelError>;
     /// Ask for approval in the chat (channels with inline buttons like Telegram can attach
-    /// Allow / Always / Deny controls; default sends plain text).
+    /// Allow / Always / Deny controls; default sends plain text). `text` holds the command
+    /// being decided on, so it must arrive character for character: a client whose `send`
+    /// converts Markdown overrides this to send `text` unconverted.
     async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
     }
