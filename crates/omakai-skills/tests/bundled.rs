@@ -6,7 +6,7 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 12] = [
+const EXPECTED: [&str; 13] = [
     "browser-navigation",
     "create-skill",
     "find-files",
@@ -19,7 +19,12 @@ const EXPECTED: [&str; 12] = [
     "omarchy-troubleshooting",
     "omarchy-windows",
     "quick-reference",
+    "vault",
 ];
+
+/// Skills whose tools are only reached through `find_tools` and `call_tool`. Every other
+/// skill must name one of the tools the model always has.
+const DEFERRED_ONLY: [&str; 1] = ["vault"];
 
 fn skills_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
@@ -197,11 +202,11 @@ fn skills_say_which_tool_to_call() {
         let body = skills.load(&meta.name).unwrap();
         let fragments = code_fragments(&body);
         let uses = |tool: &str| fragments.iter().any(|f| f.trim_start().starts_with(&format!("{tool}: ")));
-        assert!(
-            uses("omarchy") || uses("hyprctl") || uses("shell"),
-            "{}: no `tool: argument` line",
-            meta.name
-        );
+        if DEFERRED_ONLY.contains(&meta.name.as_str()) {
+            assert!(uses("find_tools") && uses("call_tool"), "{}: no `find_tools:` and `call_tool:` lines", meta.name);
+        } else {
+            assert!(uses("omarchy") || uses("hyprctl") || uses("shell"), "{}: no `tool: argument` line", meta.name);
+        }
         // Tool lines never repeat the binary: the omarchy tool takes "theme set x", not "omarchy theme set x".
         for f in &fragments {
             let f = f.trim_start();

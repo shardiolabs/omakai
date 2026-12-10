@@ -4,6 +4,8 @@ Omakai can use tools from MCP servers, local or remote. You choose which.
 
 ```
 omakai mcp list
+omakai mcp catalog             # ready-made servers
+omakai mcp add --preset linear
 omakai mcp add docs https://example.com/mcp
 omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'
 omakai mcp add files -- npx -y files-server
@@ -79,6 +81,99 @@ deny = ["delete_file"]
 ```
 
 `deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
+
+## The catalog
+
+`omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it and what that will run or connect to:
+
+```
+filesystem    none     Read and edit files inside the directories you allow
+    omakai mcp add --preset filesystem <directory>
+    runs: npx -y @modelcontextprotocol/server-filesystem@2.4.2
+fetch         none     Fetch a web page as readable text
+    omakai mcp add --preset fetch
+    runs: uvx --from mcp-server-fetch==2026.12.5 mcp-server-fetch
+memory        none     Notes that last across sessions, kept as a knowledge graph
+    omakai mcp add --preset memory
+    runs: npx -y @modelcontextprotocol/server-memory@2.2.3
+playwright    none     Open and drive web pages in a browser
+    omakai mcp add --preset playwright
+    runs: npx -y @playwright/mcp@0.0.86
+context7      none     Current documentation for programming libraries
+    omakai mcp add --preset context7
+    connects to: https://mcp.context7.com/mcp
+linear        sign-in  Issues, projects and cycles in Linear
+    omakai mcp add --preset linear
+    connects to: https://mcp.linear.app/mcp
+notion        sign-in  Search and edit Notion pages and databases
+    omakai mcp add --preset notion
+    connects to: https://mcp.notion.com/mcp
+github        key      Issues, pull requests, repositories and code search
+    omakai mcp add --preset github --env GITHUB_PERSONAL_ACCESS_TOKEN=<your key>
+    runs: docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server:v2.3.0
+brave-search  key      Web search through the Brave Search API
+    omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>
+    runs: npx -y @brave/brave-search-mcp-server@2.2.0 --transport stdio
+```
+
+The second column says what the server needs before it works:
+
+- `none`: nothing. `filesystem` takes the directories it may touch: `omakai mcp add --preset filesystem ~/Documents`.
+- `sign-in`: add it, then run `omakai mcp login <name>` and finish in the browser.
+- `key`: a key you get from the vendor, given when adding: `omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>`. The value is stored in `mcp.toml` in the config directory (`~/.config/omakai/mcp.toml` unless `OMAKAI_CONFIG_DIR` or `XDG_CONFIG_HOME` moved it; the command prints the path), which only your user can read (mode 0600). It is also in your shell history, like anything typed on a command line. A preset that needs a key is not added without it; the error shows the command to run.
+
+A preset is added under its own name. `--name` gives it another, for a second copy or when the name is taken: `omakai mcp add --preset filesystem --name notes ~/Notes`. Words after the preset are added to a local server's command line, `--header` goes to a remote one, and `--sandbox` works as below.
+
+A local preset downloads a program from its vendor's registry (npm, PyPI, a container registry) and runs it as you. It runs **without the sandbox** unless you ask for one: `omakai mcp add --preset memory --sandbox`, with `--sandbox-rw`, `--sandbox-ro` and `--no-net` as in [Sandboxing local servers](#sandboxing-local-servers). Read what the catalog says it runs before adding it.
+
+Every local preset names one exact version, so what runs is the release that was looked at when the entry was written, not whatever was published since. The versions change only with a new release of Omakai, after the vendor's release notes were read; a server you already added keeps the command it was added with (`omakai mcp list` shows it) until you remove it and add it again. To run another version, add the server by hand: `omakai mcp add memory -- npx -y @modelcontextprotocol/server-memory@<version>`. The remote presets (`context7`, `linear`, `notion`) run nothing on your machine.
+
+The programs that must be installed: Node.js (`npx`) for `filesystem`, `memory`, `playwright` and `brave-search`, uv (`uvx`) for `fetch`, Docker for `github`. `omakai mcp list` shows the error when it is missing. `omakai mcp catalog --json` prints one object per preset.
+
+## In the chat
+
+`/mcp`, or `/connectors`, opens a window with two tabs. `Tab` switches between them and `Esc` closes it.
+
+- **Configured** lists your servers with their state, transport and tool count. `↑` `↓` move, `Space` turns the selected server on or off, `r` connects the selected server again (it does nothing for a disabled one, or with no servers), `l` signs in to a remote one in the browser, and `d` removes it after asking.
+- **Catalog** lists the presets, with `(added)` on the ones you already have. Under the list is the whole command the selected preset runs, or the address it connects to. `Enter` does not add it: it asks first, showing that command again (``Download and run `npx -y ...`? [y]es [n]o``), and only `y` adds it; `n` or `Esc` goes back. It is added without the sandbox; for a sandboxed one, type `/mcp add --preset <id> --sandbox`. For `filesystem`, `Enter` puts `/mcp add --preset filesystem ` in the input for you to finish with a directory. For a preset that needs a key it shows the command to run in a terminal, so the key is never typed into the chat.
+
+The window shows no environment values, and hides the password and the query string of a URL in a server's target. With words after it the command runs as in a terminal: `/mcp list`, `/mcp catalog`, `/mcp add --preset linear`.
+
+The bar widget has no such window: there `/mcp` and `/connectors` print the list of servers, and `/mcp catalog` and `/mcp add --preset <id>` work as above.
+## Resources and prompts
+
+Some servers offer more than tools: resources (files, notes or records to read) and prompts (ready-made instructions). For a server that says it has them, Omakai adds up to four tools, found and run like the server's own:
+
+| Tool | What it does |
+|---|---|
+| `<name>__list_resources` | Lists the server's resources and resource templates |
+| `<name>__read_resource` | Reads one resource by its URI |
+| `<name>__list_prompts` | Lists the server's prompts and their arguments |
+| `<name>__get_prompt` | Fetches one prompt by name |
+
+The two list tools run without asking, like a tool the server marks read-only. Reading a resource or fetching a prompt asks for approval, because the model chooses the address or the arguments that are sent to the server. `always_ask` and `deny` apply to them too, under the names `list_resources`, `read_resource`, `list_prompts` and `get_prompt`. What they return is treated like any other MCP output: it is cut to the usual size, binary content is left out, and it counts as data from outside (see above).
+
+A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. A tool's read-only mark comes from the server, so it can change this way too: when it does, the daemon's log has a warning that names the tool. To keep a tool asking whatever the server says, put it in `always_ask`.
+
+## When a server stops
+
+If a server that was connected stops or loses its connection, Omakai connects it again in the background. Nothing watches the connection: the stop is noticed the next time Omakai looks at the server, which is when the model searches for tools or calls one of the server's, or when you run `omakai mcp list`. Until then a stopped server still shows as `connected`. Your requests do not wait for the reconnection: the tools of the other servers stay available, and the stopped server's tools come back once it is connected. A local server is started again with the same command and the same sandbox.
+
+It waits 1 second before the first try and twice as long before each next one (1, 2, 4, 8, 16 seconds). After 5 tries in a row it gives up and the server stays in `error`. A try that connects still counts until the connection has stayed up for a minute, so a server that starts and stops again at once is given up on in the same way instead of being started over and over. `omakai mcp list` says where it stands:
+
+```
+docs  error  http  0 tools  https://example.com/mcp (the server stopped. Reconnecting in the background. To restart it now: omakai mcp enable docs)
+```
+
+To connect it again yourself, at any time and after it gave up:
+
+```
+omakai mcp enable docs
+```
+
+A server that never connected, was disabled, or needs a login is not retried.
+
+A call that was in progress when the connection dropped is repeated only when that is safe: when the tool only reads and is not in `always_ask`, or when the call had not been sent yet. A tool that can change something is never run a second time. Omakai then reports that the call lost its connection and may have run already; check what it changed before asking for it again. The first try, the reconnection and the repeat share one `call_timeout_secs`: a call never takes longer than that, repeated or not.
 
 ## Sandboxing local servers
 

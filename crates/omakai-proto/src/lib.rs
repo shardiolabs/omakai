@@ -37,6 +37,21 @@ pub enum Call {
     Yolo { on: bool },
     /// Answer a pending approval. -> `Reply::Ok`
     Approve { approval_id: String, decision: Decision },
+    /// Answer a pending `Event::SecretRequested` prompt. When `saved` is true, the client
+    /// wrote the secret straight into the local vault so the secret never crosses the socket.
+    /// -> `Reply::Ok`
+    SecretRespond {
+        request_id: String,
+        submitted: bool,
+        #[serde(default)]
+        saved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral_secret: Option<String>,
+    },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
     /// Sessions started at the desktop, newest first; with `all`, also the ones channels
@@ -284,6 +299,8 @@ pub enum Event {
     ToolFinished { call_id: String, ok: bool, preview: String },
     ApprovalRequested { approval: Approval },
     ApprovalResolved { approval_id: String, decision: Decision },
+    SecretRequested { request: SecretRequest },
+    SecretResolved { request_id: String, submitted: bool, saved: bool },
     /// One per model call inside the turn.
     Metrics { metrics: TurnMetrics },
     Progress { stage: String, message: String },
@@ -386,6 +403,9 @@ pub struct Status {
     pub state: State,
     pub model: Option<ActiveModel>,
     pub pending_approvals: Vec<Approval>,
+    /// Secrets currently requested by a running tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_secrets: Vec<SecretRequest>,
     /// Sessions with a turn in progress.
     pub busy_sessions: Vec<String>,
     /// Approvals are off: everything that would ask is allowed.
@@ -415,6 +435,30 @@ pub struct Approval {
     /// conversation until the site is removed (`Call::SiteRemove`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+}
+
+/// A running tool needs a credential from the user (password, API key, or token).
+/// The client collects it via a masked form and stores it locally when `save` is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SecretRequest {
+    pub id: String,
+    pub session: String,
+    /// Suggested vault entry name (e.g. `github`, `hotmail`).
+    pub name: String,
+    /// Credential kind: `token`, `api_key`, or `login`.
+    #[serde(default)]
+    pub kind: String,
+    /// Exact canonical origin (`https://<host>[:port]`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Optional non-secret username or email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional environment variable name for `vault__exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    /// Plain-English explanation shown in the in-chat card (e.g. `Sign in to login.live.com`).
+    pub prompt: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

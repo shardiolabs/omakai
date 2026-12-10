@@ -471,7 +471,7 @@ fn ws_accept(key: &str) -> String {
 }
 
 fn ctx() -> ToolCtx {
-    ToolCtx { session: "s1".into(), cwd: PathBuf::from("/"), cancel: CancellationToken::new() }
+    ToolCtx::new("s1", PathBuf::from("/"), CancellationToken::new())
 }
 
 async fn find_tool(host: &BrowserHost, name: &str) -> Arc<dyn Tool> {

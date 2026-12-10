@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SiteCmd, SkillCmd, Usage, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SiteCmd, SkillCmd, Usage, VaultCmd, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -171,7 +171,12 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
 fn say_servers(reply: Reply, json: bool) -> Result<()> {
     let Reply::McpServers { servers } = reply else { return Err(unexpected(&reply)) };
     let rows = |s: &[McpServerInfo]| render::mcp_rows(s);
-    say_rows(&servers, json, rows, "No MCP servers. Add one with: omakai mcp add <name> <command-or-url>");
+    say_rows(
+        &servers,
+        json,
+        rows,
+        "No MCP servers. See ready-made ones with: omakai mcp catalog, or add your own with: omakai mcp add <name> <command-or-url>",
+    );
     Ok(())
 }
 
@@ -203,34 +208,110 @@ fn resolve_sandbox_path(raw: &str) -> Result<String> {
     Ok(expanded.display().to_string())
 }
 
+/// `~` and `~/x` as a shell would have written them; anything else unchanged.
+fn expand_home(arg: &str, home: Option<&str>) -> String {
+    match (arg.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("{home}{rest}"),
+        _ => arg.to_string(),
+    }
+}
+
 pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
-    // Check arguments before talking to the daemon, so usage errors never depend on it.
+    // The catalog is built in, and arguments are checked before talking to the daemon, so
+    // neither depends on it running.
     if let Some(McpCmd::Secret { action }) = action {
         return mcp_secret(action).await;
     }
+    if let Some(McpCmd::Catalog { json }) = action {
+        for preset in omakai_mcp::catalog() {
+            if json {
+                say_json(&serde_json::json!({
+                    "id": preset.id,
+                    "description": preset.description,
+                    "transport": preset.transport(),
+                    "target": preset.target,
+                    "auth": preset.auth_label(),
+                    "add": preset.add_command(None),
+                    "hint": preset.setup_hint(),
+                }));
+            }
+        }
+        if !json {
+            // The whole command under each row, so a preset that needs a key or a directory
+            // is added right the first time, and what it will run, so that is known before.
+            for (row, preset) in render::mcp_catalog_rows(omakai_mcp::catalog()).iter().zip(omakai_mcp::catalog()) {
+                say(row);
+                say(&format!("    {}", preset.add_command(None)));
+                let does = if preset.transport() == "http" { "connects to" } else { "runs" };
+                say(&format!("    {does}: {}", preset.target));
+            }
+            say("");
+            say("What a preset runs is downloaded at the version shown, and runs without a sandbox unless --sandbox is given.");
+            say(&format!(
+                "A key given with --env is {}. Sign in to a `sign-in` one with: omakai mcp login <name>",
+                omakai_mcp::key_storage()
+            ));
+        }
+        return Ok(());
+    }
+
     let action = match action {
-        Some(McpCmd::Add { name, target, env, header, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
+        Some(McpCmd::Add { preset, preset_name, args, env, header, sandbox, sandbox_rw, sandbox_ro, no_net }) => {
             let env = env.iter().map(|pair| parse_env(pair)).collect::<Result<Vec<_>>>()?;
             let headers = header.iter().map(|pair| parse_header(pair)).collect::<Result<Vec<_>>>()?;
             let sandbox_rw = sandbox_rw.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox_ro = sandbox_ro.iter().map(|p| resolve_sandbox_path(p)).collect::<Result<Vec<_>>>()?;
             let sandbox = sandbox || !sandbox_rw.is_empty() || !sandbox_ro.is_empty() || no_net;
-            Ok(McpAddParams {
-                name,
-                target: target.join(" "),
-                env,
-                headers,
-                sandbox,
-                sandbox_rw,
-                sandbox_ro,
-                sandbox_no_net: no_net,
-            })
+            if let Some(id) = preset {
+                let Some(found) = omakai_mcp::find_preset(&id) else {
+                    return Err(Usage(format!("There is no preset named `{id}`. See the list with: omakai mcp catalog")).into());
+                };
+                let home = std::env::var("HOME").ok();
+                let options = omakai_mcp::PresetOptions {
+                    name: preset_name,
+                    // Typed in the chat or the widget, no shell has expanded `~`.
+                    args: args.iter().map(|arg| expand_home(arg, home.as_deref())).collect(),
+                    env,
+                    headers,
+                    sandbox,
+                    sandbox_rw,
+                    sandbox_ro,
+                    sandbox_no_net: no_net,
+                };
+                let params = found.build_params(options).map_err(|e| Usage(format!("{e:#}")))?;
+                let hint = found.added_hint(&params.name);
+                Ok((params, hint))
+            } else {
+                let Some((name, target)) = args.split_first().filter(|(_, target)| !target.is_empty()) else {
+                    return Err(Usage(
+                        "`omakai mcp add` needs a name and a URL or command line: omakai mcp add <name> <command-or-url>. For a ready-made one: omakai mcp catalog".into(),
+                    )
+                    .into());
+                };
+                let params = McpAddParams {
+                    name: name.clone(),
+                    target: target.join(" "),
+                    env,
+                    headers,
+                    sandbox,
+                    sandbox_rw,
+                    sandbox_ro,
+                    sandbox_no_net: no_net,
+                };
+                Ok((params, None))
+            }
         }
         other => Err(other),
     };
     let mut client = Client::connect().await?;
     match action {
-        Ok(params) => say_servers(client.call(Call::McpAdd(params)).await?, false),
+        Ok((params, hint)) => {
+            say_servers(client.call(Call::McpAdd(params)).await?, false)?;
+            if let Some(hint) = hint {
+                say(&hint);
+            }
+            Ok(())
+        }
         Err(None) => say_servers(client.call(Call::McpList).await?, false),
         Err(Some(McpCmd::List { json })) => say_servers(client.call(Call::McpList).await?, json),
         Err(Some(McpCmd::Remove { name })) => say_servers(client.call(Call::McpRemove { name }).await?, false),
@@ -248,7 +329,7 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
                 .await?;
             say_servers(reply, false)
         }
-        Err(Some(McpCmd::Add { .. } | McpCmd::Secret { .. })) => unreachable!("handled above"),
+        Err(Some(McpCmd::Add { .. } | McpCmd::Catalog { .. } | McpCmd::Secret { .. })) => unreachable!("handled above"),
     }
 }
 
@@ -507,6 +588,185 @@ fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
     }
 }
 
+pub async fn vault(action: Option<VaultCmd>) -> Result<()> {
+    use omakai_vault::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name, validate_totp_seed};
+    let vault = Vault::default_paths();
+    match action {
+        None | Some(VaultCmd::List { .. }) => {
+            let json = matches!(action, Some(VaultCmd::List { json: true }));
+            let entries = vault.list()?;
+            if json {
+                for (name, meta) in entries {
+                    say_json(&serde_json::json!({
+                        "name": name,
+                        "kind": meta.kind,
+                        "origin": meta.origin,
+                        "username": meta.username,
+                        "env_var": meta.env_var,
+                        "description": meta.description,
+                    }));
+                }
+            } else if entries.is_empty() {
+                say("No vault entries configured. Add one with: omakai vault add <name> --env <VAR>");
+            } else {
+                for (name, meta) in entries {
+                    let mut parts = vec![format!("{name:<18} {:<8}", meta.kind.as_str())];
+                    if let Some(origin) = meta.origin {
+                        parts.push(format!("origin={origin}"));
+                    }
+                    if let Some(username) = meta.username {
+                        parts.push(format!("user={username}"));
+                    }
+                    if let Some(env_var) = meta.env_var {
+                        parts.push(format!("env={env_var}"));
+                    }
+                    if !meta.description.is_empty() {
+                        parts.push(format!("- {}", meta.description));
+                    }
+                    say(&parts.join("  "));
+                }
+            }
+        }
+        Some(VaultCmd::Add { name, kind, origin, username, env, description }) => {
+            let kind = match kind.as_str() {
+                "token" => VaultKind::Token,
+                "api_key" | "api-key" => VaultKind::ApiKey,
+                "login" => VaultKind::Login,
+                "totp" => VaultKind::Totp,
+                other => {
+                    return Err(Usage(format!(
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
+                    ))
+                    .into());
+                }
+            };
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let origin = match origin {
+                Some(raw) => Some(canonicalize_origin(&raw, true).map_err(|e| Usage(format!("{e:#}")))?),
+                None => None,
+            };
+            if kind == VaultKind::Login && origin.is_none() {
+                return Err(Usage(
+                    "A `login` vault entry requires `--origin https://<host>` so it can never be filled on another site.".into(),
+                )
+                .into());
+            }
+            if let Some(ref var) = env {
+                check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let prompt = if kind == VaultKind::Totp {
+                "Enter base32 TOTP secret or otpauth:// URI and press Enter (not shown): "
+            } else {
+                "Enter secret and press Enter (it is not shown): "
+            };
+            let secret = ask_key(prompt)?;
+            if secret.is_empty() {
+                return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if kind == VaultKind::Totp {
+                validate_totp_seed(&secret).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let entry = VaultEntry { kind, origin, username, env_var: env, description };
+            vault.add(&name, entry, &secret).await?;
+            say(&format!("Stored `{name}` in the vault. Secret values are kept outside vault.toml and never shown to the model."));
+            say("To let the model use `vault__list` and `vault__exec`, set `[vault] enabled = true` in ~/.config/omakai/config.toml and restart omakaid.");
+        }
+        Some(VaultCmd::Remove { name }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            if !vault.remove(&name).await? {
+                return Err(Usage(format!("There is no vault entry `{name}`. List entries with: omakai vault list")).into());
+            }
+            say(&format!("Removed `{name}` and cleared its stored secret."));
+        }
+        Some(VaultCmd::Check { name, origin }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let matched = vault.check_origin(&name, &origin)?;
+            if matched {
+                let canonical = canonicalize_origin(&origin, false)?;
+                say(&format!("Matches: `{name}` is bound to `{canonical}`."));
+            } else {
+                return Err(anyhow!("Mismatch: vault entry `{name}` is not bound to `{origin}`."));
+            }
+        }
+        Some(VaultCmd::Totp { name }) => {
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let (code, remaining) = vault.totp_code(&name).await?;
+            say(&format!("{code}  (valid for {remaining}s)"));
+        }
+        Some(VaultCmd::Respond { request_id, cancel, name, kind, origin, username, env, prompt, once }) => {
+            let mut client = Client::connect().await?;
+            if cancel {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: false,
+                        saved: false,
+                        entry_name: None,
+                        username: None,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+                return Ok(());
+            }
+            check_name(&name).map_err(|e| Usage(format!("{e:#}")))?;
+            let kind = match kind.as_str() {
+                "login" => VaultKind::Login,
+                "api_key" | "api-key" => VaultKind::ApiKey,
+                "totp" => VaultKind::Totp,
+                "token" | "" => VaultKind::Token,
+                other => {
+                    return Err(Usage(format!(
+                        "`{other}` is not a vault kind. Use: token, api_key, login, or totp."
+                    ))
+                    .into());
+                }
+            };
+            let origin = match origin.filter(|s| !s.trim().is_empty()) {
+                Some(raw) => Some(canonicalize_origin(&raw, true).map_err(|e| Usage(format!("{e:#}")))?),
+                None => None,
+            };
+            if kind == VaultKind::Login && origin.is_none() {
+                return Err(Usage("A `login` vault entry requires `--origin https://<host>`.".into()).into());
+            }
+            let env_var = env.filter(|s| !s.trim().is_empty());
+            if let Some(ref var) = env_var {
+                check_env_var(var).map_err(|e| Usage(format!("{e:#}")))?;
+            }
+            let username = username.filter(|s| !s.trim().is_empty());
+            let secret = ask_key("Enter secret (not shown): ")?;
+            if secret.is_empty() {
+                return Err(Usage("Secret is empty. Nothing was stored.".into()).into());
+            }
+            if once {
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: false,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: Some(secret),
+                    })
+                    .await?;
+            } else {
+                let entry = VaultEntry { kind, origin, username: username.clone(), env_var, description: prompt };
+                vault.add(&name, entry, &secret).await?;
+                client
+                    .call(Call::SecretRespond {
+                        request_id,
+                        submitted: true,
+                        saved: true,
+                        entry_name: Some(name),
+                        username,
+                        ephemeral_secret: None,
+                    })
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_env(pair: &str) -> Result<(String, String)> {
     match pair.split_once('=') {
         Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
@@ -544,7 +804,7 @@ fn parse_header(pair: &str) -> Result<(String, String)> {
 }
 
 /// Best effort; the URL is printed either way.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     if let Some(opener) = find_in_path("xdg-open") {
         let _ = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
@@ -1085,7 +1345,18 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::approvals_mode;
+    use super::{approvals_mode, expand_home};
+
+    #[test]
+    fn only_a_leading_tilde_of_your_own_home_is_expanded() {
+        let home = Some("/srv/home");
+        assert_eq!(expand_home("~/notes", home), "/srv/home/notes");
+        assert_eq!(expand_home("~", home), "/srv/home");
+        for same in ["~other/notes", "/srv/~/notes", "notes", "--flag=~/x"] {
+            assert_eq!(expand_home(same, home), same);
+        }
+        assert_eq!(expand_home("~/notes", None), "~/notes");
+    }
 
     #[test]
     fn a_channel_mode_is_stored_the_same_whichever_spelling_was_typed() {

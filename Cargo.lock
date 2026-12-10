@@ -1682,8 +1682,11 @@ dependencies = [
  "crossterm",
  "futures",
  "omakai-channels",
+ "omakai-core",
+ "omakai-mcp",
  "omakai-proto",
  "omakai-testkit",
+ "omakai-vault",
  "ratatui",
  "serde",
  "serde_json",
@@ -1804,6 +1807,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "omakai-vault"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "omakai-core",
+ "omakai-omarchy",
+ "omakai-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "omakaid"
 version = "0.5.0"
 dependencies = [
@@ -1818,6 +1839,7 @@ dependencies = [
  "omakai-omarchy",
  "omakai-proto",
  "omakai-skills",
+ "omakai-vault",
  "serde",
  "serde_json",
  "tempfile",

@@ -188,6 +188,14 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         let list: Vec<String> = s.pending_approvals.iter().map(|a| format!("{} {}", a.id, a.summary)).collect();
         out.push(format!("approve  {}", list.join(" · ")));
     }
+    if !s.pending_secrets.is_empty() {
+        let list: Vec<String> = s
+            .pending_secrets
+            .iter()
+            .map(|r| format!("{} {} ({})", r.id, r.name, r.prompt))
+            .collect();
+        out.push(format!("secret   {}", list.join(" · ")));
+    }
     if !s.busy_sessions.is_empty() {
         out.push(format!("busy     {}", s.busy_sessions.join(" ")));
     }
@@ -245,6 +253,49 @@ pub fn mcp_rows(servers: &[McpServerInfo]) -> Vec<String> {
         })
         .collect();
     table(&rows)
+}
+
+/// One row per preset: its id, how it authenticates, what it is for.
+pub fn mcp_catalog_rows(presets: &[omakai_mcp::Preset]) -> Vec<String> {
+    mcp_catalog_rows_marked(presets, |_| None)
+}
+
+/// The same rows, with a mark in front of the description of the presets that have one: in
+/// front, so a row cut to a narrow window still shows it.
+pub fn mcp_catalog_rows_marked(presets: &[omakai_mcp::Preset], mark: impl Fn(&omakai_mcp::Preset) -> Option<String>) -> Vec<String> {
+    let rows: Vec<Vec<String>> = presets
+        .iter()
+        .map(|p| {
+            let description = match mark(p) {
+                Some(mark) => format!("({mark}) {}", p.description),
+                None => p.description.to_string(),
+            };
+            vec![p.id.to_string(), p.auth_label().to_string(), description]
+        })
+        .collect();
+    table(&rows)
+}
+
+/// A server's target as the chat may show it: without what a URL can carry as a credential
+/// (`user:password@`, the query string). `mcp list` prints the target as it was given.
+pub fn mcp_target_shown(target: &str) -> String {
+    let words: Vec<String> = target
+        .split(' ')
+        .map(|word| {
+            let Some((scheme, rest)) = word.split_once("://") else { return word.to_string() };
+            let (rest, query) = match rest.split_once('?') {
+                Some((rest, _)) => (rest, "?…"),
+                None => (rest, ""),
+            };
+            // Everything before the last `@` goes, even past a `/`: a password is not always
+            // encoded, and hiding too much of a path is the cheaper mistake.
+            match rest.rsplit_once('@') {
+                Some((_, shown)) => format!("{scheme}://…@{shown}{query}"),
+                None => format!("{scheme}://{rest}{query}"),
+            }
+        })
+        .collect();
+    words.join(" ")
 }
 
 pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
@@ -439,5 +490,15 @@ mod tests {
         assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  recommended for this machine. Fast."]);
         let unfit = RecipeInfo { name: "x".into(), unfit_reason: Some("needs 8 GB".into()), ..Default::default() };
         assert_eq!(recipe_rows(&[unfit]), ["  x  -  -  -  -  -  not downloaded  does not fit: needs 8 GB"]);
+    }
+
+    #[test]
+    fn a_shown_target_drops_what_a_url_can_carry_as_a_credential() {
+        assert_eq!(mcp_target_shown("npx -y files-server /srv/files"), "npx -y files-server /srv/files");
+        assert_eq!(mcp_target_shown("https://mcp.linear.app/mcp"), "https://mcp.linear.app/mcp");
+        assert_eq!(mcp_target_shown("https://example.com/mcp?api_key=abc&x=1"), "https://example.com/mcp?…");
+        assert_eq!(mcp_target_shown("https://me:pw@example.com"), "https://…@example.com");
+        assert_eq!(mcp_target_shown("run postgresql://me:p@ss@db.example:5432/app?k=v --ro"), "run postgresql://…@db.example:5432/app?… --ro");
+        assert_eq!(mcp_target_shown("postgresql://me:p/w@db.example/app"), "postgresql://…@db.example/app");
     }
 }
