@@ -6,6 +6,7 @@
 //! picture of it leaves the machine unasked.
 
 use crate::cdp::CdpClient;
+use base64::Engine;
 use omakai_core::CancellationToken;
 use serde_json::{Value, json};
 
@@ -28,8 +29,9 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
     if cdp.uses_external_browser() {
         return None;
     }
-    // Never launches: no browser means the agent is not on a page.
-    let page = cdp.active_page(false, cancel).await.ok()?;
+    // Never launches: no browser means the agent is not on a page. And only looks: the
+    // agent's refs and its choice of tab are not this picture's to change.
+    let page = cdp.peek_active_page(cancel).await.ok()?;
     if cdp.is_devtools_url(&page.url) {
         return None;
     }
@@ -43,7 +45,7 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
         )
         .await
         .ok()?;
-    let jpeg = base64_decode(shot.get("data").and_then(Value::as_str)?)?;
+    let jpeg = base64::engine::general_purpose::STANDARD.decode(shot.get("data").and_then(Value::as_str)?).ok()?;
     if jpeg.is_empty() || jpeg.len() > MAX_BYTES {
         return None;
     }
@@ -76,44 +78,9 @@ fn clean_title(title: &str) -> String {
     words.join(" ").chars().take(MAX_TITLE_CHARS).collect()
 }
 
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for byte in text.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_is_decoded_with_and_without_padding() {
-        assert_eq!(base64_decode("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
-        assert_eq!(base64_decode("aGVsbG8h").as_deref(), Some(&b"hello!"[..]));
-        assert_eq!(
-            base64_decode("/9j/").as_deref(),
-            Some(&[0xff, 0xd8, 0xff][..])
-        );
-        assert_eq!(base64_decode("not base64!"), None);
-    }
 
     #[test]
     fn only_the_host_of_a_web_page_is_shown() {

@@ -24,7 +24,7 @@ Because web pages are untrusted external content, once any browser tool runs in 
 
 ## From a chat
 
-When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai sends the chat a picture of the page it is on, with the page's title and site name (updating one card in place on Telegram). See "Seeing the browser" in the channels page for when pictures are sent, how live streaming and remote takeover work with `omakaid --tailscale`, and how to turn previews off.
+When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page. With `omakaid --tailscale` the picture can also carry a link to a live view of the page; see "Live view and takeover" there.
 
 ## Connecting to a browser
 

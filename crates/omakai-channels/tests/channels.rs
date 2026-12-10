@@ -55,10 +55,12 @@ struct Daemon {
     channels: Mutex<Vec<String>>,
     answers: Mutex<Vec<(String, Decision)>>,
     answered: Notify,
-    /// A turn whose text is "wait" runs until it is cancelled.
+    /// A turn whose text ends in "wait" runs until it is cancelled.
     cancelled: Mutex<bool>,
     /// How often a picture of the browser's page was asked for.
     pictures: Mutex<u32>,
+    /// The next picture takes this long: a page that does not paint.
+    slow_picture: Mutex<Option<Duration>>,
 }
 
 #[async_trait]
@@ -71,13 +73,8 @@ impl Host for Daemon {
         if params.text == "fail" {
             return Err("No model is running. Start one with: omakai model".into());
         }
-        if params.text == "wait" {
-            cancel.cancelled().await;
-            *self.cancelled.lock().unwrap() = true;
-            return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
-        }
         // "browse": the agent opens a page, reads it, clicks at once, then a click fails.
-        if params.text == "browse" {
+        if params.text.starts_with("browse") {
             for (id, tool, ok) in [
                 ("c1", "browser__navigate", true),
                 ("c2", "browser__snapshot", true),
@@ -100,6 +97,15 @@ impl Host for Daemon {
                     .await;
             }
         }
+        // Something follows the browsing: by then the first picture is being taken.
+        if params.text.starts_with("browse ") {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        if params.text.ends_with("wait") {
+            cancel.cancelled().await;
+            *self.cancelled.lock().unwrap() = true;
+            return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
+        }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
             let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true };
@@ -120,6 +126,10 @@ impl Host for Daemon {
 
     async fn browser_preview(&self) -> Option<Preview> {
         *self.pictures.lock().unwrap() += 1;
+        let slow = self.slow_picture.lock().unwrap().take();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         Some(Preview {
             title: "Example Domain".into(),
             host: "example.org".into(),
@@ -211,6 +221,53 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
     assert_eq!(s.next().await, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
     s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_slow_picture_never_holds_up_a_stop_and_a_stopped_turn_shows_nothing() {
+    let mut s = start(false);
+    *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
+    s.say("browse wait");
+    // Let the picture start before the stop arrives.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1);
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    assert!(*s.daemon.cancelled.lock().unwrap());
+    // Neither the slow picture nor the one owed before the answer is sent afterwards.
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_approval_is_asked_at_once_and_the_page_is_shown_before_the_answer() {
+    let mut s = start(false);
+    *s.daemon.slow_picture.lock().unwrap() = Some(Duration::from_secs(60));
+    s.say("browse change");
+    // The question does not wait for the picture that is still being taken.
+    assert!(s.next().await.starts_with("Allow this?"));
+    s.say("yes");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
+    s.stop.cancel();
+}
+
+#[test]
+fn pictures_are_off_until_asked_for_and_an_older_daemon_still_reads_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store::ChannelFile { kind: "whatsapp".into(), ..store::ChannelFile::default() };
+    assert!(!file.previews);
+    store::save(dir.path(), "plain", &file).unwrap();
+    // A daemon from before pictures refuses a key it does not know: write it only when on.
+    assert!(!std::fs::read_to_string(dir.path().join("plain.toml")).unwrap().contains("previews"));
+    assert!(!store::load(&dir.path().join("plain.toml")).unwrap().previews);
+    store::save(dir.path(), "shown", &store::ChannelFile { previews: true, ..file }).unwrap();
+    assert!(std::fs::read_to_string(dir.path().join("shown.toml")).unwrap().contains("previews = true"));
+    assert!(store::load(&dir.path().join("shown.toml")).unwrap().previews);
 }
 
 #[tokio::test]

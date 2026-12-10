@@ -629,22 +629,7 @@ impl CdpClient {
 
     /// List open page targets.
     pub(crate) async fn list_pages(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<Vec<TargetInfo>> {
-        let base = self.ensure_browser(allow_launch, cancel).await?;
-        let resp = self
-            .http()?
-            .get(format!("{base}/json/list"))
-            .send()
-            .await
-            .with_context(|| format!("cannot list browser tabs from {base}"))?;
-        if !resp.status().is_success() {
-            bail!("browser DevTools returned HTTP {} when listing tabs", resp.status().as_u16());
-        }
-        let targets: Vec<TargetInfo> = resp.json().await.with_context(|| {
-            format!(
-                "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
-            )
-        })?;
-        let pages: Vec<TargetInfo> = targets.into_iter().filter(|t| t.kind == "page").collect();
+        let pages = self.fetch_pages(allow_launch, cancel).await?;
         if let Ok(mut guard) = self.snapshot_cache.lock() {
             guard.retain(|id, _| pages.iter().any(|p| &p.id == id));
             for p in &pages {
@@ -665,6 +650,35 @@ impl CdpClient {
             }
         }
         Ok(pages)
+    }
+
+    /// The tab the agent is on, for a look that must change nothing: the refs the agent
+    /// holds and its choice of tab stay as they are. Never launches a browser.
+    pub(crate) async fn peek_active_page(&self, cancel: &CancellationToken) -> Result<TargetInfo> {
+        let pages = self.fetch_pages(false, cancel).await?;
+        let wanted = self.active_id_sync();
+        let found = pages.iter().find(|p| Some(&p.id) == wanted.as_ref()).or(pages.first());
+        found.cloned().ok_or_else(|| anyhow!("no browser tabs are open"))
+    }
+
+    /// The open tabs as the browser reports them, with nothing remembered.
+    async fn fetch_pages(&self, allow_launch: bool, cancel: &CancellationToken) -> Result<Vec<TargetInfo>> {
+        let base = self.ensure_browser(allow_launch, cancel).await?;
+        let resp = self
+            .http()?
+            .get(format!("{base}/json/list"))
+            .send()
+            .await
+            .with_context(|| format!("cannot list browser tabs from {base}"))?;
+        if !resp.status().is_success() {
+            bail!("browser DevTools returned HTTP {} when listing tabs", resp.status().as_u16());
+        }
+        let targets: Vec<TargetInfo> = resp.json().await.with_context(|| {
+            format!(
+                "browser DevTools at {base} returned unreadable tab JSON. Check that a Chromium-family browser (not another service) is listening at [browser] cdp_url in config.toml."
+            )
+        })?;
+        Ok(targets.into_iter().filter(|t| t.kind == "page").collect())
     }
 
     /// Look up one tab by id without activating or switching to it (strictly read-only).
