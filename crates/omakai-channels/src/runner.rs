@@ -5,9 +5,10 @@
 use crate::{Channel, ChannelError, Host, Inbound};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 /// What `omakai channel list` shows about a running channel.
@@ -26,6 +27,8 @@ pub struct Runner {
     pub yolo: bool,
     /// When true, every state-changing approval is denied automatically without prompting.
     pub read_only: bool,
+    /// Send a picture of the page while the agent works in the browser.
+    pub previews: bool,
     /// Where the conversation's session id is kept between messages and restarts.
     pub session_file: PathBuf,
     pub new_session_after: Duration,
@@ -42,6 +45,52 @@ enum Note {
 struct Turn {
     cancel: CancellationToken,
     asking: Option<Approval>,
+    /// Running tool calls that change what the browser shows, by call id.
+    browsing: HashSet<String>,
+    last_preview: Option<Instant>,
+    /// The picture being taken and sent. It runs beside the loop, so a stop or an approval
+    /// never waits for a slow page or a slow upload.
+    picture: Option<tokio::task::JoinHandle<()>>,
+    /// The page changed again too soon after a picture: the answer must not arrive while
+    /// the chat still shows the page before.
+    preview_due: bool,
+}
+
+/// The browser tools after which the page may look different. Reading a page changes
+/// nothing, so it sends no picture.
+const PAGE_CHANGING: [&str; 5] = [
+    "browser__navigate",
+    "browser__click",
+    "browser__type",
+    "browser__press",
+    "browser__history",
+];
+/// Services allow about a dozen messages a minute, and the answer needs room among them.
+const PREVIEW_GAP: Duration = Duration::from_secs(6);
+/// A page that was just told to load or scroll needs a moment to paint.
+const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
+/// Taking and sending one picture, all told. A page that does not paint or an upload that
+/// hangs is dropped; the answer does not wait for it longer than this.
+const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
+
+impl Turn {
+    /// Give up on the picture on its way. True when there was one.
+    fn drop_picture(&mut self) -> bool {
+        match self.picture.take() {
+            Some(picture) if !picture.is_finished() => {
+                picture.abort();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stop the turn: nothing more of it is shown.
+    fn stop(&mut self) {
+        self.cancel.cancel();
+        self.drop_picture();
+        self.preview_due = false;
+    }
 }
 
 impl Runner {
@@ -67,8 +116,8 @@ impl Runner {
             }
         }
         reader.abort();
-        if let Some(turn) = turn {
-            turn.cancel.cancel();
+        if let Some(mut turn) = turn {
+            turn.stop();
         }
     }
 
@@ -126,7 +175,7 @@ impl Runner {
                         running.asking = None;
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
-                        running.cancel.cancel();
+                        running.stop();
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
@@ -134,7 +183,7 @@ impl Runner {
                     }
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
-                running.cancel.cancel();
+                running.stop();
                 let _ = self.say("Stopping.").await;
             } else {
                 let _ = self.say("Still working on your last message. Send stop to cancel it.").await;
@@ -161,7 +210,7 @@ impl Runner {
             } else if self.yolo {
                 Asking::Never
             } else {
-                Asking::Always
+                Asking::Ask
             }),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);
@@ -170,26 +219,49 @@ impl Runner {
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     // Only what the chat acts on: the text arrives whole at the end.
-                    if matches!(event, Event::Session { .. } | Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. }) {
+                    if matches!(
+                        event,
+                        Event::Session { .. }
+                            | Event::ApprovalRequested { .. }
+                            | Event::ApprovalResolved { .. }
+                            | Event::SecretRequested { .. }
+                            | Event::ToolStarted { .. }
+                            | Event::ToolFinished { .. }
+                    ) {
                         let _ = notes.send(Note::Event(event)).await;
                     }
                 }
             })
         };
-        let (host, notes, turn_cancel) = (self.host.clone(), notes.clone(), cancel.clone());
+        let (host, name, notes, turn_cancel) = (self.host.clone(), self.name.clone(), notes.clone(), cancel.clone());
         tokio::spawn(async move {
-            let result = host.prompt(params, events_tx, turn_cancel).await;
+            let result = host.prompt(&name, params, events_tx, turn_cancel).await;
             // Every event first, so the answer is the last thing sent.
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None });
+        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
+            Note::Event(Event::SecretRequested { request }) => {
+                let _ = self
+                    .say(&format!(
+                        "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
+                        request.prompt
+                    ))
+                    .await;
+            }
             Note::Event(Event::ApprovalRequested { approval }) => {
+                // The question goes first: a picture still on its way would hold the line
+                // to the service. The page is shown before the answer instead.
+                if let Some(turn) = turn
+                    && turn.drop_picture()
+                {
+                    turn.preview_due = true;
+                }
                 if self.read_only {
                     let _ = self.host.answer(&approval.id, Decision::Deny);
                     let _ = self.say(&format!("Blocked (read-only channel): `{}`.", approval.summary)).await;
@@ -219,7 +291,7 @@ impl Runner {
                     }
                     if let Some(turn) = turn {
                         if cancelled {
-                            turn.cancel.cancel();
+                            turn.stop();
                             let _ = self.say("Stopping.").await;
                         } else {
                             turn.asking = Some(approval);
@@ -243,9 +315,45 @@ impl Runner {
                     turn.asking = None;
                 }
             }
+            Note::Event(Event::ToolStarted { call_id, tool, .. }) => {
+                if self.previews
+                    && PAGE_CHANGING.contains(&tool.as_str())
+                    && let Some(turn) = turn
+                {
+                    turn.browsing.insert(call_id);
+                }
+            }
+            Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
+                let Some(turn) = turn else { return };
+                if !turn.browsing.remove(&call_id) || !ok {
+                    return;
+                }
+                let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
+                if busy || turn.last_preview.is_some_and(|at| at.elapsed() < PREVIEW_GAP) {
+                    turn.preview_due = true;
+                    return;
+                }
+                turn.last_preview = Some(Instant::now());
+                turn.preview_due = false;
+                turn.picture = Some(self.show_page(PREVIEW_SETTLE));
+            }
             Note::Event(_) => {}
             Note::Done(result) => {
-                *turn = None;
+                if let Some(mut done) = turn.take() {
+                    // A turn that was stopped or failed shows nothing more.
+                    if done.cancel.is_cancelled() || result.is_err() {
+                        done.stop();
+                    } else {
+                        // The answer must not arrive before the page it is about. No turn
+                        // is running now, and each picture gives up after `PREVIEW_LIMIT`.
+                        if let Some(picture) = done.picture.take() {
+                            let _ = picture.await;
+                        }
+                        if done.preview_due {
+                            let _ = self.show_page(Duration::ZERO).await;
+                        }
+                    }
+                }
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -259,6 +367,25 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Send the chat a picture of the page the agent's browser is on, when there is one,
+    /// after `settle`. It runs as a task of its own and gives up after `PREVIEW_LIMIT`.
+    fn show_page(&self, settle: Duration) -> tokio::task::JoinHandle<()> {
+        let (host, channel, name) = (self.host.clone(), self.channel.clone(), self.name.clone());
+        tokio::spawn(async move {
+            let work = async {
+                tokio::time::sleep(settle).await;
+                let Some(preview) = host.browser_preview().await else { return };
+                // A picture that cannot be sent is not worth a message: the answer still comes.
+                if let Err(e) = channel.send_preview(&preview).await {
+                    tracing::warn!(channel = %name, "could not send a page preview: {e}");
+                }
+            };
+            if tokio::time::timeout(PREVIEW_LIMIT, work).await.is_err() {
+                tracing::warn!(channel = %name, "gave up on a page preview after {}s", PREVIEW_LIMIT.as_secs());
+            }
+        })
     }
 
     /// The session to continue: the last one, unless it has been quiet for too long.

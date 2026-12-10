@@ -1,8 +1,8 @@
 //! Shared daemon state: what the status line shows, and approvals waiting for an answer.
 
 use async_trait::async_trait;
-use omakai_core::{Approver, Config, ModelManager};
-use omakai_proto::{Approval, Decision, KeepMode, State, Status};
+use omakai_core::{Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester};
+use omakai_proto::{Approval, Decision, KeepMode, SecretRequest, State, Status};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,9 +13,15 @@ struct Pending {
     answer: oneshot::Sender<Decision>,
 }
 
+struct PendingSecret {
+    request: SecretRequest,
+    answer: oneshot::Sender<SecretOutcome>,
+}
+
 #[derive(Default)]
 struct Inner {
     pending: BTreeMap<String, Pending>,
+    pending_secrets: BTreeMap<String, PendingSecret>,
     busy: Vec<String>,
     keep: KeepMode,
     asleep: Option<String>,
@@ -158,11 +164,19 @@ impl Hub {
         true
     }
 
+    /// Answer a pending secret request. False when the id is unknown (already answered or timed out).
+    pub fn resolve_secret(&self, request_id: &str, outcome: SecretOutcome) -> bool {
+        let Some(pending) = self.lock().pending_secrets.remove(request_id) else { return false };
+        let _ = pending.answer.send(outcome);
+        self.touch();
+        true
+    }
+
     pub async fn status(&self, models: &dyn ModelManager) -> Status {
         let model = models.active().await;
         let model_running = model.is_some();
         let inner = self.lock();
-        let state = if !inner.pending.is_empty() {
+        let state = if !inner.pending.is_empty() || !inner.pending_secrets.is_empty() {
             State::WaitingApproval
         } else if !inner.busy.is_empty() {
             State::Thinking
@@ -181,6 +195,7 @@ impl Hub {
             state,
             model,
             pending_approvals: inner.pending.values().map(|p| p.approval.clone()).collect(),
+            pending_secrets: inner.pending_secrets.values().map(|p| p.request.clone()).collect(),
             busy_sessions: inner.busy.clone(),
             yolo: self.yolo(),
             keep: inner.keep,
@@ -210,6 +225,10 @@ impl Approver for Hub {
         let notification = async {
             if self.notify {
                 match omakai_omarchy::notify_approval(&approval).await {
+                    // The toast may have cut the command short, so for an approval that
+                    // always asks it can only refuse. It offers no Allow; this holds even
+                    // if one arrives.
+                    Some(Decision::Allow | Decision::AllowSession) if approval.always_ask => std::future::pending().await,
                     Some(decision) => decision,
                     None => std::future::pending().await,
                 }
@@ -228,5 +247,29 @@ impl Approver for Hub {
         };
         drop(_cleanup);
         decision
+    }
+}
+
+#[async_trait]
+impl SecretRequester for Hub {
+    async fn request_secret(&self, request: SecretRequest, cancel: CancellationToken) -> SecretOutcome {
+        let (answer, wait) = oneshot::channel();
+        let id = request.id.clone();
+        self.lock().pending_secrets.insert(id.clone(), PendingSecret { request, answer });
+        self.touch();
+
+        // Give the user enough time to look up a credential in a password manager (at least 10 minutes).
+        let wait_limit = self.timeout.max(Duration::from_secs(600));
+        let outcome = tokio::select! {
+            answered = wait => answered.unwrap_or(SecretOutcome::Cancelled),
+            _ = cancel.cancelled() => SecretOutcome::Cancelled,
+            _ = tokio::time::sleep(wait_limit) => {
+                tracing::info!(secret_request = %id, "secret request timed out; cancelling");
+                SecretOutcome::Cancelled
+            }
+        };
+        self.lock().pending_secrets.remove(&id);
+        self.touch();
+        outcome
     }
 }

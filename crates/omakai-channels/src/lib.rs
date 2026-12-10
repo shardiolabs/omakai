@@ -1,8 +1,12 @@
 //! Channels: ways to talk to Omakai from outside the desktop, such as a WhatsApp or Telegram chat.
-//! A channel only carries text in and out. A message becomes an ordinary turn in the
-//! daemon; an approval becomes a question in the chat that is answered with yes or no.
+//! A channel carries text in and out. A message becomes an ordinary turn in the daemon; an
+//! approval becomes a question in the chat that is answered with yes or no. While the agent
+//! works in the browser, the chat is also sent a picture of the page, where the service
+//! takes pictures.
 
 mod manager;
+mod markdown;
+mod multipart;
 pub mod runner;
 pub mod store;
 pub mod telegram;
@@ -31,6 +35,22 @@ impl Inbound {
     }
 }
 
+/// A picture of the web page the agent is on, to show in the chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    pub title: String,
+    /// The page's host only: a full address can hold a token.
+    pub host: String,
+    pub jpeg: Vec<u8>,
+}
+
+impl Preview {
+    /// The line or two under the picture.
+    pub fn caption(&self) -> String {
+        if self.title.is_empty() { self.host.clone() } else { format!("{}\n{}", self.title, self.host) }
+    }
+}
+
 #[derive(Debug)]
 pub enum ChannelError {
     /// The service refused the key: asking again will not help until the user fixes it.
@@ -54,9 +74,16 @@ pub trait Channel: Send + Sync {
     async fn receive(&self) -> Result<Vec<Inbound>, ChannelError>;
     async fn send(&self, text: &str) -> Result<(), ChannelError>;
     /// Ask for approval in the chat (channels with inline buttons like Telegram can attach
-    /// Allow / Always / Deny controls; default sends plain text).
+    /// Allow / Always / Deny controls; default sends plain text). `text` holds the command
+    /// being decided on, so it must arrive character for character: a client whose `send`
+    /// converts Markdown overrides this to send `text` unconverted.
     async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
+    }
+    /// Show a picture of the page the agent is on. The default is for a service that takes
+    /// no pictures: nothing is sent.
+    async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
+        Ok(())
     }
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
@@ -69,8 +96,13 @@ pub trait Channel: Send + Sync {
 /// What a channel needs from the daemon.
 #[async_trait]
 pub trait Host: Send + Sync {
-    /// Run one turn. Its events arrive on `events` while it runs.
-    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
+    /// Run one turn for the channel named `channel`. Its events arrive on `events` while
+    /// it runs. A session the turn starts is kept as that channel's.
+    async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
     /// Answer a pending approval. False when it is no longer pending.
     fn answer(&self, approval_id: &str, decision: Decision) -> bool;
+    /// A picture of the page the agent's browser is on, when there is one to show.
+    async fn browser_preview(&self) -> Option<Preview> {
+        None
+    }
 }

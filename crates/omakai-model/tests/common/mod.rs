@@ -200,8 +200,7 @@ impl Stub {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capyctl");
-        std::fs::write(&path, STUB).unwrap();
-        make_executable(&path);
+        omakai_testkit::write_executable(&path, STUB);
         let stub = Self { dir };
         stub.set_list(&std::fs::read_to_string(format!("{FIXTURES}/capyctl-list-deployments.json")).unwrap());
         stub
@@ -287,8 +286,7 @@ impl OmarchyStub {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("omarchy-models");
-        std::fs::write(&path, OMARCHY_STUB).unwrap();
-        make_executable(&path);
+        omakai_testkit::write_executable(&path, OMARCHY_STUB);
         let stub = Self { dir };
         stub.set_models(&[]);
         stub
@@ -311,11 +309,6 @@ impl OmarchyStub {
     pub fn acts(&self) -> Vec<String> {
         self.log().into_iter().filter(|l| !l.starts_with("status") && !l.starts_with("list")).collect()
     }
-}
-
-pub fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Copy a fixture recipe directory into `root/<dirname>`.

@@ -132,21 +132,35 @@ async fn approval_allow_runs_the_tool() {
 }
 
 #[tokio::test]
-async fn a_channel_that_asks_still_asks_with_yolo_on() {
+async fn a_channel_that_asks_follows_yolo() {
     use omakai_core::proto::Asking;
     let h = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
-    *h.approver.everything.lock().unwrap() = true;
+
+    // Yolo off: the chat is asked, and the daemon does not wave it through either.
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
-    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::Always)).await.unwrap();
+    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
     let seen = h.approver.seen();
-    assert_eq!(seen.len(), 1, "yolo is a choice made at the desktop, not for a chat");
-    assert!(seen[0].always_ask, "so the daemon does not wave it through either");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].always_ask);
     assert_eq!(h.omarchy.calls().len(), 1);
 
-    // The desktop itself is still not asked.
+    // Yolo on: the chat is not asked, like the desktop.
+    *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]), Step::Say("Done.")]);
-    h.turn(None, "use gruvbox").await;
-    assert_eq!(h.approver.seen().len(), 1);
+    h.turn_asking(None, "use gruvbox", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
+    assert_eq!(h.approver.seen().len(), 1, "yolo reaches a channel that asks");
+    assert_eq!(h.omarchy.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_only_channel_stays_read_only_with_yolo_on() {
+    use omakai_core::proto::Asking;
+    let h = harness(Opts::default());
+    *h.approver.everything.lock().unwrap() = true;
+    h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
+    h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::ReadOnly)).await.unwrap();
+    assert!(h.approver.seen().is_empty());
+    assert!(h.omarchy.calls().is_empty(), "read-only refuses the change, yolo or not");
 }
 
 #[tokio::test]
@@ -351,7 +365,7 @@ async fn model_failure_is_an_error_and_keeps_the_session_usable() {
     let err = h.try_turn(None, "hi").await.err().unwrap();
     assert!(format!("{err:#}").contains("HTTP 500: boom"), "{err:#}");
 
-    let session = h.agent.sessions(10).unwrap()[0].id.clone();
+    let session = h.agent.sessions(10, false).unwrap()[0].id.clone();
     h.model.push(vec![Step::Say("ok")]);
     h.turn(Some(&session), "again").await;
     let roles: Vec<Role> = h.model.requests()[1].messages.iter().map(|m| m.role).collect();
@@ -550,7 +564,7 @@ async fn errors_say_what_to_do() {
     let down = harness(Opts { has_model: false, ..Opts::default() });
     let err = down.try_turn(None, "hi").await.err().unwrap();
     assert!(format!("{err:#}").contains("omakai model"), "{err:#}");
-    assert!(down.agent.sessions(10).unwrap().is_empty(), "no session is created when no model runs");
+    assert!(down.agent.sessions(10, false).unwrap().is_empty(), "no session is created when no model runs");
 }
 
 #[tokio::test]
@@ -564,11 +578,11 @@ async fn sessions_and_transcript() {
     let a = h.turn(None, "which theme is active right now?\nsecond line").await;
     let b = h.turn(None, "hello").await;
 
-    let sessions = h.agent.sessions(10).unwrap();
+    let sessions = h.agent.sessions(10, false).unwrap();
     assert_eq!(sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [b.session.as_str(), a.session.as_str()]);
     assert_eq!(sessions[1].title, "which theme is active right now?");
     assert_eq!(sessions[1].turns, 1);
-    assert_eq!(h.agent.sessions(1).unwrap().len(), 1);
+    assert_eq!(h.agent.sessions(1, false).unwrap().len(), 1);
 
     match h.agent.transcript(&a.session).unwrap() {
         Reply::Transcript { session, entries } => {
@@ -579,7 +593,7 @@ async fn sessions_and_transcript() {
                 view,
                 [
                     ("user", "which theme is active right now?\nsecond line", None),
-                    ("tool", "{\"command\":\"theme current\"}\ntheme is nord", Some("omarchy")),
+                    ("tool", "theme current\ntheme is nord", Some("omarchy")),
                     ("assistant", "It is nord.", None),
                 ]
             );
@@ -822,7 +836,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
         .expect_err("second model step should fail");
     assert!(err.to_string().contains("step 2"), "{err:#}");
 
-    let sessions = h.agent.sessions(5).unwrap();
+    let sessions = h.agent.sessions(5, false).unwrap();
     let sid = sessions[0].id.clone();
     let Reply::Transcript { entries, .. } = h.agent.transcript(&sid).unwrap() else { panic!() };
     assert!(
@@ -1352,7 +1366,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 cwd: None,
                 space: None,
                 unattended: None,
-                asking: Some(omakai_core::proto::Asking::Always),
+                asking: Some(omakai_core::proto::Asking::Ask),
             },
             tx1,
             CancellationToken::new(),
@@ -1391,4 +1405,38 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
     let reqs = h.model.requests();
     let tool_msg = reqs.last().unwrap().messages.iter().rev().find(|m| m.role == Role::Tool).unwrap();
     assert!(tool_msg.content.contains("read-only mode"), "{}", tool_msg.content);
+}
+
+#[tokio::test]
+async fn a_session_keeps_the_origin_it_started_with_and_the_model_never_sees_it() {
+    use omakai_agent::Origin;
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Say("one"), Step::Say("two"), Step::Say("three"), Step::Say("four")]);
+    let run = async |origin: Origin, session: Option<String>| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let params = omakai_core::proto::PromptParams { session, text: "hello".into(), ..Default::default() };
+        match h.agent.run_turn_from(origin, params, tx, CancellationToken::new()).await.unwrap() {
+            Reply::Turn { session, .. } => session,
+            other => panic!("expected Reply::Turn, got {other:?}"),
+        }
+    };
+    let mine = run(Origin::Desktop, None).await;
+    let chat = run(Origin::Channel("telegram".into()), None).await;
+    let job = run(Origin::Trigger, None).await;
+    // A later turn from somewhere else continues the session; where it started stays.
+    assert_eq!(run(Origin::Desktop, Some(chat.clone())).await, chat);
+
+    let origin = |id: &str| h.store.session(id).unwrap().unwrap().origin;
+    assert_eq!((origin(&mine), origin(&chat), origin(&job)), ("desktop".to_string(), "channel:telegram".to_string(), "trigger".to_string()));
+    assert_eq!(h.agent.sessions(10, false).unwrap().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [mine.as_str()]);
+    assert_eq!(h.agent.sessions(10, true).unwrap().len(), 3);
+
+    // The system prompt and the tools are the same bytes whatever the origin.
+    let requests = h.model.requests();
+    assert_eq!(requests.len(), 4);
+    for r in &requests[1..3] {
+        assert_eq!(r.messages[0].content, requests[0].messages[0].content);
+        assert_eq!(serde_json::to_string(&r.tools).unwrap(), serde_json::to_string(&requests[0].tools).unwrap());
+    }
+    assert!(h.model.wires().iter().all(|w| !w.contains("channel:telegram")), "the origin is not sent to the model");
 }

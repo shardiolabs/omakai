@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURES, install_recipe, make_executable};
+use common::{FIXTURES, install_recipe};
 use omakai_model::recipe::{Dirs, Hardware, Recipe, discover, parse_mib, yaml_scalars};
 use std::path::Path;
 
@@ -117,8 +117,7 @@ fn fit_compares_gpu_and_ram() {
 async fn hardware_detection_uses_nvidia_smi_and_meminfo() {
     let tmp = tempfile::tempdir().unwrap();
     let smi = tmp.path().join("nvidia-smi");
-    std::fs::write(&smi, "#!/bin/bash\necho \"$*\" > \"$(dirname \"$0\")/args\"\necho 4096\necho 8192\n").unwrap();
-    make_executable(&smi);
+    omakai_testkit::write_executable(&smi, "#!/bin/bash\necho \"$*\" > \"$(dirname \"$0\")/args\"\necho 4096\necho 8192\n");
     let meminfo = tmp.path().join("meminfo");
     std::fs::write(&meminfo, "MemTotal:       39845888 kB\nMemFree:        1000 kB\n").unwrap();
 

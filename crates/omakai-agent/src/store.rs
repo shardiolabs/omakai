@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS sessions(
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
     cut_seq       INTEGER NOT NULL DEFAULT 0,
     tainted       INTEGER NOT NULL DEFAULT 0,
-    space         TEXT
+    space         TEXT,
+    origin        TEXT NOT NULL DEFAULT 'desktop'  -- desktop, channel:<name> or trigger
 );
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages(
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS messages(
     seq     INTEGER NOT NULL,
     role    TEXT NOT NULL,
     json    TEXT NOT NULL,
+    failed  INTEGER NOT NULL DEFAULT 0, -- a tool result that was an error or a refusal
     PRIMARY KEY(session, seq)
 ) WITHOUT ROWID;
 ";
@@ -46,6 +48,8 @@ const TRANSCRIPT_TOOL_CHARS: usize = 2000;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// True when this start added the `origin` column, so older sessions have no origin yet.
+    origin_added: bool,
 }
 
 /// A session as stored: everything needed to rebuild its request prefix.
@@ -61,12 +65,57 @@ pub struct SessionRecord {
     pub cut_seq: i64,
     /// True once the session has read untrusted external content (MCP output or metadata).
     pub tainted: bool,
+    /// Where the session was started, as [`Origin::label`] wrote it. Never changes.
+    pub origin: String,
     /// Unix seconds.
     pub created_at: i64,
     /// Unix seconds.
     pub updated_at: i64,
     /// Space bound to this session, if any.
     pub space: Option<String>,
+}
+
+/// Where a session was started. The daemon decides it from how the first turn arrived;
+/// it is not part of the wire protocol, so a client cannot choose it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Origin {
+    /// The chat, a one-shot or the bar widget.
+    #[default]
+    Desktop,
+    /// A chat outside the desktop, by the channel's name.
+    Channel(String),
+    /// An unattended run.
+    Trigger,
+}
+
+impl Origin {
+    /// What is stored and shown: `desktop`, `channel:<name>` or `trigger`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Desktop => omakai_core::proto::ORIGIN_DESKTOP.to_string(),
+            Self::Channel(name) => format!("channel:{name}"),
+            Self::Trigger => "trigger".to_string(),
+        }
+    }
+}
+
+/// What a stored tool call did, on one line: the command, the words searched for or the
+/// tool that was called, as it was shown while it ran. Arguments of another shape are
+/// shown as they are.
+fn call_summary(arguments: &str) -> String {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return arguments.to_string();
+    };
+    let text = |key: &str| map.get(key).and_then(|v| v.as_str());
+    match (text("name"), map.get("arguments")) {
+        (Some(name), Some(inner)) => return format!("{name} {inner}"),
+        (Some(name), None) if map.len() == 1 => return name.to_string(),
+        _ => {}
+    }
+    ["command", "args", "query"]
+        .iter()
+        .find_map(|key| text(key).filter(|_| map.len() == 1))
+        .map_or_else(|| arguments.to_string(), str::to_string)
 }
 
 fn now_ms() -> i64 {
@@ -123,18 +172,31 @@ impl Store {
         conn.execute_batch(SCHEMA).with_context(|| {
             format!("cannot set up the session database {} (move it away to start fresh)", path.display())
         })?;
-        let cols: Vec<String> = conn
+        let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(sessions)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(|r| r.ok())
             .collect();
-        if !cols.iter().any(|c| c == "tainted") {
+        if !columns.iter().any(|col| col == "tainted") {
             conn.execute("ALTER TABLE sessions ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0", [])?;
         }
-        if !cols.iter().any(|c| c == "space") {
+        if !columns.iter().any(|col| col == "space") {
             conn.execute("ALTER TABLE sessions ADD COLUMN space TEXT", [])?;
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        // Sessions from before origins were kept all read as the user's own.
+        let origin_added = !columns.iter().any(|col| col == "origin");
+        if origin_added {
+            conn.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'desktop'", [])?;
+        }
+        let has_failed = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "failed");
+        if !has_failed {
+            conn.execute("ALTER TABLE messages ADD COLUMN failed INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        Ok(Self { conn: Mutex::new(conn), origin_added })
     }
 
     /// Open the database at its standard place, `state_dir()/omakai.db`.
@@ -146,16 +208,17 @@ impl Store {
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Start a session with the prompt and tools it will keep for its whole life.
-    pub fn create_session(&self, system_prompt: &str, tools: &[ToolSpec]) -> Result<SessionRecord> {
+    /// Start a session with the prompt, tools and origin it will keep for its whole life.
+    pub fn create_session(&self, system_prompt: &str, tools: &[ToolSpec], origin: &Origin) -> Result<SessionRecord> {
+        let origin = origin.label();
         let tools_json = serde_json::to_string(tools).context("cannot encode the tool specs")?;
         let conn = self.conn();
         let now = now_ms();
         for _ in 0..8 {
             let id = new_id();
             let added = conn.execute(
-                "INSERT OR IGNORE INTO sessions(id, created_at, updated_at, system_prompt, tools) VALUES (?1, ?2, ?2, ?3, ?4)",
-                params![id, now, system_prompt, tools_json],
+                "INSERT OR IGNORE INTO sessions(id, created_at, updated_at, system_prompt, tools, origin) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+                params![id, now, system_prompt, tools_json, origin],
             )?;
             if added == 1 {
                 return Ok(SessionRecord {
@@ -165,6 +228,7 @@ impl Store {
                     tools: tools.to_vec(),
                     cut_seq: 0,
                     tainted: false,
+                    origin,
                     created_at: now / 1000,
                     updated_at: now / 1000,
                     space: None,
@@ -178,7 +242,7 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted, space FROM sessions WHERE id = ?1",
+                "SELECT title, system_prompt, tools, cut_seq, created_at, updated_at, tainted, space, origin FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -190,11 +254,12 @@ impl Store {
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)? != 0,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted, space)) = row else {
+        let Some((title, system_prompt, tools, cut_seq, created, updated, tainted, space, origin)) = row else {
             return Ok(None);
         };
         let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
@@ -205,6 +270,7 @@ impl Store {
             tools,
             cut_seq,
             tainted,
+            origin,
             created_at: created / 1000,
             updated_at: updated / 1000,
             space,
@@ -271,6 +337,30 @@ impl Store {
         Ok(out)
     }
 
+    /// Remember that the tool result stored as message `seq` was an error or a refusal, so
+    /// the transcript does not show it as done. The message itself is left as it was sent.
+    pub fn mark_failed(&self, session: &str, seq: i64) -> Result<()> {
+        self.conn().execute("UPDATE messages SET failed = 1 WHERE session = ?1 AND seq = ?2", params![session, seq])?;
+        Ok(())
+    }
+
+    /// True when this start added origins to a database from before they were kept. Only
+    /// then may [`Store::adopt_channel_session`] be used.
+    pub fn origin_was_added(&self) -> bool {
+        self.origin_added
+    }
+
+    /// Give a session from before origins were kept the channel it belongs to. The caller
+    /// knows it from the channel's own session file. A session that already has another
+    /// origin keeps it. True when the session was relabelled.
+    pub fn adopt_channel_session(&self, session: &str, channel: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE sessions SET origin = ?2 WHERE id = ?1 AND origin = ?3",
+            params![session, Origin::Channel(channel.to_string()).label(), omakai_core::proto::ORIGIN_DESKTOP],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Move the cut point forward (compaction). It never moves back.
     pub fn set_cut(&self, session: &str, seq: i64) -> Result<()> {
         let changed = self
@@ -282,22 +372,25 @@ impl Store {
         Ok(())
     }
 
-    /// Most recently used sessions first.
-    pub fn list(&self, limit: u32) -> Result<Vec<SessionInfo>> {
+    /// Most recently used sessions first: the ones started at the desktop, or with `all`
+    /// also the ones channels and triggers started.
+    pub fn list(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user'),
-                    s.space
-             FROM sessions s ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
+                    s.space,
+                    s.origin
+             FROM sessions s WHERE ?2 OR s.origin = ?3 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |r| {
+        let rows = stmt.query_map(params![limit, all, omakai_core::proto::ORIGIN_DESKTOP], |r| {
             Ok(SessionInfo {
                 id: r.get(0)?,
                 title: r.get(1)?,
                 updated_at: r.get::<_, i64>(2)? / 1000,
                 turns: r.get(3)?,
                 space: r.get(4)?,
+                origin: r.get(5)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -312,7 +405,12 @@ impl Store {
         let mut entries = Vec::new();
         let mut calls: HashMap<String, (String, String)> = HashMap::new();
         let mut turns = 0;
-        for (_, m) in self.messages(session, 0)? {
+        let failed: std::collections::HashSet<i64> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare("SELECT seq FROM messages WHERE session = ?1 AND failed = 1")?;
+            stmt.query_map(params![session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (seq, m) in self.messages(session, 0)? {
             match m.role {
                 Role::System => {}
                 Role::User => {
@@ -321,11 +419,12 @@ impl Store {
                         role: "user".into(),
                         text: prompt::strip_context(&m.content).to_string(),
                         tool: None,
+                        failed: false,
                     });
                 }
                 Role::Assistant => {
                     if !m.content.trim().is_empty() {
-                        entries.push(TranscriptEntry { role: "assistant".into(), text: m.content, tool: None });
+                        entries.push(TranscriptEntry { role: "assistant".into(), text: m.content, tool: None, failed: false });
                     }
                     for c in m.tool_calls {
                         calls.insert(c.id, (c.name, c.arguments));
@@ -335,8 +434,9 @@ impl Store {
                     let (name, arguments) = m.tool_call_id.and_then(|id| calls.remove(&id)).unwrap_or_default();
                     entries.push(TranscriptEntry {
                         role: "tool".into(),
-                        text: cut_chars(&format!("{arguments}\n{}", m.content), TRANSCRIPT_TOOL_CHARS),
+                        text: cut_chars(&format!("{}\n{}", call_summary(&arguments), m.content), TRANSCRIPT_TOOL_CHARS),
                         tool: Some(name).filter(|n| !n.is_empty()),
+                        failed: failed.contains(&seq),
                     });
                 }
             }
@@ -347,6 +447,7 @@ impl Store {
             updated_at: record.updated_at,
             turns,
             space: record.space,
+            origin: record.origin,
         };
         Ok((info, entries))
     }

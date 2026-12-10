@@ -20,8 +20,10 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-mcp` | MCP host: stdio and HTTP servers, OAuth. |
 | `crates/omakai-channels` | Channels: chats that reach the daemon from outside the desktop (WhatsApp, Telegram), their files and message loop. |
 | `crates/omakai-spaces` | Persistent local Spaces (instructions + project context) and versioned Artifacts (`space__*`, `artifact__*`), plus a loopback HTTP server so sibling HTML/JSON/SVG artifacts reach each other. |
+| `crates/omakai-vault` | Optional local origin-bound credential vault (`vault__list`, `vault__request`, `vault__exec`), keyring/file secret storage, TOTP, output redaction. |
 | `crates/omakaid` | The daemon: wiring, socket server, status hub, model keeper (sleep and wake). |
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |
+| `crates/omakai-testkit` | Helpers shared by the tests of the other crates (writing a stub script that can be run at once). Dev-dependency only. |
 | `skills/` | Bundled skills, one directory each with a `SKILL.md`. |
 | `recipes/` | Model recipes that ship with Omakai: a CapyCTL `deployment.yaml` and an `omakai.toml` saying what it needs and how to download it. |
 | `shell-plugin/` | The bar widget (Quickshell QML). |
@@ -45,7 +47,7 @@ Tests must pass on Linux and macOS and must not need Omarchy, a GPU, a model or 
 
 **Tools.** The model sees six tools, always in this order: `omarchy`, `hyprctl`, `shell`, `load_skill`, `find_tools`, `call_tool`. MCP tools are reached through the last two and are never added to the list.
 
-**Risk.** Every tool call is classified `ReadOnly`, `Ask` or `Deny` in `crates/omakai-omarchy/src/policy.rs`. New behaviour must not make something run unasked that used to ask. Unattended runs (triggers) never ask: they refuse anything outside their allow-list, and yolo does not apply to them. A turn from a channel asks in the chat even with yolo on, unless that channel was set to yolo; a client cannot set this for itself (`PromptParams.asking` is never read from the socket).
+**Risk.** Every tool call is classified `ReadOnly`, `Ask` or `Deny` in `crates/omakai-omarchy/src/policy.rs`. New behaviour must not make something run unasked that used to ask. Unattended runs (triggers) never ask: they refuse anything outside their allow-list, and yolo does not apply to them. A turn from a channel asks in the chat unless yolo is on or that channel was set to yolo, and a read-only channel refuses every change whatever yolo says; a client cannot set this for itself (`PromptParams.asking` is never read from the socket).
 
 **One model request at a time.** A local server has one slot. Read-ahead calls queue and are never cancelled mid-flight; a turn waits for one in progress.
 
@@ -63,7 +65,7 @@ A comparison is only valid on the same tasks, with the same model and the same g
 
 ## The bar widget
 
-`shell-plugin/BarWidget.qml` has no logic of its own: it runs the `omakai` CLI (`watch --json`, `ask --json`, `approve`, `model list --json`, `model use`, `trigger list --json`) and shows the result. The comment at the top of the file lists the commands; keep it true.
+`shell-plugin/BarWidget.qml` has no logic of its own: it runs the `omakai` CLI (`watch --json`, `ask --json`, `approve`, `model list --json`, `model use`, `trigger list --json`, `vault respond`) and shows the result. The comment at the top of the file lists the commands; keep it true.
 
 - It matches daemon states by their text (`waiting_approval`, `thinking`, `loading`, `asleep`, `model_down`). A new `State` needs its icon, tooltip and colour there in the same change, and an unknown state must still show something sensible.
 - The daemon or the CLI may be missing or may start later. Each such case is a state the widget shows with what to run, not an error or an empty bar.

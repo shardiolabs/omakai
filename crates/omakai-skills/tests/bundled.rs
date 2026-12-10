@@ -6,7 +6,7 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 13] = [
+const EXPECTED: [&str; 14] = [
     "browser-navigation",
     "create-skill",
     "find-files",
@@ -20,11 +20,12 @@ const EXPECTED: [&str; 13] = [
     "omarchy-windows",
     "quick-reference",
     "spaces",
+    "vault",
 ];
 
-/// Skills whose every tool sits behind `find_tools` / `call_tool`, so they name those two instead
-/// of `omarchy`, `hyprctl` or `shell`. Every other skill must name one of the three.
-const DEFERRED_ONLY: [&str; 1] = ["spaces"];
+/// Skills whose tools are only reached through `find_tools` and `call_tool`. Every other
+/// skill must name one of the tools the model always has.
+const DEFERRED_ONLY: [&str; 2] = ["spaces", "vault"];
 
 fn skills_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
@@ -160,7 +161,7 @@ fn every_bundled_skill_fits_a_small_model() {
     }
     // The whole index is a few lines of the fixed prompt (budget: 4k tokens for everything).
     let index = index_text(&skills.index());
-    assert!(index.len() < 2000, "index is {} bytes", index.len());
+    assert!(index.len() < 2200, "index is {} bytes", index.len());
 }
 
 #[test]
@@ -203,17 +204,9 @@ fn skills_say_which_tool_to_call() {
         let fragments = code_fragments(&body);
         let uses = |tool: &str| fragments.iter().any(|f| f.trim_start().starts_with(&format!("{tool}: ")));
         if DEFERRED_ONLY.contains(&meta.name.as_str()) {
-            assert!(
-                uses("find_tools") || uses("call_tool"),
-                "{}: no `find_tools: ` or `call_tool: ` line",
-                meta.name
-            );
+            assert!(uses("find_tools") && uses("call_tool"), "{}: no `find_tools:` and `call_tool:` lines", meta.name);
         } else {
-            assert!(
-                uses("omarchy") || uses("hyprctl") || uses("shell"),
-                "{}: no `tool: argument` line",
-                meta.name
-            );
+            assert!(uses("omarchy") || uses("hyprctl") || uses("shell"), "{}: no `tool: argument` line", meta.name);
         }
         // Tool lines never repeat the binary: the omarchy tool takes "theme set x", not "omarchy theme set x".
         for f in &fragments {
