@@ -437,7 +437,9 @@ impl McpHost {
         let _changing = self.changes.lock().await;
         let mut file = McpFile::load(&self.options.config_path)?;
         if file.servers.contains_key(&name) {
-            bail!("an MCP server named `{name}` already exists. Remove it first with: omakai mcp remove {name}");
+            bail!(
+                "an MCP server named `{name}` already exists. Remove it with: omakai mcp remove {name}, or pick another name (--name with a preset)"
+            );
         }
         file.servers.insert(name.clone(), entry.clone());
         file.save(&self.options.config_path)?;

@@ -20,7 +20,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
-| `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
+| `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |

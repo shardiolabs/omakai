@@ -333,6 +333,7 @@ async fn add_and_remove_round_trip() {
 
     let dup = host.add(McpAddParams { name: "local".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(dup.to_string().contains("already exists"), "{dup}");
+    assert!(dup.to_string().contains("omakai mcp remove local") && dup.to_string().contains("another name"), "{dup}");
     let bad = host.add(McpAddParams { name: "a b".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(bad.to_string().contains("server name"), "{bad}");
 
