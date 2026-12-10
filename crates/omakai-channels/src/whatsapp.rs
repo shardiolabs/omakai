@@ -6,7 +6,8 @@
 //! which is stored after each batch. Only the person who created the agent can write to
 //! it, and it can only write back to them.
 
-use crate::{Channel, ChannelError, Inbound};
+use crate::multipart::Form;
+use crate::{Channel, ChannelError, Inbound, Preview};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ const POLLS_PER_MINUTE: usize = 14;
 const SENDS_PER_MINUTE: usize = 11;
 /// The service takes 4096; emoji count double there, so leave room.
 const MAX_LEN: usize = 3500;
+/// The service takes 1024 characters under a picture.
+const MAX_CAPTION: usize = 1000;
 
 /// What survives a restart: where to continue reading, and whom to answer.
 /// What survives a restart: where to continue reading, whom to answer, and recently seen
@@ -183,6 +186,36 @@ impl WhatsApp {
         }
         Err(send_error(status, &response.text().await.unwrap_or_default()))
     }
+
+    /// Hand the service a picture; the id it gives back goes into a message.
+    async fn upload(&self, mime: &str, bytes: &[u8]) -> Result<String, ChannelError> {
+        let (content_type, body) = Form::new()
+            .text("messaging_product", "whatsapp")
+            .text("type", mime)
+            .file("file", "page.jpg", mime, bytes)
+            .finish();
+        let response = self
+            .http
+            .post(format!("{}/media", self.base_url))
+            .bearer_auth(&self.key)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(Duration::from_secs(60))
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(send_error(status, &text));
+        }
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            .ok_or_else(|| {
+                ChannelError::Temporary("WhatsApp took the picture but gave no id for it".into())
+            })
+    }
 }
 
 #[async_trait]
@@ -254,6 +287,19 @@ impl Channel for WhatsApp {
         };
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": to_whatsapp(text) } })).await
+    }
+
+    async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary(
+                "nobody has written to this agent yet, so there is nobody to answer".into(),
+            ));
+        };
+        let id = self.upload("image/jpeg", &preview.jpeg).await?;
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        let caption: String = preview.caption().chars().take(MAX_CAPTION).collect();
+        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": { "id": id, "caption": caption } })).await
     }
 
     async fn working(&self) {
