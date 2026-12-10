@@ -140,7 +140,7 @@ async fn a_message_is_answered_and_the_conversation_continues() {
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts[0].session, None);
     assert_eq!(prompts[1].session.as_deref(), Some("s1"), "the second message continues the first one's session");
-    assert_eq!(prompts[0].asking, Some(Asking::Always), "a channel asks unless it was set to yolo");
+    assert_eq!(prompts[0].asking, Some(Asking::Ask), "a channel asks; whether yolo skips that is decided per turn by the daemon");
     assert_eq!(prompts[0].unattended, None);
     assert_eq!(*s.daemon.channels.lock().unwrap(), ["test", "test"], "every turn says which channel it is for");
     assert_eq!(s.state(), "connected");

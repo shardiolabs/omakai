@@ -62,7 +62,7 @@ pub const WORDMARK: [&str; 5] = [
 
 pub fn yolo(on: bool) -> &'static str {
     if on {
-        "Yolo is on: Omakai runs everything without asking. What it refuses outright is still refused. Turn it off with: omakai yolo off"
+        "Yolo is on: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Turn it off with: omakai yolo off"
     } else {
         "Yolo is off: Omakai asks before anything that changes your system."
     }
@@ -179,7 +179,7 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         (None, None) => "model    none running. Choose one with: omakai model".into(),
     });
     if s.yolo {
-        out.push("approve  yolo: everything is allowed without asking".into());
+        out.push("approve  yolo: everything is allowed without asking, also from channels".into());
     }
     if s.keep == omakai_proto::KeepMode::AlwaysOn {
         out.push("keep     always on".into());
@@ -254,7 +254,7 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
             let approvals = match c.approvals.as_str() {
                 "yolo" => "yolo, nothing is asked",
                 "read_only" => "read-only, changes are refused",
-                _ => "asks in the chat",
+                _ => "asks in the chat, unless yolo is on",
             };
             let mut state = c.state.clone();
             if let Some(detail) = &c.detail {

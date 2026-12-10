@@ -211,7 +211,7 @@ pub enum McpCmd {
         json: bool,
     },
     /// Add a server: a URL for a remote one, a command line for a local one
-    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server")]
+    #[command(after_help = "Examples:\n  omakai mcp add docs https://example.com/mcp\n  omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'\n  omakai mcp add files \"npx -y files-server\" --env ROOT=/home/me\n  omakai mcp add files -- npx -y files-server")]
     Add {
         name: String,
         /// URL or command line; quote it, or put it after `--`
@@ -220,6 +220,9 @@ pub enum McpCmd {
         /// Environment for a local server, KEY=VALUE; repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// HTTP header for a remote server, KEY=VALUE; repeat for more
+        #[arg(long, value_name = "KEY=VALUE")]
+        header: Vec<String>,
         /// Run a local server inside Linux `bwrap` (bubblewrap) with `/` read-only
         #[arg(long)]
         sandbox: bool,
@@ -233,11 +236,26 @@ pub enum McpCmd {
         #[arg(long)]
         no_net: bool,
     },
+    /// Store, list or clear secrets for MCP servers (referenced as `${secret:<key>}`)
+    Secret {
+        #[command(subcommand)]
+        action: McpSecretCmd,
+    },
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
     /// Sign in to a remote server in the browser
     Login { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum McpSecretCmd {
+    /// Store a secret for a server (reads hidden input from terminal or a line from stdin)
+    Set { server: String, key: String },
+    /// List stored secret key names (never values) for a server
+    List { server: String },
+    /// Forget a stored secret for a server
+    Clear { server: String, key: String },
 }
 
 #[derive(Subcommand)]

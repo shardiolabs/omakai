@@ -18,4 +18,5 @@ reqwest.workspace = true
 futures.workspace = true
 toml.workspace = true
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true

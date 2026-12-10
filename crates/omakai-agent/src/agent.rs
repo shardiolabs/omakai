@@ -587,10 +587,10 @@ impl Agent {
                 } else {
                     let yolo_allowed = !force_ask
                         && match turn.asking {
-                            // A channel decides for itself: yolo is a choice made at the desktop.
-                            Some(omakai_core::proto::Asking::Always) | Some(omakai_core::proto::Asking::ReadOnly) => false,
+                            Some(omakai_core::proto::Asking::ReadOnly) => false,
                             Some(omakai_core::proto::Asking::Never) => true,
-                            None => self.deps.approver.allows_everything(),
+                            // Yolo covers a channel that asks as it covers the desktop.
+                            Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
                         };
                     let session_allowed = !force_ask && self.is_allowed(turn.session, &key);
                     if yolo_allowed {
@@ -610,7 +610,7 @@ impl Agent {
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
-                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Always),
+                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Ask),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();

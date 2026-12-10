@@ -20,7 +20,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | list the skills |
 | `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
-| `/mcp list` | MCP servers |
+| `/mcp list` | MCP servers (`/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
@@ -58,7 +58,7 @@ omakai yolo        # show which
 
 The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
-Yolo is for the desktop. A channel keeps asking in its chat until you change its mode: `omakai channel approvals <name> yolo` (skip asking), `ask` (ask again), or `read-only` (refuse all changes).
+Yolo covers the [channels](channels.md) too: while it is on, a request from a chat is not asked about either. A channel set to `read-only` still refuses every change. Each channel also has its own mode: `omakai channel approvals <name> yolo` (skip asking in that chat only), `ask` (ask, unless yolo is on), or `read-only` (refuse all changes).
 
 ## Sessions
 

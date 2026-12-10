@@ -31,6 +31,10 @@ struct MockState {
     snapshot_text: Option<String>,
     snapshot_refs: Option<Vec<Value>>,
     click_nav_url: Option<String>,
+    /// Where the next `Page.navigate` or new tab ends up, as after an HTTP redirect.
+    redirect_next_nav: Option<String>,
+    /// Replaces the previous history entry's URL for `Page.getNavigationHistory`.
+    history_prev_url: Option<String>,
     refs_truncated: bool,
     text_truncated: bool,
 }
@@ -72,6 +76,8 @@ impl MockCdp {
             snapshot_text: None,
             snapshot_refs: None,
             click_nav_url: None,
+            redirect_next_nav: None,
+            history_prev_url: None,
             refs_truncated: false,
             text_truncated: false,
         }));
@@ -167,8 +173,9 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
 
             let result = match method.as_str() {
                 "Page.navigate" => {
-                    let url = params["url"].as_str().unwrap_or("").to_string();
+                    let requested = params["url"].as_str().unwrap_or("").to_string();
                     let mut st = state.lock().unwrap();
+                    let url = st.redirect_next_nav.take().unwrap_or(requested);
                     if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.url = url.clone();
                         tab.title = format!("Title for {url}");
@@ -187,15 +194,16 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                 "Page.getNavigationHistory" => json!({
                     "currentIndex": 1,
                     "entries": [
-                        { "id": 10, "url": "https://prev.example/" },
+                        { "id": 10, "url": history_prev_url(&state) },
                         { "id": 11, "url": "https://now.example/" },
                         { "id": 12, "url": "https://next.example/" }
                     ]
                 }),
                 "Page.navigateToHistoryEntry" => {
                     let entry_id = params.get("entryId").and_then(Value::as_i64);
+                    let prev = history_prev_url(&state);
                     let next_url = match entry_id {
-                        Some(10) => Some("https://prev.example/"),
+                        Some(10) => Some(prev.as_str()),
                         Some(11) => Some("https://now.example/"),
                         Some(12) => Some("https://next.example/"),
                         _ => None,
@@ -296,8 +304,9 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
             .collect();
         ("200 OK", Value::Array(list).to_string())
     } else if let Some(raw_url) = path.strip_prefix("/json/new?") {
-        let url = raw_url.replace("%3A", ":").replace("%2F", "/");
+        let requested = raw_url.replace("%3A", ":").replace("%2F", "/");
         let mut st = state.lock().unwrap();
+        let url = st.redirect_next_nav.take().unwrap_or(requested);
         let id = format!("TAB-{}", st.tabs.len() + 1);
         let tab = MockTab { id: id.clone(), title: format!("Title for {url}"), url: url.clone() };
         st.tabs.push(tab.clone());
@@ -341,6 +350,10 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
     write.write_all(resp.as_bytes()).await?;
     write.flush().await?;
     Ok(())
+}
+
+fn history_prev_url(state: &Mutex<MockState>) -> String {
+    state.lock().unwrap().history_prev_url.clone().unwrap_or_else(|| "https://prev.example/".into())
 }
 
 async fn read_ws_client_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Option<String>> {
@@ -796,8 +809,6 @@ async fn ref_verification_rejects_uncached_or_stale_refs() {
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let profile_dir = dir.path().join("profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
@@ -816,8 +827,7 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         pid_file.display(),
         launch_log.display()
     );
-    std::fs::write(&fake_bin, script).unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bin, &script);
 
     let mut config = enabled_config(&format!("http://{addr}"));
     config.browser.auto_launch = true;
@@ -878,13 +888,10 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
 #[cfg(unix)]
 #[tokio::test]
 async fn non_cdp_port_fails_fast_without_launching_and_cancel_cleans_up_launch() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("should-not-run");
     let fake_bin = dir.path().join("fake-slow-browser");
-    std::fs::write(&fake_bin, format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", marker.display())).unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bin, &format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", marker.display()));
 
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
@@ -1139,6 +1146,125 @@ async fn stale_host_and_redirects_are_refused_in_call_and_refreshed_by_tabs_and_
     assert!(!tabs_out.is_error, "{}", tabs_out.content);
     assert_eq!(click.risk(&json!({ "ref": 1 })).risk, Risk::Deny, "stale refs must be cleared when tabs sees a new URL");
     assert!(press.risk(&json!({ "key": "Enter" })).summary.contains("on fifth.example"));
+
+    mock.stop().await;
+}
+
+/// The mock's own address under another loopback spelling: the DevTools endpoint as a page URL.
+fn devtools_page_url(mock: &MockCdp) -> String {
+    format!("{}/json/list", mock.base_url.replace("127.0.0.1", "localhost"))
+}
+
+fn tab_url(mock: &MockCdp, id: &str) -> String {
+    mock.state.lock().unwrap().tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn redirect_onto_devtools_endpoint_is_refused_and_tab_leaves_it() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+    let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
+    let navigate = find_tool(&host, "browser__navigate").await;
+    let devtools = devtools_page_url(&mock);
+
+    // The URL the model asks for is an ordinary site, so the check before navigating passes.
+    assert_eq!(navigate.risk(&json!({ "url": "https://redirector.example/go" })).risk, Risk::Ask);
+
+    // 1. Active tab: the site redirects onto the DevTools endpoint.
+    mock.state.lock().unwrap().redirect_next_nav = Some(devtools.clone());
+    let out = navigate.call(json!({ "url": "https://redirector.example/go" }), &ctx()).await;
+    assert!(out.is_error, "redirect onto DevTools must be an error: {}", out.content);
+    assert!(out.content.contains("DevTools"), "{}", out.content);
+    assert!(!out.content.contains("Title for"), "page content leaked: {}", out.content);
+    assert!(!out.content.contains("/json/list"), "DevTools URL echoed: {}", out.content);
+    assert_eq!(tab_url(&mock, "TAB-1"), "about:blank", "tab must be moved off the DevTools endpoint");
+    let press = find_tool(&host, "browser__press").await.risk(&json!({ "key": "Enter" }));
+    assert!(press.summary.contains("about:blank"), "cache must follow the tab: {}", press.summary);
+
+    // 2. New tab: same redirect.
+    mock.state.lock().unwrap().redirect_next_nav = Some(devtools.clone());
+    let out = navigate.call(json!({ "url": "https://redirector.example/go", "new_tab": true }), &ctx()).await;
+    assert!(out.is_error, "redirect onto DevTools in a new tab must be an error: {}", out.content);
+    assert!(!out.content.contains("Title for"), "page content leaked: {}", out.content);
+    assert_eq!(tab_url(&mock, "TAB-2"), "about:blank");
+
+    // An ordinary redirect is still followed.
+    mock.state.lock().unwrap().redirect_next_nav = Some("https://landing.example/".into());
+    let out = navigate.call(json!({ "url": "https://redirector.example/go" }), &ctx()).await;
+    assert!(!out.is_error && out.content.contains("https://landing.example/"), "{}", out.content);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn click_and_history_that_land_on_devtools_endpoint_are_refused() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+    let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let devtools = devtools_page_url(&mock);
+
+    // A click whose link leads to the DevTools endpoint.
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().click_nav_url = Some(devtools.clone());
+    let out = find_tool(&host, "browser__click").await.call(json!({ "ref": 1 }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("DevTools"), "{}", out.content);
+    assert_eq!(tab_url(&mock, "TAB-1"), "about:blank");
+
+    // Going back to a history entry that is the DevTools endpoint is refused before it loads.
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().history_prev_url = Some(devtools.clone());
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let out = find_tool(&host, "browser__history").await.call(json!({ "action": "back" }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("DevTools"), "{}", out.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, _)| m == "Page.navigateToHistoryEntry"),
+        "must not load the DevTools history entry"
+    );
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn tab_already_on_devtools_endpoint_is_not_read_or_driven() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+    let host = BrowserHost::with_profile(&config, dir.path().join("profile"));
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+
+    // Make TAB-1 active and known, then let the page move itself (script or meta refresh).
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().tabs[0].url = devtools_page_url(&mock);
+    mock.state.lock().unwrap().snapshot_text = Some("WS-DEBUGGER-URLS".into());
+
+    let out = snapshot.call(json!({}), &ctx()).await;
+    assert!(out.is_error && out.content.contains("DevTools"), "{}", out.content);
+    assert!(!out.content.contains("WS-DEBUGGER-URLS"), "DevTools page content leaked: {}", out.content);
+    assert_eq!(find_tool(&host, "browser__click").await.risk(&json!({ "ref": 1 })).risk, Risk::Deny);
+
+    // Keys and selector clicks are not sent to it either.
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let out = find_tool(&host, "browser__press").await.call(json!({ "key": "Enter" }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("DevTools"), "{}", out.content);
+    let out = find_tool(&host, "browser__click").await.call(json!({ "selector": "a" }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("DevTools"), "{}", out.content);
+    let calls = mock.state.lock().unwrap().cdp_calls.clone();
+    assert!(!calls.iter().any(|(m, _)| m == "Input.dispatchKeyEvent"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("el.click()"))),
+        "{calls:?}"
+    );
+
+    // The tab can still be closed.
+    let out = find_tool(&host, "browser__history").await.call(json!({ "action": "close" }), &ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
 
     mock.stop().await;
 }

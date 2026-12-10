@@ -72,6 +72,12 @@ pub enum Call {
     McpSetEnabled { name: String, enabled: bool },
     /// Run the OAuth login for a remote server. Streams `Event::AuthUrl`. -> `Reply::McpServers`
     McpLogin { name: String },
+    /// Store a named secret for an MCP server. -> `Reply::Ok`
+    McpSecretSet { server: String, key: String, value: String },
+    /// List stored secret key names (never values) for an MCP server. -> `Reply::McpSecrets`
+    McpSecretList { server: String },
+    /// Forget a stored secret for an MCP server. -> `Reply::McpSecretCleared`
+    McpSecretClear { server: String, key: String },
     /// -> `Reply::Skills`
     SkillsList,
     /// The channels in `~/.config/omakai/channels` and what each is doing. -> `Reply::Channels`
@@ -101,8 +107,8 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask even with yolo on: the person is not at the desktop.
-    Always,
+    /// Ask in the chat the turn came from, unless yolo is on.
+    Ask,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
@@ -201,6 +207,9 @@ pub struct McpAddParams {
     pub target: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Extra HTTP headers for a remote server (`KEY=VALUE`). Values may reference `${env:VAR}` or `${secret:key}`.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
     #[serde(default)]
     pub sandbox: bool,
@@ -269,6 +278,8 @@ pub enum Reply {
     Models { models: Vec<RecipeInfo> },
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
+    McpSecrets { keys: Vec<String> },
+    McpSecretCleared { removed: bool },
     Skills { skills: Vec<SkillInfo> },
     Channels { channels: Vec<ChannelInfo> },
 }
@@ -524,6 +535,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.call, Call::Prompt(PromptParams { text: "hi".into(), ..PromptParams::default() }));
+    }
+
+    #[test]
+    fn mcp_headers_and_secret_calls_wire_shape() {
+        let old = r#"{"id":4,"method":"mcp_add","params":{"name":"docs","target":"https://example.com/mcp"}}"#;
+        let r: Request = serde_json::from_str(old).unwrap();
+        let Call::McpAdd(p) = &r.call else { panic!("{r:?}") };
+        assert_eq!(p.name, "docs");
+        assert!(p.headers.is_empty());
+        assert!(p.env.is_empty());
+
+        let with_headers = Request {
+            id: 5,
+            call: Call::McpAdd(McpAddParams {
+                name: "docs".into(),
+                target: "https://example.com/mcp".into(),
+                headers: vec![("X-Api-Key".into(), "${secret:api_key}".into())],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(serde_json::from_str::<Request>(&encode(&with_headers)).unwrap(), with_headers);
+
+        for call in [
+            Call::McpSecretSet { server: "docs".into(), key: "api_key".into(), value: "val".into() },
+            Call::McpSecretList { server: "docs".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "api_key".into() },
+        ] {
+            let req = Request { id: 6, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&req)).unwrap(), req);
+        }
+
+        for reply in [
+            Reply::McpSecrets { keys: vec!["api_key".into()] },
+            Reply::McpSecretCleared { removed: true },
+        ] {
+            let frame = Frame::Result { id: 6, result: reply };
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&frame)).unwrap(), frame);
+        }
     }
 
     #[test]
