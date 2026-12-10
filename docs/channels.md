@@ -60,18 +60,24 @@ Pictures are off until you ask for them: set `previews = true` in the channel's 
 
 ### Live view and takeover (`--tailscale`)
 
-To watch the managed browser live from your phone and step in when needed (for example to sign in or handle a checkout), start the daemon with Tailscale enabled:
+A picture is one moment. To watch Omakai's browser as it works from your phone, and to step in yourself (to sign in, say, or to pay), start the daemon with Tailscale:
 
 ```
 omakaid --tailscale
 ```
 
-Or set `tailscale = true` under `[browser]` in `~/.config/omakai/config.toml`. Omakai binds a local viewer on `127.0.0.1:18443`, reads your node's MagicDNS hostname from `tailscale status --json`, and runs `tailscale serve --bg --https=8443` so traffic stays on your tailnet with Tailscale's automatic HTTPS certificates (grant operator access once with `sudo tailscale set --operator=$USER` if Tailscale asks).
+Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops; after a crash, remove it with `tailscale serve --https=8443 off`.
 
-- Without `--tailscale` (and without an explicit `https://` `live_public_url`), live streaming stays off and Telegram sends plain preview photos with no live button.
-- With `--tailscale`, Telegram attaches an **Open browser** button to the preview card (opening the live viewer inside Telegram), and WhatsApp includes the link once per turn.
-- Inside the live viewer, frames stream only while the viewer is open. **Take control** pauses Omakai's browser tool calls and lets you tap, swipe to scroll, navigate back/reload, and type directly into the managed browser until you tap **Resume agent**. **Stop task** cancels the active turn immediately.
-- Live streaming and remote control only work on Omakai's managed browser (`attach_existing` is refused).
+- On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
+- **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
+- **Stop task** stops the request the link came with, like sending `stop`.
+- A link is for one request. It stops working when that request ends or is stopped, and after 15 minutes at the latest; the next request gets a new one.
+- A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
+- Only the browser Omakai started itself is shown, and only web pages.
+
+**Who can use the link.** The link is the only key. It travels through Telegram or WhatsApp, and there is no second check. While it works, anyone who has it and can reach the address sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. With `--tailscale` the address is reachable only from devices on your tailnet, including those of people you share it with. Do not forward the picture or the link.
+
+Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network.
 
 ## Manage
 

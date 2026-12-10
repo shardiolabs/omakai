@@ -78,10 +78,10 @@ headless = false
 allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000           # max bytes returned by one browser tool call
-tailscale = false              # expose live browser viewer over Tailscale Serve HTTPS (or pass `omakaid --tailscale`)
-tailscale_port = 8443          # HTTPS port exposed by `tailscale serve`
-live_bind = ""                 # local bind for live viewer (defaults to 127.0.0.1:18443 with tailscale = true)
-live_public_url = ""           # manual HTTPS base URL when using your own reverse proxy instead of Tailscale
+tailscale = false              # offer channels a live view of the browser on your tailnet (or `omakaid --tailscale`)
+tailscale_port = 8443          # HTTPS port `tailscale serve` uses for it
+live_bind = ""                 # where the live view listens: a loopback address, 127.0.0.1:18443 when empty
+live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.

@@ -48,8 +48,8 @@ headless = false         # set true for headless automation
 allow_remote = false     # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000
-tailscale = false        # or pass `omakaid --tailscale` to expose live view over Tailscale HTTPS
-tailscale_port = 8443    # HTTPS port used by `tailscale serve`
-live_bind = ""           # optional bind address (defaults to 127.0.0.1:18443 with tailscale = true)
-live_public_url = ""     # optional external HTTPS base URL when using your own reverse proxy
+tailscale = false        # live view for channels on your tailnet; same as `omakaid --tailscale`
+tailscale_port = 8443    # HTTPS port `tailscale serve` uses
+live_bind = ""           # where the live view listens; loopback only, 127.0.0.1:18443 when empty
+live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
 ```
