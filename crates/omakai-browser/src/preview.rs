@@ -57,7 +57,7 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
 }
 
 /// Only web pages have something to show; `about:blank` and browser pages do not.
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;

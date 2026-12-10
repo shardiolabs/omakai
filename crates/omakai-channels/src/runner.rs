@@ -54,6 +54,8 @@ struct Turn {
     /// The page changed again too soon after a picture: the answer must not arrive while
     /// the chat still shows the page before.
     preview_due: bool,
+    /// True once this turn has used any browser tool.
+    used_browser: bool,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -118,6 +120,7 @@ impl Runner {
         reader.abort();
         if let Some(mut turn) = turn {
             turn.stop();
+            self.host.browser_turn_ended(&self.name);
         }
     }
 
@@ -197,8 +200,14 @@ impl Runner {
             return;
         }
 
+        self.channel.begin_turn();
         self.channel.working().await;
         let cancel = CancellationToken::new();
+        // Only a channel that shows the page gets a way to watch it, and a read-only one
+        // can watch and stop but not act: taking control changes things.
+        if self.previews {
+            self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
+        }
         let params = PromptParams {
             session: self.session(),
             text: text.to_string(),
@@ -239,7 +248,7 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false });
+        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false, used_browser: false });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
@@ -314,17 +323,28 @@ impl Runner {
                     turn.asking = None;
                 }
             }
-            Note::Event(Event::ToolStarted { call_id, tool, .. }) => {
+            Note::Event(Event::ToolStarted { call_id, tool, summary }) => {
                 if self.previews
-                    && PAGE_CHANGING.contains(&tool.as_str())
+                    && tool.starts_with("browser__")
                     && let Some(turn) = turn
                 {
-                    turn.browsing.insert(call_id);
+                    self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
+                    turn.used_browser = true;
+                    if PAGE_CHANGING.contains(&tool.as_str()) {
+                        turn.browsing.insert(call_id);
+                    }
                 }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
-                if !turn.browsing.remove(&call_id) || !ok {
+                if !turn.browsing.remove(&call_id) {
+                    if turn.used_browser {
+                        self.host.set_browser_activity("Thinking...");
+                    }
+                    return;
+                }
+                self.host.set_browser_activity("Reading page...");
+                if !ok {
                     return;
                 }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
@@ -338,6 +358,11 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
+                // The turn is over, so is its live view: the last picture carries no link.
+                if self.previews {
+                    self.host.browser_turn_ended(&self.name);
+                    self.host.set_browser_activity("Completed");
+                }
                 if let Some(mut done) = turn.take() {
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {
@@ -375,7 +400,8 @@ impl Runner {
         tokio::spawn(async move {
             let work = async {
                 tokio::time::sleep(settle).await;
-                let Some(preview) = host.browser_preview().await else { return };
+                let Some(mut preview) = host.browser_preview().await else { return };
+                preview.live_url = host.browser_live_url(&name);
                 // A picture that cannot be sent is not worth a message: the answer still comes.
                 if let Err(e) = channel.send_preview(&preview).await {
                     tracing::warn!(channel = %name, "could not send a page preview: {e}");
@@ -489,4 +515,31 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn browser_activity_label(tool: &str, summary: &str) -> String {
+    match tool {
+        "browser__navigate" => {
+            if let Some(url) = summary.split_whitespace().last().filter(|u| u.starts_with("http"))
+                && let Ok(parsed) = reqwest::Url::parse(url)
+                && let Some(host) = parsed.host_str()
+            {
+                return format!("Opening {host}...");
+            }
+            "Navigating...".into()
+        }
+        "browser__click" => "Clicking on page...".into(),
+        "browser__type" => "Typing on page...".into(),
+        "browser__press" => {
+            if summary.contains("scroll") {
+                "Scrolling page...".into()
+            } else {
+                "Pressing key...".into()
+            }
+        }
+        "browser__history" => "Navigating history...".into(),
+        "browser__snapshot" => "Reading page...".into(),
+        "browser__tabs" => "Checking tabs...".into(),
+        _ => "Browsing...".into(),
+    }
 }

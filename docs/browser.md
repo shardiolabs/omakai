@@ -24,7 +24,7 @@ Because web pages are untrusted external content, once any browser tool runs in 
 
 ## From a chat
 
-When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page.
+When a request comes from a [channel](channels.md) such as WhatsApp or Telegram, nobody is looking at the browser window. Omakai can send the chat a picture of the page it is on, with the page's title and site name. It is off until turned on for a channel; see "Seeing the browser" in the channels page. With `omakaid --tailscale` the picture can also carry a link to a live view of the page; see "Live view and takeover" there.
 
 ## Connecting to a browser
 
@@ -48,4 +48,8 @@ headless = false         # set true for headless automation
 allow_remote = false     # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000
+tailscale = false        # live view for channels on your tailnet; same as `omakaid --tailscale`
+tailscale_port = 8443    # HTTPS port `tailscale serve` uses
+live_bind = ""           # where the live view listens; loopback only, 127.0.0.1:18443 when empty
+live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
 ```

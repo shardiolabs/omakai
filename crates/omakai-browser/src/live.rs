@@ -1,0 +1,800 @@
+//! Live browser view and remote takeover for a person in a chat (Telegram, WhatsApp).
+//!
+//! Serves a viewer page (`/s/<token>`) that long-polls `/s/<token>/frame?seq=N` for JPEG
+//! frames of the managed browser, and lets the person "Take control" (the agent waits while
+//! they tap, scroll and type on the page) or "Stop task" (cancel the turn).
+//!
+//! What keeps this safe:
+//!
+//! - Off by default: on with `omakaid --tailscale` (`[browser] tailscale = true`), which puts
+//!   the server behind Tailscale Serve, or with `live_public_url`, the HTTPS address of the
+//!   user's own reverse proxy. The server itself listens on loopback only.
+//! - A link belongs to one turn of one channel. It is made when that turn first shows the
+//!   page, dies when the turn ends or is stopped, and after `TOKEN_TTL` at the latest. There
+//!   is no link without a running channel turn, so none for a trigger or the desktop.
+//! - The link is the only credential, and it passes through the chat service. Whoever holds
+//!   it and can reach the address can watch, and can take control unless the channel is
+//!   read-only. `docs/channels.md` says so; keep it true.
+//! - The token is never logged and never written into a page or an error.
+//! - Never shows or controls a browser Omakai did not launch (`attach_existing`).
+//! - Frames are captured only while a viewer is connected, and capturing changes nothing the
+//!   agent remembers about the page.
+
+use crate::cdp::CdpClient;
+use crate::preview::{self, Preview};
+use crate::tailscale::TailscaleServe;
+use omakai_core::CancellationToken;
+use omakai_core::config::BrowserConfig;
+use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, Semaphore, watch};
+
+/// Where the server listens when `live_bind` is empty.
+const DEFAULT_BIND: &str = "127.0.0.1:18443";
+/// How long a link works at most. The turn ending or being stopped ends it sooner.
+const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Keep capturing live frames for this long after the last request from a viewer.
+const VIEWER_LEASE: Duration = Duration::from_secs(12);
+/// Capture cadence while at least one viewer is watching.
+const FRAME_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum long-poll wait for a newer frame before returning 204.
+const FRAME_POLL_WAIT: Duration = Duration::from_secs(4);
+/// Maximum HTTP request head we will read.
+const MAX_REQ_BYTES: usize = 8192;
+/// Maximum HTTP POST body for control/input commands.
+const MAX_BODY_BYTES: usize = 4096;
+/// Connections served at once. A viewer uses two or three; the rest are turned away so a
+/// peer that opens many cannot pile up tasks.
+const MAX_CONNECTIONS: usize = 32;
+/// The whole request head, and then the whole body, must arrive within these.
+const HEAD_LIMIT: Duration = Duration::from_secs(5);
+const BODY_LIMIT: Duration = Duration::from_secs(3);
+/// One connection, start to finish.
+const CONNECTION_LIMIT: Duration = Duration::from_secs(30);
+/// A takeover waits this long for a tool call in the middle of acting on the page.
+const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
+/// Control goes back to the agent when the viewer that took it has been silent this long
+/// (the page polls every few seconds while it is open).
+const CONTROL_IDLE: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct FrameState {
+    seq: u64,
+    preview: Option<Preview>,
+    activity: String,
+}
+
+/// One running channel turn that may be watched.
+struct LiveTurn {
+    /// The channel the turn came from.
+    owner: String,
+    cancel: CancellationToken,
+    /// False for a read-only channel: its link shows the page and can stop the turn, but
+    /// cannot change anything.
+    may_control: bool,
+    link: Option<Link>,
+}
+
+struct Link {
+    token: String,
+    expires_at: Instant,
+}
+
+impl LiveTurn {
+    fn alive(&self) -> bool {
+        !self.cancel.is_cancelled()
+    }
+}
+
+/// Who holds the browser while the agent waits.
+struct Control {
+    owner: String,
+    seen: Instant,
+    /// The person did something on the page, so what the agent remembers of it is stale.
+    acted: bool,
+}
+
+/// What a request with a valid token may do.
+struct Access {
+    owner: String,
+    cancel: CancellationToken,
+    may_control: bool,
+}
+
+struct Public {
+    url: String,
+    origin: String,
+}
+
+struct Shared {
+    cdp: Arc<CdpClient>,
+    stop: CancellationToken,
+    /// The address links are made with. Unset until Tailscale Serve is up.
+    public: Mutex<Option<Public>>,
+    local_origin: String,
+    tailscale: Mutex<Option<TailscaleServe>>,
+    turns: Mutex<Vec<LiveTurn>>,
+    control: Mutex<Option<Control>>,
+    viewer_until: Mutex<Option<Instant>>,
+    activity: Mutex<String>,
+    wake_pump: Notify,
+    frames_tx: watch::Sender<FrameState>,
+    frames_rx: watch::Receiver<FrameState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Shared {
+    fn broadcast_meta(&self) {
+        let activity = lock(&self.activity).clone();
+        self.frames_tx.send_modify(|f| {
+            f.seq = f.seq.saturating_add(1);
+            f.activity = activity;
+        });
+    }
+
+    fn set_activity(&self, label: &str) {
+        *lock(&self.activity) = label.to_string();
+        self.broadcast_meta();
+    }
+
+    /// The turn a token belongs to, when the token is current and the turn still runs.
+    fn access(&self, candidate: &str) -> Option<Access> {
+        let now = Instant::now();
+        let turns = lock(&self.turns);
+        turns.iter().find_map(|turn| {
+            let link = turn.link.as_ref()?;
+            // Compare first, whatever the state, so timing says nothing about the turn.
+            let same = constant_time_eq(link.token.as_bytes(), candidate.as_bytes());
+            (same && turn.alive() && link.expires_at > now).then(|| Access {
+                owner: turn.owner.clone(),
+                cancel: turn.cancel.clone(),
+                may_control: turn.may_control,
+            })
+        })
+    }
+
+    fn controlled_by(&self, owner: &str) -> bool {
+        self.cdp.is_taken_over() && lock(&self.control).as_ref().is_some_and(|c| c.owner == owner)
+    }
+
+    /// Give the browser back to the agent. What the person did may have changed any page,
+    /// so the agent's refs and page addresses are dropped first: its next click or key
+    /// press fails closed until it looks at the page again.
+    fn release_control(&self) {
+        let held = lock(&self.control).take();
+        if held.is_some_and(|c| c.acted) {
+            self.cdp.clear_snapshots();
+        }
+        self.cdp.release_takeover();
+    }
+
+    /// Take control back when the turn it was taken in is over, its link ran out, or the
+    /// viewer went away. Otherwise a closed phone would hold the agent forever.
+    fn expire_control(&self, idle: Duration) {
+        let stale = {
+            let control = lock(&self.control);
+            let Some(control) = control.as_ref() else { return };
+            let now = Instant::now();
+            let turn_open = lock(&self.turns)
+                .iter()
+                .any(|t| t.owner == control.owner && t.alive() && t.link.as_ref().is_some_and(|l| l.expires_at > now));
+            !turn_open || control.seen.elapsed() > idle
+        };
+        if stale {
+            self.release_control();
+            self.broadcast_meta();
+        }
+    }
+
+    fn touch(&self, owner: &str) {
+        *lock(&self.viewer_until) = Some(Instant::now() + VIEWER_LEASE);
+        if let Some(control) = lock(&self.control).as_mut()
+            && control.owner == owner
+        {
+            control.seen = Instant::now();
+        }
+        self.wake_pump.notify_one();
+    }
+}
+
+pub(crate) struct LiveServer {
+    shared: Arc<Shared>,
+}
+
+impl LiveServer {
+    /// Start the live view when `tailscale` is on or `live_public_url` is set. A setup that
+    /// cannot work is logged with what to change and leaves the live view off; the daemon
+    /// still starts. Reaching Tailscale happens beside the caller, never in its way.
+    pub(crate) fn maybe_start(config: &BrowserConfig, cdp: Arc<CdpClient>) -> Option<Arc<Self>> {
+        let explicit_public = config.live_public_url.trim();
+        if !config.tailscale && explicit_public.is_empty() {
+            return None;
+        }
+        let bind = match config.live_bind.trim() {
+            "" => DEFAULT_BIND,
+            bind => bind,
+        };
+        let addr = match check_bind(bind) {
+            Ok(addr) => addr,
+            Err(why) => {
+                tracing::warn!("live browser view is off: {why}");
+                return None;
+            }
+        };
+        let public = if explicit_public.is_empty() {
+            None
+        } else {
+            match check_public_url(explicit_public) {
+                Ok(public) => Some(public),
+                Err(why) => {
+                    tracing::warn!("live browser view is off: {why}");
+                    return None;
+                }
+            }
+        };
+
+        let std_listener = match std::net::TcpListener::bind(addr) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("live browser view is off: cannot listen on {addr}: {e}. Set another port in `live_bind` under [browser] in config.toml.");
+                return None;
+            }
+        };
+        if let Err(e) = std_listener.set_nonblocking(true) {
+            tracing::warn!("live browser view is off: cannot set up the socket on {addr}: {e}");
+            return None;
+        }
+        let bound = std_listener.local_addr().unwrap_or(addr);
+        let listener = match TcpListener::from_std(std_listener) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("live browser view is off: cannot listen on {bound}: {e}");
+                return None;
+            }
+        };
+
+        let stop = CancellationToken::new();
+        let (frames_tx, frames_rx) = watch::channel(FrameState { seq: 0, preview: None, activity: "Completed".into() });
+        let needs_tailscale = public.is_none();
+        let shared = Arc::new(Shared {
+            cdp,
+            stop: stop.clone(),
+            public: Mutex::new(public),
+            local_origin: format!("http://{bound}"),
+            tailscale: Mutex::new(None),
+            turns: Mutex::new(Vec::new()),
+            control: Mutex::new(None),
+            viewer_until: Mutex::new(None),
+            activity: Mutex::new("Completed".into()),
+            wake_pump: Notify::new(),
+            frames_tx,
+            frames_rx,
+        });
+        tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
+
+        if needs_tailscale {
+            let shared = shared.clone();
+            let port = config.tailscale_port;
+            tokio::spawn(async move {
+                let local = bound.to_string();
+                let started = tokio::select! {
+                    _ = shared.stop.cancelled() => return,
+                    started = TailscaleServe::start(&local, port) => started,
+                };
+                match started.and_then(|ts| check_public_url(ts.public_url()).map(|public| (ts, public)).map_err(anyhow::Error::msg)) {
+                    Ok((ts, public)) => {
+                        tracing::info!(public_url = %public.url, "live browser view is reachable on the tailnet");
+                        if shared.stop.is_cancelled() {
+                            ts.stop().await;
+                            return;
+                        }
+                        *lock(&shared.public) = Some(public);
+                        *lock(&shared.tailscale) = Some(ts);
+                    }
+                    Err(e) => tracing::warn!("live browser view is off: {e:#}"),
+                }
+            });
+        }
+
+        let conns = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let accept_shared = shared.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_shared.stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        // Full: the connection is closed at once instead of queued.
+                        let Ok(permit) = conns.clone().try_acquire_owned() else { continue };
+                        let shared = accept_shared.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(CONNECTION_LIMIT, handle_conn(stream, shared)).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let pump_shared = shared.clone();
+        tokio::spawn(async move { frame_pump(pump_shared).await });
+
+        let watch_shared = shared.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watch_shared.stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => watch_shared.expire_control(CONTROL_IDLE),
+                }
+            }
+        });
+
+        Some(Arc::new(Self { shared }))
+    }
+
+    /// A channel turn began. Until it ends, `viewer_url` gives that channel a link.
+    pub(crate) fn turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
+        self.turn_ended(owner);
+        lock(&self.shared.turns).push(LiveTurn { owner: owner.to_string(), cancel, may_control, link: None });
+        self.shared.broadcast_meta();
+    }
+
+    /// The turn is over: its link stops working, and control taken through it goes back.
+    pub(crate) fn turn_ended(&self, owner: &str) {
+        let none_left = {
+            let mut turns = lock(&self.shared.turns);
+            turns.retain(|t| t.owner != owner);
+            turns.is_empty()
+        };
+        if none_left {
+            // The next turn's viewer must not open on the last page of this one.
+            self.shared.frames_tx.send_modify(|f| f.preview = None);
+        }
+        let held = lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner);
+        if held {
+            self.shared.release_control();
+        }
+        self.shared.broadcast_meta();
+    }
+
+    /// The link for the channel's running turn: the same one while it lasts, a new one for
+    /// every turn. Nothing when no turn of that channel runs, when the browser is not one
+    /// Omakai launched, or when the public address is not known (yet).
+    pub(crate) fn viewer_url(&self, owner: &str) -> Option<String> {
+        if self.shared.cdp.uses_external_browser() {
+            return None;
+        }
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        let now = Instant::now();
+        let mut turns = lock(&self.shared.turns);
+        let turn = turns.iter_mut().find(|t| t.owner == owner && t.alive())?;
+        let token = match &turn.link {
+            Some(link) if link.expires_at > now => link.token.clone(),
+            _ => {
+                let token = new_token()?;
+                turn.link = Some(Link { token: token.clone(), expires_at: now + TOKEN_TTL });
+                token
+            }
+        };
+        Some(format!("{base}/s/{token}"))
+    }
+
+    /// Update the short status label shown in the live viewer header (e.g. "Opening example.org...").
+    pub(crate) fn set_activity(&self, status: &str) {
+        let clean = sanitize_header_value(status);
+        let label = if clean.is_empty() { "Completed".to_string() } else { clean };
+        if *lock(&self.shared.activity) != label {
+            self.shared.set_activity(&label);
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        lock(&self.shared.turns).clear();
+        self.shared.release_control();
+        self.shared.stop.cancel();
+        let tailscale = lock(&self.shared.tailscale).take();
+        if let Some(ts) = tailscale {
+            ts.stop().await;
+        }
+    }
+}
+
+/// The server is only ever reached through a proxy on this machine (Tailscale Serve, or
+/// the user's own): it must not listen where another machine can connect.
+fn check_bind(bind: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|_| format!("`live_bind = \"{bind}\"` is not an address and port. Use one like `{DEFAULT_BIND}` under [browser] in config.toml."))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "`live_bind = \"{bind}\"` is not a loopback address. The live view listens on this machine only; use `{DEFAULT_BIND}` and put Tailscale Serve or your own HTTPS proxy in front of it."
+        ));
+    }
+    Ok(addr)
+}
+
+/// The address links are made with: HTTPS, because the link is the credential. Plain HTTP
+/// is taken only for this machine itself.
+fn check_public_url(raw: &str) -> Result<Public, String> {
+    let fix = "Set `live_public_url` under [browser] in config.toml to the `https://` address of your proxy, or leave it empty and use `tailscale = true`.";
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|_| format!("`live_public_url` is not a web address. {fix}"))?;
+    let local = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    let secure = url.scheme() == "https" || (url.scheme() == "http" && local);
+    if !secure {
+        return Err(format!("`live_public_url` must start with `https://`: the link in it is all that protects the browser. {fix}"));
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("`live_public_url` must be an address only, with no user name, `?` or `#`. {fix}"));
+    }
+    Ok(Public { url: trimmed.to_string(), origin: url.origin().ascii_serialization() })
+}
+
+async fn frame_pump(shared: Arc<Shared>) {
+    loop {
+        if shared.stop.is_cancelled() {
+            break;
+        }
+        let active = lock(&shared.viewer_until).is_some_and(|t| t > Instant::now());
+        if !active {
+            tokio::select! {
+                _ = shared.stop.cancelled() => break,
+                _ = shared.wake_pump.notified() => continue,
+            }
+        }
+        if let Some(shot) = preview::capture(&shared.cdp, &shared.stop).await {
+            let activity = lock(&shared.activity).clone();
+            shared.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.preview = Some(shot);
+                f.activity = activity;
+            });
+        }
+        tokio::select! {
+            _ = shared.stop.cancelled() => break,
+            _ = shared.wake_pump.notified() => {}
+            _ = tokio::time::sleep(FRAME_INTERVAL) => {}
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    target: String,
+    origin: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Read one request, or the status to refuse it with. Nothing is kept alive and nothing
+/// after the declared body is looked at, so a second request hidden in the first is never
+/// served.
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &'static str> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let read_head = async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(pos);
+            }
+            if buf.len() > MAX_REQ_BYTES {
+                return Err("431 Request Header Fields Too Large");
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return Err(""),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    };
+    let head_end = tokio::time::timeout(HEAD_LIMIT, read_head).await.map_err(|_| "408 Request Timeout")??;
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (method, target, version) = (first.next().unwrap_or(""), first.next().unwrap_or(""), first.next().unwrap_or(""));
+    if !version.starts_with("HTTP/1.") || first.next().is_some() || !target.starts_with('/') {
+        return Err("400 Bad Request");
+    }
+    if !matches!(method, "GET" | "POST") {
+        return Err("405 Method Not Allowed");
+    }
+    let mut content_len: Option<usize> = None;
+    let mut origin = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { return Err("400 Bad Request") };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            // Only a body with a stated length is read.
+            return Err("400 Bad Request");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let n = value.parse::<usize>().map_err(|_| "400 Bad Request")?;
+            if content_len.replace(n).is_some_and(|before| before != n) {
+                return Err("400 Bad Request");
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(value.to_string());
+        }
+    }
+    let content_len = if method == "POST" { content_len.unwrap_or(0) } else { 0 };
+    if content_len > MAX_BODY_BYTES {
+        return Err("413 Payload Too Large");
+    }
+    let body_start = head_end + 4;
+    let read_body = async {
+        while buf.len() - body_start < content_len {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return Err("400 Bad Request"),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(BODY_LIMIT, read_body).await.map_err(|_| "408 Request Timeout")??;
+    let body = buf[body_start..body_start + content_len].to_vec();
+    Ok(Request { method: method.to_string(), target: target.to_string(), origin, body })
+}
+
+async fn respond_json<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, body: Value) {
+    let _ = write_response(stream, status, "application/json", &[], body.to_string().as_bytes()).await;
+}
+
+async fn handle_conn<S>(mut stream: S, shared: Arc<Shared>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let request = match read_request(&mut stream).await {
+        Ok(request) => request,
+        Err("") => return,
+        Err(status) => {
+            let _ = write_response(&mut stream, status, "text/plain", &[], b"").await;
+            return;
+        }
+    };
+    let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+    // Everything lives under a token. There is no index, health or static path to find.
+    let Some(rest) = path.strip_prefix("/s/") else {
+        let _ = write_response(&mut stream, "404 Not Found", "text/plain", &[], b"not found").await;
+        return;
+    };
+    let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some(access) = shared.access(token) else {
+        let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"this live view has ended").await;
+        return;
+    };
+    let post = request.method == "POST";
+    // The viewer page posts to its own address. A page somewhere else that learned the
+    // link still cannot post with it from a browser.
+    if post
+        && let Some(origin) = &request.origin
+        && !origin.eq_ignore_ascii_case(&shared.local_origin)
+        && !lock(&shared.public).as_ref().is_some_and(|p| origin.eq_ignore_ascii_case(&p.origin))
+    {
+        let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
+        return;
+    }
+    shared.touch(&access.owner);
+
+    match (post, sub) {
+        (false, "") => {
+            let html = VIEWER_HTML.replace("__MAY_CONTROL__", if access.may_control { "true" } else { "false" });
+            let _ = write_response(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html.as_bytes()).await;
+        }
+        (false, "frame") => {
+            let want_after = parse_seq(query);
+            let mut rx = shared.frames_rx.clone();
+            let ready = |f: &FrameState| f.seq > want_after && f.preview.is_some();
+            let mut frame = Some(rx.borrow().clone()).filter(ready);
+            if frame.is_none() && tokio::time::timeout(FRAME_POLL_WAIT, rx.changed()).await.is_ok_and(|changed| changed.is_ok()) {
+                frame = Some(rx.borrow().clone()).filter(ready);
+            }
+            let ctrl = if shared.controlled_by(&access.owner) { "1" } else { "0" };
+            match frame {
+                Some(FrameState { seq, preview: Some(p), activity }) => {
+                    let seq_s = seq.to_string();
+                    let title = sanitize_header_value(&p.title);
+                    let host = sanitize_header_value(&p.host);
+                    let act = sanitize_header_value(&activity);
+                    let extra = [
+                        ("X-Seq", seq_s.as_str()),
+                        ("X-Host", host.as_str()),
+                        ("X-Title", title.as_str()),
+                        ("X-Activity", act.as_str()),
+                        ("X-Control", ctrl),
+                    ];
+                    let _ = write_response(&mut stream, "200 OK", "image/jpeg", &extra, &p.jpeg).await;
+                }
+                _ => {
+                    let _ = write_response(&mut stream, "204 No Content", "text/plain", &[("X-Control", ctrl)], b"").await;
+                }
+            }
+        }
+        (true, "control") => {
+            if !access.may_control {
+                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This channel is read-only: you can watch and stop the task, not take control." })).await;
+                return;
+            }
+            let Some(active) = serde_json::from_slice::<Value>(&request.body).ok().and_then(|v| v.get("active").and_then(Value::as_bool)) else {
+                respond_json(&mut stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
+                return;
+            };
+            if active {
+                if shared.cdp.uses_external_browser() {
+                    respond_json(&mut stream, "403 Forbidden", json!({ "error": "Remote control is only available for Omakai's managed browser." })).await;
+                    return;
+                }
+                if lock(&shared.control).as_ref().is_some_and(|c| c.owner != access.owner) {
+                    respond_json(&mut stream, "409 Conflict", json!({ "error": "Another chat has control of the browser." })).await;
+                    return;
+                }
+                if !shared.controlled_by(&access.owner) {
+                    if !shared.cdp.take_over(TAKEOVER_WAIT).await {
+                        respond_json(&mut stream, "409 Conflict", json!({ "error": "The agent is finishing a step. Try again in a moment." })).await;
+                        return;
+                    }
+                    // The turn may have ended or been stopped while this waited.
+                    if shared.access(token).is_none() {
+                        shared.cdp.release_takeover();
+                        respond_json(&mut stream, "403 Forbidden", json!({ "error": "This live view has ended." })).await;
+                        return;
+                    }
+                    *lock(&shared.control) = Some(Control { owner: access.owner.clone(), seen: Instant::now(), acted: false });
+                    shared.set_activity("In control");
+                }
+            } else if shared.controlled_by(&access.owner) {
+                shared.release_control();
+                shared.set_activity("Resuming agent...");
+            }
+            shared.wake_pump.notify_one();
+            respond_json(&mut stream, "200 OK", json!({ "control": shared.controlled_by(&access.owner) })).await;
+        }
+        (true, "input") => {
+            if !access.may_control {
+                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This channel is read-only." })).await;
+                return;
+            }
+            if !shared.controlled_by(&access.owner) {
+                respond_json(&mut stream, "409 Conflict", json!({ "error": "Tap Take control before interacting with the page." })).await;
+                return;
+            }
+            let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+                respond_json(&mut stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
+                return;
+            };
+            if let Some(control) = lock(&shared.control).as_mut() {
+                control.acted = true;
+            }
+            // What the person types is passed to the browser and nowhere else: it is not
+            // logged, and it is not put into the answer below.
+            let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("");
+            let res = match kind {
+                "click" => {
+                    let nx = parsed.get("nx").and_then(Value::as_f64).unwrap_or(0.5);
+                    let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
+                    shared.cdp.dispatch_click(nx, ny, &shared.stop).await
+                }
+                "scroll" => {
+                    let dy = parsed.get("dy").and_then(Value::as_f64).unwrap_or(360.0);
+                    shared.cdp.dispatch_scroll(dy, &shared.stop).await
+                }
+                "text" => {
+                    let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+                    shared.cdp.dispatch_text(text, &shared.stop).await
+                }
+                "key" => {
+                    let key = parsed.get("key").and_then(Value::as_str).unwrap_or("");
+                    shared.cdp.dispatch_key(key, &shared.stop).await
+                }
+                "back" => shared.cdp.dispatch_back(&shared.stop).await,
+                "reload" => shared.cdp.dispatch_reload(&shared.stop).await,
+                _ => Err(anyhow::anyhow!("unknown input kind")),
+            };
+            match res {
+                Ok(()) => {
+                    shared.wake_pump.notify_one();
+                    respond_json(&mut stream, "200 OK", json!({ "ok": true })).await;
+                }
+                Err(_) => {
+                    respond_json(&mut stream, "400 Bad Request", json!({ "error": "The browser did not take that. Wait for the page and try again." })).await;
+                }
+            }
+        }
+        (true, "stop") => {
+            // Only the turn this link was made for. Cancelling it also ends the link.
+            access.cancel.cancel();
+            if lock(&shared.control).as_ref().is_some_and(|c| c.owner == access.owner) {
+                shared.release_control();
+            }
+            shared.set_activity("Stopped");
+            respond_json(&mut stream, "200 OK", json!({ "stopped": true })).await;
+        }
+        _ => {
+            let _ = write_response(&mut stream, "404 Not Found", "text/plain", &[], b"not found").await;
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_seq(query: &str) -> u64 {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "seq"
+            && let Ok(n) = v.parse::<u64>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+/// Page titles and hosts come from the page: only printable ASCII goes into a header, so
+/// nothing in them can end the header or start another.
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(120)
+        .collect()
+}
+
+async fn write_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; img-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+/// 128 bits from the system's generator. No token at all when that fails: a link that
+/// could be guessed is worse than no link.
+fn new_token() -> Option<String> {
+    let mut buf = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut buf) {
+        tracing::warn!("no live view link: the system gave no random bytes: {e}");
+        return None;
+    }
+    Some(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The viewer page. It is the same for every link: the token is only in its address, and
+/// what comes from the browsed page (title, host) is set as text, never as markup.
+const VIEWER_HTML: &str = include_str!("viewer.html");
+
+#[cfg(test)]
+mod tests;
