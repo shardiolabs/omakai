@@ -24,6 +24,9 @@ pub struct ChannelFile {
     pub new_session_after_hours: u64,
     /// Another address for the service; empty for its own.
     pub base_url: String,
+    /// While the agent works in the browser, send the chat a picture of the page. A picture
+    /// leaves the machine like any answer does; `false` keeps the chat to text.
+    pub previews: bool,
 }
 
 impl Default for ChannelFile {
@@ -35,6 +38,7 @@ impl Default for ChannelFile {
             chat_id: None,
             new_session_after_hours: 4,
             base_url: String::new(),
+            previews: true,
         }
     }
 }

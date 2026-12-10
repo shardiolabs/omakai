@@ -47,6 +47,14 @@ These work for every kind of channel:
 
 A conversation left alone for four hours starts fresh by itself. Only text messages are read for now.
 
+## Seeing the browser
+
+With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat gets a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer.
+
+- The picture shows what is on the page, and like every answer it passes through the chat service. To keep a channel to text, set `previews = false` in its file.
+- Pictures come only from the browser Omakai started itself. A browser of your own that Omakai is attached to (`attach_existing = true`) is never pictured.
+- The picture is only for you: the model does not see it.
+
 ## Manage
 
 ```
@@ -74,6 +82,7 @@ approvals = "ask"              # "ask", "yolo" or "read_only"
 new_session_after_hours = 4
 chat_id = 123456789            # telegram only, and required there
 base_url = ""                  # another address for the service; empty for its own
+previews = true                # send a picture of the page while Omakai works in the browser
 ```
 
 After editing it by hand, run `omakai skill reload`, which re-reads channels too.

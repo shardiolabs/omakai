@@ -8,6 +8,7 @@ Channels: chats that reach the daemon from outside the desktop. Their files (`sr
 - What a channel remembers between runs is in the state directory: `channels/<name>.cursor` (where reading stopped) and `channels/<name>.session`. A cursor is JSON written with `store::write_private_atomic`, with the position under `offset`; a client adds its own keys beside it with `#[serde(default)]`. An unreadable cursor means a fresh start, never an error.
 - A wrong key stays wrong: stop asking the service and tell the user how to set the channel up again. A network failure is retried with a growing wait.
 - The model writes Markdown; each client turns it into what its chat app shows (`whatsapp.rs` has the conversion and its test). Replies stay short.
+- A picture of the browser's page (`Preview`) goes to the person, never to the model, and only when the channel's `previews` key is on. The runner decides when (after a browser tool that changes the page finishes, with a gap between pictures); a client only knows how to send one (`send_preview`). A picture that cannot be sent is logged and dropped: it must not fail the turn or produce a chat message of its own. The caption carries the page's host, not its address.
 - Every kind of channel is set up, stored, listed and removed the same way. What differs between services belongs in that service's client and in `service()` in the CLI, nowhere else.
 
 Test: `cargo test -p omakai-channels`, against a fake service. No test may contact a real one.
@@ -18,7 +19,7 @@ When a command or a channel file key changes, update `docs/channels.md`.
 
 A new chat service is one new client behind the same loop. In order:
 
-1. `src/<kind>.rs`: a struct that implements `Channel` (`receive`, `send`; `send_approval`, `working` and `max_len` when the service has buttons, a typing mark or a shorter limit). Its constructor takes the key, `base_url` and the cursor file, like the others. `receive` returns `ChannelError::Unauthorized` when the service refuses the key and `Temporary` for anything that may pass. Convert the model's Markdown to what the chat app shows, with a test.
+1. `src/<kind>.rs`: a struct that implements `Channel` (`receive`, `send`; `send_approval`, `send_preview`, `working` and `max_len` when the service has buttons, takes pictures, has a typing mark or a shorter limit). Its constructor takes the key, `base_url` and the cursor file, like the others. `receive` returns `ChannelError::Unauthorized` when the service refuses the key and `Temporary` for anything that may pass. Convert the model's Markdown to what the chat app shows, with a test.
 2. Say who may write. If the service lets only the owner write (WhatsApp), nothing more is needed. If anyone can reach it (a Telegram bot), the allowed sender is a required key in the channel file, checked in `store::check`, and every message and button tap from anyone else is dropped in the client before it reaches the runner.
 3. `src/store.rs`: add the kind to `KINDS`. Reuse the existing keys; add a key only when the service cannot work without it, with `#[serde(default)]`, and name the kind it is for in its comment. The key always goes in `<name>.key`. Nothing kind-specific goes in another file.
 4. `src/manager.rs`: one more arm where the client is built. `src/lib.rs`: `pub mod <kind>`.

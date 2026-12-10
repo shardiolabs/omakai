@@ -5,9 +5,10 @@
 use crate::{Channel, ChannelError, Host, Inbound};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 /// What `omakai channel list` shows about a running channel.
@@ -26,6 +27,8 @@ pub struct Runner {
     pub yolo: bool,
     /// When true, every state-changing approval is denied automatically without prompting.
     pub read_only: bool,
+    /// Send a picture of the page while the agent works in the browser.
+    pub previews: bool,
     /// Where the conversation's session id is kept between messages and restarts.
     pub session_file: PathBuf,
     pub new_session_after: Duration,
@@ -42,7 +45,27 @@ enum Note {
 struct Turn {
     cancel: CancellationToken,
     asking: Option<Approval>,
+    /// Running tool calls that change what the browser shows, by call id.
+    browsing: HashSet<String>,
+    last_preview: Option<Instant>,
+    /// The page changed again too soon after a picture: the answer must not arrive while
+    /// the chat still shows the page before.
+    preview_due: bool,
 }
+
+/// The browser tools after which the page may look different. Reading a page changes
+/// nothing, so it sends no picture.
+const PAGE_CHANGING: [&str; 5] = [
+    "browser__navigate",
+    "browser__click",
+    "browser__type",
+    "browser__press",
+    "browser__history",
+];
+/// Services allow about a dozen messages a minute, and the answer needs room among them.
+const PREVIEW_GAP: Duration = Duration::from_secs(6);
+/// A page that was just told to load or scroll needs a moment to paint.
+const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
 
 impl Runner {
     fn set(&self, state: &str, detail: Option<String>) {
@@ -169,7 +192,10 @@ impl Runner {
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     // Only what the chat acts on: the text arrives whole at the end.
-                    if matches!(event, Event::Session { .. } | Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. }) {
+                    if matches!(
+                        event,
+                        Event::Session { .. } | Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. } | Event::ToolStarted { .. } | Event::ToolFinished { .. }
+                    ) {
                         let _ = notes.send(Note::Event(event)).await;
                     }
                 }
@@ -182,7 +208,7 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None });
+        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, preview_due: false });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
@@ -242,9 +268,33 @@ impl Runner {
                     turn.asking = None;
                 }
             }
+            Note::Event(Event::ToolStarted { call_id, tool, .. }) => {
+                if self.previews
+                    && PAGE_CHANGING.contains(&tool.as_str())
+                    && let Some(turn) = turn
+                {
+                    turn.browsing.insert(call_id);
+                }
+            }
+            Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
+                let Some(turn) = turn else { return };
+                if !turn.browsing.remove(&call_id) || !ok {
+                    return;
+                }
+                if turn.last_preview.is_some_and(|at| at.elapsed() < PREVIEW_GAP) {
+                    turn.preview_due = true;
+                    return;
+                }
+                turn.last_preview = Some(Instant::now());
+                turn.preview_due = false;
+                tokio::time::sleep(PREVIEW_SETTLE).await;
+                self.show_page().await;
+            }
             Note::Event(_) => {}
             Note::Done(result) => {
-                *turn = None;
+                if turn.take().is_some_and(|t| t.preview_due) {
+                    self.show_page().await;
+                }
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -257,6 +307,15 @@ impl Runner {
                     }
                 }
             }
+        }
+    }
+
+    /// Send the chat a picture of the page the agent's browser is on, when there is one.
+    async fn show_page(&self) {
+        let Some(preview) = self.host.browser_preview().await else { return };
+        // A picture that cannot be sent is not worth a message: the answer still comes.
+        if let Err(e) = self.channel.send_preview(&preview).await {
+            tracing::warn!(channel = %self.name, "could not send a page preview: {e}");
         }
     }
 
