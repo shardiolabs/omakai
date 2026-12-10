@@ -50,7 +50,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("space", "switch or create a Space; or: /space <name>, /space off", Runs::Native),
     ("spaces", "browse and switch Spaces", Runs::Native),
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
-    ("artifact", "/artifact list, show, diff, history, open, serve, remove", Runs::Cli),
+    ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
@@ -78,6 +78,13 @@ const MCP_WORDS: &[(&str, &str)] = &[
     ("login", "login <name>: sign in in the browser"),
     ("secret", "secret list <server>, secret clear <server> <key>"),
 ];
+const SPACE_WORDS: &[(&str, &str)] = &[
+    ("list", "every Space and how many artifacts it holds"),
+    ("new", "new <name>: create one; --description and --instructions say more"),
+    ("show", "show <name>: its instructions and artifacts"),
+    ("instructions", "instructions <name>: print them, or replace them with the words after"),
+    ("remove", "remove <name> and its artifacts"),
+];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
     (
@@ -87,6 +94,19 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("list", "every entry, without its secret"),
             ("check", "check <name> --origin <URL>: whether the entry is bound to that site"),
             ("remove", "remove <name> and its secret"),
+        ],
+    ),
+    ("space", SPACE_WORDS),
+    ("spaces", SPACE_WORDS),
+    (
+        "artifact",
+        &[
+            ("list", "list [space]: artifacts in one Space, or in all"),
+            ("show", "show <space> <name>: print it"),
+            ("history", "history <space> <name>: its saved versions"),
+            ("diff", "diff <space> <name>: what the last change did"),
+            ("open", "open <space> <name> in the preview panel"),
+            ("remove", "remove <space> <name> and its history"),
         ],
     ),
     ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
@@ -2132,6 +2152,7 @@ mod tests {
                 Runs::Alias(front) => front.to_vec(),
                 _ if *name == "skills" => vec!["skill"],
                 _ if *name == "connectors" => vec!["mcp"],
+                _ if *name == "spaces" => vec!["space"],
                 _ => vec![*name],
             };
             let command = path.iter().fold(&cli, |at, word| at.find_subcommand(word).unwrap_or_else(|| panic!("omakai has no `{}`", path.join(" "))));

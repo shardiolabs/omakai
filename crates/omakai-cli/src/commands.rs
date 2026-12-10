@@ -1404,7 +1404,9 @@ pub fn space(action: Option<SpaceCmd>) -> Result<()> {
                 use std::io::Read;
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
-                Some(buf)
+                // Nothing piped in is a request to print: the chat and the bar widget run
+                // commands with no input, and that must not erase the instructions.
+                (!buf.trim().is_empty()).then_some(buf)
             } else {
                 None
             };

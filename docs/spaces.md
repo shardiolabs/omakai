@@ -16,6 +16,7 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
 
 - `/spaces` (or `/space`) opens the Space switcher (`Enter` switches Space cleanly without crowding chat, `n` creates a new Space with instructions, `c` clears, `d` deletes).
 - `/space <name>` switches directly to `<name>`; `/space off` detaches.
+- `/space list`, `new`, `show`, `instructions` and `remove`, and `/artifact list`, `show`, `history`, `diff`, `open` and `remove`, run the `omakai space` and `omakai artifact` commands below and print what they say. `/space instructions <name>` prints the instructions; words after the name replace them.
 - `/artifacts` browses artifacts in the active Space (`Enter` or `o` opens it in the right-side Preview Panel, or switches the open panel in place without duplicating windows; `d` deletes).
 - **`Ctrl+O`** toggles the chromeless right-side **Preview Panel** open or collapsed (`omarchy-launch-webapp`, Chromium `--app=`, or chromeless Firefox — no tabs, no URL bar, no browser navigation). You can also collapse the panel from inside it with the **`×`** button, `Esc`, or `Ctrl+W`.
 - **`Ctrl+A`** toggles an optional slim Space & Artifact list sidebar (`Alt+↑` / `Alt+↓` or `Ctrl+]` select an item, `Ctrl+O` toggles the right-side Preview Panel).

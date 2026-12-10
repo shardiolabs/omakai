@@ -1133,6 +1133,36 @@ fn doctor_without_the_daemon_is_exit_1() {
     assert!(run.stdout.lines().nth(1).unwrap().contains("omakai model"), "{}", run.stdout);
 }
 
+/// The chat and the bar widget run commands with no input. Asking for a Space's instructions
+/// that way prints them; only text given as words or piped in replaces them.
+#[test]
+fn space_instructions_are_printed_not_erased_when_nothing_is_piped_in() {
+    let fake = Fake::down();
+    let data_dir = fake.dir.path().join("data");
+    let space = |args: &[&str], stdin: Stdio| {
+        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+            .arg("space")
+            .args(args)
+            .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+            .env("OMAKAI_CONFIG_DIR", fake.config())
+            .env("OMAKAI_DATA_DIR", &data_dir)
+            .current_dir(fake.dir.path())
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        Run::from(out)
+    };
+    let made = space(&["new", "trip", "--instructions", "Keep prices in JPY."], Stdio::null());
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    for _ in 0..2 {
+        let shown = space(&["instructions", "trip"], Stdio::null());
+        assert_eq!((shown.code, shown.stdout.trim()), (0, "Keep prices in JPY."), "{}", shown.stderr);
+    }
+    let set = space(&["instructions", "trip", "Use", "USD."], Stdio::null());
+    assert!(set.stdout.contains("Updated instructions"), "{}", set.stdout);
+    assert_eq!(space(&["instructions", "trip"], Stdio::null()).stdout.trim(), "Use USD.");
+}
+
 #[test]
 fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_stdout() {
     let rt = tokio::runtime::Runtime::new().unwrap();
