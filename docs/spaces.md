@@ -50,4 +50,4 @@ To turn off the daemon's loopback HTTP server, set `artifact_server = false` und
 
 ## Bar widget
 
-The Quickshell bar widget lists your Spaces in Settings (`SPACES`). Selecting a Space attaches quick-ask turns (`omakai ask --space <name>`) to that Space and lists its artifacts for one-click opening.
+The Quickshell bar widget lists your Spaces in Settings (`SPACES`). Selecting a Space attaches quick-ask turns (`omakai ask --space <name>`) to that Space and lists its artifacts for one-click opening. In the ask box, `/space <name>` picks the Space and `/space off` drops it, `/spaces` lists them and `/artifacts` lists their artifacts; the other `/space` and `/artifact` words run the commands above. When an answer saved an artifact, an `Open` button beside it shows it in the preview panel.
