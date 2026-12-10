@@ -28,7 +28,13 @@ fn server_bin() -> String {
 
 /// Reconnect quickly, so a test does not wait out the real backoff.
 fn quick(max_attempts: u32) -> ReconnectPolicy {
-    ReconnectPolicy { base_delay: Duration::from_millis(10), max_attempts, connect_timeout: Duration::from_secs(20) }
+    ReconnectPolicy {
+        base_delay: Duration::from_millis(10),
+        max_attempts,
+        connect_timeout: Duration::from_secs(20),
+        // Longer than any test: no connection here counts as having stayed up.
+        stable_after: Duration::from_secs(600),
+    }
 }
 
 struct Fixture {
@@ -52,6 +58,11 @@ impl Fixture {
         self.server_with(name, extended, "")
     }
 
+    /// The extended server, misbehaving as `flag` says (see examples/mcp_test_server.rs).
+    fn misbehaving(&self, name: &str, flag: &str) -> String {
+        self.server_with(name, true, "").replace("[\"--extended\"]", &format!("[\"--extended\", {flag:?}]"))
+    }
+
     /// `server`, with more lines for its table in `mcp.toml`.
     fn server_with(&self, name: &str, extended: bool, more: &str) -> String {
         let args = if extended { "args = [\"--extended\"]\n" } else { "" };
@@ -70,12 +81,24 @@ impl Fixture {
     }
 
     async fn start(&self, toml: &str, config: &Config, reconnect: ReconnectPolicy) -> Arc<McpHost> {
+        self.start_refreshing(toml, config, reconnect, Duration::from_millis(50)).await
+    }
+
+    /// `start`, reading a changed tool list at most once per `tools_refresh_interval`.
+    async fn start_refreshing(
+        &self,
+        toml: &str,
+        config: &Config,
+        reconnect: ReconnectPolicy,
+        tools_refresh_interval: Duration,
+    ) -> Arc<McpHost> {
         std::fs::write(&self.path, toml).unwrap();
         let options = HostOptions {
             config_path: self.path.clone(),
             tokens: Arc::new(MemoryTokenStore::new()),
             login_timeout: Duration::from_secs(5),
             reconnect,
+            tools_refresh_interval,
         };
         McpHost::start_with(config, options).await.unwrap()
     }
@@ -215,6 +238,96 @@ async fn a_changed_tool_list_is_read_again() {
 }
 
 #[tokio::test]
+async fn a_server_that_keeps_announcing_changes_is_not_listed_in_a_loop() {
+    let fx = Fixture::new();
+    let interval = Duration::from_millis(250);
+    // Every `tools/list` it answers is followed by another `tools/list_changed`.
+    let host = fx.start_refreshing(&fx.misbehaving("noisy", "--noisy"), &Config::default(), quick(3), interval).await;
+    assert_eq!(info(&host, "noisy").await.state, "connected");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let listed = fx.count("noisy", "list");
+    // Once to connect, once for the first notification, then once per interval: six at most
+    // in this time, where a loop would have made thousands.
+    assert!((2..=7).contains(&listed), "tools/list was asked {listed} times in 1.1 s");
+
+    // It is still connected and usable, and was never restarted.
+    let out = tool(&host, "noisy__echo").await.call(json!({}), &ctx()).await;
+    assert_eq!((out.content.as_str(), out.is_error), ("ok", false));
+    assert_eq!(fx.count("noisy", "start"), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_change_announced_while_connecting_is_not_lost() {
+    let fx = Fixture::new();
+    // The tool is added, and announced, while the first `tools/list` is still being answered:
+    // the host has no connection to apply it to yet.
+    let host = fx.start(&fx.misbehaving("late", "--late-tool"), &Config::default(), quick(3)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !names(&host).await.contains(&"late__dynamic_ping".to_string()) {
+        assert!(Instant::now() < deadline, "the late tool never showed up: {:?}", names(&host).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fx.count("late", "start"), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_that_connects_and_stops_at_once_runs_into_the_limit() {
+    let fx = Fixture::new();
+    // It answers `initialize` and `tools/list` and then exits, every time it is started.
+    let toml = fx.misbehaving("brief", "--stop-after-list");
+    let started = Instant::now();
+    let host = fx.start(&toml, &Config::default(), quick(3)).await;
+
+    // Looking is what notices a stopped server, so keep looking.
+    let gave_up = wait_for(&host, "brief", "given up on", |s| s.detail.as_deref().is_some_and(|d| d.contains("given up"))).await;
+    assert_eq!((gave_up.state.as_str(), gave_up.tools), ("error", 0));
+    let detail = gave_up.detail.as_deref().unwrap();
+    assert!(detail.contains("Restart it with: omakai mcp enable brief"), "{detail}");
+    assert_eq!(fx.count("brief", "start"), 4, "the first start and three attempts");
+    // Each attempt waited its turn: 10, 20 and 40 ms.
+    assert!(started.elapsed() >= Duration::from_millis(70), "{:?}", started.elapsed());
+
+    // Nothing starts it again.
+    for _ in 0..10 {
+        assert!(names(&host).await.is_empty());
+        assert_eq!(info(&host, "brief").await.state, "error");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(fx.count("brief", "start"), 4);
+
+    // Enabling it by hand gives it its attempts back.
+    host.set_enabled("brief", true).await.unwrap();
+    wait_for(&host, "brief", "given up on again", |s| s.detail.as_deref().is_some_and(|d| d.contains("given up"))).await;
+    assert_eq!(fx.count("brief", "start"), 8);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_stayed_up_starts_the_count_again() {
+    let fx = Fixture::new();
+    // One attempt only, and a connection counts as having stayed up after 300 ms.
+    let policy = ReconnectPolicy { stable_after: Duration::from_millis(300), ..quick(1) };
+    let host = fx.start(&fx.server("test", false), &Config::default(), policy).await;
+
+    for starts in [2, 3] {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        tool(&host, "test__crash").await.call(json!({}), &ctx()).await;
+        wait_for(&host, "test", "started again", |_| fx.count("test", "start") == starts).await;
+        wait_for(&host, "test", "connected", |s| s.state == "connected").await;
+    }
+
+    // A drop right after reconnecting is the second attempt in a row, and there is only one.
+    tool(&host, "test__crash").await.call(json!({}), &ctx()).await;
+    let gave_up = wait_for(&host, "test", "given up on", |s| s.detail.as_deref().is_some_and(|d| d.contains("given up"))).await;
+    assert_eq!(gave_up.state, "error");
+    assert_eq!(fx.count("test", "start"), 3);
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_dropped_server_is_connected_again_in_the_background() {
     let fx = Fixture::new();
     let host = fx.start(&fx.server("test", false), &Config::default(), quick(5)).await;
@@ -240,7 +353,7 @@ async fn tools_do_not_wait_for_a_server_that_is_down() {
     let toml = format!("{}{}", fx.server("good", false), fx.server("stuck", false));
     // A reconnect that hangs for longer than this test runs.
     let policy =
-        ReconnectPolicy { base_delay: Duration::from_millis(10), max_attempts: 5, connect_timeout: Duration::from_secs(600) };
+        ReconnectPolicy { connect_timeout: Duration::from_secs(600), ..quick(5) };
     let host = fx.start(&toml, &Config::default(), policy).await;
     assert_eq!(names(&host).await.len(), 16);
 
@@ -359,7 +472,7 @@ async fn a_call_that_was_never_sent_runs_once_after_reconnecting() {
     let fx = Fixture::new();
     // The background attempt is an hour away, so the call below has to reconnect by itself.
     let policy =
-        ReconnectPolicy { base_delay: Duration::from_secs(3600), max_attempts: 5, connect_timeout: Duration::from_secs(20) };
+        ReconnectPolicy { base_delay: Duration::from_secs(3600), ..quick(5) };
     let host = fx.start(&fx.server("ext", true), &Config::default(), policy).await;
     let mutate = tool(&host, "ext__mutate").await;
     assert_eq!(mutate.risk(&json!({})).risk, Risk::Ask);

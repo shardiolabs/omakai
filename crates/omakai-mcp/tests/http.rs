@@ -97,6 +97,17 @@ async fn spawn_http(fake: Arc<FakeHttp>) -> String {
     url
 }
 
+/// The options these tests do not care about: nothing here drops or changes its tools.
+fn rest() -> HostOptions {
+    HostOptions {
+        config_path: Default::default(),
+        tokens: Arc::new(MemoryTokenStore::new()),
+        login_timeout: Duration::from_secs(5),
+        reconnect: omakai_mcp::ReconnectPolicy::default(),
+        tools_refresh_interval: Duration::from_secs(1),
+    }
+}
+
 fn ctx() -> ToolCtx {
     ToolCtx { session: "s".into(), cwd: Path::new("/").into(), cancel: CancellationToken::new() }
 }
@@ -123,7 +134,7 @@ async fn custom_http_headers_expand_secret_and_env_and_keep_literal_braces() {
     let tokens = Arc::new(MemoryTokenStore::new());
     let host = McpHost::start_with(
         &Config::default(),
-        HostOptions { config_path: path.clone(), tokens: tokens.clone(), login_timeout: Duration::from_secs(5), reconnect: omakai_mcp::ReconnectPolicy::default() },
+        HostOptions { config_path: path.clone(), tokens: tokens.clone(), ..rest() },
     )
     .await
     .unwrap();
@@ -250,7 +261,7 @@ async fn cross_origin_redirect_never_leaks_custom_headers() {
     let tokens = Arc::new(MemoryTokenStore::new());
     let host = McpHost::start_with(
         &Config::default(),
-        HostOptions { config_path: path, tokens, login_timeout: Duration::from_secs(5), reconnect: omakai_mcp::ReconnectPolicy::default() },
+        HostOptions { config_path: path, tokens, ..rest() },
     )
     .await
     .unwrap();
@@ -315,7 +326,7 @@ async fn same_origin_redirect_is_followed_with_custom_headers() {
     let tokens = Arc::new(MemoryTokenStore::new());
     let host = McpHost::start_with(
         &Config::default(),
-        HostOptions { config_path: path, tokens, login_timeout: Duration::from_secs(5), reconnect: omakai_mcp::ReconnectPolicy::default() },
+        HostOptions { config_path: path, tokens, ..rest() },
     )
     .await
     .unwrap();

@@ -42,6 +42,7 @@ impl Fixture {
             login_timeout: Duration::from_secs(5),
             // What a server that drops does next is covered in tests/lifecycle.rs.
             reconnect: ReconnectPolicy { max_attempts: 0, ..ReconnectPolicy::default() },
+            tools_refresh_interval: Duration::from_millis(50),
         }
     }
 

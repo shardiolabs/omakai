@@ -190,6 +190,7 @@ impl Fixture {
             tokens: self.tokens.clone(),
             login_timeout,
             reconnect: ReconnectPolicy::default(),
+            tools_refresh_interval: Duration::from_secs(1),
         };
         McpHost::start_with(&Config::default(), options).await.unwrap()
     }

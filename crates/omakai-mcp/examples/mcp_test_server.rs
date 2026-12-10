@@ -1,6 +1,9 @@
 //! A tiny MCP server over stdio, used only by this crate's tests.
 //! Pass `--extended` to expose resources, resource templates, prompts, dynamic `tools/list_changed`,
-//! and tools that exit before answering. Calls that matter are appended to the file named by
+//! and tools that exit before answering. With `--extended`, three more flags make it misbehave:
+//! `--noisy` sends `tools/list_changed` after every answer to `tools/list`, `--late-tool` adds a
+//! tool and says so while its first `tools/list` is being answered, and `--stop-after-list` exits
+//! shortly after answering `tools/list`. Calls that matter are appended to the file named by
 //! `OMAKAI_CALL_LOG`, so a test can count how often a tool really ran. While the file named by
 //! `OMAKAI_TEST_DOWN_FILE` exists the server does not start: it hangs if the file says `hang`,
 //! and exits with an error otherwise.
@@ -98,6 +101,9 @@ impl TestServer {
 #[derive(Clone, Default)]
 struct ExtendedServer {
     dynamic_enabled: Arc<AtomicBool>,
+    noisy: bool,
+    late_tool: bool,
+    stop_after_list: bool,
 }
 
 fn empty_schema() -> Arc<rmcp::model::JsonObject> {
@@ -134,8 +140,24 @@ impl ServerHandler for ExtendedServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        record_call("list");
+        if self.noisy {
+            let peer = context.peer.clone();
+            tokio::spawn(async move {
+                // After the answer, like a server that takes its own listing for a change.
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                let _ = peer.notify_tool_list_changed().await;
+            });
+        }
+        if self.stop_after_list {
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                std::process::exit(1);
+            });
+        }
+        let late = self.late_tool && !self.dynamic_enabled.load(Ordering::SeqCst);
         let mut tools = vec![
             Tool::new("echo", "Echo back fixed text", empty_schema())
                 .with_annotations(ToolAnnotations::new().read_only(true)),
@@ -147,7 +169,11 @@ impl ServerHandler for ExtendedServer {
             Tool::new("read_and_drop_once", "Read-only tool that crashes on first call, succeeds on retry", empty_schema())
                 .with_annotations(ToolAnnotations::new().read_only(true)),
         ];
-        if self.dynamic_enabled.load(Ordering::SeqCst) {
+        if late {
+            // This answer is out of date before it is sent.
+            self.dynamic_enabled.store(true, Ordering::SeqCst);
+            let _ = context.peer.notify_tool_list_changed().await;
+        } else if self.dynamic_enabled.load(Ordering::SeqCst) {
             tools.push(
                 Tool::new("dynamic_ping", "Dynamically added tool", empty_schema())
                     .with_annotations(ToolAnnotations::new().read_only(true)),
@@ -278,7 +304,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(4);
     }
     if std::env::args().any(|a| a == "--extended") {
-        let service = ExtendedServer::default().serve(rmcp::transport::stdio()).await?;
+        let has = |flag: &str| std::env::args().any(|a| a == flag);
+        let server = ExtendedServer {
+            noisy: has("--noisy"),
+            late_tool: has("--late-tool"),
+            stop_after_list: has("--stop-after-list"),
+            ..ExtendedServer::default()
+        };
+        let service = server.serve(rmcp::transport::stdio()).await?;
         service.waiting().await?;
     } else {
         let service = TestServer.serve(rmcp::transport::stdio()).await?;

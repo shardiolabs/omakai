@@ -10,7 +10,7 @@ use rmcp::model::{
 use rmcp::{Peer, RoleClient, ServiceError};
 use serde_json::{Value, json};
 use std::sync::Weak;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Per-server approval overrides from `mcp.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,7 +257,7 @@ impl McpTool {
     /// Listing takes nothing from the model and only names what the server offers. Reading a
     /// resource or fetching a prompt sends a URI or arguments the model chose to a server that
     /// never declared the request harmless, so it asks like a tool with no read-only hint.
-    fn is_read_only(&self) -> bool {
+    pub(crate) fn is_read_only(&self) -> bool {
         match self.kind {
             McpToolKind::Tool { read_only } => read_only,
             McpToolKind::ListResources | McpToolKind::ListPrompts => true,
@@ -270,11 +270,18 @@ impl McpTool {
         host.live_peer(&self.server).await
     }
 
-    async fn reconnect_peer(&self, failed_gen: u64, force_drop: bool, ctx: &ToolCtx) -> ReconnectOutcome {
+    async fn reconnect_peer(
+        &self,
+        failed_gen: u64,
+        force_drop: bool,
+        ctx: &ToolCtx,
+        deadline: Instant,
+    ) -> ReconnectOutcome {
         let Some(host) = self.host.upgrade() else {
             return ReconnectOutcome::Unavailable;
         };
-        host.reconnect_for_call(&self.server, failed_gen, force_drop, self.timeout, &ctx.cancel).await
+        let left = deadline.saturating_duration_since(Instant::now());
+        host.reconnect_for_call(&self.server, failed_gen, force_drop, left, &ctx.cancel).await
     }
 
     async fn notify_transport_error(&self, failed_gen: u64) {
@@ -283,7 +290,7 @@ impl McpTool {
         }
     }
 
-    async fn execute_once(&self, peer: &Peer<RoleClient>, args: &Value, ctx: &ToolCtx) -> CallOutcome {
+    async fn execute_once(&self, peer: &Peer<RoleClient>, args: &Value, ctx: &ToolCtx, deadline: Instant) -> CallOutcome {
         match self.kind {
             McpToolKind::Tool { .. } => {
                 let mut params = CallToolRequestParams::new(self.tool.clone());
@@ -301,7 +308,7 @@ impl McpTool {
                         );
                     }
                 }
-                match self.await_rpc(ctx, peer.call_tool(params)).await {
+                match self.await_rpc(ctx, deadline, peer.call_tool(params)).await {
                     RpcResult::Cancelled => CallOutcome::Done(self.cancelled_output()),
                     RpcResult::TimedOut => CallOutcome::Done(self.timeout_output()),
                     RpcResult::Err(e) => CallOutcome::Error(e),
@@ -313,14 +320,14 @@ impl McpTool {
                 }
             }
             McpToolKind::ListResources => {
-                let resources = match self.await_rpc(ctx, peer.list_all_resources()).await {
+                let resources = match self.await_rpc(ctx, deadline, peer.list_all_resources()).await {
                     RpcResult::Cancelled => return CallOutcome::Done(self.cancelled_output()),
                     RpcResult::TimedOut => return CallOutcome::Done(self.timeout_output()),
                     RpcResult::Err(e) => return CallOutcome::Error(e),
                     RpcResult::Ok(list) => list,
                 };
                 // Resource templates are optional; ignore errors when unsupported, while still honoring cancellation.
-                let templates = match self.await_rpc(ctx, peer.list_all_resource_templates()).await {
+                let templates = match self.await_rpc(ctx, deadline, peer.list_all_resource_templates()).await {
                     RpcResult::Cancelled => return CallOutcome::Done(self.cancelled_output()),
                     RpcResult::Ok(list) => list,
                     RpcResult::TimedOut | RpcResult::Err(_) => Vec::new(),
@@ -336,7 +343,7 @@ impl McpTool {
                     );
                 };
                 let params = ReadResourceRequestParams::new(uri.to_string());
-                match self.await_rpc(ctx, peer.read_resource(params)).await {
+                match self.await_rpc(ctx, deadline, peer.read_resource(params)).await {
                     RpcResult::Cancelled => CallOutcome::Done(self.cancelled_output()),
                     RpcResult::TimedOut => CallOutcome::Done(self.timeout_output()),
                     RpcResult::Err(e) => CallOutcome::Error(e),
@@ -346,7 +353,7 @@ impl McpTool {
                     }
                 }
             }
-            McpToolKind::ListPrompts => match self.await_rpc(ctx, peer.list_all_prompts()).await {
+            McpToolKind::ListPrompts => match self.await_rpc(ctx, deadline, peer.list_all_prompts()).await {
                 RpcResult::Cancelled => CallOutcome::Done(self.cancelled_output()),
                 RpcResult::TimedOut => CallOutcome::Done(self.timeout_output()),
                 RpcResult::Err(e) => CallOutcome::Error(e),
@@ -385,7 +392,7 @@ impl McpTool {
                         }
                     }
                 }
-                match self.await_rpc(ctx, peer.get_prompt(params)).await {
+                match self.await_rpc(ctx, deadline, peer.get_prompt(params)).await {
                     RpcResult::Cancelled => CallOutcome::Done(self.cancelled_output()),
                     RpcResult::TimedOut => CallOutcome::Done(self.timeout_output()),
                     RpcResult::Err(e) => CallOutcome::Error(e),
@@ -398,11 +405,13 @@ impl McpTool {
         }
     }
 
-    async fn await_rpc<T, F>(&self, ctx: &ToolCtx, fut: F) -> RpcResult<T>
+    /// `deadline` is that of the whole call, so reconnecting and repeating share one
+    /// `call_timeout_secs` with the first try.
+    async fn await_rpc<T, F>(&self, ctx: &ToolCtx, deadline: Instant, fut: F) -> RpcResult<T>
     where
         F: std::future::Future<Output = Result<T, ServiceError>>,
     {
-        let call = tokio::time::timeout(self.timeout, fut);
+        let call = tokio::time::timeout_at(deadline.into(), fut);
         tokio::select! {
             _ = ctx.cancel.cancelled() => RpcResult::Cancelled,
             result = call => match result {
@@ -504,6 +513,9 @@ impl Tool for McpTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        // One budget for everything this call does: the request, a reconnection and the one
+        // repeat. Without it a read-only call could take three times `call_timeout_secs`.
+        let deadline = Instant::now() + self.timeout;
         // If the host already reconnected to a newer generation in the background, use it directly.
         let (mut peer, mut generation) = match self.current_live_peer().await {
             Some((fresh, fresh_gen)) if fresh_gen > self.generation => (fresh, fresh_gen),
@@ -514,7 +526,7 @@ impl Tool for McpTool {
         // yet, so reconnecting once is safe even for non-read-only tools.
         let mut reconnected = false;
         if peer.is_transport_closed() {
-            match self.reconnect_peer(generation, false, ctx).await {
+            match self.reconnect_peer(generation, false, ctx, deadline).await {
                 ReconnectOutcome::Peer(fresh, fresh_gen) => {
                     peer = fresh;
                     generation = fresh_gen;
@@ -535,14 +547,14 @@ impl Tool for McpTool {
             }
         }
 
-        match self.execute_once(&peer, &args, ctx).await {
+        match self.execute_once(&peer, &args, ctx, deadline).await {
             CallOutcome::Done(output) => output,
             CallOutcome::Error(err) if err.is_authorization_required() => self.service_error_output(err),
             CallOutcome::Error(err) if is_transport_failure(&err) => {
                 if self.safe_to_repeat() && !reconnected {
                     // Read-only tools (including resources/prompts) are safe to retry once after a drop.
-                    match self.reconnect_peer(generation, true, ctx).await {
-                        ReconnectOutcome::Peer(fresh, fresh_gen) => match self.execute_once(&fresh, &args, ctx).await {
+                    match self.reconnect_peer(generation, true, ctx, deadline).await {
+                        ReconnectOutcome::Peer(fresh, fresh_gen) => match self.execute_once(&fresh, &args, ctx, deadline).await {
                             CallOutcome::Done(output) => output,
                             CallOutcome::Error(retry_err) => {
                                 if is_transport_failure(&retry_err) {
