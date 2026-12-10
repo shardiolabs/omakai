@@ -804,7 +804,7 @@ fn from_transcript(entry: TranscriptEntry) -> Entry {
             call_id: String::new(),
             tool: entry.tool.unwrap_or_else(|| "tool".into()),
             summary: render::first_line(&entry.text).to_string(),
-            done: Some(true),
+            done: Some(!entry.failed),
             preview: String::new(),
         },
         _ => Entry::Assistant(entry.text),
@@ -1076,9 +1076,9 @@ mod tests {
         Reply::Transcript {
             session: SessionInfo { id: id.into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() },
             entries: vec![
-                TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None },
-                TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()) },
-                TranscriptEntry { role: "assistant".into(), text: "nord".into(), tool: None },
+                TranscriptEntry { role: "user".into(), text: "theme?".into(), tool: None, failed: false },
+                TranscriptEntry { role: "tool".into(), text: "omarchy theme current\nnord".into(), tool: Some("omarchy".into()), failed: false },
+                TranscriptEntry { role: "assistant".into(), text: "nord".into(), tool: None, failed: false },
             ],
         }
     }

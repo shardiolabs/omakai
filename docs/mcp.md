@@ -37,7 +37,7 @@ omakai mcp secret set docs token
 omakai mcp add docs https://example.com/mcp --header 'Authorization=Bearer ${secret:token}'
 ```
 
-`omakai mcp secret set` asks for the value without showing it, or reads one line from stdin; the value is never an argument. It needs a terminal: in the chat, `/mcp secret set` answers with the command to run instead. Secrets are kept where the OAuth tokens are, one set per server. The order does not matter: a server whose secret is missing says so in `omakai mcp list`, with the command to store it, and connects as soon as the secret is stored.
+`omakai mcp secret set` asks for the value without showing it, or reads one line from stdin; the value is never an argument. It needs a terminal: in the chat, `/mcp secret set` answers with the command to run instead. Secrets are kept where the OAuth tokens are, one set per server. The order does not matter: a server whose secret is missing says so in `omakai mcp list`, with the command to store it, and connects as soon as the secret is stored. A secret stored for a server that is not there yet is kept, and `omakai mcp secret set` says so, in case the name was mistyped.
 
 ```
 omakai mcp secret list docs    # the names, never the values

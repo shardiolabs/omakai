@@ -305,6 +305,14 @@ async fn mcp_secret(action: McpSecretCmd) -> Result<()> {
             let reply = client.call(Call::McpSecretSet { server: server.clone(), key: key.clone(), value }).await?;
             let Reply::Ok = reply else { return Err(unexpected(&reply)) };
             say(&format!("Saved secret `{key}` for `{server}`. Reference it as ${{secret:{key}}}."));
+            // A secret may be stored before its server is added, but a mistyped name should not pass unseen.
+            if let Reply::McpServers { servers } = client.call(Call::McpList).await?
+                && !servers.iter().any(|s| s.name == *server)
+            {
+                say(&format!(
+                    "There is no MCP server named `{server}` yet. Add it with: omakai mcp add {server} <url>, or forget the secret with: omakai mcp secret clear {server} {key}"
+                ));
+            }
         }
         McpSecretCmd::List { server } => {
             let reply = client.call(Call::McpSecretList { server: server.clone() }).await?;
@@ -363,6 +371,9 @@ fn ask_key(prompt: &str) -> Result<String> {
 pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     use omakai_channels::store;
     let dir = store::dir();
+    // What to say once the daemon has read the files again.
+    let mut connects = false;
+    let mut note = None;
     // Files first, then the daemon is told to read them again.
     match action {
         None => {
@@ -407,6 +418,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             store::save_key(&dir, &name, &key).map_err(|e| Usage(format!("{e:#} Nothing was saved.")))?;
             store::save(&dir, &name, &file)?;
             say(&format!("Saved. The key is in {}, readable only by you.", store::key_path(&dir, &name).display()));
+            connects = true;
         }
         Some(ChannelCmd::Remove { name }) => {
             // Read before removing: what to do at the service depends on the kind.
@@ -416,11 +428,20 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             }
             say(&format!("Removed `{name}` and its key. {}", service(&kind).after_remove));
         }
-        Some(ChannelCmd::Enable { name }) => edit_channel(&dir, &name, |f| f.enabled = true)?,
+        Some(ChannelCmd::Enable { name }) => {
+            edit_channel(&dir, &name, |f| f.enabled = true)?;
+            connects = true;
+        }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
         Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
             let approvals = approvals_mode(&mode).map_err(Usage)?;
-            edit_channel(&dir, &name, |f| f.approvals = approvals.into())?;
+            let mut before = String::new();
+            edit_channel(&dir, &name, |f| before = std::mem::replace(&mut f.approvals, approvals.into()))?;
+            // The daemon drops the channel's conversation with the mode, so nothing allowed
+            // for the session under the old mode carries over.
+            if before != approvals {
+                note = Some(format!("The next message to `{name}` starts a new conversation."));
+            }
         }
     }
     let mut client = Client::connect().await?;
@@ -428,8 +449,11 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
     // Give a new connection a moment, so the list shows whether the key was accepted.
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let reply = client.call(Call::ChannelsList).await?;
-    if matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
+    if connects && matches!(&reply, Reply::Channels { channels } if channels.iter().any(|c| c.state == "connected")) {
         say("Connected. Send a message to your bot or agent chat to start talking.");
+    }
+    if let Some(note) = note {
+        say(&note);
     }
     say_channels(reply, false)
 }
@@ -563,10 +587,15 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
         }
         Some(SkillCmd::Install { source, name, force }) => {
             let source = resolve_skill_source(&source)?;
+            let params_source = source.clone();
             let params = SkillInstallParams { source, name, force };
             let reply = Client::connect().await?.call(Call::SkillInstall(params)).await?;
             let Reply::Skill { skill } = reply else { return Err(unexpected(&reply)) };
             say(&format!("Installed {} ({}). New chats use it.", skill.info.name, skill.info.path));
+            let links = symlinks_in(std::path::Path::new(&params_source));
+            if !links.is_empty() {
+                say(&format!("Left out, because a skill cannot carry symbolic links: {}", links.join(", ")));
+            }
         }
         Some(SkillCmd::Reload) => {
             let mut client = Client::connect().await?;
@@ -600,6 +629,29 @@ pub async fn skill(action: Option<SkillCmd>) -> Result<()> {
 
 /// Keep URLs as-is so the daemon validates the scheme; expand `~` and relative local paths
 /// against cwd so the daemon receives an unambiguous absolute path.
+/// The symbolic links in a skill directory, as paths inside it. The daemon never copies
+/// them; this is only to say so.
+fn symlinks_in(dir: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_symlink() {
+                out.push(path.strip_prefix(root).unwrap_or(&path).display().to_string());
+            } else if kind.is_dir() && depth < 8 && !entry.file_name().to_string_lossy().starts_with('.') {
+                walk(root, &path, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, 0, &mut out);
+    }
+    out.sort();
+    out
+}
+
 fn resolve_skill_source(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

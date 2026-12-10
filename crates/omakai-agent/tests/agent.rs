@@ -592,7 +592,7 @@ async fn sessions_and_transcript() {
                 view,
                 [
                     ("user", "which theme is active right now?\nsecond line", None),
-                    ("tool", "{\"command\":\"theme current\"}\ntheme is nord", Some("omarchy")),
+                    ("tool", "theme current\ntheme is nord", Some("omarchy")),
                     ("assistant", "It is nord.", None),
                 ]
             );
