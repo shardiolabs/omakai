@@ -2,13 +2,22 @@
 //!
 //! Each entry was checked against its vendor's own documentation. A package the vendor has
 //! deprecated or archived does not belong here: drop the entry instead of keeping it.
+//!
+//! A local preset downloads and runs someone else's program, so its target names one exact
+//! version: what runs is what was looked at when the entry was written, not whatever was
+//! published since. A test refuses a target without one. To move a preset forward, read the
+//! vendor's release notes, change the version here and in `docs/mcp.md`, and say so in the
+//! pull request; see this crate's `AGENTS.md`.
 
 use crate::config::{quote, validate_new_name};
 use anyhow::{Result, bail};
 use omakai_proto::McpAddParams;
 
-/// Where a value given with `--env` ends up. Said wherever a key is asked for.
-const STORED: &str = "stored in ~/.config/omakai/mcp.toml (mode 0600)";
+/// Where a value given with `--env` ends up, said wherever a key is asked for. The path is
+/// the one in use, which `OMAKAI_CONFIG_DIR` or `XDG_CONFIG_HOME` may have moved.
+pub fn key_storage() -> String {
+    format!("stored in {} (mode 0600)", omakai_proto::paths::config_dir().join("mcp.toml").display())
+}
 
 /// One connector in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +46,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "filesystem",
         description: "Read and edit files inside the directories you allow",
-        target: "npx -y @modelcontextprotocol/server-filesystem",
+        target: "npx -y @modelcontextprotocol/server-filesystem@2.4.2",
         auth: Auth::None,
         needs: "Node.js (npx)",
         argument: Some("<directory>"),
@@ -45,7 +54,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "fetch",
         description: "Fetch a web page as readable text",
-        target: "uvx mcp-server-fetch",
+        target: "uvx --from mcp-server-fetch==2026.12.5 mcp-server-fetch",
         auth: Auth::None,
         needs: "uv (uvx)",
         argument: None,
@@ -53,7 +62,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "memory",
         description: "Notes that last across sessions, kept as a knowledge graph",
-        target: "npx -y @modelcontextprotocol/server-memory",
+        target: "npx -y @modelcontextprotocol/server-memory@2.2.3",
         auth: Auth::None,
         needs: "Node.js (npx)",
         argument: None,
@@ -61,7 +70,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "playwright",
         description: "Open and drive web pages in a browser",
-        target: "npx -y @playwright/mcp@latest",
+        target: "npx -y @playwright/mcp@0.0.86",
         auth: Auth::None,
         needs: "Node.js (npx)",
         argument: None,
@@ -93,7 +102,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "github",
         description: "Issues, pull requests, repositories and code search",
-        target: "docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server",
+        target: "docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server:v2.3.0",
         auth: Auth::Env("GITHUB_PERSONAL_ACCESS_TOKEN"),
         needs: "Docker",
         argument: None,
@@ -101,7 +110,7 @@ const PRESETS: &[Preset] = &[
     Preset {
         id: "brave-search",
         description: "Web search through the Brave Search API",
-        target: "npx -y @brave/brave-search-mcp-server --transport stdio",
+        target: "npx -y @brave/brave-search-mcp-server@2.2.0 --transport stdio",
         auth: Auth::Env("BRAVE_API_KEY"),
         needs: "Node.js (npx)",
         argument: None,
@@ -175,7 +184,7 @@ impl Preset {
         let needs = if self.needs.is_empty() { String::new() } else { format!(" Needs {}.", self.needs) };
         match self.auth {
             Auth::OAuth => format!("Add with: {add}, then sign in with: omakai mcp login {}", self.id),
-            Auth::Env(var) => format!("Add with: {add}. The value of {var} is {STORED}.{needs}"),
+            Auth::Env(var) => format!("Add with: {add}. The value of {var} is {}.{needs}", key_storage()),
             Auth::None => format!("Add with: {add}. No sign-in or key.{needs}"),
         }
     }
@@ -185,7 +194,7 @@ impl Preset {
     pub fn added_hint(&self, name: &str) -> Option<String> {
         match self.auth {
             Auth::OAuth => Some(format!("Sign in with: omakai mcp login {name}")),
-            Auth::Env(var) => Some(format!("The value of {var} is {STORED}.")),
+            Auth::Env(var) => Some(format!("The value of {var} is {}.", key_storage())),
             Auth::None => None,
         }
     }
@@ -214,7 +223,7 @@ impl Preset {
         if let Auth::Env(var) = self.auth
             && !env.iter().any(|(key, value)| key == var && !value.is_empty())
         {
-            bail!("The `{}` preset needs {var}. Run: {add} (the value is {STORED})", self.id);
+            bail!("The `{}` preset needs {var}. Run: {add} (the value is {})", self.id, key_storage());
         }
         if let Some(argument) = self.argument
             && args.is_empty()
@@ -285,6 +294,53 @@ mod tests {
         }
     }
 
+    /// The word of a command line that names what is downloaded, and whether it names one
+    /// exact version of it.
+    fn pinned(target: &str) -> bool {
+        let words: Vec<&str> = target.split(' ').collect();
+        let exact = |version: &str| version.starts_with(|c: char| c.is_ascii_digit()) && version != "latest";
+        match words[0] {
+            // `npx -y <package>@<version>`: the last `@`, since a scope starts with one.
+            "npx" => words.get(2).and_then(|package| package[1..].rsplit_once('@')).is_some_and(|(_, version)| exact(version)),
+            // `uvx --from <package>==<version> <command>`.
+            "uvx" => words.get(1) == Some(&"--from") && words.get(2).and_then(|package| package.split_once("==")).is_some_and(|(_, version)| exact(version)),
+            // `docker run ... <image>:<tag>`: a tag that is a version, not `latest` or a branch.
+            "docker" => words
+                .iter()
+                .find(|word| word.contains('/'))
+                .and_then(|image| image.rsplit_once(':'))
+                .is_some_and(|(_, tag)| exact(tag.trim_start_matches('v'))),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_local_preset_names_one_exact_version_of_what_it_runs() {
+        for (target, expected) in [
+            ("npx -y @scope/pkg@1.2.3", true),
+            ("npx -y pkg@0.0.86 --flag", true),
+            ("npx -y @scope/pkg", false),
+            ("npx -y pkg@latest", false),
+            ("uvx --from pkg==2026.1.2 pkg", true),
+            ("uvx pkg", false),
+            ("docker run -i --rm -e KEY ghcr.io/vendor/image:v1.2.3", true),
+            ("docker run -i --rm ghcr.io/vendor/image", false),
+            ("docker run -i --rm ghcr.io/vendor/image:latest", false),
+            ("some-binary", false),
+        ] {
+            assert_eq!(pinned(target), expected, "{target}");
+        }
+        for preset in catalog().iter().filter(|preset| preset.transport() == "stdio") {
+            assert!(pinned(preset.target), "`{}` runs `{}`, which names no exact version", preset.id, preset.target);
+        }
+    }
+
+    #[test]
+    fn where_a_key_is_stored_is_the_path_in_use() {
+        let path = omakai_proto::paths::config_dir().join("mcp.toml");
+        assert_eq!(key_storage(), format!("stored in {} (mode 0600)", path.display()));
+    }
+
     #[test]
     fn find_preset_ignores_case_and_spaces() {
         assert_eq!(find_preset("linear").map(|p| p.id), Some("linear"));
@@ -300,7 +356,7 @@ mod tests {
         let fs = find_preset("filesystem").unwrap();
         let params = fs.build_params(options(Some("docs"), &["/srv/my folder", "/srv/b"], &[])).unwrap();
         assert_eq!(params.name, "docs");
-        assert_eq!(params.target, "npx -y @modelcontextprotocol/server-filesystem '/srv/my folder' /srv/b");
+        assert_eq!(params.target, format!("{} '/srv/my folder' /srv/b", fs.target));
 
         let gh = find_preset("github").unwrap();
         let params = gh.build_params(options(Some("gh"), &[], &[("GITHUB_PERSONAL_ACCESS_TOKEN", "tok123")])).unwrap();

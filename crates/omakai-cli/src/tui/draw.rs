@@ -160,8 +160,9 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
                 McpTab::Configured => modal.servers.len().max(1),
                 McpTab::Catalog => modal.presets().len().max(1),
             };
-            // Tabs, blank, the list, blank, two lines of detail, two of footer.
-            let inner = popup(frame, transcript, " MCP Connectors ", rows + 7);
+            // Tabs, blank, the list, blank, three lines of detail (the longest preset's whole
+            // command and what it needs), two of footer.
+            let inner = popup(frame, transcript, " MCP Connectors ", rows + 8);
             mcp_modal(frame, inner, modal);
         }
         Overlay::Skills(modal) => match &modal.view {
@@ -293,7 +294,7 @@ fn mcp_modal(frame: &mut Frame, area: Rect, modal: &McpModal) {
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(2),
     ])
     .areas(area);
@@ -368,18 +369,17 @@ fn mcp_modal(frame: &mut Frame, area: Rect, modal: &McpModal) {
             }
         }
         McpTab::Catalog => {
-            let rows = render::mcp_catalog_rows(modal.presets());
-            let lines = list_lines(rows, modal.selected_preset, |_| false, list_area);
+            let lines = list_lines(modal.catalog_rows(), modal.selected_preset, |_| false, list_area);
             frame.render_widget(Paragraph::new(lines), list_area);
         }
     }
 
-    // Two lines each, wrapped: a setup command or an error with its next step is longer than
+    // Wrapped, three lines and two: a setup command or an error with its next step is longer than
     // the popup is wide, and cutting it would drop the part to act on.
     let wrap = Wrap { trim: true };
     frame.render_widget(Paragraph::new(Line::styled(modal.detail_line(), dim())).wrap(wrap), detail_area);
 
-    let footer_style = if modal.confirm_remove.is_some() {
+    let footer_style = if modal.confirm_remove.is_some() || modal.confirm_add.is_some() {
         Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else if modal.error.is_some() && modal.busy.is_none() {
         Style::new().fg(Color::Red)
@@ -644,6 +644,27 @@ mod tests {
         app.overlay = Overlay::Mcp(modal);
         let lines = screen(&mut app, 96, 24);
         assert!(lines.iter().any(|l| l.contains("filesystem")), "{lines:?}");
+        let lines = screen(&mut app, 96, 40);
+        assert!(lines.iter().any(|l| l.contains("linear") && l.contains("(added)")), "{lines:?}");
+        // On a terminal 80 wide, what each preset runs and what Enter does are on screen
+        // whole, and so is the question asked before one is added.
+        let said = |app: &mut App, text: &str| {
+            let shown: String = screen(app, 80, 30).join(" ").replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(shown.contains(&text), "{text}\nnot in\n{shown}");
+        };
+        for at in 0..omakai_mcp::catalog().len() {
+            let Overlay::Mcp(modal) = &mut app.overlay else { panic!() };
+            modal.selected_preset = at;
+            let detail = modal.detail_line();
+            said(&mut app, &detail);
+            let Overlay::Mcp(modal) = &mut app.overlay else { panic!() };
+            modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE));
+            let footer = modal.footer();
+            said(&mut app, &footer);
+            let Overlay::Mcp(modal) = &mut app.overlay else { panic!() };
+            modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE));
+        }
         for (w, h) in [(20, 6), (4, 3), (1, 1)] {
             let lines = screen(&mut app, w, h);
             assert_eq!(lines.len(), usize::from(h));

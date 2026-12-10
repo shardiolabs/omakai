@@ -1,5 +1,6 @@
 //! The interactive `/mcp` / `/connectors` modal state: two tabs (Configured servers and
-//! curated Catalog presets), keyboard actions, confirmation for removal, and inline status.
+//! curated Catalog presets), keyboard actions, confirmation before a server is removed or a
+//! preset is added, and inline status.
 //! Drawing lives in `draw.rs`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -19,13 +20,13 @@ pub enum McpOutcome {
     Close,
     /// Toggle a configured server's enabled state.
     SetEnabled { name: String, enabled: bool },
-    /// Reload/reconnect: if `Some(name)`, reconnect that enabled server; else reload all.
-    Reconnect(Option<String>),
+    /// Connect an enabled server again.
+    Reconnect(String),
     /// Start OAuth login for a remote HTTP server.
     Login(String),
     /// Remove a configured server (already confirmed by the user).
     Remove(String),
-    /// Add a preset directly (no extra args required).
+    /// Add a preset (already confirmed by the user, who was shown what it runs).
     AddPreset(McpAddParams),
     /// Close the modal and put a command in the input, for the user to finish (a directory).
     Prefill(String),
@@ -39,6 +40,8 @@ pub struct McpModal {
     pub selected_preset: usize,
     /// Server awaiting remove confirmation (`d` pressed).
     pub confirm_remove: Option<String>,
+    /// Preset awaiting add confirmation (`Enter` pressed): exactly what `y` will send.
+    pub confirm_add: Option<McpAddParams>,
     /// Set while a daemon request triggered from the modal is in flight.
     pub busy: Option<String>,
     /// Plain informational message (e.g. next-step hint after adding a preset or auth URL).
@@ -73,6 +76,9 @@ impl McpModal {
             .unwrap_or_else(|| self.selected_server.min(self.servers.len().saturating_sub(1)));
         self.busy = None;
         self.confirm_remove = None;
+        self.confirm_add = None;
+        // What was said about the action that just finished (a sign-in address) is over.
+        self.message = None;
         if let Some((_, hint)) = pending {
             self.tab = McpTab::Configured;
             self.message = Some(hint);
@@ -93,9 +99,27 @@ impl McpModal {
         self.error = None;
     }
 
+    /// The server a preset is already configured as: the one with its name, else one that
+    /// runs the same thing under another name.
+    pub fn configured_as(&self, preset: &Preset) -> Option<&str> {
+        let same_target = |s: &&McpServerInfo| {
+            s.target == preset.target || s.target.strip_prefix(preset.target).is_some_and(|rest| rest.starts_with(' '))
+        };
+        let found = self.servers.iter().find(|s| s.name == preset.id).or_else(|| self.servers.iter().find(same_target));
+        found.map(|s| s.name.as_str())
+    }
+
+    /// The catalog rows, with a mark on the presets that are already configured.
+    pub fn catalog_rows(&self) -> Vec<String> {
+        crate::render::mcp_catalog_rows_marked(self.presets(), |preset| {
+            self.configured_as(preset).map(|name| if name == preset.id { "added".to_string() } else { format!("added as {name}") })
+        })
+    }
+
     pub fn on_error(&mut self, message: String) {
         self.busy = None;
         self.confirm_remove = None;
+        self.confirm_add = None;
         self.pending_added = None;
         self.message = None;
         self.error = Some(message);
@@ -133,6 +157,25 @@ impl McpModal {
             }
             return McpOutcome::Stay;
         }
+        if let Some(params) = self.confirm_add.clone() {
+            // Only `y`: Enter opened this question, so a second Enter must not answer it.
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.confirm_add = None;
+                    let Some(preset) = self.selected_preset() else { return McpOutcome::Stay };
+                    let name = params.name.clone();
+                    self.busy = Some(format!("Adding {name}…"));
+                    let hint = preset.added_hint(&name).unwrap_or_default();
+                    self.pending_added = Some((name.clone(), format!("Added {name}. {hint}").trim_end().to_string()));
+                    return McpOutcome::AddPreset(params);
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.confirm_add = None;
+                }
+                _ => {}
+            }
+            return McpOutcome::Stay;
+        }
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
             return McpOutcome::Close;
         }
@@ -161,14 +204,19 @@ impl McpModal {
                 }
             }
             KeyCode::Char('r') if self.tab == McpTab::Configured => {
-                let target = self.selected_server().filter(|s| s.enabled).map(|s| s.name.clone());
-                self.busy = Some(match &target {
-                    Some(name) => format!("Reconnecting {name}…"),
-                    None => "Reloading MCP servers…".into(),
-                });
-                self.error = None;
-                self.message = None;
-                return McpOutcome::Reconnect(target);
+                // Only the selected server: reloading everything would also read the skills
+                // again and restart the channels, which nobody asked for here.
+                if let Some(server) = self.selected_server() {
+                    let (name, enabled) = (server.name.clone(), server.enabled);
+                    self.error = None;
+                    if !enabled {
+                        self.message = Some(format!("`{name}` is disabled. Enable it with Space; that also connects it."));
+                    } else {
+                        self.busy = Some(format!("Reconnecting {name}…"));
+                        self.message = None;
+                        return McpOutcome::Reconnect(name);
+                    }
+                }
             }
             KeyCode::Char('l') if self.tab == McpTab::Configured => {
                 if let Some(server) = self.selected_server() {
@@ -209,14 +257,17 @@ impl McpModal {
                     if preset.needs_input() {
                         return McpOutcome::Prefill(format!("/mcp add --preset {} ", preset.id));
                     }
+                    // Said here, briefly: the daemon's refusal of a taken name comes later
+                    // and is longer than the footer.
+                    if self.servers.iter().any(|s| s.name == preset.id) {
+                        self.message =
+                            Some(format!("`{0}` is already added. For a second one: /mcp add --preset {0} --name <other>", preset.id));
+                        return McpOutcome::Stay;
+                    }
+                    // Nothing is sent yet: adding a local preset downloads and runs a program,
+                    // so the footer asks first, with the whole command in it.
                     match preset.build_params(PresetOptions::default()) {
-                        Ok(params) => {
-                            let name = params.name.clone();
-                            self.busy = Some(format!("Adding {name}…"));
-                            let hint = preset.added_hint(&name).unwrap_or_default();
-                            self.pending_added = Some((name.clone(), format!("Added {name}. {hint}").trim_end().to_string()));
-                            return McpOutcome::AddPreset(params);
-                        }
+                        Ok(params) => self.confirm_add = Some(params),
                         Err(e) => self.error = Some(format!("{e:#}")),
                     }
                 }
@@ -240,14 +291,20 @@ impl McpModal {
                 None => "No MCP servers configured. Press Tab to browse the catalog.".into(),
             },
             McpTab::Catalog => match self.selected_preset() {
-Some(p) => {
-                    let needs = if p.needs.is_empty() { "Remote".to_string() } else { format!("Needs {}", p.needs) };
-                    match (p.auth, p.argument) {
-                        (Auth::Env(var), _) => format!("{needs} and a key ({var}). Enter shows the command to run."),
-                        (Auth::OAuth, _) => format!("{needs}. Enter adds it; then sign in with l, or: omakai mcp login {}", p.id),
-                        (Auth::None, Some(argument)) => format!("{needs} and {argument}. Enter puts the command in the input to finish."),
-                        (Auth::None, None) => format!("{needs}, no sign-in or key. Enter adds it."),
-                    }
+                // What it runs comes first and whole, so it is read before Enter is pressed.
+                Some(p) => {
+                    let (does, needs) = if p.needs.is_empty() {
+                        (format!("Connects to {}.", p.target), String::new())
+                    } else {
+                        (format!("Runs `{}` without a sandbox.", p.target), format!(" Needs {}.", p.needs))
+                    };
+                    let next = match (p.auth, p.argument) {
+                        (Auth::Env(var), _) => format!("Needs a key ({var}). Enter shows the command to run."),
+                        (Auth::OAuth, _) => "Enter asks, then adds it; then sign in with l.".to_string(),
+                        (Auth::None, Some(argument)) => format!("Needs {argument}. Enter puts the command in the input to finish."),
+                        (Auth::None, None) => "No sign-in or key. Enter asks, then adds it.".to_string(),
+                    };
+                    format!("{does}{needs} {next}")
                 }
                 None => String::new(),
             },
@@ -259,6 +316,10 @@ Some(p) => {
         if let Some(name) = &self.confirm_remove {
             return format!("Remove MCP server `{name}`? [y]es  [n]o");
         }
+        if let Some(params) = &self.confirm_add {
+            let does = if params.target.starts_with("https://") { "Connect to" } else { "Download and run" };
+            return format!("{does} `{}`? [y]es  [n]o", params.target);
+        }
         if let Some(msg) = &self.message {
             return msg.clone();
         }
@@ -269,7 +330,7 @@ Some(p) => {
             return error.clone();
         }
         match self.tab {
-            McpTab::Configured => "↑↓ move · Space/e toggle · r reload · l login · d remove · Tab catalog · Esc close".into(),
+            McpTab::Configured => "↑↓ move · Space/e toggle · r reconnect · l login · d remove · Tab catalog · Esc close".into(),
             McpTab::Catalog => "↑↓ move · Enter add · Tab configured · Esc close".into(),
         }
     }
@@ -332,10 +393,13 @@ mod tests {
         assert_eq!(m.on_key(key(KeyCode::Char('l'))), McpOutcome::Login("linear".into()));
         m.on_auth_url("https://auth.example/login");
         assert!(m.footer().contains("https://auth.example/login"), "{}", m.footer());
+        // Signed in: the address to open is not left on screen.
         m.set_servers(sample_servers());
+        assert_eq!(m.message, None);
+        assert!(!m.footer().contains("auth.example"), "{}", m.footer());
 
         // Reload reconnects the selected enabled server.
-        assert_eq!(m.on_key(key(KeyCode::Char('r'))), McpOutcome::Reconnect(Some("linear".into())));
+        assert_eq!(m.on_key(key(KeyCode::Char('r'))), McpOutcome::Reconnect("linear".into()));
         m.set_servers(sample_servers());
 
         // Remove requires confirmation.
@@ -351,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_http_server_hints_enable_before_login_and_reloads_all() {
+    fn a_disabled_server_is_not_logged_in_to_or_reconnected_and_nothing_is_reloaded() {
         let mut servers = sample_servers();
         servers[1].enabled = false;
         servers[1].state = "disabled".into();
@@ -359,7 +423,9 @@ mod tests {
         m.on_key(key(KeyCode::Down));
         assert_eq!(m.on_key(key(KeyCode::Char('l'))), McpOutcome::Stay);
         assert!(m.footer().contains("Enable `linear` first"), "{}", m.footer());
-        assert_eq!(m.on_key(key(KeyCode::Char('r'))), McpOutcome::Reconnect(None));
+        assert_eq!(m.on_key(key(KeyCode::Char('r'))), McpOutcome::Stay);
+        assert_eq!(m.busy, None);
+        assert!(m.footer().contains("`linear` is disabled"), "{}", m.footer());
     }
 
     #[test]
@@ -375,10 +441,11 @@ mod tests {
         assert!(m.detail_line().starts_with("https://example.com/mcp?…"), "{}", m.detail_line());
         // With nothing configured every key is harmless.
         let mut empty = McpModal::new(vec![]);
-        for c in [' ', 'e', 'l', 'd', 'j', 'k'] {
+        for c in [' ', 'e', 'l', 'd', 'j', 'k', 'r'] {
             assert_eq!(empty.on_key(key(KeyCode::Char(c))), McpOutcome::Stay);
         }
         assert_eq!(empty.confirm_remove, None);
+        assert_eq!(empty.busy, None);
         assert!(empty.detail_line().contains("Tab"), "{}", empty.detail_line());
     }
 
@@ -401,10 +468,12 @@ mod tests {
             m.footer()
         );
 
-        // Move to `linear` (needs_args == false) -> direct AddPreset.
+        // `linear` needs nothing more: Enter asks, with the address, and sends nothing.
         let linear_idx = m.presets().iter().position(|p| p.id == "linear").unwrap();
         m.selected_preset = linear_idx;
-        let outcome = m.on_key(key(KeyCode::Enter));
+        assert_eq!(m.on_key(key(KeyCode::Enter)), McpOutcome::Stay);
+        assert_eq!(m.footer(), "Connect to `https://mcp.linear.app/mcp`? [y]es  [n]o");
+        let outcome = m.on_key(key(KeyCode::Char('y')));
         let McpOutcome::AddPreset(params) = outcome else { panic!("expected AddPreset, got {outcome:?}") };
         assert_eq!(params.name, "linear");
         assert_eq!(params.target, "https://mcp.linear.app/mcp");
@@ -414,5 +483,79 @@ mod tests {
         assert_eq!(m.tab, McpTab::Configured);
         assert_eq!(m.selected_server().unwrap().name, "linear");
         assert!(m.footer().contains("omakai mcp login linear"), "{}", m.footer());
+    }
+
+    fn at_preset(id: &str) -> McpModal {
+        let mut m = McpModal::new(vec![]);
+        m.on_key(key(KeyCode::Tab));
+        m.selected_preset = m.presets().iter().position(|p| p.id == id).unwrap();
+        m
+    }
+
+    #[test]
+    fn a_local_preset_shows_what_it_runs_and_enter_alone_sends_nothing() {
+        for id in ["memory", "fetch", "playwright"] {
+            let mut m = at_preset(id);
+            let target = m.selected_preset().unwrap().target;
+            // The whole command is on screen before any key is pressed.
+            assert!(m.detail_line().contains(target), "{}", m.detail_line());
+            assert!(m.detail_line().contains("without a sandbox"), "{}", m.detail_line());
+
+            // Enter asks. Enter again, or any other key, still sends nothing.
+            assert_eq!(m.on_key(key(KeyCode::Enter)), McpOutcome::Stay);
+            assert_eq!(m.footer(), format!("Download and run `{target}`? [y]es  [n]o"));
+            for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('x'), KeyCode::Down, KeyCode::Tab] {
+                assert_eq!(m.on_key(key(code)), McpOutcome::Stay, "{id}: {code:?}");
+            }
+            assert_eq!(m.busy, None);
+            assert_eq!((m.tab, m.selected_preset().unwrap().id), (McpTab::Catalog, id), "the question holds the selection");
+
+            // `y` sends the add, with exactly the target that was shown and no sandbox.
+            let outcome = m.on_key(key(KeyCode::Char('y')));
+            let McpOutcome::AddPreset(params) = outcome else { panic!("{id}: expected AddPreset, got {outcome:?}") };
+            assert_eq!((params.name.as_str(), params.target.as_str(), params.sandbox), (id, target, false));
+            assert_eq!(m.confirm_add, None);
+        }
+    }
+
+    #[test]
+    fn n_or_esc_cancels_adding_a_preset_and_keeps_the_window_open() {
+        for cancel in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
+            let mut m = at_preset("memory");
+            assert_eq!(m.on_key(key(KeyCode::Enter)), McpOutcome::Stay);
+            assert!(m.confirm_add.is_some());
+            assert_eq!(m.on_key(key(cancel)), McpOutcome::Stay, "{cancel:?}");
+            assert_eq!(m.confirm_add, None);
+            assert_eq!(m.busy, None);
+            // A `y` after the question is gone answers nothing.
+            assert_eq!(m.on_key(key(KeyCode::Char('y'))), McpOutcome::Stay);
+            assert!(m.footer().contains("Enter add"), "{}", m.footer());
+        }
+        // A failed add drops the question too.
+        let mut m = at_preset("memory");
+        m.on_key(key(KeyCode::Enter));
+        m.on_error("failed".into());
+        assert_eq!(m.confirm_add, None);
+    }
+
+    #[test]
+    fn a_configured_preset_is_marked_and_not_added_again() {
+        let mut servers = sample_servers();
+        let fs = omakai_mcp::find_preset("filesystem").unwrap();
+        servers[0] = McpServerInfo { name: "notes".into(), target: format!("{} /srv/notes", fs.target), ..servers[0].clone() };
+        let mut m = McpModal::new(servers);
+        m.on_key(key(KeyCode::Tab));
+        let rows = m.catalog_rows();
+        let row = |id: &str| rows.iter().find(|row| row.starts_with(id)).unwrap().clone();
+        assert!(row("linear").contains("(added) Issues"), "{rows:?}");
+        assert!(row("filesystem").contains("(added as notes) Read"), "{rows:?}");
+        assert!(!row("memory").contains("added"), "{rows:?}");
+
+        // Enter on a taken name says so in a line that fits, and asks nothing.
+        m.selected_preset = m.presets().iter().position(|p| p.id == "linear").unwrap();
+        assert_eq!(m.on_key(key(KeyCode::Enter)), McpOutcome::Stay);
+        assert_eq!(m.confirm_add, None);
+        assert_eq!(m.footer(), "`linear` is already added. For a second one: /mcp add --preset linear --name <other>");
+        assert_eq!(m.on_key(key(KeyCode::Char('y'))), McpOutcome::Stay);
     }
 }

@@ -304,16 +304,11 @@ impl App {
                         self.mcp_req = Some(req.id);
                         vec![req]
                     }
-                    McpOutcome::Reconnect(Some(name)) => {
+                    // Enabling a server that is enabled connects it again, and touches nothing else.
+                    McpOutcome::Reconnect(name) => {
                         let req = self.request(Call::McpSetEnabled { name, enabled: true });
                         self.mcp_req = Some(req.id);
                         vec![req]
-                    }
-                    McpOutcome::Reconnect(None) => {
-                        let reload = self.request(Call::Reload);
-                        let list = self.request(Call::McpList);
-                        self.mcp_req = Some(list.id);
-                        vec![reload, list]
                     }
                     McpOutcome::Login(name) => {
                         let req = self.request(Call::McpLogin { name });
@@ -1652,18 +1647,42 @@ mod tests {
     }
 
     #[test]
-    fn mcp_modal_direct_add_sends_mcp_add_and_updates_on_reply() {
+    fn mcp_modal_adds_a_preset_only_after_y_and_updates_on_reply() {
         let mut app = App::new(false, None);
         let sent = type_text(&mut app, "/mcp");
         assert_eq!(sent[0].call, Call::McpList);
         app.on_frame(Frame::Result { id: sent[0].id, result: Reply::McpServers { servers: vec![] } });
+        // With nothing configured, `r` has nothing to connect: no request, and no reload.
+        assert!(app.on_key(key(KeyCode::Char('r'))).is_empty());
         app.on_key(key(KeyCode::Tab));
-        // Select `linear` (no extra args required).
-        let linear_idx = omakai_mcp::catalog().iter().position(|p| p.id == "linear").unwrap();
-        for _ in 0..linear_idx {
+
+        // `memory` runs a downloaded program: Enter, pressed any number of times, sends
+        // nothing; `n` drops the question; only `y` sends the add.
+        let memory = omakai_mcp::find_preset("memory").unwrap();
+        let memory_idx = omakai_mcp::catalog().iter().position(|p| p.id == "memory").unwrap();
+        for _ in 0..memory_idx {
             app.on_key(key(KeyCode::Down));
         }
-        let sent = app.on_key(key(KeyCode::Enter));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        let Overlay::Mcp(modal) = &app.overlay else { panic!() };
+        assert!(modal.footer().contains(memory.target), "{}", modal.footer());
+        assert!(app.on_key(key(KeyCode::Char('n'))).is_empty());
+        assert!(app.on_key(key(KeyCode::Char('y'))).is_empty());
+        assert!(matches!(app.overlay, Overlay::Mcp(_)));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        let sent = app.on_key(key(KeyCode::Char('y')));
+        let [req] = sent.as_slice() else { panic!("{sent:?}") };
+        assert_eq!(req.call, Call::McpAdd(omakai_proto::McpAddParams { name: "memory".into(), target: memory.target.into(), ..Default::default() }));
+        app.on_frame(Frame::Error { id: req.id, error: ErrorBody { code: "internal".into(), message: "npx not found".into() } });
+
+        // Select `linear` (no extra args required).
+        let linear_idx = omakai_mcp::catalog().iter().position(|p| p.id == "linear").unwrap();
+        for _ in memory_idx..linear_idx {
+            app.on_key(key(KeyCode::Down));
+        }
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        let sent = app.on_key(key(KeyCode::Char('y')));
         let [req] = sent.as_slice() else { panic!("{sent:?}") };
         assert!(matches!(&req.call, Call::McpAdd(p) if p.name == "linear" && p.target == "https://mcp.linear.app/mcp"));
 

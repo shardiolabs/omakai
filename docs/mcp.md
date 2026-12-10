@@ -84,45 +84,58 @@ deny = ["delete_file"]
 
 ## The catalog
 
-`omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it:
+`omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it and what that will run or connect to:
 
 ```
 filesystem    none     Read and edit files inside the directories you allow
     omakai mcp add --preset filesystem <directory>
+    runs: npx -y @modelcontextprotocol/server-filesystem@2.4.2
 fetch         none     Fetch a web page as readable text
     omakai mcp add --preset fetch
+    runs: uvx --from mcp-server-fetch==2026.12.5 mcp-server-fetch
 memory        none     Notes that last across sessions, kept as a knowledge graph
     omakai mcp add --preset memory
+    runs: npx -y @modelcontextprotocol/server-memory@2.2.3
 playwright    none     Open and drive web pages in a browser
     omakai mcp add --preset playwright
+    runs: npx -y @playwright/mcp@0.0.86
 context7      none     Current documentation for programming libraries
     omakai mcp add --preset context7
+    connects to: https://mcp.context7.com/mcp
 linear        sign-in  Issues, projects and cycles in Linear
     omakai mcp add --preset linear
+    connects to: https://mcp.linear.app/mcp
 notion        sign-in  Search and edit Notion pages and databases
     omakai mcp add --preset notion
+    connects to: https://mcp.notion.com/mcp
 github        key      Issues, pull requests, repositories and code search
     omakai mcp add --preset github --env GITHUB_PERSONAL_ACCESS_TOKEN=<your key>
+    runs: docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server:v2.3.0
 brave-search  key      Web search through the Brave Search API
     omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>
+    runs: npx -y @brave/brave-search-mcp-server@2.2.0 --transport stdio
 ```
 
 The second column says what the server needs before it works:
 
 - `none`: nothing. `filesystem` takes the directories it may touch: `omakai mcp add --preset filesystem ~/Documents`.
 - `sign-in`: add it, then run `omakai mcp login <name>` and finish in the browser.
-- `key`: a key you get from the vendor, given when adding: `omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>`. The value is stored in `~/.config/omakai/mcp.toml`, which only your user can read (mode 0600). It is also in your shell history, like anything typed on a command line. A preset that needs a key is not added without it; the error shows the command to run.
+- `key`: a key you get from the vendor, given when adding: `omakai mcp add --preset brave-search --env BRAVE_API_KEY=<your key>`. The value is stored in `mcp.toml` in the config directory (`~/.config/omakai/mcp.toml` unless `OMAKAI_CONFIG_DIR` or `XDG_CONFIG_HOME` moved it; the command prints the path), which only your user can read (mode 0600). It is also in your shell history, like anything typed on a command line. A preset that needs a key is not added without it; the error shows the command to run.
 
-A preset is added under its own name. `--name` gives it another, for a second copy or when the name is taken: `omakai mcp add --preset filesystem --name notes ~/Notes`. Words after the preset are added to a local server's command line, and `--sandbox` works as below.
+A preset is added under its own name. `--name` gives it another, for a second copy or when the name is taken: `omakai mcp add --preset filesystem --name notes ~/Notes`. Words after the preset are added to a local server's command line, `--header` goes to a remote one, and `--sandbox` works as below.
 
-Local presets start a program that must be installed: Node.js (`npx`) for `filesystem`, `memory`, `playwright` and `brave-search`, uv (`uvx`) for `fetch`, Docker for `github`. `omakai mcp list` shows the error when it is missing. `omakai mcp catalog --json` prints one object per preset.
+A local preset downloads a program from its vendor's registry (npm, PyPI, a container registry) and runs it as you. It runs **without the sandbox** unless you ask for one: `omakai mcp add --preset memory --sandbox`, with `--sandbox-rw`, `--sandbox-ro` and `--no-net` as in [Sandboxing local servers](#sandboxing-local-servers). Read what the catalog says it runs before adding it.
+
+Every local preset names one exact version, so what runs is the release that was looked at when the entry was written, not whatever was published since. The versions change only with a new release of Omakai, after the vendor's release notes were read; a server you already added keeps the command it was added with (`omakai mcp list` shows it) until you remove it and add it again. To run another version, add the server by hand: `omakai mcp add memory -- npx -y @modelcontextprotocol/server-memory@<version>`. The remote presets (`context7`, `linear`, `notion`) run nothing on your machine.
+
+The programs that must be installed: Node.js (`npx`) for `filesystem`, `memory`, `playwright` and `brave-search`, uv (`uvx`) for `fetch`, Docker for `github`. `omakai mcp list` shows the error when it is missing. `omakai mcp catalog --json` prints one object per preset.
 
 ## In the chat
 
 `/mcp`, or `/connectors`, opens a window with two tabs. `Tab` switches between them and `Esc` closes it.
 
-- **Configured** lists your servers with their state, transport and tool count. `↑` `↓` move, `Space` turns the selected server on or off, `r` connects it again, `l` signs in to a remote one in the browser, and `d` removes it after asking.
-- **Catalog** lists the presets. `Enter` adds the selected one. For `filesystem` it puts `/mcp add --preset filesystem ` in the input for you to finish with a directory. For a preset that needs a key it shows the command to run in a terminal, so the key is never typed into the chat.
+- **Configured** lists your servers with their state, transport and tool count. `↑` `↓` move, `Space` turns the selected server on or off, `r` connects the selected server again (it does nothing for a disabled one, or with no servers), `l` signs in to a remote one in the browser, and `d` removes it after asking.
+- **Catalog** lists the presets, with `(added)` on the ones you already have. Under the list is the whole command the selected preset runs, or the address it connects to. `Enter` does not add it: it asks first, showing that command again (``Download and run `npx -y ...`? [y]es [n]o``), and only `y` adds it; `n` or `Esc` goes back. It is added without the sandbox; for a sandboxed one, type `/mcp add --preset <id> --sandbox`. For `filesystem`, `Enter` puts `/mcp add --preset filesystem ` in the input for you to finish with a directory. For a preset that needs a key it shows the command to run in a terminal, so the key is never typed into the chat.
 
 The window shows no environment values, and hides the password and the query string of a URL in a server's target. With words after it the command runs as in a terminal: `/mcp list`, `/mcp catalog`, `/mcp add --preset linear`.
 

@@ -238,13 +238,19 @@ pub async fn mcp(action: Option<McpCmd>) -> Result<()> {
         }
         if !json {
             // The whole command under each row, so a preset that needs a key or a directory
-            // is added right the first time.
+            // is added right the first time, and what it will run, so that is known before.
             for (row, preset) in render::mcp_catalog_rows(omakai_mcp::catalog()).iter().zip(omakai_mcp::catalog()) {
                 say(row);
                 say(&format!("    {}", preset.add_command(None)));
+                let does = if preset.transport() == "http" { "connects to" } else { "runs" };
+                say(&format!("    {does}: {}", preset.target));
             }
             say("");
-            say("A key given with --env is stored in ~/.config/omakai/mcp.toml (mode 0600). Sign in to a `sign-in` one with: omakai mcp login <name>");
+            say("What a preset runs is downloaded at the version shown, and runs without a sandbox unless --sandbox is given.");
+            say(&format!(
+                "A key given with --env is {}. Sign in to a `sign-in` one with: omakai mcp login <name>",
+                omakai_mcp::key_storage()
+            ));
         }
         return Ok(());
     }

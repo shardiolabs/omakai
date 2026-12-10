@@ -22,6 +22,9 @@ import qs.Ui
 //   chat      omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai
 //   /command  omakai <command> <words>     a line typed with a leading slash; its
 //                                          output is shown as plain text
+//                                          (/keep, /skills, /triggers and /connectors
+//                                          are shorter names: omakai model keep,
+//                                          skill, trigger list and mcp)
 //   triggers  omakai trigger list --json   one object per line
 //
 // Everything the CLI prints is untrusted text: it is only ever bound to

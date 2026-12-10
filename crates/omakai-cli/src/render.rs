@@ -249,9 +249,21 @@ pub fn mcp_rows(servers: &[McpServerInfo]) -> Vec<String> {
 
 /// One row per preset: its id, how it authenticates, what it is for.
 pub fn mcp_catalog_rows(presets: &[omakai_mcp::Preset]) -> Vec<String> {
+    mcp_catalog_rows_marked(presets, |_| None)
+}
+
+/// The same rows, with a mark in front of the description of the presets that have one: in
+/// front, so a row cut to a narrow window still shows it.
+pub fn mcp_catalog_rows_marked(presets: &[omakai_mcp::Preset], mark: impl Fn(&omakai_mcp::Preset) -> Option<String>) -> Vec<String> {
     let rows: Vec<Vec<String>> = presets
         .iter()
-        .map(|p| vec![p.id.to_string(), p.auth_label().to_string(), p.description.to_string()])
+        .map(|p| {
+            let description = match mark(p) {
+                Some(mark) => format!("({mark}) {}", p.description),
+                None => p.description.to_string(),
+            };
+            vec![p.id.to_string(), p.auth_label().to_string(), description]
+        })
         .collect();
     table(&rows)
 }
