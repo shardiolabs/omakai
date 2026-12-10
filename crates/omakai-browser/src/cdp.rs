@@ -148,6 +148,10 @@ pub(crate) struct CachedRef {
     pub(crate) kind: String,
     pub(crate) label: String,
     pub(crate) href: String,
+    /// A field that takes a secret, or anything in a form that has one.
+    pub(crate) guarded: bool,
+    /// Where the element's form is sent; empty when it has no form or the form names no address.
+    pub(crate) action: String,
 }
 
 #[derive(Debug, Clone)]

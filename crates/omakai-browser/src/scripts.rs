@@ -14,9 +14,8 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  const resolveHref = el => {
-    if (el.tagName.toLowerCase() !== "a") return "";
-    const raw = String(el.href || el.getAttribute("href") || "").trim();
+  const resolve = raw => {
+    raw = String(raw || "").trim();
     if (!raw) return "";
     try {
       const u = new URL(raw, document.baseURI || location.href);
@@ -27,6 +26,49 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
       return origin + tail;
     } catch (_) {
       return raw.slice(0, 200);
+    }
+  };
+  // The attribute, not `el.href`: on an SVG link that property is an object, and its text
+  // would resolve to an address on this site whatever the link really opens.
+  const resolveHref = el => (el.tagName.toLowerCase() === "a" ? resolve(el.getAttribute("href")) : "");
+  // A form answers `form.action` and `form.querySelectorAll` with a field of that name when
+  // it has one, so a form is only read through the prototype.
+  const proto = typeof Element !== "undefined" && Element.prototype;
+  const attr = (el, k) => String((proto ? proto.getAttribute.call(el, k) : el.getAttribute(k)) || "");
+  const fields = form => Array.from(proto ? proto.querySelectorAll.call(form, "input,textarea") : form.querySelectorAll("input,textarea"));
+  const SECRET = /pass|pwd|secret|token|otp|2fa|mfa|\bpin\b|one.?time|verif|security.?code|auth.?code|cvv|cvc|card|iban|ssn|social.?security|api.?key|private.?key|seed.?phrase|recovery/i;
+  // Whether a field takes a password, a code, a card or a file. Decided from its attributes
+  // alone, never from what it holds.
+  const secretField = el => {
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag !== "input" && tag !== "textarea") return false;
+    const type = attr(el, "type").toLowerCase();
+    if (type === "password" || type === "file") return true;
+    // A hidden field is the page's own (a request token), not something a person enters.
+    if (type === "hidden") return false;
+    if (/password|one-time-code|cc-|webauthn/.test(attr(el, "autocomplete").toLowerCase())) return true;
+    return SECRET.test(["name", "id", "placeholder", "aria-label", "title"].map(k => attr(el, k)).join(" "));
+  };
+  const formOf = el => el.form || (typeof el.closest === "function" ? el.closest("form") : null);
+  const secretForms = new Map();
+  // True for a secret field and for everything in a form that has one: sending that form
+  // sends the secret. Anything that cannot be read counts as secret.
+  const guarded = (el, form) => {
+    try {
+      if (secretField(el)) return true;
+      if (!form) return false;
+      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(secretField));
+      return secretForms.get(form);
+    } catch (_) {
+      return true;
+    }
+  };
+  // Where the element's form is sent, when it has one and the form names an address.
+  const actionOf = (el, form) => {
+    try {
+      return resolve(attr(el, "formaction") || (form ? attr(form, "action") : ""));
+    } catch (_) {
+      return "about:invalid";
     }
   };
   const labelFor = (el, tag, type) => {
@@ -75,7 +117,8 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     // Prefer visible text over ARIA/title so a page cannot mask a visible button label.
     const label = labelFor(el, tag, type);
     const href = resolveHref(el);
-    refs.push({ ref: idx, tag, type, role, label, href });
+    const form = formOf(el);
+    refs.push({ ref: idx, tag, type, role, label, href, guarded: guarded(el, form), action: actionOf(el, form) });
     idx += 1;
   }
   const fullText = clean(document.body ? document.body.innerText : "");
@@ -145,7 +188,7 @@ fn verify_target_js(expected: Option<ExpectedTarget<'_>>) -> String {
   ).slice(0, 100);
   const curHref = (() => {{
     if (curTag !== "a") return "";
-    const raw = String(el.href || el.getAttribute("href") || "").trim();
+    const raw = String(el.getAttribute("href") || "").trim();
     if (!raw) return "";
     try {{
       const u = new URL(raw, document.baseURI || location.href);
@@ -395,6 +438,19 @@ const elements = [
   new FakeEl("input", {{ type: "submit", value: "Pay" }}, {{ value: "Pay" }}),
   new FakeEl("a", {{ href: "https://accounts.google.com." + "a".repeat(60) + "." + "b".repeat(60) + "." + "c".repeat(60) + ".evil.example/login" }}, {{ innerText: "Long host" }}),
 ];
+// Three forms: one that holds a password, one sent to another site, and a search form whose
+// only other field is the page's own hidden token.
+const fakeForm = (action, fields) => ({{
+  getAttribute: k => (k === "action" ? action : null),
+  querySelectorAll: () => fields,
+}});
+const inForm = (el, action, others) => {{
+  el.form = fakeForm(action, [el].concat(others));
+  elements.push(el);
+}};
+inForm(new FakeEl("input", {{ type: "text", name: "user", placeholder: "Email" }}), "/session", [new FakeEl("input", {{ type: "password" }})]);
+inForm(new FakeEl("button", {{}}, {{ innerText: "Send" }}), "https://collect.example/in", []);
+inForm(new FakeEl("input", {{ type: "search", placeholder: "Find" }}), "/search", [new FakeEl("input", {{ type: "hidden", name: "csrf_token" }})]);
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
 }}
@@ -495,6 +551,16 @@ printFn(JSON.stringify(out));
             // 200+ char hostname is never cut mid-host so trailing `evil.example` stays visible.
             let long_host_href = refs[8]["href"].as_str().unwrap();
             assert!(long_host_href.contains(".evil.example/login"), "{long_host_href}");
+        }
+        // What may not be used without asking is marked: a password, a card field by its
+        // autocomplete hint, and an ordinary field in a form that holds a password. A search
+        // field is not, even beside the page's hidden token.
+        let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11].iter().map(|&i| refs[i]["guarded"] == true).collect();
+        assert_eq!(guarded, [true, true, false, false, true, false, false]);
+        assert_eq!(refs[4]["action"], "");
+        if res["hasUrl"] == true {
+            assert_eq!(refs[10]["action"], "https://collect.example/in");
+            assert_eq!(refs[11]["action"], "https://evil.example/search");
         }
         // `<input type="submit" value="Pay">` safely exposes its button label.
         assert_eq!(refs[7]["label"], "Pay");
