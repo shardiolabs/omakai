@@ -4,7 +4,7 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, store};
+use crate::{Channel, ChannelError, Inbound, Preview, markdown, store};
 use async_trait::async_trait;
 use omakai_proto::Decision;
 use reqwest::StatusCode;
@@ -341,30 +341,18 @@ impl Channel for Telegram {
                 { "text": "Deny", "callback_data": format!("d:{approval_id}") }
             ]]
         });
-        let link_preview = json!({ "is_disabled": true });
+        // No `parse_mode`: the text holds the command being approved, and the person must
+        // read exactly what will run. Converted, a `*`, a `_` or a line with `|` in the
+        // command would be shown as something else.
         let payload = json!({
             "chat_id": self.chat_id,
-            "text": to_telegram_html(text),
-            "parse_mode": "HTML",
-            "link_preview_options": link_preview,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
             "reply_markup": reply_markup,
         });
         let (status, body) = self.post_message(&payload).await?;
         if status.is_success() {
             return Ok(());
-        }
-        if status == StatusCode::BAD_REQUEST {
-            let plain = json!({
-                "chat_id": self.chat_id,
-                "text": text,
-                "link_preview_options": link_preview,
-                "reply_markup": reply_markup,
-            });
-            let (fallback_status, fallback_body) = self.post_message(&plain).await?;
-            if fallback_status.is_success() {
-                return Ok(());
-            }
-            return Err(Self::classify_http(fallback_status, &fallback_body));
         }
         Err(Self::classify_http(status, &body))
     }
@@ -435,6 +423,7 @@ fn sanitize_err(err: &reqwest::Error, token: &str) -> String {
 /// Markdown as the model writes it, rendered into Telegram's HTML subset (`<b>`, `<i>`, `<s>`,
 /// `<code>`, `<pre>`, `<a href="...">`). Pipe tables become readable mobile blocks, and HTML
 /// escaping is deterministic so it avoids MarkdownV2's strict punctuation escaping rules.
+/// Only for what the model wrote: an approval question is sent as it is.
 pub fn to_telegram_html(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
@@ -460,18 +449,18 @@ pub fn to_telegram_html(text: &str) -> String {
             i += 1;
             continue;
         }
-        if let Some((rendered, next_i)) = try_render_html_table(&lines, i) {
-            out.extend(rendered);
-            i = next_i;
+        if let Some((table, end)) = markdown::table(&lines, i) {
+            match table {
+                Some(table) => out.extend(table.lines(render_inline, |cell| format!("<b>{cell}</b>"))),
+                // Rows that do not fit the header: as written, so that no cell is lost.
+                None => out.extend(lines[i..end].iter().map(|line| escape_html(line))),
+            }
+            i = end;
             continue;
         }
-        let trimmed = line.trim_start();
-        let heading = trimmed.trim_start_matches('#');
-        if trimmed.starts_with('#') && heading.starts_with(' ') {
-            let content = heading.trim().trim_matches('*');
-            out.push(format!("<b>{}</b>", render_inline(content)));
-        } else {
-            out.push(render_inline(line));
+        match markdown::heading(line) {
+            Some(title) => out.push(format!("<b>{}</b>", render_inline(title))),
+            None => out.push(render_inline(line)),
         }
         i += 1;
     }
@@ -479,72 +468,6 @@ pub fn to_telegram_html(text: &str) -> String {
         out.push(format!("<pre>{}</pre>", escape_html(&fence_lines.join("\n"))));
     }
     out.join("\n")
-}
-
-fn split_md_table_row(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
-        return None;
-    }
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
-    (cells.len() >= 2).then_some(cells)
-}
-
-fn is_md_table_separator(line: &str) -> bool {
-    let Some(cells) = split_md_table_row(line) else { return false };
-    cells.iter().all(|c| !c.is_empty() && c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
-}
-
-fn try_render_html_table(lines: &[&str], start: usize) -> Option<(Vec<String>, usize)> {
-    let headers = split_md_table_row(lines.get(start)?)?;
-    if !is_md_table_separator(lines.get(start + 1)?) {
-        return None;
-    }
-    let mut i = start + 2;
-    let mut rows = Vec::new();
-    while i < lines.len() {
-        let line = lines[i].trim();
-        if line.is_empty() || !line.contains('|') {
-            break;
-        }
-        if let Some(cells) = split_md_table_row(line) {
-            rows.push(cells);
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if rows.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        if headers.len() == 2 {
-            let k = render_inline(row.first().map(String::as_str).unwrap_or(""));
-            let v = render_inline(row.get(1).map(String::as_str).unwrap_or(""));
-            out.push(format!("• <b>{k}</b>: {v}"));
-        } else {
-            if idx > 0 {
-                out.push(String::new());
-            }
-            let title = render_inline(row.first().map(String::as_str).unwrap_or(""));
-            out.push(format!("<b>{title}</b>"));
-            let mut details = Vec::new();
-            for (h, val) in headers.iter().skip(1).zip(row.iter().skip(1)) {
-                let v = val.trim();
-                if v.is_empty() || v == "-" || v == "—" {
-                    continue;
-                }
-                details.push(format!("{}: {}", render_inline(h), render_inline(v)));
-            }
-            if !details.is_empty() {
-                out.push(details.join(" · "));
-            }
-        }
-    }
-    Some((out, i))
 }
 
 fn escape_html(text: &str) -> String {
@@ -580,34 +503,44 @@ fn render_inline(line: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        // Inline code: `...`
-        if c == '`'
-            && let Some(end) = chars[i + 1..].iter().position(|&ch| ch == '`').map(|p| i + 1 + p)
-            && end > i + 1
-        {
-            let inner: String = chars[i + 1..end].iter().collect();
-            out.push_str("<code>");
-            out.push_str(&escape_html(&inner));
-            out.push_str("</code>");
-            i = end + 1;
+        // Inline code: `...`, or ``...`` around code that holds a backtick.
+        if c == '`' {
+            match markdown::code_span(&chars, i) {
+                Some((from, to, after)) => {
+                    let inner: String = chars[from..to].iter().collect();
+                    // The space that keeps a backtick apart from the marks is not code.
+                    let inner = inner.strip_prefix(' ').and_then(|t| t.strip_suffix(' ')).filter(|t| !t.trim().is_empty()).unwrap_or(&inner);
+                    out.push_str("<code>");
+                    out.push_str(&escape_html(inner));
+                    out.push_str("</code>");
+                    i = after;
+                }
+                None => {
+                    let run = markdown::backticks(&chars, i);
+                    out.extend(std::iter::repeat_n('`', run));
+                    i += run;
+                }
+            }
             continue;
         }
         // Markdown links: [label](https://...)
         if c == '['
-            && let Some((label, url, end)) = parse_link(&chars, i)
+            && let Some((label, url, after)) = markdown::link(&chars, i)
+            && (url.starts_with("http://") || url.starts_with("https://"))
         {
             out.push_str("<a href=\"");
             out.push_str(&escape_attr(&url));
             out.push_str("\">");
             out.push_str(&render_inline(&label));
             out.push_str("</a>");
-            i = end + 1;
+            i = after;
             continue;
         }
-        // Bold: **...** or __...__
-        if (c == '*' || c == '_')
-            && chars.get(i + 1) == Some(&c)
-            && let Some(end) = find_double(&chars, i + 2, c)
+        // Bold: **...** only. `__x__` is left alone: the model writes `**`, and names such
+        // as `__init__.py` must not lose their underscores.
+        if c == '*'
+            && chars.get(i + 1) == Some(&'*')
+            && let Some(end) = find_double(&chars, i + 2, '*')
             && end > i + 2
         {
             let inner: String = chars[i + 2..end].iter().collect();
@@ -656,10 +589,11 @@ fn render_inline(line: &str) -> String {
 fn find_double(chars: &[char], start: usize, marker: char) -> Option<usize> {
     let mut j = start;
     while j + 1 < chars.len() {
-        if chars[j] == '`'
-            && let Some(code_end) = chars[j + 1..].iter().position(|&ch| ch == '`').map(|p| j + 1 + p)
-        {
-            j = code_end + 1;
+        if chars[j] == '`' {
+            j = match markdown::code_span(chars, j) {
+                Some((_, _, after)) => after,
+                None => j + markdown::backticks(chars, j),
+            };
             continue;
         }
         if chars[j] == marker && chars[j + 1] == marker {
@@ -673,10 +607,11 @@ fn find_double(chars: &[char], start: usize, marker: char) -> Option<usize> {
 fn find_single_italic(chars: &[char], start: usize) -> Option<usize> {
     let mut j = start;
     while j < chars.len() {
-        if chars[j] == '`'
-            && let Some(code_end) = chars[j + 1..].iter().position(|&ch| ch == '`').map(|p| j + 1 + p)
-        {
-            j = code_end + 1;
+        if chars[j] == '`' {
+            j = match markdown::code_span(chars, j) {
+                Some((_, _, after)) => after,
+                None => j + markdown::backticks(chars, j),
+            };
             continue;
         }
         if chars[j] == '*' && chars.get(j + 1) != Some(&'*') && j > start && !chars[j - 1].is_whitespace() {
@@ -685,20 +620,6 @@ fn find_single_italic(chars: &[char], start: usize) -> Option<usize> {
         j += 1;
     }
     None
-}
-
-fn parse_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
-    let close = chars[start + 1..].iter().position(|&c| c == ']').map(|p| start + 1 + p)?;
-    if chars.get(close + 1) != Some(&'(') {
-        return None;
-    }
-    let end = chars[close + 2..].iter().position(|&c| c == ')').map(|p| close + 2 + p)?;
-    let label: String = chars[start + 1..close].iter().collect();
-    let url: String = chars[close + 2..end].iter().collect();
-    if label.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
-    }
-    Some((label, url, end))
 }
 
 #[cfg(test)]
@@ -724,8 +645,8 @@ mod tests {
             "<b>Summary</b>\nUse <code>omakai status</code> &amp; check <i>italic</i> and <s>old</s>."
         );
         assert_eq!(
-            to_telegram_html("Check [BNY](https://www.bny.com/?a=1&b=2) and <tag>."),
-            "Check <a href=\"https://www.bny.com/?a=1&amp;b=2\">BNY</a> and &lt;tag&gt;."
+            to_telegram_html("Check [the docs](https://example.org/?a=1&b=2) and <tag>."),
+            "Check <a href=\"https://example.org/?a=1&amp;b=2\">the docs</a> and &lt;tag&gt;."
         );
         assert_eq!(
             to_telegram_html("```sh\necho 1 < 2 && **raw**\n```"),
@@ -745,7 +666,48 @@ mod tests {
             to_telegram_html(table),
             "<b>Qwen3.5 9B</b>\nContext: 32K · Input: $0.09 · Speed: 85 tok/s\n\n<b>Gemma 4</b>\nContext: 128K · Input: $0.09"
         );
-        let pair = "| Key | Value |\n|---|---|\n| Host | `shardio.ai` |";
-        assert_eq!(to_telegram_html(pair), "• <b>Host</b>: <code>shardio.ai</code>");
+    }
+
+    #[test]
+    fn underscores_are_never_bold() {
+        assert_eq!(to_telegram_html("Edit __init__.py and __main__.py"), "Edit __init__.py and __main__.py");
+        assert_eq!(to_telegram_html("**__init__.py**"), "<b>__init__.py</b>");
+    }
+
+    #[test]
+    fn a_two_column_table_keeps_what_its_header_says() {
+        let pair = "| Key | Value |\n|---|---|\n| Host | `example.org` |\n| Port | — |";
+        assert_eq!(to_telegram_html(pair), "• Key: Host · Value: <code>example.org</code>\n• Key: Port");
+        let change = "| Before | After |\n|---|---|\n| **nord** | gruvbox |";
+        assert_eq!(to_telegram_html(change), "• Before: <b>nord</b> · After: gruvbox");
+    }
+
+    #[test]
+    fn a_table_cell_keeps_a_pipe_in_code_and_an_escaped_one() {
+        let table = "| Command | Means | Note |\n|---|---|---|\n| `ls | wc -l` | count | a \\| b |";
+        assert_eq!(to_telegram_html(table), "<b><code>ls | wc -l</code></b>\nMeans: count · Note: a | b");
+    }
+
+    #[test]
+    fn a_table_with_uneven_rows_is_sent_as_written() {
+        let uneven = "Sizes:\n| Name | Size |\n|---|---|\n| a | 1 | **extra** |\n| <b> | 2 |\ndone";
+        assert_eq!(
+            to_telegram_html(uneven),
+            "Sizes:\n| Name | Size |\n|---|---|\n| a | 1 | **extra** |\n| &lt;b&gt; | 2 |\ndone"
+        );
+        let no_first = "| Name | Size |\n|---|---|\n| | 1 |";
+        assert_eq!(to_telegram_html(no_first), no_first);
+    }
+
+    #[test]
+    fn links_code_and_headings_keep_their_edges() {
+        assert_eq!(
+            to_telegram_html("See [Rust](https://example.org/Rust_(language)) now"),
+            "See <a href=\"https://example.org/Rust_(language)\">Rust</a> now"
+        );
+        assert_eq!(to_telegram_html("Use ``a ` b`` or `` `x` `` and `c`"), "Use <code>a ` b</code> or <code>`x`</code> and <code>c</code>");
+        assert_eq!(to_telegram_html("an open ``tick and **bold**"), "an open ``tick and <b>bold</b>");
+        assert_eq!(to_telegram_html("# *a* and *b*"), "<b><i>a</i> and <i>b</i></b>");
+        assert_eq!(to_telegram_html("## **Summary**"), "<b>Summary</b>");
     }
 }

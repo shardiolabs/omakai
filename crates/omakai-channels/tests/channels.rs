@@ -773,7 +773,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 }
 
 #[tokio::test]
-async fn telegram_formats_markdown_as_html_disables_approval_link_previews_and_falls_back_on_400() {
+async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400() {
     use omakai_channels::telegram::Telegram;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -823,9 +823,9 @@ async fn telegram_formats_markdown_as_html_disables_approval_link_previews_and_f
     assert_eq!(log[0]["parse_mode"], "HTML");
     assert_eq!(log[0]["text"], "Headline: <b>\"Fragmented Markets\"</b> via <code>omakai</code>");
 
-    assert_eq!(log[1]["parse_mode"], "HTML");
+    assert!(log[1].get("parse_mode").is_none(), "an approval is never converted");
     assert_eq!(log[1]["link_preview_options"]["is_disabled"], true);
-    assert_eq!(log[1]["text"], "Allow?\n<code>browser navigate https://example.org/</code>");
+    assert_eq!(log[1]["text"], "Allow?\n`browser navigate https://example.org/`");
 
     assert_eq!(log[2]["parse_mode"], "HTML");
     assert!(log[3].get("parse_mode").is_none(), "400 fallback omits parse_mode");
@@ -968,4 +968,67 @@ async fn telegram_sends_the_picture_as_a_photo_with_its_caption() {
         b"name=\"caption\"\r\n\r\nExample Domain\nexample.org\r\n"
     ));
     assert!(contains(body, b"name=\"photo\"; filename=\"page.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\x00\x0d\x0a\xff\xd9\r\n"));
+}
+
+/// The question the runner asks, around a command that Markdown conversion would change:
+/// backticks, `*a*`, `__init__.py`, and lines shaped like a table with its rule.
+fn approval_question() -> String {
+    let command = "printf 'a | b\n- | -\nc | d' > `echo __init__.py` && ls *a* **b** [x](https://example.org) <i>";
+    format!("Allow this?\n`{command}`\nIt writes a file.\nReply yes or no.")
+}
+
+#[tokio::test]
+async fn telegram_asks_for_approval_with_the_command_exactly_as_it_is() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":true}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+
+    chat.send_approval("a1", &approval_question()).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (head, body) = &seen[0];
+    assert!(head.starts_with("POST /bot123:abc/sendMessage "), "{head}");
+    let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(sent["text"], approval_question());
+    assert!(sent.get("parse_mode").is_none(), "nothing in the command is read as a mark");
+    assert_eq!(sent["link_preview_options"]["is_disabled"], true);
+    let buttons: Vec<&str> = sent["reply_markup"]["inline_keyboard"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["callback_data"].as_str().unwrap())
+        .collect();
+    assert_eq!(buttons, ["a:a1", "s:a1", "d:a1"]);
+}
+
+#[tokio::test]
+async fn whatsapp_asks_for_approval_with_the_command_exactly_as_it_is() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let (base, seen) = fake_service(|path| {
+        if path.starts_with("/updates") {
+            r#"{"next_offset":5,"entry":[{"changes":[{"value":{"messages":[{"from":"user:1","id":"wamid.A","timestamp":"1","type":"text","text":{"body":"hi"}}]}}]}]}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.B"}]}"#.into()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    chat.send_approval("a1", &approval_question()).await.unwrap();
+    // A reply is still converted: only the question is exempt.
+    chat.send("**Done.**").await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let texts: Vec<serde_json::Value> = seen[1..]
+        .iter()
+        .map(|(head, body)| {
+            assert!(head.starts_with("POST /messages "), "{head}");
+            serde_json::from_slice::<serde_json::Value>(body).unwrap()["text"]["body"].clone()
+        })
+        .collect();
+    assert_eq!(texts, [serde_json::json!(approval_question()), serde_json::json!("*Done.*")]);
 }
