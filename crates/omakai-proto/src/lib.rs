@@ -37,10 +37,30 @@ pub enum Call {
     Yolo { on: bool },
     /// Answer a pending approval. -> `Reply::Ok`
     Approve { approval_id: String, decision: Decision },
+    /// Answer a pending `Event::SecretRequested` prompt. When `saved` is true, the client
+    /// wrote the secret straight into the local vault so the secret never crosses the socket.
+    /// -> `Reply::Ok`
+    SecretRespond {
+        request_id: String,
+        submitted: bool,
+        #[serde(default)]
+        saved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral_secret: Option<String>,
+    },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
-    /// -> `Reply::Sessions`
-    SessionsList { limit: u32 },
+    /// Sessions started at the desktop, newest first; with `all`, also the ones channels
+    /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
+    SessionsList {
+        limit: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     /// -> `Reply::Transcript`
     SessionGet { session: String },
     /// -> `Reply::Models`
@@ -67,8 +87,22 @@ pub enum Call {
     McpSetEnabled { name: String, enabled: bool },
     /// Run the OAuth login for a remote server. Streams `Event::AuthUrl`. -> `Reply::McpServers`
     McpLogin { name: String },
-    /// -> `Reply::Skills`
+    /// Store a named secret for an MCP server. -> `Reply::Ok`
+    McpSecretSet { server: String, key: String, value: String },
+    /// List stored secret key names (never values) for an MCP server. -> `Reply::McpSecrets`
+    McpSecretList { server: String },
+    /// Forget a stored secret for an MCP server. -> `Reply::McpSecretCleared`
+    McpSecretClear { server: String, key: String },
+    /// Every skill found. -> `Reply::Skills`
     SkillsList,
+    /// Show metadata, companion files and full body of one skill. -> `Reply::Skill`
+    SkillShow { name: String },
+    /// Enable or disable one skill by name. -> `Reply::Skills`
+    SkillSetEnabled { name: String, enabled: bool },
+    /// Remove a user skill from `config_dir()/skills/<name>`. -> `Reply::Skills`
+    SkillRemove { name: String },
+    /// Install a skill from a local file, local directory or raw `SKILL.md` URL. -> `Reply::Skill`
+    SkillInstall(SkillInstallParams),
     /// The channels in `~/.config/omakai/channels` and what each is doing. -> `Reply::Channels`
     ChannelsList,
     /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
@@ -99,8 +133,8 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask even with yolo on: the person is not at the desktop.
-    Always,
+    /// Ask in the chat the turn came from, unless yolo is on.
+    Ask,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
@@ -199,6 +233,9 @@ pub struct McpAddParams {
     pub target: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Extra HTTP headers for a remote server (`KEY=VALUE`). Values may reference `${env:VAR}` or `${secret:key}`.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
     #[serde(default)]
     pub sandbox: bool,
@@ -211,6 +248,18 @@ pub struct McpAddParams {
     /// Drop network access (`--unshare-net`) inside the `bwrap` sandbox.
     #[serde(default)]
     pub sandbox_no_net: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillInstallParams {
+    /// Local path to a `SKILL.md` file or skill directory, or an `http(s)://` URL to a raw `SKILL.md`.
+    pub source: String,
+    /// Optional skill name override.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Overwrite an existing skill of the same name.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,6 +298,8 @@ pub enum Event {
     ToolFinished { call_id: String, ok: bool, preview: String },
     ApprovalRequested { approval: Approval },
     ApprovalResolved { approval_id: String, decision: Decision },
+    SecretRequested { request: SecretRequest },
+    SecretResolved { request_id: String, submitted: bool, saved: bool },
     /// One per model call inside the turn.
     Metrics { metrics: TurnMetrics },
     Progress { stage: String, message: String },
@@ -269,7 +320,17 @@ pub enum Reply {
     Models { models: Vec<RecipeInfo> },
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
-    Skills { skills: Vec<SkillInfo> },
+    McpSecrets { keys: Vec<String> },
+    McpSecretCleared { removed: bool },
+    /// `skills` holds the enabled skills only, as it did before a skill could be disabled: a
+    /// client that predates `disabled` reads every entry of `skills` as in use. The skills
+    /// that are turned off come in `disabled`; both lists are sorted by name.
+    Skills {
+        skills: Vec<SkillInfo>,
+        #[serde(default)]
+        disabled: Vec<SkillInfo>,
+    },
+    Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
 }
 
@@ -331,6 +392,9 @@ pub struct Status {
     pub state: State,
     pub model: Option<ActiveModel>,
     pub pending_approvals: Vec<Approval>,
+    /// Secrets currently requested by a running tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_secrets: Vec<SecretRequest>,
     /// Sessions with a turn in progress.
     pub busy_sessions: Vec<String>,
     /// Approvals are off: everything that would ask is allowed.
@@ -358,6 +422,30 @@ pub struct Approval {
     /// Asked even while yolo is on (a turn from a channel set to ask).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
+}
+
+/// A running tool needs a credential from the user (password, API key, or token).
+/// The client collects it via a masked form and stores it locally when `save` is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SecretRequest {
+    pub id: String,
+    pub session: String,
+    /// Suggested vault entry name (e.g. `github`, `hotmail`).
+    pub name: String,
+    /// Credential kind: `token`, `api_key`, or `login`.
+    #[serde(default)]
+    pub kind: String,
+    /// Exact canonical origin (`https://<host>[:port]`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Optional non-secret username or email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional environment variable name for `vault__exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    /// Plain-English explanation shown in the in-chat card (e.g. `Sign in to login.live.com`).
+    pub prompt: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -419,11 +507,39 @@ pub struct McpServerInfo {
     pub tools: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Where the skill comes from: `"user"`, `"agents"`, `"bundled"`, or `"omarchy"`.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl Default for SkillInfo {
+    fn default() -> Self {
+        Self { name: String::new(), description: String::new(), path: String::new(), enabled: true, source: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillDetail {
+    #[serde(flatten)]
+    pub info: SkillInfo,
+    /// Companion files inside the skill directory (excluding `SKILL.md`), sorted.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// The `SKILL.md` body (without front matter).
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -433,9 +549,21 @@ pub struct SessionInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub turns: u32,
+    /// Where the session was started: `desktop`, `channel:<name>` or `trigger`. Set by the
+    /// daemon when the session is created and never changed. A daemon from before this
+    /// field sends none, which reads as `desktop`.
+    #[serde(default = "desktop_origin")]
+    pub origin: String,
     /// Space bound to this session, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+}
+
+/// The origin of a session started at the desktop: the chat, a one-shot or the bar widget.
+pub const ORIGIN_DESKTOP: &str = "desktop";
+
+fn desktop_origin() -> String {
+    ORIGIN_DESKTOP.into()
 }
 
 /// A named local project workspace (instructions, optional default cwd, and versioned artifacts).
@@ -480,6 +608,10 @@ pub struct TranscriptEntry {
     pub role: String,
     pub text: String,
     pub tool: Option<String>,
+    /// On a `tool` entry: the call was refused or ended in an error. A daemon from before
+    /// this field sends none, which reads as done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Encode one protocol line, including the trailing newline.
@@ -526,6 +658,75 @@ mod tests {
     }
 
     #[test]
+    fn session_lists_and_origins_work_across_versions() {
+        // An older client asks without `all`: it gets what a new one gets by default.
+        let old: Request = serde_json::from_str(r#"{"id":4,"method":"sessions_list","params":{"limit":1}}"#).unwrap();
+        assert_eq!(old.call, Call::SessionsList { limit: 1, all: false });
+        // A new client that does not ask for all sends what an older daemon already knows.
+        let plain = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: false } }).unwrap();
+        assert_eq!(plain["params"], serde_json::json!({"limit": 1}));
+        let all = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: true } }).unwrap();
+        assert_eq!(all["params"], serde_json::json!({"limit": 1, "all": true}));
+        assert_eq!(serde_json::from_value::<Request>(all).unwrap().call, Call::SessionsList { limit: 1, all: true });
+
+        // An older daemon's session has no origin: it reads as a desktop session.
+        let s: SessionInfo = serde_json::from_str(r#"{"id":"s1","title":"t","updated_at":1,"turns":2}"#).unwrap();
+        assert_eq!(s.origin, ORIGIN_DESKTOP);
+        let s = SessionInfo { origin: "channel:telegram".into(), ..s };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["origin"], "channel:telegram");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), s);
+    }
+
+    #[test]
+    fn a_client_cannot_name_where_its_turn_came_from() {
+        // Whatever a client adds to a prompt, nothing about its origin or asking is read.
+        let r: Request = serde_json::from_str(
+            r#"{"id":1,"method":"prompt","params":{"session":null,"text":"hi","cwd":null,"origin":"channel:telegram","channel":"telegram","asking":"never"}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.call, Call::Prompt(PromptParams { text: "hi".into(), ..PromptParams::default() }));
+    }
+
+    #[test]
+    fn mcp_headers_and_secret_calls_wire_shape() {
+        let old = r#"{"id":4,"method":"mcp_add","params":{"name":"docs","target":"https://example.com/mcp"}}"#;
+        let r: Request = serde_json::from_str(old).unwrap();
+        let Call::McpAdd(p) = &r.call else { panic!("{r:?}") };
+        assert_eq!(p.name, "docs");
+        assert!(p.headers.is_empty());
+        assert!(p.env.is_empty());
+
+        let with_headers = Request {
+            id: 5,
+            call: Call::McpAdd(McpAddParams {
+                name: "docs".into(),
+                target: "https://example.com/mcp".into(),
+                headers: vec![("X-Api-Key".into(), "${secret:api_key}".into())],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(serde_json::from_str::<Request>(&encode(&with_headers)).unwrap(), with_headers);
+
+        for call in [
+            Call::McpSecretSet { server: "docs".into(), key: "api_key".into(), value: "val".into() },
+            Call::McpSecretList { server: "docs".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "api_key".into() },
+        ] {
+            let req = Request { id: 6, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&req)).unwrap(), req);
+        }
+
+        for reply in [
+            Reply::McpSecrets { keys: vec!["api_key".into()] },
+            Reply::McpSecretCleared { removed: true },
+        ] {
+            let frame = Frame::Result { id: 6, result: reply };
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&frame)).unwrap(), frame);
+        }
+    }
+
+    #[test]
     fn unit_method_needs_no_params() {
         let r: Request = serde_json::from_str(r#"{"id":1,"method":"status"}"#).unwrap();
         assert_eq!(r.call, Call::Status);
@@ -540,6 +741,80 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_str::<Frame>(&encode(&f)).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn skill_info_without_new_fields_still_parses_and_new_calls_round_trip() {
+        let old = r#"{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}"#;
+        let info: SkillInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(info.name, "themes");
+        assert!(info.enabled, "older daemons omit enabled; default is true");
+        assert_eq!(info.source, "");
+
+        let minimal = r#"{"name":"themes","description":"Change themes"}"#;
+        let info2: SkillInfo = serde_json::from_str(minimal).unwrap();
+        assert_eq!(info2.path, "");
+        assert!(info2.enabled);
+
+        let detail = SkillDetail {
+            info: SkillInfo { name: "demo".into(), description: "Desc".into(), path: "/p/SKILL.md".into(), enabled: false, source: "user".into() },
+            files: vec!["scripts/run.sh".into()],
+            body: "# Demo\n".into(),
+        };
+        let encoded = encode(&Reply::Skill { skill: detail.clone() });
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), Reply::Skill { skill: detail });
+
+        let install_old = r#"{"id":4,"method":"skill_install","params":{"source":"/tmp/SKILL.md"}}"#;
+        let req: Request = serde_json::from_str(install_old).unwrap();
+        assert_eq!(
+            req.call,
+            Call::SkillInstall(SkillInstallParams { source: "/tmp/SKILL.md".into(), name: None, force: false })
+        );
+
+        for call in [
+            Call::SkillShow { name: "demo".into() },
+            Call::SkillSetEnabled { name: "demo".into(), enabled: false },
+            Call::SkillRemove { name: "demo".into() },
+            Call::SkillInstall(SkillInstallParams { source: "https://example.invalid/SKILL.md".into(), name: Some("alt".into()), force: true }),
+        ] {
+            let r = Request { id: 9, call };
+            assert_eq!(serde_json::from_str::<Request>(&encode(&r)).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_skills_reply_keeps_disabled_skills_away_from_older_clients() {
+        let skill = |name: &str, enabled: bool| SkillInfo {
+            name: name.into(),
+            description: "Desc".into(),
+            path: format!("/s/{name}/SKILL.md"),
+            enabled,
+            source: "user".into(),
+        };
+        let reply = Reply::Skills { skills: vec![skill("on", true)], disabled: vec![skill("off", false)] };
+        let encoded = encode(&reply);
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply);
+
+        // A client from before `disabled` and `enabled` existed reads only `skills`, and counts
+        // each entry as in use. The skill that is turned off must not be among them.
+        #[derive(Deserialize)]
+        struct OldSkill {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldReply {
+            Skills { skills: Vec<OldSkill> },
+        }
+        let OldReply::Skills { skills } = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["on"]);
+
+        // A daemon from before `disabled` leaves the field out; every skill it lists is enabled.
+        let old = r#"{"type":"skills","skills":[{"name":"themes","description":"Change themes","path":"/x/SKILL.md"}]}"#;
+        let Reply::Skills { skills, disabled } = serde_json::from_str(old).unwrap() else { panic!("expected skills") };
+        assert_eq!(skills.len(), 1);
+        assert!(skills[0].enabled);
+        assert!(disabled.is_empty());
     }
 
     #[test]

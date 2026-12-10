@@ -9,9 +9,12 @@ name = "omakai"
 path = "src/main.rs"
 
 [dependencies]
+omakai-core.workspace = true
 omakai-proto.workspace = true
 omakai-channels.workspace = true
 omakai-spaces.workspace = true
+omakai-mcp.workspace = true
+omakai-vault.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,4 +27,5 @@ futures.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true

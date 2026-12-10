@@ -50,13 +50,20 @@ pub struct ToolCtx {
     pub cancel: CancellationToken,
     /// Active Space bound to this turn, if any.
     pub space: Option<String>,
-    /// Turn event channel so tools (like `artifact__write`) can stream UI events.
+    /// Turn event channel, allowing interactive tools (such as `vault__request`) to emit
+    /// structured prompts to the active client, and tools such as `artifact__write` to
+    /// stream UI events, without breaking the 6-tool prompt.
     pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
+    /// True when the turn is running unattended (e.g. a scheduled trigger) with nobody to prompt.
+    pub unattended: bool,
+    /// True when the turn came from a channel set to read-only. Such a turn is refused
+    /// anything that asks, so a tool that prompts by itself must refuse too.
+    pub read_only: bool,
 }
 
 impl ToolCtx {
     pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
-        Self { session: session.into(), cwd, cancel, space: None, events: None }
+        Self { session: session.into(), cwd, cancel, space: None, events: None, unattended: false, read_only: false }
     }
 }
 
@@ -92,6 +99,10 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Classify one call before it runs. `args` is the parsed arguments object.
     fn risk(&self, args: &serde_json::Value) -> RiskDecision;
+    /// Classify one call for a specific session before it runs. Defaults to [`Tool::risk`].
+    fn risk_in_session(&self, args: &serde_json::Value, _session: &str) -> RiskDecision {
+        self.risk(args)
+    }
     /// Run the call. Never panics; failures are returned as `ToolOutput::error`.
     async fn call(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput;
     /// Override whether this tool's output should taint the session as having read untrusted
@@ -120,4 +131,27 @@ pub trait Approver: Send + Sync {
     fn allows_everything(&self) -> bool {
         false
     }
+}
+
+/// Outcome of an interactive [`SecretRequester`] prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretOutcome {
+    Submitted {
+        entry_name: String,
+        saved: bool,
+        username: Option<String>,
+        /// Only populated when `saved == false` (session-only ephemeral use).
+        ephemeral_secret: Option<String>,
+    },
+    Cancelled,
+}
+
+/// Asks the user to enter a secret via a masked client prompt and waits for completion.
+#[async_trait]
+pub trait SecretRequester: Send + Sync {
+    async fn request_secret(
+        &self,
+        request: omakai_proto::SecretRequest,
+        cancel: CancellationToken,
+    ) -> SecretOutcome;
 }

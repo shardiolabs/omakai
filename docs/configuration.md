@@ -8,6 +8,8 @@ Everything works without a configuration file. To change a default, create `~/.c
 [agent]
 max_steps = 12                 # model calls allowed in one turn
 max_output_tokens = 2048
+fixed_prompt_tokens = 4000     # budget for the fixed prompt: instructions, tool definitions, skill index
+tool_output_bytes = 8000       # largest tool result handed to the model
 reasoning_effort = "minimal"   # for local models: none, minimal, low, medium, high; "" leaves the model's default
 warm_up = true                 # let the model read ahead so answers start quickly
 command_hints = true           # hand the model the Omarchy commands that may fit a request;
@@ -32,27 +34,43 @@ context_tokens = 32768
 
 [capyctl]
 binary = "capyctl"
-server_config = "/path/to/server.yaml"
+server_config = "/path/to/server.yaml"   # unset by default: CapyCTL finds the running server
+base_url = "http://127.0.0.1:8443/v1"    # where the CapyCTL server answers
 api_key_file = "/path/to/key"
+start_timeout_secs = 300       # how long a model may take to load
+stop_timeout_secs = 60         # how long to wait for a stopped model to be gone
+
+[omarchy_models]
+enabled = true                 # list Omarchy's local models
+binary = "omarchy-models"
+start_timeout_secs = 300
+stop_timeout_secs = 60
 
 [approvals]
 timeout_secs = 120             # an unanswered request counts as a no
-notify = true                  # also ask through a desktop notification
+notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 yolo = false                   # allow everything that would ask
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
+disabled = []                  # skill names to leave out of new chats (updated by `omakai skill disable`)
 
 [spaces]
 artifact_server = true         # host the token-authenticated loopback preview server in omakaid
 
 [mcp]
 call_timeout_secs = 60
+dpop = false                   # DPoP proof-of-possession for servers that ask for it
+
+[vault]
+enabled = false                # expose deferred vault__list, vault__request, and vault__exec tools
+timeout_secs = 60
+output_bytes = 8000
 
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
-                               # (does not apply to `hyprctl` or `omarchy`)
+                               # (does not apply to `hyprctl`, `omarchy`, or `vault__exec`)
 # bwrap_binary = "/usr/bin/bwrap"  # unset by default (searches PATH); set an explicit path if needed
 rw_paths = []                  # extra existing absolute paths mounted read-write in the `shell` sandbox (`/` is refused)
 ro_paths = []                  # extra existing absolute paths mounted read-only in the `shell` sandbox
@@ -76,17 +94,25 @@ When `[sandbox] shell = true` is set on Linux, `shell` commands run inside `bwra
 
 `omakai model keep`, `omakai yolo` and `omakai model use` change their setting at once and remember it; they take precedence over this file.
 
+Three older settings are still read, so that a file written for an earlier version keeps loading: `provider` under `[model]`, the single `[model.endpoint]` and `[cloud]`. An endpoint set there is listed with the others in `omakai model`. Use `[[model.endpoints]]` or `omakai model endpoint add` for new ones.
+
 ## Files
 
 | What | Where |
 |---|---|
 | Settings | `~/.config/omakai/config.toml` |
+| MCP servers | `~/.config/omakai/mcp.toml` |
+| Endpoints added with `omakai model endpoint add` | `~/.config/omakai/endpoints.toml` |
 | Your skills | `~/.config/omakai/skills/` |
+| Your model recipes | `~/.config/omakai/recipes/` |
 | Your triggers | `~/.config/omakai/triggers/` |
 | Your channels and their keys | `~/.config/omakai/channels/` |
+| Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
 | Sessions and state | `~/.local/state/omakai/` |
 | Spaces and artifacts | `~/.local/share/omakai/spaces/` |
+| The browser profile Omakai launches | `~/.local/state/omakai/browser-profile` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |
+| Bundled model recipes | `~/.local/share/omakai/share/recipes` |
 | Logs | `journalctl --user -u omakai` |
 
 ## The service

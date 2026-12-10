@@ -1,6 +1,6 @@
 //! Text for people: compact rows built from protocol types. No IO here.
 
-use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillInfo, State, Status};
+use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillDetail, SkillInfo, State, Status};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const DIM: &str = "\x1b[2m";
@@ -62,7 +62,7 @@ pub const WORDMARK: [&str; 5] = [
 
 pub fn yolo(on: bool) -> &'static str {
     if on {
-        "Yolo is on: Omakai runs everything without asking. What it refuses outright is still refused. Turn it off with: omakai yolo off"
+        "Yolo is on: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Turn it off with: omakai yolo off"
     } else {
         "Yolo is off: Omakai asks before anything that changes your system."
     }
@@ -179,7 +179,7 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         (None, None) => "model    none running. Choose one with: omakai model".into(),
     });
     if s.yolo {
-        out.push("approve  yolo: everything is allowed without asking".into());
+        out.push("approve  yolo: everything is allowed without asking, also from channels".into());
     }
     if s.keep == omakai_proto::KeepMode::AlwaysOn {
         out.push("keep     always on".into());
@@ -187,6 +187,14 @@ pub fn status_lines(s: &Status) -> Vec<String> {
     if !s.pending_approvals.is_empty() {
         let list: Vec<String> = s.pending_approvals.iter().map(|a| format!("{} {}", a.id, a.summary)).collect();
         out.push(format!("approve  {}", list.join(" · ")));
+    }
+    if !s.pending_secrets.is_empty() {
+        let list: Vec<String> = s
+            .pending_secrets
+            .iter()
+            .map(|r| format!("{} {} ({})", r.id, r.name, r.prompt))
+            .collect();
+        out.push(format!("secret   {}", list.join(" · ")));
     }
     if !s.busy_sessions.is_empty() {
         out.push(format!("busy     {}", s.busy_sessions.join(" ")));
@@ -247,6 +255,49 @@ pub fn mcp_rows(servers: &[McpServerInfo]) -> Vec<String> {
     table(&rows)
 }
 
+/// One row per preset: its id, how it authenticates, what it is for.
+pub fn mcp_catalog_rows(presets: &[omakai_mcp::Preset]) -> Vec<String> {
+    mcp_catalog_rows_marked(presets, |_| None)
+}
+
+/// The same rows, with a mark in front of the description of the presets that have one: in
+/// front, so a row cut to a narrow window still shows it.
+pub fn mcp_catalog_rows_marked(presets: &[omakai_mcp::Preset], mark: impl Fn(&omakai_mcp::Preset) -> Option<String>) -> Vec<String> {
+    let rows: Vec<Vec<String>> = presets
+        .iter()
+        .map(|p| {
+            let description = match mark(p) {
+                Some(mark) => format!("({mark}) {}", p.description),
+                None => p.description.to_string(),
+            };
+            vec![p.id.to_string(), p.auth_label().to_string(), description]
+        })
+        .collect();
+    table(&rows)
+}
+
+/// A server's target as the chat may show it: without what a URL can carry as a credential
+/// (`user:password@`, the query string). `mcp list` prints the target as it was given.
+pub fn mcp_target_shown(target: &str) -> String {
+    let words: Vec<String> = target
+        .split(' ')
+        .map(|word| {
+            let Some((scheme, rest)) = word.split_once("://") else { return word.to_string() };
+            let (rest, query) = match rest.split_once('?') {
+                Some((rest, _)) => (rest, "?…"),
+                None => (rest, ""),
+            };
+            // Everything before the last `@` goes, even past a `/`: a password is not always
+            // encoded, and hiding too much of a path is the cheaper mistake.
+            match rest.rsplit_once('@') {
+                Some((_, shown)) => format!("{scheme}://…@{shown}{query}"),
+                None => format!("{scheme}://{rest}{query}"),
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
 pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
     let rows: Vec<Vec<String>> = channels
         .iter()
@@ -254,7 +305,7 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
             let approvals = match c.approvals.as_str() {
                 "yolo" => "yolo, nothing is asked",
                 "read_only" => "read-only, changes are refused",
-                _ => "asks in the chat",
+                _ => "asks in the chat, unless yolo is on",
             };
             let mut state = c.state.clone();
             if let Some(detail) = &c.detail {
@@ -266,11 +317,56 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
     table(&rows)
 }
 
-pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
-    table(&skills.iter().map(|s| vec![s.name.clone(), first_line(&s.description).to_string()]).collect::<Vec<_>>())
+/// Text from a skill file is written by someone else and is printed to a terminal, so control
+/// characters (which could move the cursor, recolour or rewrite what the user sees) are dropped.
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| *c == '\t' || !c.is_control()).collect()
 }
 
-pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
+pub fn skill_rows(skills: &[SkillInfo]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = skills
+        .iter()
+        .map(|s| {
+            let state = if s.enabled { "enabled" } else { "disabled" };
+            let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
+            vec![printable(&s.name), state.to_string(), printable(source), printable(first_line(&s.description))]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn skill_modal_rows(skills: &[SkillInfo]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = skills
+        .iter()
+        .map(|s| {
+            let badge = if s.enabled { "[on]" } else { "[off]" };
+            let source = if s.source.is_empty() { "-" } else { s.source.as_str() };
+            vec![badge.to_string(), printable(&s.name), printable(source), printable(first_line(&s.description))]
+        })
+        .collect();
+    table(&rows)
+}
+
+pub fn skill_detail_lines(detail: &SkillDetail) -> Vec<String> {
+    let state = if detail.info.enabled { "enabled" } else { "disabled" };
+    let source = if detail.info.source.is_empty() { "-" } else { detail.info.source.as_str() };
+    let mut out = vec![
+        format!("{} ({state}, {})", printable(&detail.info.name), printable(source)),
+        format!("  path: {}", printable(&detail.info.path)),
+        format!("  description: {}", printable(&detail.info.description)),
+    ];
+    if !detail.files.is_empty() {
+        out.push(format!("  files: {}", printable(&detail.files.join(", "))));
+    }
+    if !detail.body.is_empty() {
+        out.push(String::new());
+        out.extend(detail.body.lines().map(printable));
+    }
+    out
+}
+
+/// One row per session. With `origins`, each row also says where the session came from.
+pub fn session_rows(sessions: &[SessionInfo], now: i64, origins: bool) -> Vec<String> {
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|s| {
@@ -278,7 +374,12 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
                 1 => "1 turn".to_string(),
                 n => format!("{n} turns"),
             };
-            vec![s.id.clone(), age(now, s.updated_at), turns, first_line(&s.title).to_string()]
+            let mut row = vec![s.id.clone(), age(now, s.updated_at), turns];
+            if origins {
+                row.push(first_line(&s.origin).to_string());
+            }
+            row.push(first_line(&s.title).to_string());
+            row
         })
         .collect();
     table(&rows)
@@ -287,6 +388,29 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_text_cannot_send_control_sequences_to_the_terminal() {
+        let info = SkillInfo {
+            name: "demo\u{1b}[2J".into(),
+            description: "Desc\u{1b}]0;title\u{7}\u{9b}31m".into(),
+            path: "/p/SKILL.md\r".into(),
+            enabled: true,
+            source: "user".into(),
+        };
+        let detail = SkillDetail {
+            info: info.clone(),
+            files: vec!["a\u{1b}[1A.sh".into()],
+            body: "# Demo\n\u{1b}[31mred\u{8}\u{8}\n\tkept".into(),
+        };
+        let mut lines = skill_detail_lines(&detail);
+        lines.extend(skill_rows(std::slice::from_ref(&info)));
+        lines.extend(skill_modal_rows(&[info]));
+        for line in &lines {
+            assert!(line.chars().all(|c| c == '\t' || !c.is_control()), "{line:?}");
+        }
+        assert!(lines.iter().any(|l| l == "\tkept"), "{lines:?}");
+    }
 
     #[test]
     fn token_counts_are_short() {
@@ -333,6 +457,17 @@ mod tests {
     }
 
     #[test]
+    fn session_rows_say_where_a_session_came_from_only_when_asked() {
+        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into(), space: None };
+        let sessions = [s("s1", "desktop"), s("s2", "channel:telegram")];
+        assert_eq!(session_rows(&sessions[..1], 100, false), ["s1  now  1 turn  Dark theme"]);
+        assert_eq!(
+            session_rows(&sessions, 100, true),
+            ["s1  now  1 turn  desktop           Dark theme", "s2  now  1 turn  channel:telegram  Dark theme"]
+        );
+    }
+
+    #[test]
     fn tables_align_and_do_not_pad_the_end() {
         let rows = vec![vec!["a".to_string(), "bb".into(), "c".into()], vec!["aaa".into(), "b".into(), String::new()]];
         assert_eq!(table(&rows), ["a    bb  c", "aaa  b"]);
@@ -350,5 +485,15 @@ mod tests {
         assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  recommended for this machine. Fast."]);
         let unfit = RecipeInfo { name: "x".into(), unfit_reason: Some("needs 8 GB".into()), ..Default::default() };
         assert_eq!(recipe_rows(&[unfit]), ["  x  -  -  -  -  -  not downloaded  does not fit: needs 8 GB"]);
+    }
+
+    #[test]
+    fn a_shown_target_drops_what_a_url_can_carry_as_a_credential() {
+        assert_eq!(mcp_target_shown("npx -y files-server /srv/files"), "npx -y files-server /srv/files");
+        assert_eq!(mcp_target_shown("https://mcp.linear.app/mcp"), "https://mcp.linear.app/mcp");
+        assert_eq!(mcp_target_shown("https://example.com/mcp?api_key=abc&x=1"), "https://example.com/mcp?…");
+        assert_eq!(mcp_target_shown("https://me:pw@example.com"), "https://…@example.com");
+        assert_eq!(mcp_target_shown("run postgresql://me:p@ss@db.example:5432/app?k=v --ro"), "run postgresql://…@db.example:5432/app?… --ro");
+        assert_eq!(mcp_target_shown("postgresql://me:p/w@db.example/app"), "postgresql://…@db.example/app");
     }
 }

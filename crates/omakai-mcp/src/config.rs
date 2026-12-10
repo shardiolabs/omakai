@@ -44,7 +44,7 @@ pub struct ServerEntry {
     pub client_id: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Extra environment for a local server.
+    /// Extra environment for a local server. Values may reference `${env:VAR}` or `${secret:key}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Tools on this server that always require approval, even if marked read-only or with yolo on.
@@ -55,6 +55,9 @@ pub struct ServerEntry {
     /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// Extra HTTP headers for a remote server. Values may reference `${env:VAR}` or `${secret:key}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// Run a local stdio server inside Linux `bwrap` (bubblewrap). Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sandbox: bool,
@@ -81,13 +84,42 @@ pub enum Target {
         sandbox_ro: Vec<String>,
         sandbox_no_net: bool,
     },
-    Http { url: String, client_id: Option<String> },
+    Http {
+        url: String,
+        client_id: Option<String>,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+/// Check a header name and value. The error never quotes the value, nor a name that is not valid:
+/// `--header 'Name: value=x'` would put part of the value in the name.
+pub(crate) fn validate_header(name: &str, value: &str) -> Result<()> {
+    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        bail!(
+            "an HTTP header name is not valid: use letters, digits or `-`, with no spaces. Fix it in mcp.toml, or add the server again with: omakai mcp add <name> <url> --header 'X-Api-Key=${{secret:api_key}}'"
+        );
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        bail!(
+            "HTTP header `{name}` contains an invalid control character. Remove line breaks or control characters from its value in mcp.toml or pass a clean value with: omakai mcp add <name> <url> --header '{name}=<value>'"
+        );
+    }
+    Ok(())
 }
 
 impl ServerEntry {
     /// Build an entry from what the user typed after `omakai mcp add <name>`:
     /// `http(s)://...` is a remote server, anything else is a command line.
     pub fn from_target(target: &str, env: &[(String, String)]) -> Result<Self> {
+        Self::from_target_with_headers(target, env, &[])
+    }
+
+    /// Build an entry from target, stdio `env`, and HTTP `headers`.
+    pub fn from_target_with_headers(
+        target: &str,
+        env: &[(String, String)],
+        headers: &[(String, String)],
+    ) -> Result<Self> {
         let target = target.trim();
         let mut entry = Self {
             command: None,
@@ -98,6 +130,7 @@ impl ServerEntry {
             env: BTreeMap::new(),
             always_ask: vec![],
             deny: vec![],
+            headers: BTreeMap::new(),
             sandbox: false,
             sandbox_rw: vec![],
             sandbox_ro: vec![],
@@ -106,10 +139,21 @@ impl ServerEntry {
         if target.starts_with("http://") || target.starts_with("https://") {
             reqwest::Url::parse(target).with_context(|| format!("`{target}` is not a valid URL"))?;
             if !env.is_empty() {
-                bail!("environment variables only apply to a local command, and `{target}` is a URL");
+                bail!(
+                    "environment variables only apply to a local command, and `{target}` is a URL. Remove --env (or use --header KEY=VALUE for a remote server) and run `omakai mcp add` again."
+                );
+            }
+            for (k, v) in headers {
+                validate_header(k, v)?;
             }
             entry.url = Some(target.to_string());
+            entry.headers = headers.iter().cloned().collect();
         } else {
+            if !headers.is_empty() {
+                bail!(
+                    "HTTP headers only apply to a remote URL, and `{target}` is a local command. Remove --header (or use --env KEY=VALUE for a local server) and run `omakai mcp add` again."
+                );
+            }
             let mut words = split_command(target)?.into_iter();
             let Some(command) = words.next() else {
                 bail!("the server target is empty; give a URL (https://...) or a command line");
@@ -123,20 +167,34 @@ impl ServerEntry {
 
     pub fn target(&self) -> Result<Target> {
         match (&self.command, &self.url) {
-            (Some(command), None) if !command.trim().is_empty() => Ok(Target::Stdio {
-                command: command.clone(),
-                args: self.args.clone(),
-                env: self.env.clone(),
-                sandbox: self.sandbox,
-                sandbox_rw: self.sandbox_rw.clone(),
-                sandbox_ro: self.sandbox_ro.clone(),
-                sandbox_no_net: self.sandbox_no_net,
-            }),
+            (Some(command), None) if !command.trim().is_empty() => {
+                if !self.headers.is_empty() {
+                    bail!(
+                        "HTTP `headers` only apply to a remote URL, not a local `command`. Remove `headers` from mcp.toml (or use `env` for a local server) and run `omakai daemon restart`."
+                    );
+                }
+                Ok(Target::Stdio {
+                    command: command.clone(),
+                    args: self.args.clone(),
+                    env: self.env.clone(),
+                    sandbox: self.sandbox,
+                    sandbox_rw: self.sandbox_rw.clone(),
+                    sandbox_ro: self.sandbox_ro.clone(),
+                    sandbox_no_net: self.sandbox_no_net,
+                })
+            }
             (None, Some(url)) => {
                 if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err() {
                     bail!("`url` must be an http(s) URL, got `{url}`");
                 }
-                Ok(Target::Http { url: url.clone(), client_id: self.client_id.clone() })
+                for (k, v) in &self.headers {
+                    validate_header(k, v)?;
+                }
+                Ok(Target::Http {
+                    url: url.clone(),
+                    client_id: self.client_id.clone(),
+                    headers: self.headers.clone(),
+                })
             }
             (Some(_), Some(_)) => bail!("set either `command` or `url` in mcp.toml, not both"),
             _ => bail!("set `command` (local server) or `url` (remote server) in mcp.toml"),
@@ -324,7 +382,7 @@ pub fn split_command(line: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let safe = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
     if safe { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
 }
@@ -465,5 +523,32 @@ mod tests {
         std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\ndeny = [\"\"]\n").unwrap();
         let err = format!("{:#}", McpFile::load(&path).unwrap_err());
         assert!(err.contains("deny") && err.contains("files") && err.contains("files__<tool>"), "{err}");
+    }
+
+    #[test]
+    fn headers_are_http_only_and_never_echo_values_on_error() {
+        let headers = [("Authorization".to_string(), "Bearer ${secret:api_key}".to_string())];
+        let http = ServerEntry::from_target_with_headers("https://mcp.example.com/mcp", &[], &headers).unwrap();
+        assert_eq!(http.headers["Authorization"], "Bearer ${secret:api_key}");
+        assert!(matches!(http.target().unwrap(), Target::Http { headers, .. } if headers["Authorization"] == "Bearer ${secret:api_key}"));
+
+        // Headers on stdio are rejected with an actionable message.
+        let err = ServerEntry::from_target_with_headers("npx -y pkg", &[], &headers).unwrap_err().to_string();
+        assert!(err.contains("remote URL") && err.contains("omakai mcp add"), "{err}");
+
+        // Hand-edited mcp.toml with `headers` on stdio is also rejected by `target()`.
+        let mut bad_stdio = ServerEntry::from_target("npx -y pkg", &[]).unwrap();
+        bad_stdio.headers.insert("X-Key".into(), "abc".into());
+        let err = bad_stdio.target().unwrap_err().to_string();
+        assert!(err.contains("remote URL") && err.contains("mcp.toml"), "{err}");
+
+        // Invalid header value never leaks the raw secret text in the error.
+        let secret = "super-secret-value-123";
+        let err = validate_header("X-Api-Key", &format!("{secret}\r\nInjected: bad")).unwrap_err().to_string();
+        assert!(err.contains("X-Api-Key") && !err.contains(secret), "{err}");
+
+        // Invalid header name gives an actionable error.
+        let err = validate_header("Bad Header: tail-of-a-value", "val").unwrap_err().to_string();
+        assert!(err.contains("--header") && !err.contains("tail-of-a-value"), "{err}");
     }
 }

@@ -15,4 +15,4 @@ mod store;
 
 pub use agent::{Agent, AgentDeps};
 pub use prompt::{INSTRUCTIONS, system_prompt};
-pub use store::{SessionRecord, Store};
+pub use store::{Origin, SessionRecord, Store};

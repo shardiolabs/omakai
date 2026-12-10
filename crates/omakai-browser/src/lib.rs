@@ -4,11 +4,13 @@
 //! behind `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
 
 mod cdp;
+mod preview;
 mod scripts;
 mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
+pub use preview::Preview;
 
 use async_trait::async_trait;
 use cdp::CdpClient;
@@ -32,6 +34,15 @@ impl BrowserHost {
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
         Arc::new(Self { enabled: config.browser.enabled, cdp, tools })
+    }
+
+    /// A picture of the page the agent is on, for a client that cannot show the browser
+    /// window (a chat on a phone). `None` when there is nothing to show; see `preview.rs`.
+    pub async fn preview(&self, cancel: &omakai_core::CancellationToken) -> Option<Preview> {
+        if !self.enabled {
+            return None;
+        }
+        preview::capture(&self.cdp, cancel).await
     }
 
     /// Stop any managed Chromium process launched by Omakai itself.

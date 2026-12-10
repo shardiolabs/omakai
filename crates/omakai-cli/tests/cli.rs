@@ -2,7 +2,6 @@
 //! request with scripted frames.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -67,8 +66,7 @@ impl Fake {
     /// Put an executable shell script on the PATH the binary will see.
     fn stub(&self, name: &str, body: &str) {
         let path = self.dir.path().join("bin").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        omakai_testkit::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     fn log(&self) -> String {
@@ -76,17 +74,24 @@ impl Fake {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
-            .args(args)
+        self.run_with_stdin(args, None)
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin_data: Option<&str>) -> Run {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_omakai"));
+        cmd.args(args)
             .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
             .env("OMAKAI_CONFIG_DIR", self.config())
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
             .env("STUB_LOG", self.dir.path().join("log"))
-            .current_dir(self.dir.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        Run::from(out)
+            .current_dir(self.dir.path());
+        if let Some(data) = stdin_data {
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
+            Run::from(child.wait_with_output().unwrap())
+        } else {
+            Run::from(cmd.stdin(Stdio::null()).output().unwrap())
+        }
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -125,6 +130,7 @@ fn status(state: State) -> Status {
         state,
         model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
         pending_approvals: vec![],
+        pending_secrets: vec![],
         busy_sessions: vec![],
         keep: Default::default(),
         yolo: false,
@@ -462,23 +468,374 @@ fn mcp_login_prints_the_url_and_opens_the_browser() {
     assert_eq!(fake.calls(), [Call::McpLogin { name: "files".into() }]);
 }
 
+#[test]
+fn mcp_catalog_lists_every_preset_with_its_command_without_a_daemon() {
+    let down = Fake::down();
+    let run = down.run(&["mcp", "catalog"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    for id in ["filesystem", "fetch", "memory", "playwright", "context7", "linear", "notion", "github", "brave-search"] {
+        assert!(run.stdout.contains(&format!("omakai mcp add --preset {id}")), "missing preset `{id}`:\n{}", run.stdout);
+    }
+    assert!(run.stdout.contains("--env BRAVE_API_KEY=<your key>"), "{}", run.stdout);
+    // The file a key goes to is the one in use here, not a fixed path.
+    let stored = format!("stored in {} (mode 0600)", down.config().join("mcp.toml").display());
+    assert!(run.stdout.contains(&stored), "{}", run.stdout);
+    assert!(run.stdout.contains("omakai mcp login <name>"), "{}", run.stdout);
+    // What each one runs is shown before it is added, at one exact version.
+    for preset in omakai_mcp::catalog() {
+        let does = if preset.transport() == "http" { "connects to" } else { "runs" };
+        assert!(run.stdout.contains(&format!("    {does}: {}", preset.target)), "{}:\n{}", preset.id, run.stdout);
+    }
+    assert!(run.stdout.contains("without a sandbox unless --sandbox is given"), "{}", run.stdout);
+
+    let json = down.run(&["mcp", "catalog", "--json"]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let entries: Vec<serde_json::Value> = lines(&json.stdout);
+    assert_eq!(entries.len(), 9);
+    assert!(entries.iter().any(|e| e["id"] == "linear" && e["transport"] == "http" && e["auth"] == "sign-in"));
+    assert!(entries.iter().any(|e| e["id"] == "github" && e["transport"] == "stdio" && e["auth"] == "key"));
+}
+
+fn preset_target(id: &str) -> &'static str {
+    omakai_mcp::find_preset(id).map(|preset| preset.target).unwrap_or_else(|| panic!("no preset `{id}`"))
+}
+
+#[test]
+fn mcp_add_preset_sends_the_preset_and_says_what_comes_next() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+
+    let run = fake.run(&["mcp", "add", "--preset", "linear"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Sign in with: omakai mcp login linear"), "{}", run.stdout);
+
+    let run = fake.run(&["mcp", "add", "--preset", "filesystem", "--name", "docs", "/srv/my docs"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+
+    let run = fake.run(&["mcp", "add", "--preset", "brave-search", "--env", "BRAVE_API_KEY=example"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("mcp.toml (mode 0600)"), "{}", run.stdout);
+    // Where the key went is said; the key is not.
+    assert!(!run.stdout.contains("example"), "{}", run.stdout);
+
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::McpAdd(McpAddParams {
+                name: "linear".into(),
+                target: "https://mcp.linear.app/mcp".into(),
+                ..Default::default()
+            }),
+            Call::McpAdd(McpAddParams {
+                name: "docs".into(),
+                target: format!("{} '/srv/my docs'", preset_target("filesystem")),
+                ..Default::default()
+            }),
+            Call::McpAdd(McpAddParams {
+                name: "brave-search".into(),
+                target: preset_target("brave-search").to_string(),
+                env: vec![("BRAVE_API_KEY".into(), "example".into())],
+                ..Default::default()
+            }),
+        ]
+    );
+}
+
+#[test]
+fn mcp_add_refuses_an_incomplete_request_with_the_command_to_run() {
+    // Each is refused before the daemon is asked, so nothing half set up is ever stored.
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    for (args, next) in [
+        (&["mcp", "add", "--preset", "does-not-exist"][..], "omakai mcp catalog"),
+        (&["mcp", "add", "--preset", "github"], "Run: omakai mcp add --preset github --env GITHUB_PERSONAL_ACCESS_TOKEN=<your key>"),
+        (&["mcp", "add", "--preset", "github", "--name", "gh"], "Run: omakai mcp add --preset github --name gh --env"),
+        (&["mcp", "add", "--preset", "filesystem"], "Run: omakai mcp add --preset filesystem <directory>"),
+        (&["mcp", "add", "--preset", "linear", "extra"], "Run: omakai mcp add --preset linear"),
+        (&["mcp", "add"], "omakai mcp add <name> <command-or-url>"),
+        (&["mcp", "add", "docs"], "omakai mcp add <name> <command-or-url>"),
+    ] {
+        let run = fake.run(args);
+        assert_eq!(run.code, 2, "{args:?}: {}", run.stderr);
+        assert!(run.stderr.contains(next), "{args:?}: {}", run.stderr);
+    }
+    assert_eq!(fake.calls(), []);
+}
+
+#[test]
+fn mcp_add_shows_the_daemons_refusal_of_a_taken_name() {
+    let taken = "an MCP server named `linear` already exists. Remove it with: omakai mcp remove linear, or pick another name (--name with a preset)";
+    let fake = Fake::start(move |r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: taken.into() } }]);
+    let run = fake.run(&["mcp", "add", "--preset", "linear"]);
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("omakai mcp remove linear") && run.stderr.contains("--name with a preset"), "{}", run.stderr);
+    // No "sign in" after a failure.
+    assert!(!run.stdout.contains("omakai mcp login"), "{}", run.stdout);
+}
+
+#[test]
+fn mcp_add_sends_headers_and_rejects_bad_headers_without_echoing_value() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::McpServers { servers: servers() })]);
+    let run = fake.run(&[
+        "mcp",
+        "add",
+        "docs",
+        "https://example.com/mcp",
+        "--header",
+        "Authorization=Bearer ${secret:token}",
+        "--header",
+        "X-Literal=p${w0rd!}x",
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        fake.calls(),
+        [Call::McpAdd(McpAddParams {
+            name: "docs".into(),
+            target: "https://example.com/mcp".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer ${secret:token}".into()),
+                ("X-Literal".into(), "p${w0rd!}x".into()),
+            ],
+            ..Default::default()
+        })]
+    );
+
+    // Bad header format or control char exits 2 and never echoes the header value.
+    assert_eq!(fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "NoEquals"]).code, 2);
+    let bad_name = fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "X-Key: secret123=val"]);
+    assert_eq!(bad_name.code, 2);
+    assert!(bad_name.stderr.contains("--header") && !bad_name.stderr.contains("secret123"), "{}", bad_name.stderr);
+    let bad_val = fake.run(&["mcp", "add", "docs", "https://example.com/mcp", "--header", "X-Key=secret123\nInjected: 1"]);
+    assert_eq!(bad_val.code, 2);
+    assert!(bad_val.stderr.contains("X-Key") && !bad_val.stderr.contains("secret123"), "{}", bad_val.stderr);
+}
+
+#[test]
+fn mcp_secret_set_list_clear_send_rpc_calls() {
+    let fake = Fake::start(|r| match &r.call {
+        Call::McpSecretSet { .. } => vec![ok(r.id, Reply::Ok)],
+        Call::McpSecretList { .. } => vec![ok(r.id, Reply::McpSecrets { keys: vec!["api_key".into(), "token".into()] })],
+        Call::McpSecretClear { key, .. } => vec![ok(r.id, Reply::McpSecretCleared { removed: key == "token" })],
+        Call::McpList => {
+            let docs = McpServerInfo {
+                name: "docs".into(),
+                target: "https://example.invalid/mcp".into(),
+                transport: "http".into(),
+                enabled: true,
+                state: "connected".into(),
+                detail: None,
+                tools: 1,
+            };
+            vec![ok(r.id, Reply::McpServers { servers: vec![docs] })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+
+    // A secret for a server that is not there is kept (it may be added next), and said.
+    let early = fake.run_with_stdin(&["mcp", "secret", "set", "dcos", "token"], Some("my-secret-val\n"));
+    assert_eq!(early.code, 0, "{}", early.stderr);
+    assert!(early.stdout.contains("Saved secret `token` for `dcos`"), "{}", early.stdout);
+    assert!(early.stdout.contains("There is no MCP server named `dcos` yet") && early.stdout.contains("omakai mcp secret clear dcos token"), "{}", early.stdout);
+
+    let set = fake.run_with_stdin(&["mcp", "secret", "set", "docs", "token"], Some("my-secret-val\n"));
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    assert!(set.stdout.contains("Saved secret `token` for `docs`") && !set.stdout.contains("my-secret-val"), "{}", set.stdout);
+    assert!(!set.stdout.contains("There is no MCP server"), "{}", set.stdout);
+
+    let list = fake.run(&["mcp", "secret", "list", "docs"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    assert_eq!(list.stdout.lines().collect::<Vec<_>>(), ["api_key", "token"]);
+
+    let clear_hit = fake.run(&["mcp", "secret", "clear", "docs", "token"]);
+    assert_eq!(clear_hit.code, 0, "{}", clear_hit.stderr);
+    assert!(clear_hit.stdout.contains("Removed secret `token` for `docs`"), "{}", clear_hit.stdout);
+
+    let clear_miss = fake.run(&["mcp", "secret", "clear", "docs", "missing"]);
+    assert_eq!(clear_miss.code, 0, "{}", clear_miss.stderr);
+    assert!(clear_miss.stdout.contains("No secret `missing` stored for `docs`"), "{}", clear_miss.stdout);
+
+    assert_eq!(
+        fake.calls()[2..],
+        [
+            Call::McpSecretSet { server: "docs".into(), key: "token".into(), value: "my-secret-val".into() },
+            Call::McpList,
+            Call::McpSecretList { server: "docs".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "token".into() },
+            Call::McpSecretClear { server: "docs".into(), key: "missing".into() },
+        ]
+    );
+
+    // Empty stdin on `secret set` fails cleanly with exit 2 and actionable message.
+    let empty = fake.run(&["mcp", "secret", "set", "docs", "token"]);
+    assert_eq!(empty.code, 2);
+    assert!(empty.stderr.contains("cannot be empty") && empty.stderr.contains("omakai mcp secret set docs token"), "{}", empty.stderr);
+
+    // Invalid server or key name exits 2 before even needing a daemon.
+    let down = Fake::down();
+    assert_eq!(down.run(&["mcp", "secret", "set", "bad__name", "token"]).code, 2);
+    assert_eq!(down.run(&["mcp", "secret", "set", "docs", "-bad"]).code, 2);
+}
+
 // ---- skills and sessions ----
 
 #[test]
 fn skill_and_session_lists_have_json() {
-    let skills = vec![SkillInfo { name: "omarchy-themes".into(), description: "Change the theme".into(), path: "/x/SKILL.md".into() }];
-    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, space: None }];
+    let skills = vec![
+        SkillInfo {
+            name: "my-deploy".into(),
+            description: "Deploy app".into(),
+            path: "/u/SKILL.md".into(),
+            enabled: false,
+            source: "user".into(),
+        },
+        SkillInfo {
+            name: "omarchy-themes".into(),
+            description: "Change the theme".into(),
+            path: "/x/SKILL.md".into(),
+            enabled: true,
+            source: "bundled".into(),
+        },
+    ];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into(), space: None }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
-        Call::SkillsList => vec![ok(r.id, Reply::Skills { skills: sk.clone() })],
+        // As the daemon sends it: the disabled skills in their own field.
+        Call::SkillsList => {
+            let (skills, disabled) = sk.iter().cloned().partition(|s| s.enabled);
+            vec![ok(r.id, Reply::Skills { skills, disabled })]
+        }
         _ => vec![ok(r.id, Reply::Sessions { sessions: se.clone() })],
     });
     assert_eq!(lines::<SkillInfo>(&fake.run(&["skill", "list", "--json"]).stdout), skills);
     assert_eq!(lines::<SessionInfo>(&fake.run(&["sessions", "--json"]).stdout), sessions);
     let human = fake.run(&["skill"]);
-    assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("Change the theme"), "{}", human.stdout);
+    assert!(human.stdout.contains("omarchy-themes") && human.stdout.contains("enabled") && human.stdout.contains("bundled") && human.stdout.contains("Change the theme"), "{}", human.stdout);
+    assert!(human.stdout.contains("my-deploy") && human.stdout.contains("disabled") && human.stdout.contains("user"), "{}", human.stdout);
     let human = fake.run(&["sessions"]);
     assert!(human.stdout.contains("s1") && human.stdout.contains("Dark theme"), "{}", human.stdout);
+}
+
+/// A daemon with one session of each origin, the desktop's the oldest. Like the real
+/// one, it lists only desktop sessions unless asked for all.
+fn daemon_with_every_origin() -> Fake {
+    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into(), space: None };
+    let sessions = [
+        session("t3", "Tidy downloads", 3, "trigger"),
+        session("c2", "Lights off", 2, "channel:telegram"),
+        session("d1", "Dark theme", 1, "desktop"),
+    ];
+    Fake::start(move |r| match r.call {
+        Call::SessionsList { limit, all } => {
+            let listed = sessions.iter().filter(|s| all || s.origin == ORIGIN_DESKTOP).take(limit as usize).cloned().collect();
+            vec![ok(r.id, Reply::Sessions { sessions: listed })]
+        }
+        _ => turn(r.id),
+    })
+}
+
+#[test]
+fn sessions_lists_the_desktops_and_all_adds_the_others_with_their_origin() {
+    let fake = daemon_with_every_origin();
+    let own = fake.run(&["sessions"]);
+    assert_eq!(own.stdout.lines().count(), 1, "{}", own.stdout);
+    assert!(own.stdout.contains("d1") && own.stdout.contains("Dark theme") && !own.stdout.contains("desktop"), "{}", own.stdout);
+
+    let all = fake.run(&["sessions", "--all"]);
+    let rows: Vec<&str> = all.stdout.lines().collect();
+    assert_eq!(rows.len(), 3, "{}", all.stdout);
+    assert!(rows[0].starts_with("t3") && rows[0].contains("  trigger  ") && rows[0].ends_with("Tidy downloads"), "{}", rows[0]);
+    assert!(rows[1].starts_with("c2") && rows[1].contains("  channel:telegram  ") && rows[1].ends_with("Lights off"), "{}", rows[1]);
+    assert!(rows[2].starts_with("d1") && rows[2].contains("  desktop  ") && rows[2].ends_with("Dark theme"), "{}", rows[2]);
+
+    let origins = |args: &[&str]| lines::<serde_json::Value>(&fake.run(args).stdout).iter().map(|s| s["origin"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(origins(&["sessions", "--json"]), ["desktop"]);
+    assert_eq!(origins(&["sessions", "--all", "--json"]), ["trigger", "channel:telegram", "desktop"]);
+    assert_eq!(fake.calls()[..2], [Call::SessionsList { limit: 20, all: false }, Call::SessionsList { limit: 20, all: true }]);
+}
+
+#[test]
+fn continue_skips_newer_channel_and_trigger_sessions_and_an_id_opens_any() {
+    let fake = daemon_with_every_origin();
+    let session_of = |args: &[&str]| {
+        let run = fake.run(args);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        let calls = fake.calls();
+        let Some(Call::Prompt(p)) = calls.iter().rev().find(|c| matches!(c, Call::Prompt(_))) else { panic!("{calls:?}") };
+        p.session.clone()
+    };
+    assert_eq!(session_of(&["-c", "and now?"]).as_deref(), Some("d1"), "the newest desktop session, not the trigger's");
+    assert_eq!(session_of(&["ask", "--continue", "and now?"]).as_deref(), Some("d1"));
+    // By its id, a session of any origin is continued.
+    assert_eq!(session_of(&["--resume", "c2", "what did I ask?"]).as_deref(), Some("c2"));
+    assert_eq!(session_of(&["ask", "--session", "t3", "what did you do?"]).as_deref(), Some("t3"));
+}
+
+#[test]
+fn skill_show_enable_disable_remove_and_install_send_their_calls() {
+    let detail = SkillDetail {
+        info: SkillInfo {
+            name: "demo".into(),
+            description: "Demo skill".into(),
+            path: "/cfg/skills/demo/SKILL.md".into(),
+            enabled: true,
+            source: "user".into(),
+        },
+        files: vec!["scripts/run.sh".into()],
+        body: "# Demo\n\nRun it.\n".into(),
+    };
+    let d = detail.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::SkillShow { .. } | Call::SkillInstall(_) => vec![ok(r.id, Reply::Skill { skill: d.clone() })],
+        Call::SkillSetEnabled { .. } | Call::SkillRemove { .. } => vec![ok(r.id, Reply::Skills { skills: vec![], disabled: vec![] })],
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+
+    let show = fake.run(&["skill", "show", "demo"]);
+    assert_eq!(show.code, 0, "{}", show.stderr);
+    assert!(show.stdout.contains("demo (enabled, user)"), "{}", show.stdout);
+    assert!(show.stdout.contains("scripts/run.sh"), "{}", show.stdout);
+    assert!(show.stdout.contains("# Demo"), "{}", show.stdout);
+
+    let show_json = fake.run(&["skill", "show", "demo", "--json"]);
+    assert_eq!(show_json.code, 0, "{}", show_json.stderr);
+    assert_eq!(lines::<SkillDetail>(&show_json.stdout), [detail]);
+
+    let disable = fake.run(&["skill", "disable", "demo"]);
+    assert_eq!(disable.code, 0, "{}", disable.stderr);
+    assert!(disable.stdout.contains("demo is disabled"), "{}", disable.stdout);
+
+    let enable = fake.run(&["skill", "enable", "demo"]);
+    assert_eq!(enable.code, 0, "{}", enable.stderr);
+    assert!(enable.stdout.contains("demo is enabled"), "{}", enable.stdout);
+
+    let remove = fake.run(&["skill", "remove", "demo"]);
+    assert_eq!(remove.code, 0, "{}", remove.stderr);
+    assert_eq!(remove.stdout.trim(), "Removed demo.");
+
+    let install_url = fake.run(&["skill", "install", "https://example.invalid/SKILL.md", "--name", "demo", "--force"]);
+    assert_eq!(install_url.code, 0, "{}", install_url.stderr);
+    assert!(install_url.stdout.contains("Installed demo"), "{}", install_url.stdout);
+
+    let install_rel = fake.run(&["skill", "install", "local/SKILL.md"]);
+    assert_eq!(install_rel.code, 0, "{}", install_rel.stderr);
+
+    let calls = fake.calls();
+    assert_eq!(calls[0], Call::SkillShow { name: "demo".into() });
+    assert_eq!(calls[1], Call::SkillShow { name: "demo".into() });
+    assert_eq!(calls[2], Call::SkillSetEnabled { name: "demo".into(), enabled: false });
+    assert_eq!(calls[3], Call::SkillSetEnabled { name: "demo".into(), enabled: true });
+    assert_eq!(calls[4], Call::SkillRemove { name: "demo".into() });
+    assert_eq!(
+        calls[5],
+        Call::SkillInstall(SkillInstallParams {
+            source: "https://example.invalid/SKILL.md".into(),
+            name: Some("demo".into()),
+            force: true,
+        })
+    );
+    let Call::SkillInstall(rel_params) = &calls[6] else { panic!("{:?}", calls[6]) };
+    assert!(Path::new(&rel_params.source).is_absolute(), "relative path must be resolved: {}", rel_params.source);
+    assert!(rel_params.source.ends_with("local/SKILL.md"), "{}", rel_params.source);
+    assert_eq!(rel_params.name, None);
+    assert!(!rel_params.force);
 }
 
 #[test]
@@ -573,8 +930,8 @@ fn a_prompt_may_contain_command_names() {
 #[test]
 fn one_shot_continue_uses_the_last_session() {
     let fake = Fake::start(|r| match r.call {
-        Call::SessionsList { limit: 1 } => {
-            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, space: None }] })]
+        Call::SessionsList { limit: 1, all: false } => {
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into(), space: None }] })]
         }
         _ => turn(r.id),
     });

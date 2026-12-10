@@ -1,7 +1,7 @@
 //! The host against a real MCP server (examples/mcp_test_server.rs) run as a child process.
 
 use omakai_core::{CancellationToken, Config, Risk, Tool, ToolCtx, ToolProvider};
-use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore};
+use omakai_mcp::{HostOptions, McpHost, MemoryTokenStore, ReconnectPolicy};
 use omakai_proto::{McpAddParams, McpServerInfo};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,9 @@ impl Fixture {
             config_path: self.path.clone(),
             tokens: Arc::new(MemoryTokenStore::new()),
             login_timeout: Duration::from_secs(5),
+            // What a server that drops does next is covered in tests/lifecycle.rs.
+            reconnect: ReconnectPolicy { max_attempts: 0, ..ReconnectPolicy::default() },
+            tools_refresh_interval: Duration::from_millis(50),
         }
     }
 
@@ -330,6 +333,7 @@ async fn add_and_remove_round_trip() {
 
     let dup = host.add(McpAddParams { name: "local".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(dup.to_string().contains("already exists"), "{dup}");
+    assert!(dup.to_string().contains("omakai mcp remove local") && dup.to_string().contains("another name"), "{dup}");
     let bad = host.add(McpAddParams { name: "a b".into(), target: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(bad.to_string().contains("server name"), "{bad}");
 
@@ -467,8 +471,6 @@ async fn a_server_that_dies_is_reported() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sandboxed_stdio_server_wraps_command_with_bwrap_and_rejects_remote_sandbox() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fx = Fixture::new("");
     let args_log = fx._dir.path().join("bwrap.args");
     let rw_dir = fx._dir.path().join("rw-data");
@@ -491,8 +493,7 @@ exit 2
 "#,
         log = args_log.display()
     );
-    std::fs::write(&fake_bwrap, script).unwrap();
-    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omakai_testkit::write_executable(&fake_bwrap, &script);
 
     let mut config = Config::default();
     config.sandbox.bwrap_binary = Some(fake_bwrap);
@@ -579,6 +580,50 @@ exit 2
     let saved = fx.text();
     assert!(saved.contains("sandbox = true"), "{saved}");
     assert!(saved.contains("sandbox_no_net = true"), "{saved}");
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn stdio_env_expands_secrets_and_preserves_literal_braces() {
+    let fx = Fixture::new("");
+    let host = fx.start(&Config::default()).await;
+
+    let secret = "stdio-secret-value-456";
+    let literal = "p${w0rd!}x";
+    host.secret_set("local", "api_key", secret).await.unwrap();
+
+    // SAFETY: unique env var name used only by this test.
+    unsafe {
+        std::env::set_var("OMAKAI_TEST_STDIO_ENV_REF", "from-daemon-env");
+    }
+
+    host.add(McpAddParams {
+        name: "local".into(),
+        target: format!("'{}'", server_bin()),
+        env: vec![
+            ("API_KEY".into(), "${secret:api_key}".into()),
+            ("DAEMON_VAL".into(), "${env:OMAKAI_TEST_STDIO_ENV_REF}".into()),
+            ("LITERAL_PASS".into(), literal.into()),
+        ],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(host.list().await[0].state, "connected", "{:?}", host.list().await);
+    assert_eq!(tool(&host, "local__env").await.call(json!({"name": "API_KEY"}), &ctx()).await.content, secret);
+    assert_eq!(
+        tool(&host, "local__env").await.call(json!({"name": "DAEMON_VAL"}), &ctx()).await.content,
+        "from-daemon-env"
+    );
+    assert_eq!(tool(&host, "local__env").await.call(json!({"name": "LITERAL_PASS"}), &ctx()).await.content, literal);
+
+    // Secret never appears in mcp.toml or `list()`.
+    let toml_text = fx.text();
+    assert!(!toml_text.contains(secret), "{toml_text}");
+    assert!(toml_text.contains("${secret:api_key}"), "{toml_text}");
+    assert!(!format!("{:?}", host.list().await).contains(secret));
 
     host.shutdown().await;
 }

@@ -18,6 +18,7 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
     pub spaces: SpacesConfig,
+    pub vault: VaultConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -287,6 +288,9 @@ pub struct SkillsConfig {
     /// Also load the skills Omarchy ships for coding agents. Off by default: they are long
     /// and written for large models, and they crowd the index a small model has to read.
     pub include_omarchy: bool,
+    /// Skill names disabled by the user. Excluded from the prompt index and `load_skill`.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -316,6 +320,23 @@ pub struct SpacesConfig {
 impl Default for SpacesConfig {
     fn default() -> Self {
         Self { artifact_server: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Expose deferred credential vault tools (`vault__list`, `vault__request`, `vault__exec`). Off by default.
+    pub enabled: bool,
+    /// Seconds one `vault__exec` command may run.
+    pub timeout_secs: u64,
+    /// Largest `vault__exec` output passed to the model, in bytes (after redaction).
+    pub output_bytes: usize,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self { enabled: false, timeout_secs: 60, output_bytes: 8000 }
     }
 }
 
@@ -416,5 +437,20 @@ model = "c"
         let p = dir.path().join("config.toml");
         std::fs::write(&p, "[agent]\nmax_stepz = 3\n").unwrap();
         assert!(Config::load_from(&p).is_err());
+    }
+
+    #[test]
+    fn skills_disabled_defaults_empty_and_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[skills]\ninclude_omarchy = true\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.skills.include_omarchy);
+        assert!(c.skills.disabled.is_empty());
+
+        std::fs::write(&p, "[skills]\ndisabled = [\"find-files\", \"omarchy-themes\"]\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(!c.skills.include_omarchy);
+        assert_eq!(c.skills.disabled, ["find-files", "omarchy-themes"]);
     }
 }

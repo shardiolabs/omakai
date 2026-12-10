@@ -12,20 +12,58 @@ use anyhow::{Context, Result};
 use omakai_core::{Config, ModelManager, SkillMeta, SkillSource, paths};
 use std::sync::Arc;
 
-/// Hides feature-gated skills (such as `browser-navigation` while `[browser] enabled = false`)
-/// so disabled features add nothing to the fixed system prompt or skill index.
+/// The bundled skill that is only offered while `[browser] enabled = true`.
+pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
+
+/// The bundled skill that is only offered while `[vault] enabled = true`.
+pub(crate) const VAULT_SKILL: &str = "vault";
+
+/// A bundled skill left out because its feature is turned off in the configuration.
+pub(crate) struct Hidden {
+    pub(crate) name: &'static str,
+    /// Whether loading it says it is disabled, rather than that it does not exist.
+    says_disabled: bool,
+}
+
+/// The skills that belong to a feature this configuration has turned off. The model's
+/// skill source and `omakai skill list` both leave these out, so the two cannot disagree.
+pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
+    let mut hidden = Vec::new();
+    if !config.browser.enabled {
+        hidden.push(Hidden { name: BROWSER_SKILL, says_disabled: false });
+    }
+    if !config.vault.enabled {
+        hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
+    }
+    hidden
+}
+
+/// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
+/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
-    hidden: &'static str,
+    hidden: Vec<Hidden>,
+}
+
+impl FilteredSkills {
+    fn hidden(&self, name: &str) -> Option<&Hidden> {
+        self.hidden.iter().find(|h| h.name == name)
+    }
 }
 
 impl SkillSource for FilteredSkills {
     fn index(&self) -> Vec<SkillMeta> {
-        self.inner.index().into_iter().filter(|s| s.name != self.hidden).collect()
+        self.inner.index().into_iter().filter(|s| self.hidden(&s.name).is_none()).collect()
     }
 
     fn load(&self, name: &str) -> Result<String> {
-        if name == self.hidden {
+        if let Some(hidden) = self.hidden(name) {
+            if hidden.says_disabled {
+                anyhow::bail!(
+                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
+                );
+            }
             anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
         }
         self.inner.load(name)
@@ -33,6 +71,33 @@ impl SkillSource for FilteredSkills {
 
     fn reload(&self) -> Result<()> {
         self.inner.reload()
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        // A hidden skill is reported as missing, not as one the user could enable.
+        self.hidden(name).is_none() && self.inner.is_disabled(name)
+    }
+
+    fn refresh_if_changed(&self) -> Result<bool> {
+        self.inner.refresh_if_changed()
+    }
+}
+
+/// After an update from a version that kept no origins, every session reads as the
+/// desktop's. A channel's current conversation is still named in its session file, which
+/// only the daemon writes: give those sessions their channel, so `omakai -c` does not
+/// continue one while the channel is still using it.
+fn adopt_channel_sessions(store: &omakai_agent::Store) {
+    let Ok(entries) = std::fs::read_dir(paths::state_dir().join("channels")) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "session") {
+            continue;
+        }
+        let (Some(name), Ok(id)) = (path.file_stem().and_then(|s| s.to_str()), std::fs::read_to_string(&path)) else { continue };
+        if let Err(e) = store.adopt_channel_session(id.trim(), name) {
+            tracing::warn!("cannot label the session of channel {name}: {e:#}");
+        }
     }
 }
 
@@ -58,26 +123,20 @@ pub async fn build(config: Config) -> Result<Built> {
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
     let browser = omakai_browser::BrowserHost::new(&config);
-    let raw_skills: Arc<dyn SkillSource> = if config.skills.include_omarchy {
-        omakai_skills::Skills::discover()?
-    } else {
-        // The user's skills, `~/.agents/skills`, and the ones bundled with Omakai.
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let mut dirs = vec![paths::config_dir().join("skills")];
-        dirs.extend(home.map(|h| h.join(".agents/skills")));
-        dirs.push(paths::system_share_dir().join("skills"));
-        omakai_skills::Skills::without_omarchy(dirs)?
-    };
-    let skills: Arc<dyn SkillSource> = if config.browser.enabled {
-        raw_skills
-    } else {
-        Arc::new(FilteredSkills { inner: raw_skills, hidden: "browser-navigation" })
-    };
+    let skills = omakai_skills::Skills::from_config(&config)?;
+    // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
+    let hidden = hidden_skills(&config);
+    let model_skills: Arc<dyn SkillSource> =
+        if hidden.is_empty() { skills.clone() } else { Arc::new(FilteredSkills { inner: skills.clone(), hidden }) };
 
     let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
-    core_tools.push(omakai_skills::load_skill_tool(skills.clone()));
+    core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
+    if store.origin_was_added() {
+        adopt_channel_sessions(&store);
+    }
+    let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
     let artifact_server = if config.spaces.artifact_server {
         match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
@@ -102,8 +161,8 @@ pub async fn build(config: Config) -> Result<Built> {
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone(), spaces_host],
-        skills: skills.clone(),
+        deferred: vec![mcp.clone(), browser.clone(), vault, spaces_host],
+        skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
         context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
@@ -119,7 +178,7 @@ pub async fn build(config: Config) -> Result<Built> {
         keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
     };
     let daemon =
-        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), skills, keeper: keeper.clone() });
+        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
@@ -172,5 +231,52 @@ pub(crate) async fn prime(
     let _work = hub.track_work();
     if let Err(e) = agent.prime(session.as_deref(), wait).await {
         tracing::warn!("could not prime the model: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Two;
+
+    impl SkillSource for Two {
+        fn index(&self) -> Vec<SkillMeta> {
+            [BROWSER_SKILL, VAULT_SKILL, "other"]
+                .into_iter()
+                .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
+                .collect()
+        }
+        fn load(&self, name: &str) -> Result<String> {
+            Ok(format!("body of {name}"))
+        }
+        fn reload(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn names(config: &Config) -> Vec<String> {
+        FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(config) }.index().into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn a_feature_that_is_off_hides_its_skill_from_the_model() {
+        let mut config = Config::default();
+        config.browser.enabled = false;
+        config.vault.enabled = false;
+        assert_eq!(names(&config), ["other"]);
+
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        // The vault says how to turn it on; the browser skill reads as one that does not exist.
+        let vault = filtered.load(VAULT_SKILL).unwrap_err().to_string();
+        assert!(vault.contains("is disabled") && vault.contains("config.toml"), "{vault}");
+        let browser = filtered.load(BROWSER_SKILL).unwrap_err().to_string();
+        assert!(browser.contains("No skill named"), "{browser}");
+        assert_eq!(filtered.load("other").unwrap(), "body of other");
+
+        config.vault.enabled = true;
+        assert_eq!(names(&config), [VAULT_SKILL, "other"]);
+        config.browser.enabled = true;
+        assert!(hidden_skills(&config).is_empty());
     }
 }
