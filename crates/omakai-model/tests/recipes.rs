@@ -171,6 +171,17 @@ fn the_shipped_recipes_load_and_say_what_they_need() {
 }
 
 #[test]
+fn the_shipped_gemma4_recipe_fits_an_8_gb_gpu_and_16_gb_ram() {
+    let r = Recipe::load(&Path::new(SHIPPED).join("gemma4-26b-8gib"), "shipped").unwrap();
+    assert_eq!(r.name, "gemma4-26b-8gib");
+    assert_eq!(r.engine.as_deref(), Some("llamacpp"));
+    assert_eq!(r.context_tokens, Some(32768));
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(16 * 1024) }).is_none());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(6144), ram_mib: Some(16 * 1024) }).is_some());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(12 * 1024) }).is_some());
+}
+
+#[test]
 fn the_shipped_qwen4_recipe_fits_an_8_gb_gpu_and_no_smaller_one() {
     let r = Recipe::load(&Path::new(SHIPPED).join("qwen4-35b-a3b-iq1s-8gib"), "shipped").unwrap();
     assert_eq!(r.name, "qwen4-35b-a3b-8gib");
