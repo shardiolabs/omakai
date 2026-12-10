@@ -394,6 +394,10 @@ pub struct Approval {
     /// Asked even while yolo is on (a turn from a channel set to ask).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
+    /// Set when the question is about a whole web site: allowing covers the agent's later
+    /// steps inside it for this request, allowing for the session covers the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

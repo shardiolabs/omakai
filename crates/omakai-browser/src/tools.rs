@@ -322,10 +322,10 @@ impl Tool for NavigateTool {
     fn risk(&self, args: &Value) -> RiskDecision {
         let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
         match self.cdp.validate_nav_url(raw) {
-            Ok(url) => RiskDecision::ask(
-                format!("browser navigate {}", sanitize_inline(&url, 140)),
-                "it opens a web page in the browser",
-            ),
+            Ok(url) => {
+                let site = site_of(&self.cdp, &url);
+                in_site(RiskDecision::ask(format!("browser navigate {}", sanitize_inline(&url, 140)), "it opens a web page in the browser"), site)
+            }
             Err(why) => RiskDecision::deny(format!("browser navigate {}", sanitize_inline(raw, 100)), format!("{why:#}")),
         }
     }
@@ -432,8 +432,19 @@ impl Tool for ClickTool {
             );
         }
         let target = describe_target(&self.cdp, args);
+        // Allowing a domain covers clicking cached controls on that domain, unless the link
+        // leads to a different domain (which always asks before leaving). Uncached selectors
+        // still ask each time.
+        let site = args.get("ref").and_then(Value::as_u64).and_then(|n| self.cdp.cached_ref_for_active(n)).and_then(|(url, item)| {
+            let page_site = site_of(&self.cdp, &url)?;
+            if click_leaves_site(&self.cdp, &url, &item.href, &page_site) {
+                None
+            } else {
+                Some(page_site)
+            }
+        });
         // Never allow session-wide approval or yolo: bare ref/selector args are not bound to one site.
-        RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page")
+        in_site(RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page"), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -556,9 +567,17 @@ impl Tool for TypeTool {
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
         // Place `[submit]` before the typed text so long text cannot push it out of sight.
         let submit_tag = if submit { "[submit] " } else { "" };
-        RiskDecision::ask_always(
-            format!("browser type {submit_tag}{target} \"{text}\""),
-            if submit { "it enters text and submits a form on the web page" } else { "it enters text into a web page" },
+        // Allowing a domain covers typing into ordinary cached fields (search, filters, forms),
+        // but password/file/credential fields and uncached selectors always ask explicitly.
+        let site = args.get("ref").and_then(Value::as_u64).and_then(|n| self.cdp.cached_ref_for_active(n)).and_then(|(url, item)| {
+            if is_sensitive_field(&item) { None } else { site_of(&self.cdp, &url) }
+        });
+        in_site(
+            RiskDecision::ask_always(
+                format!("browser type {submit_tag}{target} \"{text}\""),
+                if submit { "it enters text and submits a form on the web page" } else { "it enters text into a web page" },
+            ),
+            site,
         )
     }
 
@@ -673,12 +692,13 @@ impl Tool for PressTool {
             );
         };
         let host = page_host_for_approval(&url);
-        let reason = if args.get("scroll").is_some() {
-            "it scrolls the current web page"
-        } else {
-            "it sends a key press to the current web page"
-        };
-        RiskDecision::ask_always(format!("{label} on {host}"), reason)
+        // Read the arguments the way `call` does: `scroll` counts only as text, else the key is
+        // pressed. Judging a call by an argument `call` then ignores would approve one thing
+        // and run another.
+        let scrolls = args.get("scroll").and_then(Value::as_str).is_some();
+        let reason = if scrolls { "it scrolls the current web page" } else { "it sends a key press to the current web page" };
+        let site = site_of(&self.cdp, &url);
+        in_site(RiskDecision::ask_always(format!("{label} on {host}"), reason), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -747,12 +767,12 @@ impl Tool for HistoryTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser__history".into(),
-            description: "Navigate browser history (`back`, `forward`, `reload`) or manage tabs (`switch`, `close` with `tab_id`). Asks for approval.".into(),
+            description: "Navigate browser history (`back`, `forward`, `reload`) or manage browser tabs (`switch`, `close`). Omit `tab_id` on `close` to close the current tab; always use this instead of `hyprctl` to close browser tabs.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["back", "forward", "reload", "switch", "close"] },
-                    "tab_id": { "type": "string", "description": "Tab id from browser__tabs (required for switch/close)." }
+                    "tab_id": { "type": "string", "description": "Tab id from browser__tabs (required for switch; optional for close, defaults to the active tab)." }
                 },
                 "required": ["action"]
             }),
@@ -781,7 +801,8 @@ impl Tool for HistoryTool {
             );
         };
         let host = page_host_for_approval(&url);
-        RiskDecision::ask_always(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs")
+        let site = site_of(&self.cdp, &url);
+        in_site(RiskDecision::ask_always(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs"), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1000,8 +1021,104 @@ async fn wait_for_ready(cdp: &CdpClient, page: &crate::cdp::TargetInfo, cancel: 
     }
 }
 
-/// Extract the full `host[:port]` (or scheme/fallback for non-HTTP pages like `about:blank`)
-/// without ever cutting inside the hostname.
+/// Common two-part public suffixes where the registrable domain has three labels (e.g. `bbc.co.uk`).
+const TWO_PART_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "com.br", "org.br", "net.br", "gov.br", "edu.br",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "co.nz", "org.nz", "net.nz", "govt.nz",
+    "co.za", "org.za", "co.in", "org.in", "co.kr", "or.kr",
+    "com.mx", "com.ar", "com.cn", "com.tw", "com.hk", "com.sg",
+    "com.tr", "com.pl", "com.es", "com.ua", "com.co", "com.pe",
+    "co.id", "co.il", "co.th",
+];
+
+/// Shared multi-tenant hosting suffixes where each subdomain is a distinct site and must never
+/// share one domain-wide grant (e.g. `alice.github.io` and `bob.github.io` stay separate).
+const MULTI_TENANT_SUFFIXES: &[&str] = &[
+    "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+    "herokuapp.com", "fly.dev", "onrender.com", "web.app", "firebaseapp.com", "appspot.com",
+    "azurewebsites.net", "cloudfront.net", "amazonaws.com", "ts.net", "ngrok.io",
+    "ngrok-free.app", "repl.co", "glitch.me", "surge.sh",
+];
+
+/// Reduce a hostname to its registrable domain so `example.org` and `docs.example.org` share one
+/// authorization, while keeping IP addresses, `localhost`, custom ports, and multi-tenant hosts
+/// scoped tightly.
+fn registrable_domain(host: &str) -> String {
+    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = bare.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&bare);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return bare;
+    }
+    let labels: Vec<&str> = bare.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return bare;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_PART_SUFFIXES.contains(&last_two.as_str()) || MULTI_TENANT_SUFFIXES.contains(&last_two.as_str()) {
+        return format!("{}.{last_two}", labels[labels.len() - 3]);
+    }
+    last_two
+}
+
+/// The domain a person allows when they let the agent work on a site (e.g. `example.org` covers
+/// `example.org` and `docs.example.org`, while keeping non-default ports and plain HTTP separate).
+/// None for a browser Omakai did not launch, because that one carries the person's own logins.
+fn site_of(cdp: &CdpClient, url: &str) -> Option<String> {
+    if cdp.uses_external_browser() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let scope = match parsed.port() {
+        Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => registrable_domain(host),
+    };
+    match parsed.scheme() {
+        "https" => Some(scope),
+        "http" => Some(format!("http://{scope}")),
+        _ => None,
+    }
+}
+
+/// True when clicking an element with `href` navigates to a different site/domain than `page_site`.
+fn click_leaves_site(cdp: &CdpClient, page_url: &str, href: &str, page_site: &str) -> bool {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return false;
+    }
+    let Ok(here) = reqwest::Url::parse(page_url) else { return false };
+    let Ok(target) = here.join(href) else { return false };
+    if matches!(target.scheme(), "http" | "https") {
+        return site_of(cdp, target.as_str()).as_deref() != Some(page_site);
+    }
+    !target.scheme().eq_ignore_ascii_case("javascript")
+}
+
+/// True when a form field looks like a password, file upload, OTP, payment, or secret input.
+fn is_sensitive_field(item: &CachedRef) -> bool {
+    let kind = item.kind.to_ascii_lowercase();
+    if kind.contains("[password]") || kind.contains("[file]") {
+        return true;
+    }
+    let label = item.label.to_ascii_lowercase();
+    const SENSITIVE: &[&str] = &[
+        "password", "passcode", "passwd", "secret", "api key", "apikey", "access token",
+        "otp", "2fa", "mfa", "one-time", "verification code", "security code",
+        "cvv", "cvc", "card number", "credit card", "ssn", "social security",
+    ];
+    SENSITIVE.iter().any(|needle| label.contains(needle))
+}
+
+fn in_site(decision: RiskDecision, site: Option<String>) -> RiskDecision {
+    match site {
+        Some(site) => decision.within_site(site),
+        None => decision,
+    }
+}
+
 fn page_host_for_approval(url: &str) -> String {
     if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
         if let Some(host) = parsed.host_str() {

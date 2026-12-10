@@ -9,5 +9,6 @@ The agent loop (`src/agent.rs`), the cached request prefix (`src/prompt.rs`), th
 - The fixed instructions are part of the product, like the skills. A wording change is kept only when the benchmark passes at least as many tasks and is not slower; see `bench/AGENTS.md`.
 - A stored message is what was sent, to the byte. Anything else worth keeping about it (a tool result that failed, for the transcript) goes in its own column beside the message, never into it.
 - Unattended runs never ask. They refuse anything outside their allow-list, and yolo does not apply to them. With `pretend` set, a would-be change is accepted and not run; `tests/agent.rs` covers it.
+- An allowed site (`RiskDecision::site`) is the only thing that lets an `always_ask` call, or a call in a session that has read untrusted content, run without asking. It is recorded only from the person's own answer about that site: yes for the turn, allow-for-session for the session. Yolo never records one, and unattended runs and read-only channels never look at it.
 
 Test: `cargo test -p omakai-agent`, with the fake model and tools in `tests/support`.

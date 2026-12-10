@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn an_approval_shows_above_the_input() {
         let mut app = App::new(false, None);
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes".into(), always_ask: false };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes".into(), always_ask: false, site: None };
         app.on_frame(ProtoFrame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         let lines = screen(&mut app, 50, 8);
         assert_eq!(lines[3], "Allow shell rm x?  deletes");

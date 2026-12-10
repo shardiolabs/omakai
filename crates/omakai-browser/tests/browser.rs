@@ -876,12 +876,62 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         .count();
     assert_eq!(asked, 1);
 
+    // In the browser Omakai launched, a person can allow a whole domain: subdomains and
+    // ordinary interactions stay inside the grant, while passwords and leaving the domain ask.
+    mock1.state.lock().unwrap().snapshot_refs = Some(vec![
+        json!({ "ref": 1, "tag": "a", "type": "", "role": "", "label": "News", "href": "/news" }),
+        json!({ "ref": 2, "tag": "a", "type": "", "role": "", "label": "Partner", "href": "https://other.example/" }),
+        json!({ "ref": 3, "tag": "button", "type": "", "role": "", "label": "Menu", "href": "" }),
+        json!({ "ref": 4, "tag": "input", "type": "text", "role": "", "label": "Search", "href": "" }),
+        json!({ "ref": 5, "tag": "a", "type": "", "role": "button", "label": "Open menu", "href": "/news" }),
+        json!({ "ref": 6, "tag": "a", "type": "", "role": "", "label": "Top", "href": "#top" }),
+        json!({ "ref": 7, "tag": "a", "type": "", "role": "", "label": "Delete", "href": "" }),
+        json!({ "ref": 8, "tag": "a", "type": "", "role": "", "label": "Go", "href": "/out?next=https://other.example/" }),
+        json!({ "ref": 9, "tag": "a", "type": "", "role": "", "label": "Run", "href": "javascript:void(0)" }),
+        json!({ "ref": 10, "tag": "input", "type": "password", "role": "", "label": "Password", "href": "" }),
+        json!({ "ref": 11, "tag": "a", "type": "", "role": "", "label": "Docs", "href": "https://docs.first.example/guide" }),
+    ]);
+    let snap = find_tool(&host, "browser__snapshot").await.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    let navigate = find_tool(&host, "browser__navigate").await;
+    let click = find_tool(&host, "browser__click").await;
+    let ty = find_tool(&host, "browser__type").await;
+    let press = find_tool(&host, "browser__press").await;
+    let history = find_tool(&host, "browser__history").await;
+    let site = Some("first.example".to_string());
+    assert_eq!(navigate.risk(&json!({ "url": "https://first.example/a/b" })).site, site);
+    assert_eq!(navigate.risk(&json!({ "url": "https://docs.first.example/a?b=c" })).site, site, "subdomains and queries share one domain grant");
+    assert_eq!(navigate.risk(&json!({ "url": "https://alice.github.io/" })).site, Some("alice.github.io".into()), "multi-tenant hosts stay isolated");
+    assert_eq!(navigate.risk(&json!({ "url": "https://news.bbc.co.uk/" })).site, Some("bbc.co.uk".into()));
+    assert_eq!(navigate.risk(&json!({ "url": "https://other.example/" })).site, Some("other.example".into()));
+    assert_eq!(navigate.risk(&json!({ "url": "http://first.example:8080/" })).site, Some("http://first.example:8080".into()));
+    assert_eq!(click.risk(&json!({ "ref": 1 })).site, site, "a link inside the site");
+    assert_eq!(click.risk(&json!({ "ref": 11 })).site, site, "a link to a subdomain of the same site");
+    assert_eq!(click.risk(&json!({ "ref": 3 })).site, site, "a button on the granted domain");
+    assert_eq!(click.risk(&json!({ "ref": 2 })).site, None, "a link that leaves the domain still asks");
+    assert_eq!(click.risk(&json!({ "selector": "a.next" })).site, None, "an element nobody was shown");
+    assert_eq!(press.risk(&json!({ "scroll": "down" })).site, site);
+    assert_eq!(press.risk(&json!({ "key": "pagedown" })).site, site);
+    assert_eq!(press.risk(&json!({ "key": "Enter" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "switch", "tab_id": "TAB-1" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "back" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "reload" })).site, site);
+    assert_eq!(ty.risk(&json!({ "ref": 4, "text": "hello" })).site, site, "typing in a search field uses the domain grant");
+    assert_eq!(ty.risk(&json!({ "ref": 10, "text": "s3cr3t" })).site, None, "password fields always ask");
+    // Allowing the site never turns off the rule that these cannot run with nobody there.
+    for decision in [click.risk(&json!({ "ref": 1 })), press.risk(&json!({ "scroll": "down" })), history.risk(&json!({ "action": "close" }))] {
+        assert!(decision.always_ask && decision.risk == Risk::Ask);
+    }
+
     // Kill the managed browser process (simulate crash) -> risk() immediately flips back to Ask!
     host.shutdown().await;
     assert_eq!(find_tool(&host, "browser__tabs").await.risk(&json!({})).risk, Risk::Ask);
-    // What still answers on the port is now a browser Omakai did not launch: no picture of it.
+    // What still answers on the port is now a browser Omakai did not launch: no picture and no site grant.
     assert!(host.preview(&CancellationToken::new()).await.is_none());
     assert_eq!(mock1.state.lock().unwrap().cdp_calls.iter().filter(|(m, _)| m == "Page.captureScreenshot").count(), 1);
+    assert_eq!(navigate.risk(&json!({ "url": "https://first.example/" })).site, None);
+    assert_eq!(click.risk(&json!({ "ref": 1 })).site, None);
+    assert_eq!(press.risk(&json!({ "scroll": "down" })).site, None);
 
     // Also stop mock1 and verify relaunch reuses `--user-data-dir` with intact profile data.
     mock1.stop().await;

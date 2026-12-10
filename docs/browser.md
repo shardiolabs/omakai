@@ -18,9 +18,30 @@ Browser tools (`browser__*`) are deferred behind `find_tools` and `call_tool`, s
 
 Navigation to non-web schemes (`file://`, `javascript:`, `data:`, `chrome://`, etc.), URLs with embedded credentials (`user@host`), and the browser's own CDP port is always refused, under any spelling of this machine's address (`localhost`, names under `.localhost`, loopback and `0.0.0.0` addresses). The same check runs on the address a tab ends up on after a redirect, click, form submit, key press, reload or history step: if that is the CDP port, the tool reports an error, returns nothing from the page and moves the tab to `about:blank`. A tab found on that address is not read, clicked or typed into; it can only be left or closed. Every click/type verifies the live page URL (and cached `ref` tag, label, and link target) in an isolated world right before acting; every press/history action verifies the live page host right before acting. Uncached refs, bare selectors without a known page, and key/history actions without a known page are refused.
 
-`browser__click`, `browser__type`, `browser__press`, and `browser__history` always ask for approval on every call: they cannot be allowed for the session, bypassed with `yolo`, or run from unattended triggers.
+`browser__click`, `browser__type`, `browser__press`, and `browser__history` ask for approval on every call: they cannot be bypassed with `yolo` or run from unattended triggers. The one way to be asked less is to allow a site, below.
 
-Because web pages are untrusted external content, once any browser tool runs in a session, Omakai asks for approval before every later state-changing action for the rest of that session — even with `yolo` on (on the desktop or on a channel), and "allow for the session" (`s` / `always`) applies once only. Triggers can still run allow-listed non-interactive commands (`browser__tabs` and `browser__snapshot` on a managed browser, or an explicitly allow-listed `browser__navigate`), while `browser__click`, `browser__type`, `browser__press`, and `browser__history` are never allowed unattended. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable session tainting (interactive browser actions still ask every time).
+### Allowing a site
+
+In the browser Omakai launched, a question about opening or acting on a page is scoped to its registrable domain (`shop.example`, covering `shop.example` and subdomains such as `docs.shop.example`, or `http://shop.example` when the page is not encrypted; shared multi-tenant hosts like `*.github.io` and `*.vercel.app`, IP addresses, and custom ports stay scoped to the exact host).
+
+| Answer | What it covers |
+|---|---|
+| Allow (`y`, `yes`) | This step, and later steps inside that domain until Omakai answers your request |
+| Always (`s`, `always`) | Remembered for that domain across sessions and restarts in `omakai.db` |
+| Deny (`n`, `no`) | Nothing; the step does not run |
+
+Inside an allowed domain Omakai opens pages (including queries), clicks cached controls, types into ordinary fields (such as search boxes), scrolls, presses keys, and navigates history or switches/closes tabs without asking again. It still asks each time before it:
+
+- types into a password, file upload, OTP, payment, or secret field;
+- follows a link that leaves the allowed domain, or clicks/types using an uncached CSS selector;
+- does anything on a domain you have not allowed, including one a link or redirect took it to;
+- runs anything on your computer (`shell`, `omarchy`, `hyprctl`, MCP tools): allowing a domain covers the browser only.
+
+Allowing a domain is a trade: pages inside that domain can guide Omakai through other pages and controls on the same domain without your seeing each step. Allow domains you trust in a browser profile that is not logged in to anything sensitive.
+
+A domain cannot be allowed in a browser Omakai did not launch (`attach_existing`): that browser has your own logins, so every step in it is asked. Unattended triggers and read-only channels never use an allowed domain. `omakai yolo on` does not allow domains; only your answer does.
+
+Because web pages are untrusted external content, once any browser tool runs in a session, Omakai asks for approval before every later state-changing action for the rest of that session — even with `yolo` on (on the desktop or on a channel), and "allow for the session" (`s` / `always`) applies once only, except for a site you allowed (above). Triggers can still run allow-listed non-interactive commands (`browser__tabs` and `browser__snapshot` on a managed browser, or an explicitly allow-listed `browser__navigate`), while `browser__click`, `browser__type`, `browser__press`, and `browser__history` are never allowed unattended. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable session tainting (interactive browser actions still ask every time).
 
 ## From a chat
 
