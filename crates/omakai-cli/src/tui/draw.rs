@@ -193,7 +193,9 @@ pub fn picker(frame: &mut Frame, area: Rect, picker: &Picker) {
 fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
     let [rows, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    let lines = list_lines(render::session_rows(&list.sessions, now), list.selected, |_| false, rows);
+    // `/sessions --all` lists other origins too: then each row says which.
+    let origins = list.sessions.iter().any(|s| s.origin != omakai_proto::ORIGIN_DESKTOP);
+    let lines = list_lines(render::session_rows(&list.sessions, now, origins), list.selected, |_| false, rows);
     frame.render_widget(Paragraph::new(lines), rows);
     frame.render_widget(Paragraph::new(Line::styled("↑↓ move · Enter open · Esc close", dim())), footer);
 }

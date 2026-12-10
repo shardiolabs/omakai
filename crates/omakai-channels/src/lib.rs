@@ -69,8 +69,9 @@ pub trait Channel: Send + Sync {
 /// What a channel needs from the daemon.
 #[async_trait]
 pub trait Host: Send + Sync {
-    /// Run one turn. Its events arrive on `events` while it runs.
-    async fn prompt(&self, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
+    /// Run one turn for the channel named `channel`. Its events arrive on `events` while
+    /// it runs. A session the turn starts is kept as that channel's.
+    async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
     /// Answer a pending approval. False when it is no longer pending.
     fn answer(&self, approval_id: &str, decision: Decision) -> bool;
 }

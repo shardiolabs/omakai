@@ -39,8 +39,13 @@ pub enum Call {
     Approve { approval_id: String, decision: Decision },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
-    /// -> `Reply::Sessions`
-    SessionsList { limit: u32 },
+    /// Sessions started at the desktop, newest first; with `all`, also the ones channels
+    /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
+    SessionsList {
+        limit: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     /// -> `Reply::Transcript`
     SessionGet { session: String },
     /// -> `Reply::Models`
@@ -425,6 +430,18 @@ pub struct SessionInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub turns: u32,
+    /// Where the session was started: `desktop`, `channel:<name>` or `trigger`. Set by the
+    /// daemon when the session is created and never changed. A daemon from before this
+    /// field sends none, which reads as `desktop`.
+    #[serde(default = "desktop_origin")]
+    pub origin: String,
+}
+
+/// The origin of a session started at the desktop: the chat, a one-shot or the bar widget.
+pub const ORIGIN_DESKTOP: &str = "desktop";
+
+fn desktop_origin() -> String {
+    ORIGIN_DESKTOP.into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -476,6 +493,37 @@ mod tests {
         assert_eq!((p.name.as_str(), p.api_key_env.as_deref(), p.context_tokens), ("desk", None, None));
         let remove = Request { id: 3, call: Call::ModelEndpointRemove { name: "desk".into() } };
         assert_eq!(serde_json::to_value(&remove).unwrap()["method"], "model_endpoint_remove");
+    }
+
+    #[test]
+    fn session_lists_and_origins_work_across_versions() {
+        // An older client asks without `all`: it gets what a new one gets by default.
+        let old: Request = serde_json::from_str(r#"{"id":4,"method":"sessions_list","params":{"limit":1}}"#).unwrap();
+        assert_eq!(old.call, Call::SessionsList { limit: 1, all: false });
+        // A new client that does not ask for all sends what an older daemon already knows.
+        let plain = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: false } }).unwrap();
+        assert_eq!(plain["params"], serde_json::json!({"limit": 1}));
+        let all = serde_json::to_value(Request { id: 4, call: Call::SessionsList { limit: 1, all: true } }).unwrap();
+        assert_eq!(all["params"], serde_json::json!({"limit": 1, "all": true}));
+        assert_eq!(serde_json::from_value::<Request>(all).unwrap().call, Call::SessionsList { limit: 1, all: true });
+
+        // An older daemon's session has no origin: it reads as a desktop session.
+        let s: SessionInfo = serde_json::from_str(r#"{"id":"s1","title":"t","updated_at":1,"turns":2}"#).unwrap();
+        assert_eq!(s.origin, ORIGIN_DESKTOP);
+        let s = SessionInfo { origin: "channel:telegram".into(), ..s };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["origin"], "channel:telegram");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), s);
+    }
+
+    #[test]
+    fn a_client_cannot_name_where_its_turn_came_from() {
+        // Whatever a client adds to a prompt, nothing about its origin or asking is read.
+        let r: Request = serde_json::from_str(
+            r#"{"id":1,"method":"prompt","params":{"session":null,"text":"hi","cwd":null,"origin":"channel:telegram","channel":"telegram","asking":"never"}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.call, Call::Prompt(PromptParams { text: "hi".into(), ..PromptParams::default() }));
     }
 
     #[test]

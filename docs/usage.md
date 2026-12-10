@@ -14,7 +14,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 |---|---|
 | `/model` | pick another model (`/model use <name>`, `/model stop`) |
 | `/new` | start a new session |
-| `/sessions` | open an earlier session (chat only) |
+| `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/status` | what is running |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
@@ -67,6 +67,23 @@ omakai sessions          # recent sessions
 omakai -c                # continue the last one
 omakai cancel            # stop what is running
 ```
+
+Each session remembers where it was started: at the desktop (the chat, a one-shot or the widget), in a channel, or by a trigger. `omakai sessions`, `/sessions` and `-c` only look at the ones started at the desktop, so a message from a channel or a trigger that ran in between does not change which conversation `-c` continues.
+
+```
+omakai sessions --all                    # every session, and where each came from
+omakai --resume <id>                     # open any of them in the chat
+omakai --resume <id> "what did you do?"  # or ask once in it
+```
+
+```
+$ omakai sessions --all
+1a2b3c4d5e6f01  2m  1 turn   trigger           Tidy the downloads folder
+1a2b3c4d5e6e00  1h  3 turns  channel:telegram  Turn the lights off
+1a2b3c4d5e6d00  2h  2 turns  desktop           Switch to a dark theme
+```
+
+The columns are the id, how long ago it was used, its turns, where it came from (`desktop`, `channel:<name>` or `trigger`) and its first line. `omakai sessions --json` prints one object per line, with the same value under `origin`. A session keeps its origin for good; continuing it from somewhere else does not change it.
 
 ## When something is wrong
 

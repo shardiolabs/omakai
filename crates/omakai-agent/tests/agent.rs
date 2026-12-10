@@ -350,7 +350,7 @@ async fn model_failure_is_an_error_and_keeps_the_session_usable() {
     let err = h.try_turn(None, "hi").await.err().unwrap();
     assert!(format!("{err:#}").contains("HTTP 500: boom"), "{err:#}");
 
-    let session = h.agent.sessions(10).unwrap()[0].id.clone();
+    let session = h.agent.sessions(10, false).unwrap()[0].id.clone();
     h.model.push(vec![Step::Say("ok")]);
     h.turn(Some(&session), "again").await;
     let roles: Vec<Role> = h.model.requests()[1].messages.iter().map(|m| m.role).collect();
@@ -549,7 +549,7 @@ async fn errors_say_what_to_do() {
     let down = harness(Opts { has_model: false, ..Opts::default() });
     let err = down.try_turn(None, "hi").await.err().unwrap();
     assert!(format!("{err:#}").contains("omakai model"), "{err:#}");
-    assert!(down.agent.sessions(10).unwrap().is_empty(), "no session is created when no model runs");
+    assert!(down.agent.sessions(10, false).unwrap().is_empty(), "no session is created when no model runs");
 }
 
 #[tokio::test]
@@ -563,11 +563,11 @@ async fn sessions_and_transcript() {
     let a = h.turn(None, "which theme is active right now?\nsecond line").await;
     let b = h.turn(None, "hello").await;
 
-    let sessions = h.agent.sessions(10).unwrap();
+    let sessions = h.agent.sessions(10, false).unwrap();
     assert_eq!(sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [b.session.as_str(), a.session.as_str()]);
     assert_eq!(sessions[1].title, "which theme is active right now?");
     assert_eq!(sessions[1].turns, 1);
-    assert_eq!(h.agent.sessions(1).unwrap().len(), 1);
+    assert_eq!(h.agent.sessions(1, false).unwrap().len(), 1);
 
     match h.agent.transcript(&a.session).unwrap() {
         Reply::Transcript { session, entries } => {
@@ -819,7 +819,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
         .expect_err("second model step should fail");
     assert!(err.to_string().contains("step 2"), "{err:#}");
 
-    let sessions = h.agent.sessions(5).unwrap();
+    let sessions = h.agent.sessions(5, false).unwrap();
     let sid = sessions[0].id.clone();
     let Reply::Transcript { entries, .. } = h.agent.transcript(&sid).unwrap() else { panic!() };
     assert!(
@@ -1379,4 +1379,38 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
     let reqs = h.model.requests();
     let tool_msg = reqs.last().unwrap().messages.iter().rev().find(|m| m.role == Role::Tool).unwrap();
     assert!(tool_msg.content.contains("read-only mode"), "{}", tool_msg.content);
+}
+
+#[tokio::test]
+async fn a_session_keeps_the_origin_it_started_with_and_the_model_never_sees_it() {
+    use omakai_agent::Origin;
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Say("one"), Step::Say("two"), Step::Say("three"), Step::Say("four")]);
+    let run = async |origin: Origin, session: Option<String>| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let params = omakai_core::proto::PromptParams { session, text: "hello".into(), ..Default::default() };
+        match h.agent.run_turn_from(origin, params, tx, CancellationToken::new()).await.unwrap() {
+            Reply::Turn { session, .. } => session,
+            other => panic!("expected Reply::Turn, got {other:?}"),
+        }
+    };
+    let mine = run(Origin::Desktop, None).await;
+    let chat = run(Origin::Channel("telegram".into()), None).await;
+    let job = run(Origin::Trigger, None).await;
+    // A later turn from somewhere else continues the session; where it started stays.
+    assert_eq!(run(Origin::Desktop, Some(chat.clone())).await, chat);
+
+    let origin = |id: &str| h.store.session(id).unwrap().unwrap().origin;
+    assert_eq!((origin(&mine), origin(&chat), origin(&job)), ("desktop".to_string(), "channel:telegram".to_string(), "trigger".to_string()));
+    assert_eq!(h.agent.sessions(10, false).unwrap().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [mine.as_str()]);
+    assert_eq!(h.agent.sessions(10, true).unwrap().len(), 3);
+
+    // The system prompt and the tools are the same bytes whatever the origin.
+    let requests = h.model.requests();
+    assert_eq!(requests.len(), 4);
+    for r in &requests[1..3] {
+        assert_eq!(r.messages[0].content, requests[0].messages[0].content);
+        assert_eq!(serde_json::to_string(&r.tools).unwrap(), serde_json::to_string(&requests[0].tools).unwrap());
+    }
+    assert!(h.model.wires().iter().all(|w| !w.contains("channel:telegram")), "the origin is not sent to the model");
 }

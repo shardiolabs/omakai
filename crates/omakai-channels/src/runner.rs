@@ -175,9 +175,9 @@ impl Runner {
                 }
             })
         };
-        let (host, notes, turn_cancel) = (self.host.clone(), notes.clone(), cancel.clone());
+        let (host, name, notes, turn_cancel) = (self.host.clone(), self.name.clone(), notes.clone(), cancel.clone());
         tokio::spawn(async move {
-            let result = host.prompt(params, events_tx, turn_cancel).await;
+            let result = host.prompt(&name, params, events_tx, turn_cancel).await;
             // Every event first, so the answer is the last thing sent.
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
