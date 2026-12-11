@@ -280,6 +280,10 @@ pub struct BrowserConfig {
     /// The `https://` address of the user's own proxy in front of `live_bind`, instead of
     /// Tailscale. Setting it turns the live view on. Empty by default.
     pub live_public_url: String,
+    /// Tailscale logins allowed to open the live view. Empty under `tailscale = true` means
+    /// the Tailscale user who owns this machine; a machine with no owner then gets no live view.
+    #[serde(default)]
+    pub live_allowed_users: Vec<String>,
 }
 
 impl Default for BrowserConfig {
@@ -298,6 +302,7 @@ impl Default for BrowserConfig {
             tailscale_port: 8443,
             live_bind: String::new(),
             live_public_url: String::new(),
+            live_allowed_users: Vec::new(),
         }
     }
 }
