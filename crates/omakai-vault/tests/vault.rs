@@ -930,4 +930,81 @@ async fn vault_request_for_login_does_not_suggest_vault_exec() {
     assert!(!ephem.is_error, "{}", ephem.content);
     assert!(!ephem.content.contains("You can now use `vault__exec`"), "{}", ephem.content);
     assert!(ephem.content.contains("cannot be used with `vault__exec`"), "{}", ephem.content);
+    assert!(ephem.content.contains("browser__fill_login"), "{}", ephem.content);
+}
+
+#[tokio::test]
+async fn login_for_origin_in_session_enforces_kind_and_exact_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new()));
+    vault
+        .add(
+            "portal",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://portal.example.com".into()),
+                username: Some("alice@example.com".into()),
+                env_var: None,
+                description: "Portal login".into(),
+            },
+            "super-secret-pw",
+        )
+        .await
+        .unwrap();
+    vault
+        .add(
+            "api",
+            VaultEntry {
+                kind: VaultKind::ApiKey,
+                origin: Some("https://portal.example.com".into()),
+                username: None,
+                env_var: Some("API_KEY".into()),
+                description: "API key".into(),
+            },
+            "key-value",
+        )
+        .await
+        .unwrap();
+    vault
+        .set_ephemeral(
+            "sess-a",
+            "temp-login",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://temp.example.com".into()),
+                username: Some("bob@example.com".into()),
+                env_var: None,
+                description: "Temp login".into(),
+            },
+            "temp-secret-pw".into(),
+        )
+        .unwrap();
+
+    // Saved login works on matching origin (any path) and refuses subdomain/different origin.
+    let (origin, user) = vault
+        .check_login_for_origin(Some("sess-a"), "portal", "https://portal.example.com/login")
+        .unwrap();
+    assert_eq!(origin, "https://portal.example.com");
+    assert_eq!(user.as_deref(), Some("alice@example.com"));
+    let (meta, pw) = vault
+        .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
+        .await
+        .unwrap();
+    assert_eq!(meta.username.as_deref(), Some("alice@example.com"));
+    assert_eq!(pw, "super-secret-pw");
+
+    assert!(vault.check_login_for_origin(Some("sess-a"), "portal", "https://evil.portal.example.com/login").is_err());
+    assert!(vault.login_for_origin_in_session("sess-a", "portal", "https://evil.portal.example.com/login").await.is_err());
+
+    // Non-login entry on the same origin is refused.
+    assert!(vault.check_login_for_origin(Some("sess-a"), "api", "https://portal.example.com/login").is_err());
+    assert!(vault.login_for_origin_in_session("sess-a", "api", "https://portal.example.com/login").await.is_err());
+
+    // Session-only login works in its own session and is invisible in another session.
+    let (_, ephem_pw) = vault
+        .login_for_origin_in_session("sess-a", "temp-login", "https://temp.example.com/signin")
+        .await
+        .unwrap();
+    assert_eq!(ephem_pw, "temp-secret-pw");
+    assert!(vault.login_for_origin_in_session("sess-b", "temp-login", "https://temp.example.com/signin").await.is_err());
 }

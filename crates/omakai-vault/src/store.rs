@@ -622,6 +622,76 @@ impl Vault {
         Ok((entry, secret))
     }
 
+    /// Verify a `login` entry exists and is bound to `target_url`'s exact canonical origin
+    /// without loading the secret (used during approval classification).
+    pub fn check_login_for_origin(
+        &self,
+        session: Option<&str>,
+        name: &str,
+        target_url: &str,
+    ) -> Result<(String, Option<String>)> {
+        let meta = match session {
+            Some(s) => self.get_meta_in_session(s, name)?,
+            None => self.get_meta_unambiguous(name)?,
+        }
+        .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: vault__list or omakai vault list"))?;
+        if meta.kind != VaultKind::Login {
+            bail!(
+                "vault entry `{name}` has kind `{}` — `browser__fill_login` only accepts `login` entries",
+                meta.kind.as_str()
+            );
+        }
+        let bound = meta.origin.as_deref().ok_or_else(|| {
+            anyhow!("vault entry `{name}` has no bound origin; re-add it with `--origin https://<host>`")
+        })?;
+        let target_origin = canonicalize_origin(target_url, false)?;
+        if bound != target_origin {
+            bail!("refused: vault login `{name}` is bound to `{bound}`, not `{target_origin}`");
+        }
+        Ok((bound.to_string(), meta.username))
+    }
+
+    /// Load a `login` entry's metadata and password for `session` ONLY when it is `VaultKind::Login`
+    /// and its bound origin exactly matches `target_url`'s canonical origin (`scheme://host[:port]`).
+    pub async fn login_for_origin_in_session(
+        &self,
+        session: &str,
+        name: &str,
+        target_url: &str,
+    ) -> Result<(VaultEntry, String)> {
+        check_name(name)?;
+        let target_origin = canonicalize_origin(target_url, false)?;
+        if let Some((meta, secret)) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_string(), name.to_string()))
+            .cloned()
+        {
+            if meta.kind != VaultKind::Login {
+                bail!(
+                    "vault entry `{name}` has kind `{}` — `browser__fill_login` only accepts `login` entries",
+                    meta.kind.as_str()
+                );
+            }
+            let bound = meta.origin.as_deref().ok_or_else(|| {
+                anyhow!("vault entry `{name}` has no bound origin; re-add it with `--origin https://<host>`")
+            })?;
+            if bound != target_origin {
+                bail!("refused: vault login `{name}` is bound to `{bound}`, not `{target_origin}`");
+            }
+            return Ok((meta, secret));
+        }
+        let (meta, secret) = self.secret_for_origin(name, target_url).await?;
+        if meta.kind != VaultKind::Login {
+            bail!(
+                "vault entry `{name}` has kind `{}` — `browser__fill_login` only accepts `login` entries",
+                meta.kind.as_str()
+            );
+        }
+        Ok((meta, secret))
+    }
+
     /// Store a session-only secret in memory (never written to disk).
     pub fn set_ephemeral(&self, session: &str, name: &str, mut entry: VaultEntry, secret: String) -> Result<()> {
         check_name(name)?;

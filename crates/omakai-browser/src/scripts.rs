@@ -288,6 +288,174 @@ pub(crate) fn type_js(
     )
 }
 
+/// Atomically verify page URL, exact canonical origin, form action origin, and element
+/// fingerprints in the isolated world, then fill a vault login (optional username + required
+/// password) and optionally click a submit button or submit the form. Never returns field values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_login_js(
+    expected_url: &str,
+    expected_origin: &str,
+    password_ref: u64,
+    password_expected: ExpectedRef<'_>,
+    password: &str,
+    username_target: Option<(u64, ExpectedRef<'_>, &str)>,
+    submit_target: Option<(u64, ExpectedRef<'_>)>,
+    submit: bool,
+) -> String {
+    let url_json = serde_json::to_string(expected_url).unwrap_or_else(|_| "\"\"".into());
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
+    let pw_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+    let pw_tag = serde_json::to_string(password_expected.tag).unwrap_or_else(|_| "\"\"".into());
+    let pw_label = serde_json::to_string(password_expected.label).unwrap_or_else(|_| "\"\"".into());
+    let pw_href = serde_json::to_string(password_expected.href).unwrap_or_else(|_| "\"\"".into());
+
+    let user_block = match username_target {
+        Some((u_ref, u_exp, u_val)) => {
+            let u_val_json = serde_json::to_string(u_val).unwrap_or_else(|_| "\"\"".into());
+            let u_tag = serde_json::to_string(u_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let u_label = serde_json::to_string(u_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let u_href = serde_json::to_string(u_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  const userEl = document.querySelector('[data-omakai-ref="{u_ref}"]');
+  if (!userEl) return {{ ok: false, error: "Username input not found. Run browser__snapshot again." }};
+  if (!matchesRef(userEl, {u_tag}, {u_label}, {u_href})) {{
+    return {{ ok: false, error: "Username input ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (userEl.tagName.toLowerCase() !== "input" || String(userEl.type || "text").toLowerCase() === "password") {{
+    return {{ ok: false, error: "Username target must be a non-password input element." }};
+  }}
+  setNativeValue(userEl, {u_val_json});
+  filledUsername = true;"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let submit_block = match submit_target {
+        Some((s_ref, s_exp)) => {
+            let s_tag = serde_json::to_string(s_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let s_label = serde_json::to_string(s_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let s_href = serde_json::to_string(s_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  const submitEl = document.querySelector('[data-omakai-ref="{s_ref}"]');
+  if (!submitEl) return {{ ok: false, error: "Submit element not found. Run browser__snapshot again." }};
+  if (!matchesRef(submitEl, {s_tag}, {s_label}, {s_href})) {{
+    return {{ ok: false, error: "Submit element ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  const submitAction = attr(submitEl, "formaction");
+  if (submitAction && !sameOriginUrl(submitAction)) {{
+    return {{ ok: false, error: "Refused: submit button formaction points to another origin." }};
+  }}
+  submitEl.scrollIntoView({{ block: "center", inline: "center" }});
+  if (typeof submitEl.focus === "function") submitEl.focus();
+  submitEl.click();
+  submitted = true;"#
+            )
+        }
+        None if submit => r#"
+  if (pwForm && typeof pwForm.requestSubmit === "function") {
+    pwForm.requestSubmit();
+  } else if (pwForm && typeof pwForm.submit === "function") {
+    pwForm.submit();
+  } else {
+    pwEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    pwEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+  }
+  submitted = true;"#
+            .to_string(),
+        None => String::new(),
+    };
+
+    format!(
+        r##"(() => {{
+  const getAttr = Element.prototype.getAttribute;
+  const attr = (el, k) => String(getAttr.call(el, k) || "").trim();
+  const clean = s => String(s || "").replace(/\s+/g, " ").trim();
+  const curUrl = String(location.href || "");
+  if (curUrl !== {url_json}) {{
+    return {{ ok: false, error: "Page URL changed since approval. Run browser__snapshot again before signing in." }};
+  }}
+  let curOrigin = "";
+  try {{
+    const u = new URL(curUrl);
+    curOrigin = u.origin && u.origin !== "null" ? u.origin : "";
+  }} catch (_) {{}}
+  if (curOrigin.toLowerCase() !== {origin_json}.toLowerCase()) {{
+    return {{ ok: false, error: "Refused: live page origin does not match the vault login's bound origin." }};
+  }}
+  const sameOriginUrl = raw => {{
+    if (!raw || raw.startsWith("#")) return true;
+    try {{
+      const resolved = new URL(raw, document.baseURI || curUrl);
+      return (resolved.protocol === "http:" || resolved.protocol === "https:") && resolved.origin.toLowerCase() === curOrigin.toLowerCase();
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+  const matchesRef = (el, expTag, expLabel, expHref) => {{
+    const tag = el.tagName.toLowerCase();
+    const type = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+    const safeBtnVal = (tag === "input" && (type === "submit" || type === "button" || type === "reset"))
+      ? (getAttr.call(el, "value") || "")
+      : "";
+    const label = clean(
+      el.innerText
+      || safeBtnVal
+      || getAttr.call(el, "placeholder")
+      || getAttr.call(el, "aria-label")
+      || getAttr.call(el, "title")
+      || ""
+    ).slice(0, 100);
+    const href = (() => {{
+      if (tag !== "a") return "";
+      const raw = attr(el, "href");
+      if (!raw) return "";
+      try {{
+        const u = new URL(raw, document.baseURI || curUrl);
+        u.username = "";
+        u.password = "";
+        const origin = u.origin && u.origin !== "null" ? u.origin : (u.protocol + "//" + u.host);
+        return origin + (u.pathname + u.search + u.hash).slice(0, 160);
+      }} catch (_) {{
+        return raw.slice(0, 200);
+      }}
+    }})();
+    return tag === expTag && label === expLabel && href === expHref;
+  }};
+  const setNativeValue = (el, next) => {{
+    el.scrollIntoView({{ block: "center", inline: "center" }});
+    if (typeof el.focus === "function") el.focus();
+    const proto = Object.getPrototypeOf(el);
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) {{ desc.set.call(el, next); }} else {{ el.value = next; }}
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }};
+
+  const pwEl = document.querySelector('[data-omakai-ref="{password_ref}"]');
+  if (!pwEl) return {{ ok: false, error: "Password input not found. Run browser__snapshot again." }};
+  if (!matchesRef(pwEl, {pw_tag}, {pw_label}, {pw_href})) {{
+    return {{ ok: false, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (pwEl.tagName.toLowerCase() !== "input" || String(pwEl.type || "").toLowerCase() !== "password") {{
+    return {{ ok: false, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
+  }}
+  const pwForm = pwEl.form || (typeof pwEl.closest === "function" ? pwEl.closest("form") : null);
+  const pwAction = attr(pwEl, "formaction") || (pwForm ? attr(pwForm, "action") : "");
+  if (pwAction && !sameOriginUrl(pwAction)) {{
+    return {{ ok: false, error: "Refused: login form action points to another origin." }};
+  }}
+
+  let filledUsername = false;
+  let submitted = false;{user_block}
+  setNativeValue(pwEl, {pw_json});{submit_block}
+  return {{ ok: true, filledUsername, submitted }};
+}})()"##
+    )
+}
+
 /// Scroll the viewport (`down`, `up`, `top`, `bottom`).
 pub(crate) fn scroll_js(direction: &str) -> String {
     let delta = match direction {

@@ -260,6 +260,16 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                     }
                                 }
                             })
+                        } else if expr.contains("filledUsername") {
+                            json!({
+                                "result": {
+                                    "value": {
+                                        "ok": true,
+                                        "filledUsername": expr.contains("filledUsername = true"),
+                                        "submitted": expr.contains("submitted = true")
+                                    }
+                                }
+                            })
                         } else if expr.contains("el.click()") {
                             if let Some(next_url) = st.click_nav_url.take()
                                 && let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -1413,6 +1423,108 @@ async fn tab_already_on_devtools_endpoint_is_not_read_or_driven() {
     // The tab can still be closed.
     let out = find_tool(&host, "browser__history").await.call(json!({ "action": "close" }), &ctx()).await;
     assert!(!out.is_error, "{}", out.content);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_secret() {
+    use omakai_browser::{LoginMeta, LoginProvider, ResolvedLogin};
+
+    struct FakeLogins;
+    #[async_trait::async_trait]
+    impl LoginProvider for FakeLogins {
+        fn check_login(&self, _session: Option<&str>, entry: &str, target_url: &str) -> Result<LoginMeta, String> {
+            if entry != "otto" {
+                return Err(format!("no vault login `{entry}`"));
+            }
+            if !target_url.starts_with("https://ottoevent.example/") {
+                return Err("refused: bound to https://ottoevent.example".into());
+            }
+            Ok(LoginMeta {
+                origin: "https://ottoevent.example".into(),
+                username: Some("player@example.com".into()),
+            })
+        }
+
+        async fn resolve_login(&self, _session: &str, entry: &str, target_url: &str) -> Result<ResolvedLogin, String> {
+            let meta = self.check_login(None, entry, target_url)?;
+            Ok(ResolvedLogin {
+                origin: meta.origin,
+                username: meta.username,
+                password: "SUPER_SECRET_PASSWORD_999".into(),
+            })
+        }
+    }
+
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+
+    // Without a LoginProvider (vault off), browser__fill_login is not exposed at all.
+    let plain_host = BrowserHost::with_profile(&config, dir.path().join("plain"));
+    assert!(
+        !plain_host.tools().await.iter().any(|t| t.spec().name == "browser__fill_login"),
+        "browser__fill_login must be omitted when vault is disabled"
+    );
+
+    // With a LoginProvider, browser__fill_login is exposed and strictly origin-checked.
+    let host = BrowserHost::with_profile_and_logins(
+        &config,
+        dir.path().join("vaulted"),
+        Some(Arc::new(FakeLogins)),
+    );
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let fill_login = find_tool(&host, "browser__fill_login").await;
+
+    // Set active page to https://ottoevent.example/login with email, password, and Sign In button.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].url = "https://ottoevent.example/login".into();
+        st.snapshot_refs = Some(vec![
+            json!({ "ref": 1, "tag": "input", "type": "email", "role": "", "label": "Email", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 2, "tag": "input", "type": "password", "role": "", "label": "Password", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 3, "tag": "button", "type": "submit", "role": "", "label": "Sign In", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 4, "tag": "input", "type": "password", "role": "", "label": "Phish", "href": "", "guarded": true, "action": "https://evil.example/steal" }),
+        ]);
+    }
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+
+    // Non-password ref as password_ref is denied.
+    let bad_pw = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 1 }), "s1");
+    assert_eq!(bad_pw.risk, Risk::Deny);
+
+    // Cross-origin form action is denied before asking.
+    let cross_form = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 4 }), "s1");
+    assert_eq!(cross_form.risk, Risk::Deny);
+    assert!(cross_form.reason.contains("different origin"), "{}", cross_form.reason);
+
+    // Valid call always asks (no site grant) and names entry, username, and origin.
+    let good_args = json!({ "entry": "otto", "username_ref": 1, "password_ref": 2, "submit_ref": 3 });
+    let decision = fill_login.risk_in_session(&good_args, "s1");
+    assert_eq!(decision.risk, Risk::Ask);
+    assert!(decision.always_ask);
+    assert!(decision.site.is_none(), "vault login fill must never be covered by site grants");
+    assert!(decision.summary.contains("otto") && decision.summary.contains("https://ottoevent.example"));
+
+    // Read-only channel and unattended turns are refused in call().
+    let mut ro_ctx = ctx();
+    ro_ctx.read_only = true;
+    assert!(fill_login.call(good_args.clone(), &ro_ctx).await.is_error);
+
+    // Executing succeeds, sends script to CDP isolated world, and NEVER leaks the password in tool output.
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let out = fill_login.call(good_args, &ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("otto") && out.content.contains("https://ottoevent.example"), "{}", out.content);
+    assert!(!out.content.contains("SUPER_SECRET_PASSWORD_999"), "password leaked into tool output!");
+    assert!(
+        mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("contextId").and_then(Value::as_i64) == Some(42)
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("SUPER_SECRET_PASSWORD_999"))),
+        "password must be injected inside the isolated world"
+    );
 
     mock.stop().await;
 }
