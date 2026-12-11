@@ -551,6 +551,11 @@ impl Channel for Telegram {
             .await;
     }
 
+    fn working_interval(&self) -> Option<Duration> {
+        // Telegram's typing indicator expires after 5 seconds.
+        Some(Duration::from_secs(4))
+    }
+
     fn max_len(&self) -> usize {
         4096
     }

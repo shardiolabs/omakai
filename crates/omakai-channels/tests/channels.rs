@@ -6,7 +6,8 @@ use omakai_channels::{
     Channel, ChannelError, Host, Inbound, Preview, Runner, split_message, store,
 };
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, StopReason};
+use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, SecretRequest, StopReason};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -112,6 +113,14 @@ impl Host for Daemon {
             return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
         }
         let mut text = format!("echo: {}", params.text);
+        // "secret": a tool asks for one and waits for it, then the work takes a while.
+        if params.text == "secret" {
+            let request = SecretRequest { id: "s1".into(), session: session.clone(), name: "shop".into(), kind: "login".into(), origin: None, username: None, env_var: None, prompt: "Sign in to shop.example".into() };
+            let _ = events.send(Event::SecretRequested { request }).await;
+            self.answered.notified().await;
+            let _ = events.send(Event::SecretResolved { request_id: "s1".into(), submitted: true, saved: false }).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
         if params.text.contains("change") {
             let always_ask = !params.text.contains("session");
             let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask, site: params.text.contains("site").then(|| "shop.example".to_string()) };
@@ -119,6 +128,9 @@ impl Host for Daemon {
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
             let _ = events.send(Event::ApprovalResolved { approval_id: "a1".into(), decision }).await;
+            if params.text.ends_with("slowly") {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             text = if decision == Decision::Deny { "Not done.".into() } else { "Changed.".into() };
         }
         Ok(Reply::Turn { session, text, stopped: StopReason::Done })
@@ -1161,6 +1173,212 @@ async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_h
     assert!(contains(&seen[1].1, b"name=\"message_id\"\r\n\r\n99\r\n"));
     assert!(contains(&seen[1].1, b"Open browser"));
     assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
+}
+
+/// A chat with a typing mark that lasts four seconds, counting how often it is refreshed.
+struct TypingChat {
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+    sent: mpsc::UnboundedSender<String>,
+    pings: AtomicUsize,
+    /// Refreshes on their way now, and the most there ever were at once.
+    open: Arc<AtomicUsize>,
+    most_open: AtomicUsize,
+    /// The service takes this long to answer a refresh.
+    slow: Option<Duration>,
+    /// The approval question cannot be sent.
+    prompt_fails: bool,
+}
+
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Channel for TypingChat {
+    async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+        match self.inbox.lock().await.recv().await {
+            Some(message) => Ok(vec![message?]),
+            None => std::future::pending().await,
+        }
+    }
+    async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        let _ = self.sent.send(text.to_string());
+        Ok(())
+    }
+    async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
+        if self.prompt_fails {
+            return Err(ChannelError::Temporary("the service is down".into()));
+        }
+        self.send(text).await
+    }
+    async fn working(&self) {
+        self.pings.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_open.fetch_max(open, Ordering::SeqCst);
+        let _open = Open(self.open.clone());
+        if let Some(slow) = self.slow {
+            tokio::time::sleep(slow).await;
+        }
+    }
+    fn working_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(4))
+    }
+}
+
+struct Typing {
+    write: mpsc::UnboundedSender<Result<Inbound, ChannelError>>,
+    sent: mpsc::UnboundedReceiver<String>,
+    chat: Arc<TypingChat>,
+    daemon: Arc<Daemon>,
+    stop: CancellationToken,
+    _dir: tempfile::TempDir,
+}
+
+impl Typing {
+    fn start(slow: Option<Duration>, prompt_fails: bool) -> Self {
+        let (write, inbox) = mpsc::unbounded_channel();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let chat = Arc::new(TypingChat {
+            inbox: tokio::sync::Mutex::new(inbox),
+            sent: sent_tx,
+            pings: AtomicUsize::new(0),
+            open: Arc::new(AtomicUsize::new(0)),
+            most_open: AtomicUsize::new(0),
+            slow,
+            prompt_fails,
+        });
+        let daemon = Arc::new(Daemon::default());
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let runner = Runner {
+            name: "test".into(),
+            channel: chat.clone(),
+            host: daemon.clone(),
+            yolo: false,
+            read_only: false,
+            previews: false,
+            session_file: dir.path().join("s"),
+            new_session_after: Duration::from_secs(3600),
+            live: Arc::new(Mutex::new(Live::default())),
+            max_backoff: Duration::from_millis(20),
+        };
+        tokio::spawn(runner.run(stop.clone()));
+        Self { write, sent, chat, daemon, stop, _dir: dir }
+    }
+
+    fn say(&self, text: &str) {
+        self.write.send(Ok(Inbound::text(text))).unwrap();
+    }
+
+    /// The next message in the chat. The clock is paused, so a second is a long time: it
+    /// passes only when nothing is left to do but wait.
+    async fn next(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(1), self.sent.recv()).await.expect("nothing was sent").unwrap()
+    }
+
+    fn pings(&self) -> usize {
+        self.chat.pings.load(Ordering::SeqCst)
+    }
+}
+
+const HOURS: Duration = Duration::from_secs(3 * 3600);
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_is_refreshed_while_a_turn_works_and_never_after_it() {
+    let mut t = Typing::start(None, false);
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(t.pings(), 4, "once at the start, then every four seconds");
+
+    t.say("stop");
+    assert_eq!(t.next().await, "Stopping.");
+    assert_eq!(t.next().await, "Stopped.");
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), 4, "a stopped turn shows nothing more");
+
+    t.say("hello");
+    assert_eq!(t.next().await, "echo: hello");
+    let after = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), after, "nothing after the answer");
+
+    // The channel going away ends it too.
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    t.stop.cancel();
+    let after = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), after);
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_rests_while_an_approval_waits_however_long() {
+    // The question reached the chat, or it did not and is answered on the desktop.
+    for prompt_fails in [false, true] {
+        let mut t = Typing::start(None, prompt_fails);
+        t.say("change it slowly");
+        if !prompt_fails {
+            assert!(t.next().await.contains("Allow this?"));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let resting = t.pings();
+        tokio::time::sleep(HOURS).await;
+        assert_eq!(t.pings(), resting, "nothing is being worked on while the question waits");
+
+        if prompt_fails {
+            assert!(t.daemon.answer("a1", Decision::Allow));
+        } else {
+            t.say("yes");
+        }
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(t.pings(), resting + 3, "at once when answered, then every four seconds");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), t.sent.recv()).await.unwrap().unwrap(), "Changed.");
+        let after = t.pings();
+        tokio::time::sleep(HOURS).await;
+        assert_eq!(t.pings(), after);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_rests_while_a_secret_is_waited_for() {
+    let mut t = Typing::start(None, false);
+    t.say("secret");
+    assert!(t.next().await.contains("needs a secret"));
+    let resting = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), resting);
+
+    assert!(t.daemon.answer("s1", Decision::Allow));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(t.pings(), resting + 3);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), t.sent.recv()).await.unwrap().unwrap(), "echo: secret");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_slow_to_show_typing_holds_nothing_up() {
+    let mut t = Typing::start(Some(Duration::from_secs(30)), false);
+    // The answer does not wait for the mark, nor does the mark outlive it.
+    t.say("hello");
+    assert_eq!(t.next().await, "echo: hello");
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(t.chat.most_open.load(Ordering::SeqCst), 1, "one refresh at a time");
+    assert!(t.pings() <= 4, "{}", t.pings());
+    t.say("stop");
+    assert_eq!(t.next().await, "Stopping.");
+    assert_eq!(t.next().await, "Stopped.");
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+
+    t.say("change it");
+    assert!(t.next().await.contains("Allow this?"));
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0, "a mark on its way is dropped when the question goes out");
 }
 
 #[tokio::test]
