@@ -1149,6 +1149,13 @@ pub async fn doctor() -> Result<i32> {
         },
         Err(_) => row(false, "model", "unknown while the daemon is down"),
     }
+    if let Ok(s) = &status
+        && let (Some(m), Some(fixed)) = (&s.model, s.fixed_prompt_tokens)
+        && s.state != State::ModelDown
+    {
+        let (ok, text) = render::context_room(m.context_tokens, fixed);
+        row(ok, "context", &text);
+    }
     for (name, missing) in [
         ("capyctl", "not found on PATH. Local recipes need CapyCTL; an endpoint in config.toml works without it"),
         ("omarchy", "not found on PATH. Desktop commands only work on Omarchy"),

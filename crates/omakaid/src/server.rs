@@ -230,7 +230,12 @@ impl Daemon {
         let id = request.id;
         let p = &self.parts;
         match request.call {
-            Call::Status => Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await }),
+            Call::Status => {
+                let mut status = p.hub.status(p.models.as_ref()).await;
+                // Not in the status events: it would be worked out again on every change.
+                status.fixed_prompt_tokens = Some(p.agent.fixed_prompt_tokens());
+                Ok(Reply::Status { status })
+            }
 
             Call::Subscribe => {
                 let mut changes = p.hub.subscribe();
