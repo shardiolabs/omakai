@@ -74,10 +74,10 @@ omakaid --tailscale
 
 Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops. After a crash, the next start of `omakaid` turns off the rule on the port the last run recorded; to do it yourself, run `tailscale serve --https=8443 off`.
 
-- On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
+- On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link. While you have the live view open, static page snapshots pause in the chat so they do not repeat what you are already watching.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
-- **Stop task** stops the running request and ends the live view, like sending `stop`.
-- A link lasts for the conversation across follow-up messages (up to 15 minutes from the last request) so you can watch or guide the browser between turns. Sending `/new`, sending `stop` (or tapping **Stop task**), or starting a fresh conversation after the idle timeout ends the link immediately; the next conversation gets a new one.
+- **Stop task** (shown as **Close** once a request finishes) stops any running request, ends the live view, and closes the viewer window when the browser allows it.
+- A link lasts for the conversation across follow-up messages (up to 15 minutes from the last request) so you can watch or guide the browser between turns. Sending `/new`, sending `stop`, tapping **Stop task** / **Close**, or starting a fresh conversation after the idle timeout ends the link immediately; the next conversation gets a new one.
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
 - Only the browser Omakai started itself is shown, and only web pages.
 

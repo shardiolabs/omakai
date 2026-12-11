@@ -482,7 +482,7 @@ impl Runner {
                     return;
                 }
                 self.host.set_browser_activity("Reading page...");
-                if !ok {
+                if !ok || self.host.browser_has_live_viewer(&self.name) {
                     return;
                 }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
@@ -520,7 +520,7 @@ impl Runner {
                         if let Some(picture) = done.picture.take() {
                             let _ = picture.await;
                         }
-                        if done.preview_due {
+                        if done.preview_due && !self.host.browser_has_live_viewer(&self.name) {
                             let _ = self.show_page(Duration::ZERO).await;
                         }
                     }
@@ -547,6 +547,9 @@ impl Runner {
         tokio::spawn(async move {
             let work = async {
                 tokio::time::sleep(settle).await;
+                if host.browser_has_live_viewer(&name) {
+                    return;
+                }
                 let Some(mut preview) = host.browser_preview().await else { return };
                 preview.live_url = host.browser_live_url(&name);
                 // A picture that cannot be sent is not worth a message: the answer still comes.

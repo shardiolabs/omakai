@@ -91,6 +91,9 @@ struct LiveTurn {
     /// but cannot take control.
     may_control: bool,
     link: Option<Link>,
+    /// Set when the person opens or polls this channel's live viewer; used to suppress
+    /// redundant chat snapshot images while they are already watching live.
+    viewer_until: Option<Instant>,
 }
 
 struct Link {
@@ -248,7 +251,13 @@ impl Shared {
     }
 
     fn touch(&self, owner: &str) {
-        *lock(&self.viewer_until) = Some(Instant::now() + VIEWER_LEASE);
+        let lease = Instant::now() + VIEWER_LEASE;
+        *lock(&self.viewer_until) = Some(lease);
+        for turn in lock(&self.turns).iter_mut() {
+            if turn.owner == owner {
+                turn.viewer_until = Some(lease);
+            }
+        }
         if let Some(control) = lock(&self.control).as_mut()
             && control.owner == owner
         {
@@ -468,6 +477,7 @@ impl LiveServer {
                     cancel: Some(cancel),
                     may_control,
                     link: None,
+                    viewer_until: None,
                 });
             }
         }
@@ -546,6 +556,15 @@ impl LiveServer {
             }
         };
         Some(format!("{base}/s/{token}"))
+    }
+
+    /// True when the person on `owner` currently has the live browser view open (polled
+    /// within `VIEWER_LEASE`). Channels skip sending static snapshot images while true.
+    pub(crate) fn has_active_viewer(&self, owner: &str) -> bool {
+        let now = Instant::now();
+        lock(&self.shared.turns)
+            .iter()
+            .any(|t| t.owner == owner && t.alive() && t.viewer_until.is_some_and(|until| until > now))
     }
 
     /// Register the daemon callback that persists or stages a secret submitted via `/v/<token>`.

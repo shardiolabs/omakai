@@ -155,6 +155,11 @@ pub trait Host: Send + Sync {
     fn browser_live_url(&self, _channel: &str) -> Option<String> {
         None
     }
+    /// True while the person on `channel` is actively watching the live browser view.
+    /// Channels skip static chat snapshot photos while true.
+    fn browser_has_live_viewer(&self, _channel: &str) -> bool {
+        false
+    }
     /// What the live view says the agent is doing (e.g. "Opening example.org...").
     fn set_browser_activity(&self, _status: &str) {}
     /// A single-use HTTPS link to the local Secure Store form for a pending `vault__request`.

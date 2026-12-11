@@ -65,6 +65,8 @@ struct Daemon {
     slow_picture: Mutex<Option<Duration>>,
     /// The daemon has a live view of the browser to offer.
     offer_live: Mutex<bool>,
+    /// A browser window is actively streaming the live view for this channel.
+    live_viewer_active: Mutex<bool>,
     /// The channel turns the live view was told about, as they began and ended.
     live_turns: Mutex<Vec<String>>,
     /// Channel names whose live-view conversation sessions were explicitly ended.
@@ -194,6 +196,10 @@ impl Host for Daemon {
         let turns = self.live_turns.lock().unwrap();
         let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
         (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
+    }
+
+    fn browser_has_live_viewer(&self, _channel: &str) -> bool {
+        *self.live_viewer_active.lock().unwrap()
     }
 
     fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
@@ -1755,4 +1761,17 @@ async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_na
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
     assert!(err.to_string().contains("not a supported media type"), "{err}");
     assert_eq!(seen.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn skips_chat_snapshots_while_live_viewer_is_active() {
+    let mut s = start_with(false, true);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    *s.daemon.live_viewer_active.lock().unwrap() = true;
+
+    s.say("browse");
+    let reply = s.next().await;
+    assert_eq!(reply, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 0, "no chat snapshot while live viewer is open");
+    s.stop.cancel();
 }

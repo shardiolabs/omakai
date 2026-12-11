@@ -804,3 +804,24 @@ async fn the_vault_alone_gets_the_secret_form_but_never_the_live_view() {
     assert!(plain.secret_entry_url("phone", &request).is_none());
     plain.shutdown().await;
 }
+
+#[tokio::test]
+async fn has_active_viewer_tracks_open_live_page_per_channel() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    assert!(!live.server.has_active_viewer("phone"), "no viewer before the link is opened");
+
+    assert_eq!(live.get(&url).await, 200);
+    assert!(live.server.has_active_viewer("phone"), "opening the viewer marks it active");
+    assert!(!live.server.has_active_viewer("tablet"), "viewer state is scoped to the channel");
+
+    // Ending the turn keeps the live session active between turns.
+    live.server.turn_ended("phone");
+    assert!(live.server.has_active_viewer("phone"));
+
+    // Ending the session clears the active viewer immediately.
+    live.server.session_ended("phone");
+    assert!(!live.server.has_active_viewer("phone"));
+
+    live.server.shutdown().await;
+}

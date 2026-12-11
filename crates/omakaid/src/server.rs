@@ -104,6 +104,10 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade()?.parts.browser.live_url(channel)
     }
 
+    fn browser_has_live_viewer(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.has_live_viewer(channel))
+    }
+
     fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
         self.0.upgrade()?.parts.browser.secret_entry_url(channel, request)
     }

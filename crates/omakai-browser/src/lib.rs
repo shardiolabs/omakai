@@ -98,6 +98,11 @@ impl BrowserHost {
         self.live.as_ref()?.viewer_url(channel)
     }
 
+    /// True when the person on `channel` currently has the live browser viewer open.
+    pub fn has_live_viewer(&self, channel: &str) -> bool {
+        self.enabled && self.live.as_ref().is_some_and(|live| live.has_active_viewer(channel))
+    }
+
     /// Register the callback invoked when a user submits or cancels a mobile Secure Store
     /// form (`/v/<token>`).
     pub fn set_secret_handler(&self, handler: SecretHandler) {
