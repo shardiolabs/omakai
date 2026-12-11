@@ -49,7 +49,9 @@ A conversation left alone for four hours starts fresh by itself. Only text messa
 
 Answers are shown in the chat app's own formatting: bold, code and links as the app writes them, and a table as one short block per row, since a phone has no room for columns. A table whose rows do not match its header is sent as it was written, so nothing is left out.
 
-A question about a change is never reformatted. It shows the command exactly as it will run, character for character, so what you allow is what you read. Approvals in a channel do not expire on the desktop's two-minute timer by default (`channel_timeout_secs = 0` under `[approvals]` in `config.toml`), so you can answer after a meeting or cancel anytime with `stop`.
+A question about a change is never reformatted. It shows the command exactly as it will run, character for character, so what you allow is what you read.
+
+A question asked in a channel does not count as a no after two minutes, as one at the desktop does. It waits until you answer it or send `stop`, so you can answer after a meeting. While it waits the model stays loaded and the bar shows an approval waiting; it can also be answered at the desktop. To have an unanswered question count as a no after a while, set `channel_timeout_secs` under `[approvals]` in [`config.toml`](configuration.md).
 
 ## Seeing the browser
 

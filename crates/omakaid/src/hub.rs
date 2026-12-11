@@ -311,6 +311,18 @@ impl SecretRequester for Hub {
 mod tests {
     use super::*;
 
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    fn hub(timeout_secs: u64, channel_timeout_secs: u64) -> Arc<Hub> {
+        let mut config = Config::default();
+        config.approvals.timeout_secs = timeout_secs;
+        config.approvals.channel_timeout_secs = channel_timeout_secs;
+        config.approvals.notify = false;
+        Hub::new(&config)
+    }
+
+    /// Marked `always_ask`, so a yolo file in the state directory of the machine running
+    /// the tests cannot answer in the test's place.
     fn approval(id: &str, session: &str) -> Approval {
         Approval {
             id: id.into(),
@@ -318,32 +330,69 @@ mod tests {
             tool: "shell".into(),
             summary: "echo hi".into(),
             reason: "runs a command".into(),
-            always_ask: false,
+            always_ask: true,
             site: None,
         }
     }
 
-    #[tokio::test]
-    async fn channel_approvals_do_not_time_out_by_default_while_desktop_honors_timeout() {
-        let mut config = Config::default();
-        config.approvals.timeout_secs = 1;
-        config.approvals.channel_timeout_secs = 0;
-        config.approvals.notify = false;
-        let hub = Hub::new(&config);
+    // The clock is paused in these tests: a wait of a day takes no time, and nothing
+    // depends on how loaded the machine is.
 
-        // Desktop session times out after `timeout_secs`.
+    #[tokio::test(start_paused = true)]
+    async fn a_desktop_approval_times_out_as_a_no_and_a_channel_one_waits_for_its_answer() {
+        let hub = hub(120, 0);
+
         assert!(hub.begin("desktop-s"));
-        let desktop_res = hub.request(approval("a-desk", "desktop-s")).await;
-        assert_eq!(desktop_res, Decision::Deny);
+        assert_eq!(hub.request(approval("a-desk", "desktop-s")).await, Decision::Deny);
+        assert!(!hub.resolve("a-desk", Decision::Allow), "a timed-out approval is gone");
         hub.end("desktop-s");
 
-        // Channel session waits past desktop `timeout_secs` until answered asynchronously.
         assert!(hub.begin_origin("chan-s", true));
         let h = hub.clone();
         let ask = tokio::spawn(async move { h.request(approval("a-chan", "chan-s")).await });
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert!(hub.resolve("a-chan", Decision::Allow), "channel approval should still be pending after desktop timeout");
+        tokio::time::sleep(DAY).await;
+        assert!(!ask.is_finished(), "nobody answered, so nothing was decided");
+        assert!(hub.resolve("a-chan", Decision::Allow));
         assert_eq!(ask.await.unwrap(), Decision::Allow);
         hub.end("chan-s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_approval_with_a_limit_times_out_as_a_no() {
+        let hub = hub(120, 300);
+        assert!(hub.begin_origin("chan-s", true));
+        let started = tokio::time::Instant::now();
+        assert_eq!(hub.request(approval("a-chan", "chan-s")).await, Decision::Deny);
+        assert_eq!(started.elapsed(), Duration::from_secs(300), "the channel's limit, not the desktop's");
+        assert!(!hub.resolve("a-chan", Decision::Allow));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_turn_begun_by_a_channel_gets_the_channel_wait() {
+        let hub = hub(120, 0);
+        // The same session, once the channel's turn is over, run from the desktop.
+        assert!(hub.begin_origin("s", true));
+        hub.end("s");
+        assert!(hub.begin("s"));
+        assert_eq!(hub.request(approval("a1", "s")).await, Decision::Deny);
+        hub.end("s");
+        // A session the hub was never told about is the desktop's.
+        assert_eq!(hub.request(approval("a2", "unknown")).await, Decision::Deny);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_wait_ends_when_the_turn_is_stopped_and_leaves_nothing_pending() {
+        let hub = hub(0, 0);
+        assert!(hub.begin("desktop-s"));
+        let h = hub.clone();
+        let ask = tokio::spawn(async move { h.request(approval("a-desk", "desktop-s")).await });
+        tokio::time::sleep(DAY).await;
+        assert!(!ask.is_finished(), "timeout_secs = 0 waits");
+        // A stopped turn drops the request, as the agent does when its turn is cancelled.
+        ask.abort();
+        let _ = ask.await;
+        assert!(!hub.resolve("a-desk", Decision::Allow), "a late yes finds nothing to allow");
+        hub.end("desktop-s");
+        assert!(!hub.busy());
     }
 }
