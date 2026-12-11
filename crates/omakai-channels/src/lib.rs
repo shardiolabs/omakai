@@ -102,8 +102,9 @@ pub trait Channel: Send + Sync {
     fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
-    /// How often to refresh [`Self::working`] while a turn is actively running (not waiting
-    /// on user approval or credential entry). `None` sends it only once at turn start.
+    /// How often to show [`Self::working`] again while a turn is being worked on: a little
+    /// less than the time the service keeps the mark up. `None` shows it when the turn
+    /// starts and when a question was answered, and no more.
     fn working_interval(&self) -> Option<std::time::Duration> {
         None
     }
