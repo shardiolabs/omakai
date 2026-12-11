@@ -228,8 +228,35 @@ impl WhatsApp {
             .ok()
             .and_then(|v| v["id"].as_str().map(str::to_string))
             .ok_or_else(|| {
-                ChannelError::Temporary("WhatsApp took the picture but gave no id for it".into())
+                ChannelError::Temporary("WhatsApp took the file but gave no id for it".into())
             })
+    }
+}
+
+impl WhatsApp {
+    /// Upload `bytes` and send them as a message of `kind` (`image` or `document`). A
+    /// document carries its file name, which is what the chat shows for it.
+    async fn send_media(&self, kind: &str, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary(
+                "nobody has written to this agent yet, so there is nobody to answer".into(),
+            ));
+        };
+        let id = self.upload(mime, filename, bytes).await?;
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        let formatted = to_whatsapp(caption.trim());
+        let trimmed: String = formatted.chars().take(MAX_CAPTION).collect();
+        let mut media = json!({ "id": id });
+        if kind == "document" {
+            media["filename"] = json!(filename);
+        }
+        if !trimmed.is_empty() {
+            media["caption"] = json!(trimmed);
+        }
+        let mut body = json!({ "messaging_product": "whatsapp", "to": user, "type": kind });
+        body[kind] = media;
+        self.post("/messages", body).await
     }
 }
 
@@ -334,22 +361,11 @@ impl Channel for WhatsApp {
     }
 
     async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
-        let _sending = self.send_lock.lock().await;
-        let Some(user) = self.state.lock().await.cursor.user.clone() else {
-            return Err(ChannelError::Temporary(
-                "nobody has written to this agent yet, so there is nobody to answer".into(),
-            ));
-        };
-        let id = self.upload(mime, filename, bytes).await?;
-        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
-        let formatted = to_whatsapp(caption.trim());
-        let trimmed: String = formatted.chars().take(MAX_CAPTION).collect();
-        let image = if trimmed.is_empty() {
-            json!({ "id": id })
-        } else {
-            json!({ "id": id, "caption": trimmed })
-        };
-        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": image })).await
+        self.send_media("image", mime, filename, bytes, caption).await
+    }
+
+    async fn send_file(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        self.send_media("document", mime, filename, bytes, caption).await
     }
 
     async fn working(&self) {

@@ -17,6 +17,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum image size accepted by `send_image_to` (10 MiB, within Telegram/WhatsApp limits).
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum time one proactive file upload + send may wait. A file is larger than a picture.
+const FILE_SEND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum file size accepted by `send_file_to` (50 MiB: what a Telegram bot may upload, and
+/// under what WhatsApp takes as a document). The file is held in memory while it is sent.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf) -> Arc<dyn Channel> {
     match file.kind.as_str() {
@@ -112,6 +117,81 @@ pub async fn send_image_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, ima
         .map_err(|_| anyhow!("sending image to channel `{name}` timed out after {} s", IMAGE_SEND_TIMEOUT.as_secs()))?
         .map_err(|e| anyhow!("channel `{name}` refused the image: {e}"))?;
     Ok(())
+}
+
+/// Send any file as a document (a PDF, a spreadsheet, an archive) with an optional caption
+/// to an enabled channel. The chat shows it under its own file name.
+pub async fn send_file_to(name: &str, file_path: &Path, caption: &str) -> Result<()> {
+    send_file_to_in_dirs(&store::dir(), &store::state_dir(), name, file_path, caption).await
+}
+
+/// [`send_file_to`] with explicit config and state directories (for tests).
+pub async fn send_file_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, file_path: &Path, caption: &str) -> Result<()> {
+    store::check_name(name)?;
+    let path = dir.join(format!("{name}.toml"));
+    if !path.is_file() {
+        bail!("There is no channel named `{name}`. See: omakai channel");
+    }
+    let file = store::load(&path).with_context(|| format!("channel `{name}` cannot be loaded"))?;
+    if !file.enabled {
+        bail!("Channel `{name}` is disabled. Enable it with: omakai channel enable {name}");
+    }
+    let meta = std::fs::metadata(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file. To send a folder, pack it first: tar -czf <name>.tar.gz <folder>", file_path.display());
+    }
+    if meta.len() == 0 {
+        bail!("File {} is empty.", file_path.display());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        bail!("File {} is larger than {} MiB, the most a channel takes.", file_path.display(), MAX_FILE_BYTES / (1024 * 1024));
+    }
+    let Some(filename) = file_path.file_name().and_then(|n| n.to_str()) else {
+        bail!("The name of {} cannot be shown in a chat. Rename the file and send it again.", file_path.display());
+    };
+    let mime = file_mime(file_path);
+    let bytes = std::fs::read(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
+    let key = store::read_key(dir, name)?;
+    let cursor = state_dir.join(format!("{name}.cursor"));
+    let channel = build_channel(&file, key, cursor);
+    tokio::time::timeout(FILE_SEND_TIMEOUT, channel.send_file(mime, filename, &bytes, caption))
+        .await
+        .map_err(|_| anyhow!("sending the file to channel `{name}` took longer than {} s and was stopped. Check the connection and the channel with: omakai channel", FILE_SEND_TIMEOUT.as_secs()))?
+        .map_err(|e| anyhow!("channel `{name}` did not take the file: {e}"))?;
+    Ok(())
+}
+
+/// The type a chat service is told a file has, from its extension. A service uses it to
+/// pick an icon and a viewer; a type it does not know is sent as plain bytes.
+fn file_mime(path: &Path) -> &'static str {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
 }
 
 struct Running {
