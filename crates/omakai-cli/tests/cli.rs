@@ -136,6 +136,7 @@ fn status(state: State) -> Status {
         yolo: false,
         asleep: None,
         artifacts_url: None,
+        fixed_prompt_tokens: None,
     }
 }
 
@@ -1160,6 +1161,24 @@ fn doctor_reports_each_check() {
     assert!(rows[2].starts_with("ok") && rows[2].contains("capyctl"), "{}", rows[2]);
     // "--" where Omarchy is not installed, "ok" on an Omarchy machine.
     assert!((rows[3].starts_with("--") || rows[3].starts_with("ok")) && rows[3].contains("omarchy"), "{}", rows[3]);
+}
+
+#[test]
+fn doctor_says_how_much_of_the_context_is_left_for_a_conversation() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), ..status(State::Idle) } })]);
+    fake.stub("capyctl", "exit 0");
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("ok") && row.contains("context"), "{}", run.stdout);
+    assert!(row.contains("32k in all; instructions and tools take about 4k, 29k left for a conversation"), "{row}");
+
+    // A window the instructions fill by more than half is said to be too small, with what to do.
+    let small = ActiveModel { recipe: "tiny".into(), model: "tiny".into(), context_tokens: 6000, location: "local".into() };
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), model: Some(small.clone()), ..status(State::Idle) } })]);
+    let run = fake.run(&["doctor"]);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("--") && row.contains("omakai model"), "{}", run.stdout);
 }
 
 #[test]

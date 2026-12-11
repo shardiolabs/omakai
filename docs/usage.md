@@ -104,3 +104,5 @@ omakai status
 omakai doctor
 journalctl --user -u omakai -e
 ```
+
+`omakai doctor` also says how much of the model's context is left for a conversation: the instructions and the tool list are sent before your first message and take part of it. In the chat, the bottom line shows how full the context is after each answer, such as `context 6k/32k (19%)`. When it is nearly full, start again with `/new`.

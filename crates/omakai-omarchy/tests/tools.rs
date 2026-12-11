@@ -788,7 +788,8 @@ exit 2
 
 /// A `sudo` that writes down what it was asked to run, one argument per line.
 fn sudo_stub(log: &Path) -> String {
-    format!("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> {}; done\necho done\n", log.display())
+    // `printf`, not `echo`: a shell's `echo -n` prints nothing.
+    format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho done\n", log.display())
 }
 
 async fn shell_with_root(machine: &Machine) -> Arc<dyn Tool> {

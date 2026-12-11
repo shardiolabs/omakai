@@ -221,6 +221,7 @@ impl Hub {
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
             artifacts_url: inner.artifacts_url.clone(),
+            fixed_prompt_tokens: None,
         }
     }
 }

@@ -89,7 +89,6 @@ BarWidget {
   property bool showUnfit: false
   readonly property var fitModels: models.filter(function(m) { return !m.unfit_reason || m.active === true })
   readonly property int unfitCount: models.length - fitModels.length
-  readonly property var suggestions: ["Switch to a dark theme", "What is using my disk?", "Find my latest download", "Show my keybindings"]
   property bool answered: false
   readonly property bool asking: askProc.running
   readonly property int answerLimit: 20000
@@ -1213,25 +1212,6 @@ BarWidget {
           placeholderText: root.asking ? "Answering… you can type the next one" : root.phase === "loading" ? "Loading the model, type away…" : "Ask anything, or / for commands"
           onAccepted: if (root.submit(text)) text = ""
           Keys.onEscapePressed: root.close()
-        }
-
-        // Before anything was asked: a few things to try.
-        Flow {
-          width: parent.width
-          spacing: Style.space(6)
-          visible: root.question === "" && !root.asking && root.phase !== "model_down"
-
-          Repeater {
-            model: root.suggestions
-
-            Button {
-              required property string modelData
-              text: modelData
-              bordered: true
-              fontSize: Style.font.bodySmall
-              onClicked: root.ask(modelData)
-            }
-          }
         }
 
         // What was asked.

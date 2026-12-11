@@ -263,6 +263,8 @@ pub struct App {
     pub state: Option<State>,
     /// `(cached, prompt)` tokens of the last model call.
     pub cache: Option<(u32, u32)>,
+    /// Tokens the conversation holds after the last model call: what was sent and the answer.
+    pub context_used: Option<u32>,
     /// The rest of the daemon's status, for the header.
     pub yolo: bool,
     pub keep: omakai_proto::KeepMode,
@@ -1088,6 +1090,7 @@ impl App {
                 self.entries.clear();
                 self.approvals.clear();
                 self.cache = None;
+                self.context_used = None;
                 self.scroll = 0;
                 self.notice("New session.");
                 vec![]
@@ -1314,7 +1317,10 @@ impl App {
                     self.overlay = Overlay::None;
                 }
             }
-            Event::Metrics { metrics } => self.cache = Some((metrics.cached_tokens, metrics.prompt_tokens)),
+            Event::Metrics { metrics } => {
+                self.cache = Some((metrics.cached_tokens, metrics.prompt_tokens));
+                self.context_used = Some(metrics.prompt_tokens.saturating_add(metrics.completion_tokens));
+            }
             Event::Progress { stage, message } => match &mut self.overlay {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),
                 _ => self.notice(format!("{stage}: {message}")),
@@ -1368,6 +1374,7 @@ impl App {
                 self.notice(format!("Now using {}.", render::model(&model)));
                 self.model = Some(model);
                 self.cache = None;
+                self.context_used = None;
             }
             Reply::Sessions { sessions } => {
                 if std::mem::take(&mut self.continue_last) {
@@ -1397,6 +1404,7 @@ impl App {
                 self.entries = entries.into_iter().map(from_transcript).collect();
                 self.approvals.clear();
                 self.cache = None;
+                self.context_used = None;
                 self.scroll = 0;
             }
             Reply::Skills { skills, disabled } => {
@@ -1578,6 +1586,9 @@ impl App {
         if let Some(ref sp) = self.space {
             parts.push(format!("◆ {sp}"));
         }
+        if let (Some(used), Some(model)) = (self.context_used, &self.model) {
+            parts.push(format!("context {}", render::context_used(used, model.context_tokens)));
+        }
         if let Some((cached, prompt)) = self.cache {
             parts.push(format!("cache {cached}/{prompt}"));
         }
@@ -1705,6 +1716,7 @@ mod tests {
             yolo: false,
             asleep: None,
             artifacts_url: None,
+            fixed_prompt_tokens: None,
         }
     }
 
@@ -1869,7 +1881,10 @@ mod tests {
     fn metrics_and_status_events_feed_the_status_line() {
         let (mut app, id) = running();
         event(&mut app, id, Event::Metrics { metrics: TurnMetrics { prompt_tokens: 3200, cached_tokens: 3100, ..Default::default() } });
-        assert_eq!(app.status_line(), "fast · thinking · cache 3100/3200 · Esc stops");
+        assert_eq!(app.status_line(), "fast · thinking · context 3k/32k (9%) · cache 3100/3200 · Esc stops");
+        // What the answer added counts too: it is in the conversation from then on.
+        event(&mut app, id, Event::Metrics { metrics: TurnMetrics { prompt_tokens: 15_000, cached_tokens: 3100, completion_tokens: 1400, ..Default::default() } });
+        assert!(app.status_line().contains("context 16k/32k (50%)"), "{}", app.status_line());
         event(&mut app, 2, Event::Status { status: Status { model: None, ..status(State::ModelDown) } });
         assert!(app.status_line().starts_with("no model · model not running"));
     }
