@@ -56,6 +56,8 @@ struct Turn {
     preview_due: bool,
     /// True once this turn has used any browser tool.
     used_browser: bool,
+    /// Pending `vault__request` ids whose mobile links must be revoked if the turn ends early.
+    pending_secrets: Vec<String>,
     /// True while waiting for the person to enter a requested secret.
     waiting_secret: bool,
     /// The approval the turn waits on, whether or not its question reached the chat: it
@@ -156,6 +158,9 @@ impl Runner {
         reader.abort();
         if let Some(mut turn) = turn {
             turn.stop();
+            for id in &turn.pending_secrets {
+                self.host.revoke_secret_url(id);
+            }
             self.host.browser_turn_ended(&self.name);
         }
     }
@@ -311,6 +316,7 @@ impl Runner {
             picture: None,
             preview_due: false,
             used_browser: false,
+            pending_secrets: Vec::new(),
             waiting_secret: false,
             waiting_approval: None,
             next_typing: None,
@@ -324,20 +330,43 @@ impl Runner {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
+                // A read-only channel changes nothing, so it is never handed a way to store a
+                // secret (the tool refuses there before it asks; this holds even if it did not).
+                let url = if self.read_only { None } else { self.host.secret_entry_url(&self.name, &request) };
                 if let Some(running) = turn {
                     running.waiting_secret = true;
                     running.drop_typing();
+                    if url.is_some() {
+                        running.pending_secrets.push(request.id.clone());
+                    }
                 }
-                let _ = self
-                    .say(&format!(
-                        "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
-                        request.prompt
-                    ))
-                    .await;
+                match self.channel.send_secret_card(&request, url.as_deref()).await {
+                    Ok(()) => {}
+                    Err(_) if url.is_some() => {
+                        // Nobody received the link, so it must not stay open. The error is
+                        // not logged: a service's answer can repeat the address it refused.
+                        self.host.revoke_secret_url(&request.id);
+                        tracing::warn!(channel = %self.name, "could not send the Secure Store link; it was withdrawn");
+                        let _ = self.channel.send_secret_card(&request, None).await;
+                    }
+                    Err(e) => tracing::warn!(channel = %self.name, "could not send secret prompt: {e}"),
+                }
             }
-            Note::Event(Event::SecretResolved { .. }) => {
+            Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
+                self.host.revoke_secret_url(&request_id);
                 if let Some(running) = turn {
+                    running.pending_secrets.retain(|id| id != &request_id);
                     running.waiting_secret = false;
+                }
+                if submitted {
+                    let msg = if saved {
+                        "Credentials saved to local secure store. Continuing..."
+                    } else {
+                        "Credentials received for this session. Continuing..."
+                    };
+                    let _ = self.say(msg).await;
+                }
+                if let Some(running) = turn {
                     self.ping_working(running);
                 }
             }
@@ -462,6 +491,9 @@ impl Runner {
                     self.host.set_browser_activity("Completed");
                 }
                 if let Some(mut done) = turn.take() {
+                    for id in &done.pending_secrets {
+                        self.host.revoke_secret_url(id);
+                    }
                     done.drop_typing();
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {

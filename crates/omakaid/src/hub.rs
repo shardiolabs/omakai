@@ -179,6 +179,11 @@ impl Hub {
         true
     }
 
+    /// True when `request_id` is still waiting for a secret response.
+    pub fn has_pending_secret(&self, request_id: &str) -> bool {
+        self.lock().pending_secrets.contains_key(request_id)
+    }
+
     /// Answer a pending secret request. False when the id is unknown (already answered or timed out).
     pub fn resolve_secret(&self, request_id: &str, outcome: SecretOutcome) -> bool {
         let Some(pending) = self.lock().pending_secrets.remove(request_id) else { return false };

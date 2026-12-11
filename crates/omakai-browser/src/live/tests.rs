@@ -370,6 +370,309 @@ async fn the_person_acts_on_web_pages_only() {
     }
 }
 
+fn sample_secret_request(id: &str) -> SecretRequest {
+    SecretRequest {
+        id: id.into(),
+        session: "sess-1".into(),
+        name: "acme".into(),
+        kind: "login".into(),
+        origin: Some("https://acme.example".into()),
+        username: Some("alice@acme.example".into()),
+        env_var: None,
+        prompt: "Sign in to </script><img src=x onerror=alert(1)>".into(),
+    }
+}
+
+type Received = Arc<Mutex<Vec<SecretSubmission>>>;
+
+/// A handler that keeps what it is given, and refuses a submission whose secret is "refuse".
+fn collect_secrets(live: &Live) -> Received {
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    live.server.set_secret_handler(Arc::new(move |sub| {
+        let sink = sink.clone();
+        Box::pin(async move {
+            let refuse = sub.secret == "refuse";
+            sink.lock().unwrap().push(sub);
+            if refuse { Err("The vault did not take it.".to_string()) } else { Ok(()) }
+        })
+    }));
+    received
+}
+
+impl Live {
+    /// A Secure Store link. The tests have no HTTPS proxy, so they ask for one over HTTP.
+    fn secret_url(&self, channel: &str, id: &str) -> String {
+        self.server.secret_entry_url_over(channel, &sample_secret_request(id), true).expect("a secret link")
+    }
+
+    /// A post as the form sends it: JSON, from the page's own origin.
+    fn form_post(&self, url: &str, body: Value) -> reqwest::RequestBuilder {
+        self.http.post(url).header("Origin", format!("http://{}", self.addr)).json(&body)
+    }
+
+    async fn submit(&self, url: &str, body: Value) -> reqwest::StatusCode {
+        self.form_post(&format!("{url}/submit"), body).send().await.unwrap().status()
+    }
+}
+
+#[tokio::test]
+async fn secret_entry_is_single_use_escapes_html_and_checks_origin() {
+    let live = start();
+    let req = sample_secret_request("sec-1");
+    // No handler wired yet -> no link minted.
+    assert!(live.server.secret_entry_url_over("phone", &req, true).is_none());
+    let received = collect_secrets(&live);
+    // A form that takes a password is never offered over plain HTTP, even to this machine.
+    assert!(live.server.secret_entry_url("phone", &req).is_none());
+
+    let url = live.secret_url("phone", "sec-1");
+    let token = url.rsplit('/').next().unwrap();
+    assert_eq!(token.len(), 32);
+
+    // GET renders the form: not stored, and script and style run only with the answer's nonce.
+    let page = live.http.get(&url).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(page.headers().get("referrer-policy").unwrap(), "no-referrer");
+    let csp = page.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("default-src 'none'") && csp.contains("form-action 'none'"), "{csp}");
+    assert!(!csp.contains("unsafe-inline") && !csp.contains('*'), "{csp}");
+    assert!(csp.contains("frame-ancestors https://web.telegram.org"), "{csp}");
+    let nonce = csp.split("script-src 'nonce-").nth(1).unwrap().split('\'').next().unwrap().to_string();
+    assert_eq!(nonce.len(), 32);
+    let html = page.text().await.unwrap();
+    assert!(html.contains(&format!("<script nonce=\"{nonce}\">")) && html.contains(&format!("<style nonce=\"{nonce}\">")));
+    assert!(!html.contains("__NONCE__") && !html.contains("__META_JSON__"));
+    assert!(html.contains("Secure Store"));
+    assert!(!html.contains(token), "token must never appear inside the HTML");
+    assert!(!html.contains("sec-1"), "internal request id must not appear inside the HTML");
+    assert!(!html.contains("</script><img"), "prompt must be escaped before embedding in script tag");
+    assert!(html.contains("\\u003c/script\\u003e\\u003cimg"));
+    // What the vault will bind the secret to is in the page as the request holds it.
+    assert!(html.contains("\"origin\":\"https://acme.example\"") && html.contains("\"name\":\"acme\""));
+    // No script from anywhere else, and nothing of Telegram's is read.
+    assert!(!html.contains("src=\"http") && !html.contains("Telegram") && !html.contains("location.hash"));
+    // Another answer, another nonce.
+    let again = live.http.get(&url).send().await.unwrap();
+    assert!(!again.headers().get("content-security-policy").unwrap().to_str().unwrap().contains(&nonce));
+
+    // A post from another origin, from no origin, or from `null` is refused and uses nothing up.
+    let body = json!({ "secret": "s3cr3t", "save": true });
+    for origin in [Some("https://evil.example"), Some("null"), None] {
+        let mut post = live.http.post(format!("{url}/submit")).json(&body);
+        if let Some(origin) = origin {
+            post = post.header("Origin", origin);
+        }
+        assert_eq!(post.send().await.unwrap().status(), 403, "{origin:?}");
+    }
+    // Only JSON is read: a form post, which a page elsewhere can send without asking, is not.
+    let form = live
+        .http
+        .post(format!("{url}/submit"))
+        .header("Origin", format!("http://{}", live.addr))
+        .header("Content-Type", "text/plain")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), 415);
+    // A secret in the address is never read.
+    assert_eq!(live.get(&format!("{url}/submit?secret=s3cr3t")).await, 404);
+    assert_eq!(live.get(&format!("{url}?secret=s3cr3t")).await, 200);
+    assert!(received.lock().unwrap().is_empty());
+
+    // Empty secret returns 400 without consuming the token so the user can fix it.
+    assert_eq!(live.submit(&url, json!({ "secret": "", "save": true })).await, 400);
+    assert_eq!(live.get(&url).await, 200);
+
+    // Valid submit succeeds and consumes the token. The answer does not repeat the secret.
+    let ok = live.form_post(&format!("{url}/submit"), json!({ "username": "bob@acme.example", "secret": "hunter2", "save": false })).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(!ok.text().await.unwrap().contains("hunter2"));
+    {
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].cancelled);
+        assert_eq!(items[0].request.id, "sec-1");
+        assert_eq!(items[0].username.as_deref(), Some("bob@acme.example"));
+        assert_eq!(items[0].secret, "hunter2");
+        assert!(!items[0].save);
+    }
+
+    // A used link, an unknown one and a made-up one all get the same plain answer.
+    for gone in [url.clone(), url.replace(token, &"0".repeat(32)), format!("{url}x")] {
+        let answer = live.http.get(&gone).send().await.unwrap();
+        assert_eq!(answer.status(), 403);
+        assert_eq!(answer.text().await.unwrap(), "this secure entry link has expired or was already used");
+    }
+    assert_eq!(live.submit(&url, json!({ "secret": "again", "save": true })).await, 403);
+    assert_eq!(received.lock().unwrap().len(), 1);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_entry_asks_for_the_same_tailscale_login_as_the_live_view() {
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["alice@example.com".into()];
+    });
+    let received = collect_secrets(&live);
+    let url = live.secret_url("phone", "sec-id");
+    let body = json!({ "secret": "hunter2", "save": true });
+
+    // No login, another user's, a tagged machine: the form, a submission and a cancel are refused.
+    for login in [None, Some("bob@example.com"), Some("tagged-devices"), Some("")] {
+        let with = |req: reqwest::RequestBuilder| match login {
+            Some(login) => req.header("Tailscale-User-Login", login),
+            None => req,
+        };
+        assert_eq!(with(live.http.get(&url)).send().await.unwrap().status(), 403, "{login:?}");
+        assert_eq!(with(live.form_post(&format!("{url}/submit"), body.clone())).send().await.unwrap().status(), 403, "{login:?}");
+        assert_eq!(with(live.form_post(&format!("{url}/cancel"), json!({}))).send().await.unwrap().status(), 403, "{login:?}");
+    }
+    // Two logins on one request are refused outright.
+    let path = url.strip_prefix(&format!("http://{}", live.addr)).unwrap();
+    let dup = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nTailscale-User-Login: bob@example.com\r\nTailscale-User-Login: alice@example.com\r\n\r\n");
+    assert!(live.raw(dup.as_bytes()).await.contains("400"));
+    assert!(received.lock().unwrap().is_empty(), "nothing refused reached the vault or used the link up");
+
+    // The allowed user gets the form and can submit.
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "Alice@Example.com").send().await.unwrap().status(), 200);
+    let ok = live.form_post(&format!("{url}/submit"), body).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(received.lock().unwrap().len(), 1);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_required_login_with_nobody_listed_refuses_the_secret_form() {
+    // As under Tailscale Serve before the owner is known: a login is required, the list is empty.
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["tagged-devices".into()];
+    });
+    let received = collect_secrets(&live);
+    let url = live.secret_url("phone", "sec-none");
+    assert_eq!(live.get(&url).await, 403);
+    let post = live.form_post(&format!("{url}/submit"), json!({ "secret": "x" })).header("Tailscale-User-Login", "alice@example.com");
+    assert_eq!(post.send().await.unwrap().status(), 403);
+    assert!(received.lock().unwrap().is_empty());
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn of_two_submissions_at_once_exactly_one_reaches_the_vault() {
+    let live = start();
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    // A slow vault, so both posts are in flight together.
+    live.server.set_secret_handler(Arc::new(move |sub| {
+        let sink = sink.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sink.lock().unwrap().push(sub);
+            Ok(())
+        })
+    }));
+    let url = live.secret_url("phone", "sec-race");
+    let (a, b) = tokio::join!(live.submit(&url, json!({ "secret": "one" })), live.submit(&url, json!({ "secret": "two" })));
+    let mut statuses = [a.as_u16(), b.as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 403]);
+    assert_eq!(received.lock().unwrap().len(), 1);
+    assert_eq!(live.get(&url).await, 403);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_posts_are_counted_and_then_the_link_is_withdrawn_and_the_request_cancelled() {
+    let live = start();
+    let received = collect_secrets(&live);
+    let url = live.secret_url("phone", "sec-tries");
+
+    // The vault refusing leaves the link for another try, as an empty or unreadable post does.
+    assert_eq!(live.submit(&url, json!({ "secret": "refuse" })).await, 400);
+    assert_eq!(live.get(&url).await, 200);
+    for _ in 2..MAX_SECRET_ATTEMPTS {
+        assert_eq!(live.submit(&url, json!({ "secret": "" })).await, 400);
+    }
+    let unreadable = live.http.post(format!("{url}/submit")).header("Origin", format!("http://{}", live.addr)).header("Content-Type", "application/json").body("{");
+    assert_eq!(unreadable.send().await.unwrap().status(), 403, "the last failed post withdraws the link");
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.submit(&url, json!({ "secret": "late" })).await, 403);
+    {
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 2, "the refused submission, then the cancellation");
+        assert!(items[1].cancelled && items[1].secret.is_empty());
+        assert_eq!(items[1].request.id, "sec-tries");
+    }
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_expired_secret_link_is_refused_and_its_request_is_cancelled() {
+    let live = start();
+    let received = collect_secrets(&live);
+    let url = live.secret_url("phone", "sec-old");
+    let other = live.secret_url("phone", "sec-new");
+    lock(&live.server.shared.secrets)[0].expires_at = Instant::now() - Duration::from_secs(1);
+
+    // Refused at once, whether or not the sweep has run yet.
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.submit(&url, json!({ "secret": "late" })).await, 403);
+    expire_secrets(&live.server.shared, Instant::now()).await;
+    {
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].cancelled);
+        assert_eq!(items[0].request.id, "sec-old");
+    }
+    assert_eq!(live.get(&other).await, 200);
+    // Nothing is left of any link once its time is over.
+    expire_secrets(&live.server.shared, Instant::now() + SECRET_TOKEN_TTL).await;
+    assert!(lock(&live.server.shared.secrets).is_empty());
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_entry_cancel_revoke_and_turn_end_invalidate_links() {
+    let live = start();
+    let received = collect_secrets(&live);
+    let cancelled = || received.lock().unwrap().iter().filter(|s| s.cancelled).map(|s| s.request.id.clone()).collect::<Vec<_>>();
+
+    // Explicit cancel via POST /v/<token>/cancel consumes the token and notifies handler.
+    let url1 = live.secret_url("phone", "sec-cancel");
+    assert_eq!(live.http.post(format!("{url1}/cancel")).json(&json!({})).send().await.unwrap().status(), 403, "no origin");
+    assert_eq!(live.form_post(&format!("{url1}/cancel"), json!({})).send().await.unwrap().status(), 200);
+    assert_eq!(live.get(&url1).await, 403);
+    assert_eq!(cancelled(), vec!["sec-cancel".to_string()]);
+
+    // Revoking by request_id (e.g. answered on desktop) immediately invalidates the link.
+    let url2 = live.secret_url("phone", "sec-desktop");
+    assert_eq!(live.get(&url2).await, 200);
+    live.server.revoke_secret("sec-desktop");
+    assert_eq!(live.get(&url2).await, 403);
+    assert_eq!(live.submit(&url2, json!({ "secret": "late" })).await, 403);
+
+    // A second link for the same request replaces the first.
+    let first = live.secret_url("phone", "sec-twice");
+    let second = live.secret_url("phone", "sec-twice");
+    assert_eq!(live.get(&first).await, 403);
+    assert_eq!(live.get(&second).await, 200);
+
+    // Ending one channel's turn revokes only that channel's pending secret links.
+    let phone_url = live.secret_url("phone", "sec-phone");
+    let tablet_url = live.secret_url("tablet", "sec-tablet");
+    live.server.turn_ended("phone");
+    assert_eq!(live.get(&phone_url).await, 403);
+    assert_eq!(live.get(&second).await, 403);
+    assert_eq!(live.get(&tablet_url).await, 200);
+
+    // Nothing survives the daemon stopping.
+    live.server.shutdown().await;
+    assert!(lock(&live.server.shared.secrets).is_empty());
+    assert_eq!(cancelled().len(), 1, "a revoked link cancels nothing by itself");
+}
+
 #[tokio::test]
 async fn live_allowed_users_requires_matching_tailscale_user_login_header() {
     let live = start_with(|cfg| {
@@ -455,4 +758,41 @@ async fn a_list_with_no_usable_login_lets_nobody_in() {
     assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
     assert!(!cancel.is_cancelled());
     live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_vault_alone_gets_the_secret_form_but_never_the_live_view() {
+    let request = sample_secret_request("sec-host");
+    let handler: SecretHandler = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let host = |browser: bool, vault: bool, public: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut all = omakai_core::Config::default();
+        all.browser = config(false, "127.0.0.1:0", public);
+        all.browser.enabled = browser;
+        all.browser.cdp_url = format!("http://{}", free_port());
+        all.vault.enabled = vault;
+        let host = crate::BrowserHost::with_profile(&all, dir.path().to_path_buf());
+        host.set_secret_handler(handler.clone());
+        host.live_turn_started("phone", CancellationToken::new(), true);
+        (host, dir)
+    };
+
+    // The vault on and the browser off: a link to the form, and no way to watch a browser.
+    let (vault_only, _dir) = host(false, true, "https://box.example");
+    assert!(vault_only.secret_entry_url("phone", &request).is_some_and(|url| url.starts_with("https://box.example/v/")));
+    assert!(vault_only.live_url("phone").is_none());
+    assert!(omakai_core::ToolProvider::tools(vault_only.as_ref()).await.is_empty());
+    vault_only.shutdown().await;
+
+    // Neither on, or no address asked for: nothing listens and there is no link.
+    let (neither, _dir) = host(false, false, "https://box.example");
+    assert!(neither.secret_entry_url("phone", &request).is_none());
+    let (no_address, _dir) = host(true, true, "");
+    assert!(no_address.secret_entry_url("phone", &request).is_none());
+
+    // An address that is plain HTTP on this machine serves the live view, never the form.
+    let (plain, _dir) = host(true, true, "http://127.0.0.1:1");
+    assert!(plain.live_url("phone").is_some());
+    assert!(plain.secret_entry_url("phone", &request).is_none());
+    plain.shutdown().await;
 }

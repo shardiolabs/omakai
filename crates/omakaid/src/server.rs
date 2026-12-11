@@ -97,6 +97,16 @@ impl omakai_channels::Host for ChannelHost {
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
     }
+
+    fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
+        self.0.upgrade()?.parts.browser.secret_entry_url(channel, request)
+    }
+
+    fn revoke_secret_url(&self, request_id: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_secret_url(request_id);
+        }
+    }
 }
 
 /// An error the client can act on: a stable code and a sentence.
@@ -271,6 +281,7 @@ impl Daemon {
                     omakai_core::SecretOutcome::Cancelled
                 };
                 if p.hub.resolve_secret(&request_id, outcome) {
+                    p.browser.revoke_secret_url(&request_id);
                     Ok(Reply::Ok)
                 } else {
                     Err(Failure::new(

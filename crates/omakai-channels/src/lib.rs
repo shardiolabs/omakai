@@ -17,7 +17,7 @@ pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
-use omakai_proto::{Decision, Event, PromptParams, Reply};
+use omakai_proto::{Decision, Event, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
 /// One message (or bound inline approval button tap) from the person on the other end.
@@ -88,6 +88,14 @@ pub trait Channel: Send + Sync {
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
         Ok(())
     }
+    /// Prompt the user to enter a credential privately (never in chat text). When `url` is
+    /// `Some`, it is a single-use HTTPS link to the local Secure Store form and must never
+    /// be logged.
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        let text = default_secret_message(request, url);
+        self.send(&text).await
+    }
+
     /// Send a standalone image (e.g. a generated chart) with an optional caption.
     /// Defaults to sending the caption text for transports that do not accept image uploads.
     async fn send_image(&self, _mime: &str, _filename: &str, _bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
@@ -139,4 +147,24 @@ pub trait Host: Send + Sync {
     }
     /// What the live view says the agent is doing (e.g. "Opening example.org...").
     fn set_browser_activity(&self, _status: &str) {}
+    /// A single-use HTTPS link to the local Secure Store form for a pending `vault__request`.
+    fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
+        None
+    }
+    /// Invalidate any pending mobile Secure Store link for `request_id`.
+    fn revoke_secret_url(&self, _request_id: &str) {}
+}
+
+/// Plain-text fallback for a Secure Store prompt, with or without a mobile HTTPS entry link.
+pub fn default_secret_message(request: &SecretRequest, url: Option<&str>) -> String {
+    match url {
+        Some(u) => format!(
+            "Secure Store — {}\nNever type passwords in chat. Enter credentials privately here: {u}\nOr reply stop to cancel.",
+            request.prompt
+        ),
+        None => format!(
+            "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
+            request.prompt
+        ),
+    }
 }
