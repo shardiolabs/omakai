@@ -1362,6 +1362,12 @@ async fn run_trigger(trigger: &Trigger) -> Outcome {
 
 /// Ask Omakai with nobody to approve. The log gets every command it ran and its answer.
 async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>) -> Result<Outcome> {
+    // The daemon would run without the Space's instructions and say nothing about it.
+    if let Some(sp) = space
+        && omakai_spaces::Spaces::default_dir().get_space(sp)?.is_none()
+    {
+        return Err(anyhow!("Space `{sp}` no longer exists. Create it again with: omakai space new {sp}"));
+    }
     let mut client = Client::connect().await?;
     let params = omakai_proto::PromptParams {
         session: None,

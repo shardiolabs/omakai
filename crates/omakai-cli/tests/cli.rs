@@ -1410,4 +1410,14 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     // Neither message nor --image is a usage error (exit 2).
     let empty_send = run_cli(&["channel", "send", "telegram"]);
     assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
+
+    // A Space removed after the trigger was added fails the run with what to do, and the
+    // failure still reaches the channel.
+    std::fs::remove_dir_all(data_dir.join("spaces").join("briefing")).unwrap();
+    let gone = run_cli(&["trigger", "run", "daily-brief"]);
+    assert_eq!(gone.code, 1, "stderr={}", gone.stderr);
+    assert!(gone.stderr.contains("Space `briefing` no longer exists") && gone.stderr.contains("omakai space new briefing"), "{}", gone.stderr);
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), 3, "expected the failure to be delivered: {sent:?}");
+    assert!(sent[2].contains("<b>daily-brief failed</b>"), "{}", sent[2]);
 }

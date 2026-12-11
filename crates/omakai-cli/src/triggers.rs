@@ -396,8 +396,9 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
     {
         let body = format_channel_message(trigger, outcome);
         if let Err(e) = omakai_channels::send_to(channel, &body).await {
-            let line = format!("delivery to channel `{channel}` failed: {e:#}\n");
-            let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name)).and_then(|mut f| f.write_all(line.as_bytes()));
+            // The run itself is already recorded: a chat that cannot be reached does not fail it.
+            let line = format!("delivery to channel `{channel}` failed: {e:#}");
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name)).and_then(|mut f| writeln!(f, "{line}\n"));
             eprintln!("omakai: trigger `{}`: {line}", trigger.name);
         }
     }

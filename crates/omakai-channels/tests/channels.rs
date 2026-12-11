@@ -1215,7 +1215,7 @@ async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
     let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
     store::save(&cfg, "whatsapp", &wa).unwrap();
     store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
-    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"15551234567"}"#).unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
 
     omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &chart, "**Memory at 82%**\nTop: chrome 4.2 GiB")
         .await
@@ -1229,7 +1229,7 @@ async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
         assert!(contains(&seen[0].1, b"fake-png-bytes"));
         assert!(seen[1].0.starts_with("POST /messages "), "{}", seen[1].0);
         let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
-        assert_eq!(body["to"], "15551234567");
+        assert_eq!(body["to"], "user:1");
         assert_eq!(body["type"], "image");
         assert_eq!(body["image"]["id"], "media-42");
         assert_eq!(body["image"]["caption"], "*Memory at 82%*\nTop: chrome 4.2 GiB");

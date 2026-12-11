@@ -50,13 +50,23 @@ pub async fn send_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, text: &st
     if body.is_empty() {
         return Ok(());
     }
-    for part in split_message(body, channel.max_len()) {
-        tokio::time::timeout(SEND_TIMEOUT, channel.send(&part))
-            .await
-            .map_err(|_| anyhow!("sending to channel `{name}` timed out after {} s", SEND_TIMEOUT.as_secs()))?
-            .map_err(|e| anyhow!("channel `{name}` refused the message: {e}"))?;
-    }
-    Ok(())
+    deliver(channel.as_ref(), name, body, SEND_TIMEOUT).await
+}
+
+/// Send every part of `body` within `limit`. The limit covers the whole message, however
+/// many parts it is split into: a trigger tick must not wait once per part.
+async fn deliver(channel: &dyn Channel, name: &str, body: &str, limit: Duration) -> Result<()> {
+    let parts = split_message(body, channel.max_len());
+    let all = async {
+        for part in &parts {
+            channel.send(part).await?;
+        }
+        Ok::<(), crate::ChannelError>(())
+    };
+    tokio::time::timeout(limit, all)
+        .await
+        .map_err(|_| anyhow!("sending to channel `{name}` took longer than {} s and was stopped. Check the connection and the channel with: omakai channel", limit.as_secs()))?
+        .map_err(|e| anyhow!("the message did not reach channel `{name}`: {e}"))
 }
 
 /// Send an image file (PNG, JPEG, or WebP) with an optional caption to an enabled channel.
@@ -234,5 +244,51 @@ impl Manager {
         for r in self.running.lock().unwrap_or_else(|p| p.into_inner()).values() {
             r.stop.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ChannelError;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A service that takes a while over every message and takes ten characters at a time.
+    struct Slow {
+        each: Duration,
+        sent: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Channel for Slow {
+        async fn receive(&self) -> Result<Vec<crate::Inbound>, ChannelError> {
+            Ok(Vec::new())
+        }
+        async fn send(&self, _text: &str) -> Result<(), ChannelError> {
+            tokio::time::sleep(self.each).await;
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn max_len(&self) -> usize {
+            10
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_covers_every_part_of_a_long_message() {
+        let body = "one two three four five six seven eight nine ten eleven twelve";
+        let parts = split_message(body, 10).len();
+        assert!(parts > 3);
+
+        // Each part alone fits the limit; all of them together do not.
+        let slow = Slow { each: Duration::from_millis(200), sent: AtomicUsize::new(0) };
+        let err = deliver(&slow, "telegram", body, Duration::from_millis(500)).await.unwrap_err();
+        assert!(err.to_string().contains("took longer than"), "{err}");
+        assert!(slow.sent.load(Ordering::SeqCst) < parts);
+
+        let quick = Slow { each: Duration::from_millis(1), sent: AtomicUsize::new(0) };
+        deliver(&quick, "telegram", body, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(quick.sent.load(Ordering::SeqCst), parts);
     }
 }
