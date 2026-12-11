@@ -5,7 +5,7 @@
 use crate::{Channel, ChannelError, Host, Inbound};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +44,10 @@ enum Note {
 
 struct Turn {
     cancel: CancellationToken,
+    /// Session id of this turn once `Event::Session` arrives (used for live steering).
+    session: Option<String>,
+    /// Follow-up plain messages received while starting the turn before `Event::Session` arrived.
+    pending_steers: Vec<String>,
     asking: Option<Approval>,
     /// Running tool calls that change what the browser shows, by call id.
     browsing: HashSet<String>,
@@ -138,7 +142,8 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
-        let mut queued: Vec<String> = Vec::new();
+        let mut queued_commands: VecDeque<String> = VecDeque::new();
+        let mut fallback_prompts: Vec<String> = Vec::new();
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -149,8 +154,12 @@ impl Runner {
             };
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut queued, &mut inbox, &notes_tx).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut queued, &mut inbox, &notes_tx).await,
+                Some(note) = notes.recv() => {
+                    self.on_note(note, &mut turn, &mut queued_commands, &mut fallback_prompts, &mut inbox, &notes_tx).await
+                }
+                Some(message) = inbox.recv() => {
+                    self.on_message(message, &mut turn, &mut queued_commands, &mut fallback_prompts, &mut inbox, &notes_tx).await
+                }
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -200,7 +209,8 @@ impl Runner {
         &self,
         message: Inbound,
         turn: &mut Option<Turn>,
-        queued: &mut Vec<String>,
+        queued_commands: &mut VecDeque<String>,
+        fallback_prompts: &mut Vec<String>,
         inbox: &mut mpsc::Receiver<Inbound>,
         notes: &mpsc::Sender<Note>,
     ) {
@@ -247,7 +257,9 @@ impl Runner {
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
-                        queued.clear();
+                        running.pending_steers.clear();
+                        queued_commands.clear();
+                        fallback_prompts.clear();
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
@@ -257,16 +269,30 @@ impl Runner {
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
                 running.stop();
-                queued.clear();
+                running.pending_steers.clear();
+                queued_commands.clear();
+                fallback_prompts.clear();
                 let _ = self.say("Stopping.").await;
-            } else if queued.len() < MAX_QUEUED_MESSAGES {
-                queued.push(text.to_string());
+            } else if is_queued_command(text, word) || !queued_commands.is_empty() {
+                // Commands run in order once the active turn finishes; any plain message sent
+                // after a queued command (e.g. `/new` then a new question) waits behind it.
+                if queued_commands.len() < MAX_QUEUED_MESSAGES {
+                    queued_commands.push_back(text.to_string());
+                }
+            } else {
+                // Plain follow-up message while busy: steer the active turn live.
+                if let Some(ref sid) = running.session {
+                    if !self.host.steer(sid, text) && fallback_prompts.len() < MAX_QUEUED_MESSAGES {
+                        fallback_prompts.push(text.to_string());
+                    }
+                } else if running.pending_steers.len() < MAX_QUEUED_MESSAGES {
+                    running.pending_steers.push(text.to_string());
+                }
             }
             return;
         }
 
         if matches!(word, "/new" | "new") {
-            queued.clear();
             let _ = std::fs::remove_file(&self.session_file);
             let _ = self.say("Started a new conversation.").await;
             return;
@@ -286,7 +312,7 @@ impl Runner {
             }
             let next_word = next_text.to_lowercase();
             let next_word = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-            if is_control_word(next_word) {
+            if is_control_word(next_word) || next_text.starts_with('/') {
                 deferred_control = Some(next);
                 break;
             }
@@ -296,7 +322,7 @@ impl Runner {
 
         self.start_turn(&combined, turn, notes);
         if let Some(ctrl) = deferred_control {
-            Box::pin(self.on_message(ctrl, turn, queued, inbox, notes)).await;
+            Box::pin(self.on_message(ctrl, turn, queued_commands, fallback_prompts, inbox, notes)).await;
         }
     }
 
@@ -352,6 +378,8 @@ impl Runner {
         });
         let mut running = Turn {
             cancel,
+            session: None,
+            pending_steers: Vec::new(),
             asking: None,
             browsing: HashSet::new(),
             last_preview: None,
@@ -372,12 +400,23 @@ impl Runner {
         &self,
         note: Note,
         turn: &mut Option<Turn>,
-        queued: &mut Vec<String>,
+        queued_commands: &mut VecDeque<String>,
+        fallback_prompts: &mut Vec<String>,
         inbox: &mut mpsc::Receiver<Inbound>,
         notes: &mpsc::Sender<Note>,
     ) {
         match note {
-            Note::Event(Event::Session { session }) => self.remember(&session),
+            Note::Event(Event::Session { session }) => {
+                self.remember(&session);
+                if let Some(running) = turn {
+                    running.session = Some(session.clone());
+                    for msg in std::mem::take(&mut running.pending_steers) {
+                        if !self.host.steer(&session, &msg) && fallback_prompts.len() < MAX_QUEUED_MESSAGES {
+                            fallback_prompts.push(msg);
+                        }
+                    }
+                }
+            }
             Note::Event(Event::SecretRequested { request }) => {
                 // A read-only channel changes nothing, so it is never handed a way to store a
                 // secret (the tool refuses there before it asks; this holds even if it did not).
@@ -540,7 +579,9 @@ impl Runner {
                     self.host.browser_turn_ended(&self.name);
                     self.host.set_browser_activity("Completed");
                 }
+                let mut leftover_steers = Vec::new();
                 if let Some(mut done) = turn.take() {
+                    leftover_steers = std::mem::take(&mut done.pending_steers);
                     for id in &done.pending_secrets {
                         self.host.revoke_secret_url(id);
                     }
@@ -572,11 +613,58 @@ impl Runner {
                     }
                 }
                 if was_cancelled || !ok_turn {
-                    queued.clear();
-                } else if !queued.is_empty() {
-                    let follow_up = std::mem::take(queued).join("\n");
-                    self.start_turn(&follow_up, turn, notes);
+                    queued_commands.clear();
+                    fallback_prompts.clear();
+                } else {
+                    for msg in leftover_steers {
+                        if fallback_prompts.len() < MAX_QUEUED_MESSAGES {
+                            fallback_prompts.push(msg);
+                        }
+                    }
+                    if !fallback_prompts.is_empty() {
+                        let follow_up = std::mem::take(fallback_prompts).join("\n");
+                        self.start_turn(&follow_up, turn, notes);
+                    } else {
+                        self.drain_queued_commands(turn, queued_commands, fallback_prompts, inbox, notes).await;
+                    }
                 }
+            }
+        }
+    }
+
+    /// Run queued slash commands (and any follow-up prompts queued behind them) in FIFO order
+    /// until the queue empties or a turn starts.
+    async fn drain_queued_commands(
+        &self,
+        turn: &mut Option<Turn>,
+        queued_commands: &mut VecDeque<String>,
+        fallback_prompts: &mut Vec<String>,
+        inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
+    ) {
+        while turn.is_none() {
+            let Some(next) = queued_commands.pop_front() else {
+                break;
+            };
+            let word = next.trim().to_lowercase();
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            if is_queued_command(&next, word) {
+                self.on_message(Inbound::text(next), turn, queued_commands, fallback_prompts, inbox, notes).await;
+            } else {
+                // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
+                let mut combined = next;
+                while let Some(front) = queued_commands.front() {
+                    let w = front.trim().to_lowercase();
+                    let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+                    if is_queued_command(front, w) {
+                        break;
+                    }
+                    if let Some(more) = queued_commands.pop_front() {
+                        combined.push('\n');
+                        combined.push_str(&more);
+                    }
+                }
+                self.start_turn(&combined, turn, notes);
             }
         }
     }
@@ -707,6 +795,10 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 
 fn is_control_word(word: &str) -> bool {
     matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+}
+
+fn is_queued_command(text: &str, word: &str) -> bool {
+    text.trim_start().starts_with('/') || word == "new"
 }
 
 fn browser_activity_label(tool: &str, summary: &str) -> String {

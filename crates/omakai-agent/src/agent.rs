@@ -71,6 +71,8 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// Per session: `(tool, full_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
+    /// Per active turn session: follow-up messages sent while the turn is running to steer it.
+    steers: Mutex<HashMap<String, Vec<String>>>,
     next_approval: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
@@ -86,6 +88,18 @@ struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Removes a session's active steering inbox when its turn ends or panics.
+struct SteerGuard<'a> {
+    steers: &'a Mutex<HashMap<String, Vec<String>>>,
+    session: String,
+}
+
+impl Drop for SteerGuard<'_> {
+    fn drop(&mut self) {
+        self.steers.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.session);
     }
 }
 
@@ -121,6 +135,7 @@ impl Agent {
             core,
             specs,
             allowed: Mutex::default(),
+            steers: Mutex::default(),
             next_approval: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
@@ -129,6 +144,24 @@ impl Agent {
     }
 
     /// The sessions started at the desktop, or with `all` every session.
+    /// Steer a running turn for `session` with a follow-up user message. Returns `true` if
+    /// `session` currently has an active turn that will incorporate `text` before its next step,
+    /// or `false` if no turn is active (in which case the caller should start a normal turn).
+    pub fn steer(&self, session: &str, text: String) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(queue) = map.get_mut(session) else {
+            return false;
+        };
+        if queue.len() < 16 {
+            queue.push(text.to_string());
+        }
+        true
+    }
+
     pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         self.deps.store.list(limit, all)
     }
@@ -202,6 +235,8 @@ impl Agent {
             }
             None => session.space.clone(),
         };
+        self.steers.lock().unwrap_or_else(|p| p.into_inner()).insert(session.id.clone(), Vec::new());
+        let _steer_guard = SteerGuard { steers: &self.steers, session: session.id.clone() };
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
@@ -360,6 +395,26 @@ impl Agent {
             let calls = assistant.tool_calls.clone();
             history.push((seq, assistant));
             if calls.is_empty() {
+                // Atomically check for any steering message that arrived while the model was
+                // answering; if none, unregister the inbox under the same lock so a concurrent
+                // `steer()` never races a completed turn.
+                let steered = {
+                    let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+                    match map.get_mut(&session.id) {
+                        Some(q) if !q.is_empty() && !cancel.is_cancelled() => Some(std::mem::take(q).join("\n")),
+                        _ => {
+                            map.remove(&session.id);
+                            None
+                        }
+                    }
+                };
+                if let Some(text) = steered {
+                    let msg = Message::user(text.clone());
+                    let seq = store.append(&session.id, &msg)?;
+                    history.push((seq, msg));
+                    let _ = events.send(Event::Steered { text }).await;
+                    continue;
+                }
                 return reply(last_text, StopReason::Done);
             }
 
@@ -378,6 +433,20 @@ impl Agent {
                     store.mark_failed(&session.id, seq)?;
                 }
                 history.push((seq, result));
+            }
+            if !cancel.is_cancelled() {
+                let steered = {
+                    let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+                    map.get_mut(&session.id)
+                        .filter(|q| !q.is_empty())
+                        .map(|q| std::mem::take(q).join("\n"))
+                };
+                if let Some(text) = steered {
+                    let msg = Message::user(text.clone());
+                    let seq = store.append(&session.id, &msg)?;
+                    history.push((seq, msg));
+                    let _ = events.send(Event::Steered { text }).await;
+                }
             }
         }
         reply(last_text, StopReason::StepLimit)

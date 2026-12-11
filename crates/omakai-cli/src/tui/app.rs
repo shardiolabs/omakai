@@ -320,6 +320,15 @@ pub struct App {
     pub approval_hidden: bool,
     /// The menu row chosen with the arrows. Any edit of the input forgets it.
     menu_pick: Option<usize>,
+    /// Follow-up plain messages submitted before `Event::Session` arrived for the running turn.
+    pending_steers: Vec<String>,
+    /// In-flight `Call::Steer` request ids mapped to their text, so a `not_found` race when
+    /// the turn finishes falls back to starting a follow-up turn seamlessly.
+    steer_reqs: std::collections::HashMap<u64, String>,
+    /// Plain messages whose live steer raced turn completion and should run next.
+    fallback_prompts: Vec<String>,
+    /// Slash commands (and any prompts submitted after them) queued while a turn is running.
+    queued_commands: VecDeque<String>,
 }
 
 impl App {
@@ -834,6 +843,9 @@ impl App {
     }
 
     fn cancel_turn(&mut self) -> Vec<Request> {
+        self.pending_steers.clear();
+        self.fallback_prompts.clear();
+        self.queued_commands.clear();
         match (&self.turn, &self.session) {
             (Some(_), Some(session)) => {
                 let session = session.clone();
@@ -841,6 +853,53 @@ impl App {
             }
             _ => vec![],
         }
+    }
+
+    fn start_prompt(&mut self, text: String, append_user: bool) -> Vec<Request> {
+        self.scroll = 0;
+        self.streamed = false;
+        if append_user {
+            self.entries.push(Entry::User(text.clone()));
+        }
+        let request = self.request(Call::Prompt(PromptParams {
+            session: self.session.clone(),
+            text,
+            cwd: self.cwd.clone(),
+            space: self.space.clone(),
+            unattended: None,
+            asking: None,
+        }));
+        self.turn = Some(request.id);
+        vec![request]
+    }
+
+    fn drain_queued(&mut self) -> Vec<Request> {
+        if !self.fallback_prompts.is_empty() {
+            let follow_up = std::mem::take(&mut self.fallback_prompts).join("\n");
+            return self.start_prompt(follow_up, false);
+        }
+        let mut out = Vec::new();
+        while !self.busy() {
+            let Some(next) = self.queued_commands.pop_front() else {
+                break;
+            };
+            if let Some(cmd) = next.strip_prefix('/') {
+                out.extend(self.slash(cmd.trim()));
+            } else {
+                let mut combined = next;
+                while let Some(front) = self.queued_commands.front() {
+                    if front.starts_with('/') {
+                        break;
+                    }
+                    if let Some(more) = self.queued_commands.pop_front() {
+                        combined.push('\n');
+                        combined.push_str(&more);
+                    }
+                }
+                out.extend(self.start_prompt(combined, true));
+            }
+        }
+        out
     }
 
     fn submit(&mut self) -> Vec<Request> {
@@ -853,6 +912,17 @@ impl App {
             let known = COMMANDS.iter().any(|(n, _, _)| *n == name) || matches!(name, "models" | "q" | "exit");
             if known {
                 self.input.clear();
+                let has_args = command.trim().contains(char::is_whitespace);
+                let immediate = matches!(name, "quit" | "q" | "exit" | "help" | "status" | "doctor" | "artifacts")
+                    || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
+                if self.busy() && !immediate {
+                    if self.queued_commands.len() < 16 {
+                        self.queued_commands.push_back(text.clone());
+                        self.notice(format!("Queued {text} for when this turn finishes."));
+                        self.scroll = 0;
+                    }
+                    return vec![];
+                }
                 return self.slash(command.trim());
             }
             // "/etc/hosts, what is this?" is a question, not a command.
@@ -862,23 +932,30 @@ impl App {
             }
         }
         if self.busy() {
-            // Keep what was typed; it can be sent when the turn ends.
+            self.input.clear();
+            self.scroll = 0;
+            // If a slash command (like `/new`) is already queued ahead, keep ordering by
+            // queueing this follow-up behind it instead of steering the old turn.
+            if !self.queued_commands.is_empty() {
+                if self.queued_commands.len() < 16 {
+                    self.queued_commands.push_back(text);
+                    self.notice("Queued message for after the pending command.");
+                }
+                return vec![];
+            }
+            self.entries.push(Entry::User(text.clone()));
+            if let Some(session) = self.session.clone() {
+                let req = self.request(Call::Steer { session, text: text.clone() });
+                self.steer_reqs.insert(req.id, text);
+                return vec![req];
+            }
+            if self.pending_steers.len() < 16 {
+                self.pending_steers.push(text);
+            }
             return vec![];
         }
         self.input.clear();
-        self.scroll = 0;
-        self.streamed = false;
-        self.entries.push(Entry::User(text.clone()));
-        let request = self.request(Call::Prompt(PromptParams {
-            session: self.session.clone(),
-            text,
-            cwd: self.cwd.clone(),
-            space: self.space.clone(),
-            unattended: None,
-            asking: None,
-        }));
-        self.turn = Some(request.id);
-        vec![request]
+        self.start_prompt(text, true)
     }
 
     /// The commands, or the words after one, that start with what is typed so far.
@@ -1172,9 +1249,21 @@ impl App {
 
     pub fn on_frame(&mut self, frame: Frame) -> Vec<Request> {
         match frame {
-            Frame::Event { event, .. } => self.on_event(event),
+            Frame::Event { event, .. } => return self.on_event(event),
             Frame::Result { id, result } => return self.on_reply(id, result),
             Frame::Error { id, error } => {
+                if let Some(text) = self.steer_reqs.remove(&id) {
+                    if error.code == "not_found" {
+                        // Turn finished just as the steer arrived; run it as the next turn.
+                        if self.busy() {
+                            self.fallback_prompts.push(text);
+                            return vec![];
+                        }
+                        return self.start_prompt(text, false);
+                    }
+                    self.entries.push(Entry::Error(error.message));
+                    return vec![];
+                }
                 if self.switch == Some(id) {
                     self.switch = None;
                     if let Overlay::Models(picker) = &mut self.overlay {
@@ -1203,6 +1292,9 @@ impl App {
                 }
                 if self.turn == Some(id) {
                     self.end_turn();
+                    self.pending_steers.clear();
+                    self.fallback_prompts.clear();
+                    self.queued_commands.clear();
                 }
                 self.entries.push(Entry::Error(error.message));
             }
@@ -1213,6 +1305,10 @@ impl App {
     /// The daemon closed the connection.
     pub fn on_disconnect(&mut self) {
         self.end_turn();
+        self.pending_steers.clear();
+        self.steer_reqs.clear();
+        self.fallback_prompts.clear();
+        self.queued_commands.clear();
         self.state = None;
         if self.mcp_req.take().is_some()
             && let Overlay::Mcp(modal) = &mut self.overlay
@@ -1271,9 +1367,24 @@ impl App {
         }
     }
 
-    fn on_event(&mut self, event: Event) {
+    fn on_event(&mut self, event: Event) -> Vec<Request> {
         match event {
-            Event::Session { session } => self.session = Some(session),
+            Event::Session { session } => {
+                self.session = Some(session.clone());
+                let pending = std::mem::take(&mut self.pending_steers);
+                if !pending.is_empty() && self.busy() {
+                    let mut out = Vec::with_capacity(pending.len());
+                    for text in pending {
+                        let req = self.request(Call::Steer { session: session.clone(), text: text.clone() });
+                        self.steer_reqs.insert(req.id, text);
+                        out.push(req);
+                    }
+                    return out;
+                }
+            }
+            Event::Steered { .. } => {
+                self.streamed = false;
+            }
             Event::TextDelta { text } => {
                 self.streamed = true;
                 match self.entries.last_mut() {
@@ -1342,6 +1453,7 @@ impl App {
             }
             Event::Status { status } => self.on_status(status),
         }
+        vec![]
     }
 
     fn on_reply(&mut self, id: u64, reply: Reply) -> Vec<Request> {
@@ -1357,9 +1469,21 @@ impl App {
                 self.end_turn();
                 self.session = Some(session);
                 match stopped {
-                    StopReason::Done => {}
-                    StopReason::Cancelled => self.notice("Stopped."),
-                    StopReason::StepLimit => self.notice("Stopped at the step limit. Send a message to continue."),
+                    StopReason::Done => {
+                        let leftover = std::mem::take(&mut self.pending_steers);
+                        self.fallback_prompts.extend(leftover);
+                        return self.drain_queued();
+                    }
+                    StopReason::Cancelled => {
+                        self.pending_steers.clear();
+                        self.fallback_prompts.clear();
+                        self.queued_commands.clear();
+                        self.notice("Stopped.");
+                    }
+                    StopReason::StepLimit => {
+                        self.notice("Stopped at the step limit. Send a message to continue.");
+                        return self.drain_queued();
+                    }
                 }
             }
             Reply::Models { models } => match &mut self.overlay {
@@ -1445,6 +1569,7 @@ impl App {
             }
             Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
             Reply::Ok => {
+                self.steer_reqs.remove(&id);
                 if self.skills_reload == Some(id) {
                     self.skills_reload = None;
                 }
@@ -1803,10 +1928,30 @@ mod tests {
     }
 
     #[test]
-    fn enter_while_busy_keeps_the_text() {
-        let (mut app, _) = running();
-        assert!(type_text(&mut app, "next thing").is_empty());
-        assert_eq!(app.input, "next thing");
+    fn enter_while_busy_steers_the_running_turn_and_falls_back_on_race() {
+        let (mut app, id) = running();
+        let sent = type_text(&mut app, "next thing");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Steer { session: "s1".into(), text: "next thing".into() });
+        assert_eq!(app.input, "");
+        assert_eq!(app.entries.last(), Some(&Entry::User("next thing".into())));
+
+        // If the turn finished just before the steer arrived (`not_found`), it falls back to
+        // starting a new prompt as soon as the turn finishes without duplicating the user row.
+        let steer_id = sent[0].id;
+        let retry = app.on_frame(Frame::Error {
+            id: steer_id,
+            error: ErrorBody { code: "not_found".into(), message: "Session s1 has no running turn.".into() },
+        });
+        assert!(retry.is_empty(), "waits for the active turn result");
+        let after = app.on_frame(Frame::Result {
+            id,
+            result: Reply::Turn { session: "s1".into(), text: "first done".into(), stopped: StopReason::Done },
+        });
+        assert_eq!(after.len(), 1);
+        let Call::Prompt(p) = &after[0].call else { panic!("expected fallback Prompt, got {:?}", after[0].call) };
+        assert_eq!(p.text, "next thing");
+        assert_eq!(p.session.as_deref(), Some("s1"));
     }
 
     #[test]
@@ -1930,17 +2075,19 @@ mod tests {
     }
 
     #[test]
-    fn slash_new_starts_over_but_not_during_a_turn() {
+    fn slash_new_queues_during_a_turn_and_runs_after() {
         let (mut app, id) = running();
-        type_text(&mut app, "/new");
+        // `/new` while busy is queued; a prompt typed after it waits behind `/new`.
+        assert!(type_text(&mut app, "/new").is_empty());
         assert_eq!(app.session.as_deref(), Some("s1"));
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
-        type_text(&mut app, "/new");
-        assert_eq!(app.session, None);
-        assert_eq!(app.entries, [Entry::Notice("New session.".into())]);
-        let sent = type_text(&mut app, "hi");
-        let Call::Prompt(p) = &sent[0].call else { panic!() };
-        assert_eq!(p.session, None);
+        assert!(type_text(&mut app, "fresh question").is_empty());
+
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        assert_eq!(app.session, None, "/new ran after the turn finished");
+        assert_eq!(after.len(), 1);
+        let Call::Prompt(p) = &after[0].call else { panic!("expected Prompt after /new, got {:?}", after[0].call) };
+        assert_eq!(p.session, None, "follow-up after queued /new starts a fresh session");
+        assert_eq!(p.text, "fresh question");
     }
 
     fn sessions() -> Vec<SessionInfo> {

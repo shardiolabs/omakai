@@ -1668,3 +1668,66 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     assert!(seen[6].reason.contains("omakai site remove a.example"), "{}", seen[6].reason);
     assert_eq!(step.0.load(Ordering::SeqCst), 9, "nobody answered, so the step did not run");
 }
+
+#[tokio::test]
+async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, mpsc};
+
+    let h = harness(Opts::default());
+    let gate = Arc::new(Notify::new());
+    // Step 1 waits on `gate` so the test deterministically steers while the turn is active,
+    // then calls a tool. Step 2 sees the tool result + steered user message and answers.
+    h.model.push(vec![
+        Step::CallsAfter(gate.clone(), vec![("c1", "omarchy", r#"{"command":"theme current"}"#)]),
+        Step::Say("Switched focus to nord."),
+    ]);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let agent = Arc::new(h.agent);
+    let runner = agent.clone();
+    let handle = tokio::spawn(async move {
+        let params = omakai_core::proto::PromptParams {
+            session: None,
+            text: "check theme".into(),
+            cwd: None,
+            space: None,
+            unattended: None,
+            asking: None,
+        };
+        runner.run_turn(params, tx, CancellationToken::new()).await.unwrap()
+    });
+
+    // Wait for Event::Session, steer while Step 1 is waiting, then release the gate.
+    let mut events = Vec::new();
+    let mut steered = false;
+    while let Some(ev) = rx.recv().await {
+        if let Event::Session { ref session } = ev
+            && !steered
+        {
+            assert!(agent.steer(session, "actually focus on nord".into()));
+            steered = true;
+            gate.notify_one();
+        }
+        events.push(ev);
+    }
+
+    let Reply::Turn { session, text, stopped } = handle.await.unwrap() else { panic!("not a turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Switched focus to nord.");
+    // Once finished, steer returns false so callers know to start a new turn.
+    assert!(!agent.steer(&session, "too late".into()));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Steered { text } if text == "actually focus on nord")),
+        "expected Event::Steered, got {events:?}"
+    );
+
+    // Prompt cache invariant: request 0 messages are an exact prefix of request 1 messages,
+    // and the steered user message is appended after the tool result.
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(&reqs[1].messages[..reqs[0].messages.len()], &reqs[0].messages[..]);
+    let last = reqs[1].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.content, "actually focus on nord");
+}

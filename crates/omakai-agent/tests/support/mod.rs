@@ -18,6 +18,8 @@ pub enum Step {
     Say(&'static str),
     /// `(id, tool name, arguments text)`
     Calls(Vec<(&'static str, &'static str, &'static str)>),
+    /// Waits for `gate` before returning tool calls (for deterministic mid-turn tests).
+    CallsAfter(Arc<tokio::sync::Notify>, Vec<(&'static str, &'static str, &'static str)>),
     /// Streams "partial" and then waits for the cancel token.
     Hang,
     Fail,
@@ -69,6 +71,14 @@ impl ModelClient for Model {
                 Ok(ChatOutcome { message: Message::assistant(text, vec![]), usage, finish_reason: "stop".into() })
             }
             Some(Step::Calls(calls)) => {
+                let calls = calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() })
+                    .collect();
+                Ok(ChatOutcome { message: Message::assistant("", calls), usage, finish_reason: "tool_calls".into() })
+            }
+            Some(Step::CallsAfter(gate, calls)) => {
+                gate.notified().await;
                 let calls = calls
                     .into_iter()
                     .map(|(id, name, arguments)| ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() })

@@ -71,6 +71,10 @@ struct Daemon {
     secret_url: Mutex<Option<String>>,
     /// Secret request ids revoked by the runner.
     revoked_secrets: Mutex<Vec<String>>,
+    /// When true, `Host::steer` accepts mid-turn steers and records them in `steers`.
+    accept_steers: Mutex<bool>,
+    /// `(session, text)` pairs received via `Host::steer`.
+    steers: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait]
@@ -158,6 +162,14 @@ impl Host for Daemon {
     fn answer(&self, approval_id: &str, decision: Decision) -> bool {
         self.answers.lock().unwrap().push((approval_id.to_string(), decision));
         self.answered.notify_one();
+        true
+    }
+
+    fn steer(&self, session: &str, text: &str) -> bool {
+        if !*self.accept_steers.lock().unwrap() {
+            return false;
+        }
+        self.steers.lock().unwrap().push((session.to_string(), text.to_string()));
         true
     }
 
@@ -466,6 +478,52 @@ async fn multiple_messages_during_a_turn_are_appended_and_processed_next() {
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].text, "That is not the event\nDo you see Nike holiday challenge?");
     assert_eq!(prompts[1].session.as_deref(), Some("s1"));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn plain_messages_steer_live_while_commands_queue_behind_the_turn() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    // "browse first" stays active briefly while follow-ups arrive.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Plain messages steer the active turn immediately.
+    s.say("Look for 13 Fernando Nona");
+    s.say("Schedule only");
+    // Slash commands queue until the turn finishes, and anything sent after `/new` waits behind it.
+    s.say("/new");
+    s.say("fresh topic");
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") || msg == "Started a new conversation." {
+            seen.push(msg);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "echo: browse first".to_string(),
+            "Started a new conversation.".to_string(),
+            "echo: fresh topic".to_string(),
+        ]
+    );
+    assert_eq!(
+        *s.daemon.steers.lock().unwrap(),
+        [
+            ("s1".to_string(), "Look for 13 Fernando Nona".to_string()),
+            ("s1".to_string(), "Schedule only".to_string()),
+        ]
+    );
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "fresh topic");
+    assert_eq!(prompts[1].session, None, "/new cleared the session before running fresh topic");
     s.stop.cancel();
 }
 

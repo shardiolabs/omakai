@@ -54,6 +54,9 @@ pub enum Call {
     },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
+    /// Steer the running turn of a session with a follow-up user message (applied before the
+    /// next model step without breaking the prompt cache). -> `Reply::Ok`
+    Steer { session: String, text: String },
     /// Sessions started at the desktop, newest first; with `all`, also the ones channels
     /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
     SessionsList {
@@ -296,6 +299,8 @@ pub struct ErrorBody {
 pub enum Event {
     /// First event of a `prompt`: the session the turn runs in.
     Session { session: String },
+    /// A follow-up message sent while the turn was running was appended to the conversation.
+    Steered { text: String },
     TextDelta { text: String },
     ReasoningDelta { text: String },
     ToolStarted { call_id: String, tool: String, summary: String },

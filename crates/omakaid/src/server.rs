@@ -64,6 +64,10 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 
+    fn steer(&self, session: &str, text: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.agent.steer(session, text.to_string()))
+    }
+
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
         let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
@@ -316,6 +320,14 @@ impl Daemon {
                         Ok(Reply::Ok)
                     }
                     None => Err(Failure::new("not_found", format!("Session {session} has no running turn."))),
+                }
+            }
+
+            Call::Steer { session, text } => {
+                if p.agent.steer(&session, text) {
+                    Ok(Reply::Ok)
+                } else {
+                    Err(Failure::new("not_found", format!("Session {session} has no running turn.")))
                 }
             }
 
