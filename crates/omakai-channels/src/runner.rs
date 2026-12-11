@@ -47,6 +47,10 @@ struct Turn {
     asking: Option<Approval>,
     /// Running tool calls that change what the browser shows, by call id.
     browsing: HashSet<String>,
+    /// Running `browser__close_live` call ids.
+    close_live_calls: HashSet<String>,
+    /// True once the model explicitly signalled that the browser task is complete.
+    close_live: bool,
     last_preview: Option<Instant>,
     /// The picture being taken and sent. It runs beside the loop, so a stop or an approval
     /// never waits for a slow page or a slow upload.
@@ -323,6 +327,8 @@ impl Runner {
             cancel,
             asking: None,
             browsing: HashSet::new(),
+            close_live_calls: HashSet::new(),
+            close_live: false,
             last_preview: None,
             picture: None,
             preview_due: false,
@@ -468,13 +474,21 @@ impl Runner {
                 {
                     self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
                     turn.used_browser = true;
-                    if PAGE_CHANGING.contains(&tool.as_str()) {
+                    if tool == "browser__close_live" {
+                        turn.close_live_calls.insert(call_id);
+                    } else if PAGE_CHANGING.contains(&tool.as_str()) {
                         turn.browsing.insert(call_id);
                     }
                 }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
+                if turn.close_live_calls.remove(&call_id) {
+                    if ok {
+                        turn.close_live = true;
+                    }
+                    return;
+                }
                 if !turn.browsing.remove(&call_id) {
                     if turn.used_browser {
                         self.host.set_browser_activity("Thinking...");
@@ -497,6 +511,7 @@ impl Runner {
             Note::Event(_) => {}
             Note::Done(result) => {
                 let was_cancelled = turn.as_ref().is_some_and(|t| t.cancel.is_cancelled());
+                let close_live = turn.as_ref().is_some_and(|t| t.close_live);
                 if self.previews {
                     if was_cancelled {
                         self.host.browser_session_ended(&self.name);
@@ -525,6 +540,7 @@ impl Runner {
                         }
                     }
                 }
+                let ok_turn = result.is_ok();
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -535,6 +551,9 @@ impl Runner {
                     Err(why) => {
                         let _ = self.say(&format!("That did not work: {why}")).await;
                     }
+                }
+                if self.previews && close_live && ok_turn && !was_cancelled {
+                    self.host.browser_session_ended(&self.name);
                 }
             }
         }

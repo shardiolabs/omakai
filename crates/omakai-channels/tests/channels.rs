@@ -110,6 +110,18 @@ impl Host for Daemon {
                     })
                     .await;
             }
+            if params.text == "browse-done" {
+                let _ = events
+                    .send(Event::ToolStarted {
+                        call_id: "c5".into(),
+                        tool: "browser__close_live".into(),
+                        summary: String::new(),
+                    })
+                    .await;
+                let _ = events
+                    .send(Event::ToolFinished { call_id: "c5".into(), ok: true, preview: String::new() })
+                    .await;
+            }
         }
         // Something follows the browsing: by then the first picture is being taken.
         if params.text.starts_with("browse ") {
@@ -1773,5 +1785,20 @@ async fn skips_chat_snapshots_while_live_viewer_is_active() {
     let reply = s.next().await;
     assert_eq!(reply, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 0, "no chat snapshot while live viewer is open");
+    // Starting a brand-new conversation clears any prior live session once; ending turn 1 does not.
+    assert_eq!(
+        s.daemon.ended_sessions.lock().unwrap().len(),
+        1,
+        "live session stays open across turns until the task finishes"
+    );
+
+    s.say("browse-done");
+    let reply2 = s.next().await;
+    assert_eq!(reply2, "echo: browse-done");
+    assert_eq!(
+        s.daemon.ended_sessions.lock().unwrap().len(),
+        2,
+        "browser__close_live closes the live view once the completed reply is sent"
+    );
     s.stop.cancel();
 }

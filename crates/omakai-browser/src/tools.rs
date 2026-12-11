@@ -1,4 +1,4 @@
-//! Seven focused browser navigation tools (`browser__*`), exposed through `find_tools`
+//! Focused browser navigation tools (`browser__*`), exposed through `find_tools`
 //! and `call_tool` so the fixed 6-tool prompt stays unchanged.
 
 use crate::cdp::{CachedRef, CachedSnapshot, CdpClient, DEVTOOLS_PAGE_BLOCKED};
@@ -22,6 +22,7 @@ pub(crate) fn all_tools(cdp: Arc<CdpClient>) -> Vec<Arc<dyn Tool>> {
         Arc::new(TypeTool { cdp: cdp.clone() }),
         Arc::new(PressTool { cdp: cdp.clone() }),
         Arc::new(HistoryTool { cdp }),
+        Arc::new(CloseLiveTool),
     ]
 }
 
@@ -984,6 +985,35 @@ impl Tool for HistoryTool {
             }
             other => ToolOutput::error(format!("Unknown action `{other}`. Use back, forward, reload, switch, or close.")),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// browser__close_live (ReadOnly: signals that the browser task is done so any live view closes)
+// ---------------------------------------------------------------------------------------
+
+struct CloseLiveTool;
+
+#[async_trait]
+impl Tool for CloseLiveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser__close_live".into(),
+            description: "Close the user's live browser view once the browser task/request is completely finished. Do not call this if the user still needs to watch the page, take control, solve a CAPTCHA, or send follow-up instructions.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn risk(&self, _args: &Value) -> RiskDecision {
+        RiskDecision::read_only("browser close_live")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+        ToolOutput::ok("Live browser view will close once your reply is sent.")
     }
 }
 
