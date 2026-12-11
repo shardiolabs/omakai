@@ -1681,6 +1681,7 @@ name = "omakai-cli"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "crossterm",
  "futures",
@@ -1694,6 +1695,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml",

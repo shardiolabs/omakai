@@ -1283,6 +1283,247 @@ fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_st
     assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "{second}");
 }
 
+// ---- scheduled tasks, reminders, file watches, and pre-execution conditions ----
+
+fn run_trigger(fake: &Fake, args: &[&str]) -> Run {
+    let state_dir = fake.dir.path().join("state");
+    let _ = std::fs::create_dir_all(&state_dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .arg("trigger")
+        .args(args)
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.dir.path().join("bin").display()))
+        .env("STUB_LOG", fake.dir.path().join("log"))
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run::from(out)
+}
+
+#[test]
+fn trigger_wall_clock_and_one_shot_reminder_fire_and_auto_disable() {
+    let fake = Fake::down();
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let add_briefing = run_trigger(
+        &fake,
+        &["add", "school-briefing", "--at", "17:00", "--days", "weekdays", "--prompt", "Summarise school activities", "--yes"],
+    );
+    assert_eq!(add_briefing.code, 0, "{}", add_briefing.stderr);
+    assert!(add_briefing.stdout.contains("weekdays at 17:00"), "{}", add_briefing.stdout);
+
+    let add_rem = run_trigger(&fake, &["add", "take-vitamins", "--at", "07:00", "--once", "--remind", "Take your vitamins", "--yes"]);
+    assert_eq!(add_rem.code, 0, "{}", add_rem.stderr);
+    assert!(add_rem.stdout.contains("once at 07:00"), "{}", add_rem.stdout);
+
+    // Running the one-shot reminder notifies and disables itself automatically.
+    let run = run_trigger(&fake, &["run", "take-vitamins"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Take your vitamins"), "{}", run.stdout);
+    assert!(fake.log().contains("Omakai reminder: take-vitamins"), "{}", fake.log());
+
+    let list = run_trigger(&fake, &["list", "--json"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    let rows: Vec<serde_json::Value> = lines(&list.stdout);
+    let rem = rows.iter().find(|r| r["name"] == "take-vitamins").unwrap();
+    assert_eq!(rem["enabled"], false);
+    assert_eq!(rem["once"], true);
+    assert_eq!(rem["runs"], 1);
+
+    // `omakai schedule` is a visible CLI alias for `omakai trigger`.
+    let state_dir = fake.dir.path().join("state");
+    let alias_out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["schedule", "list", "--json"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let alias_run = Run::from(alias_out);
+    assert_eq!(alias_run.code, 0, "{}", alias_run.stderr);
+    assert_eq!(alias_run.stdout, list.stdout);
+}
+
+#[test]
+fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
+    // The second run finds the file changed again while the model was still answering.
+    let edit_during_run: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let edit = edit_during_run.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            if let Some(path) = edit.lock().unwrap().take() {
+                std::fs::write(path, "item,amount\ncoffee,5\nlunch,14\ndinner,30\ntaxi,9\n").unwrap();
+            }
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let csv = fake.dir.path().join("expenses.csv");
+    std::fs::write(&csv, "item,amount\ncoffee,5\n").unwrap();
+    let prev = fake.dir.path().join("state/triggers/watch-expenses.prev");
+
+    // Nothing there to watch: say so, and save nothing.
+    let missing = run_trigger(&fake, &["add", "watch-nothing", "--watch", "no-such-file.csv", "--remind", "changed", "--yes"]);
+    assert_eq!(missing.code, 2, "{}", missing.stderr);
+    assert!(missing.stderr.contains("There is nothing to watch at") && missing.stderr.contains("Create the file or folder first"), "{}", missing.stderr);
+
+    // A path given from the current directory is saved in full: the timer runs somewhere else.
+    let add = run_trigger(&fake, &["add", "watch-expenses", "--watch", "expenses.csv", "--prompt", "Tell me newly added rows", "--yes"]);
+    assert_eq!(add.code, 0, "{}", add.stderr);
+    let show = run_trigger(&fake, &["show", "watch-expenses"]);
+    let saved = show.stdout.lines().find_map(|l| l.trim().strip_prefix("watch: ")).unwrap_or_else(|| panic!("{}", show.stdout));
+    assert!(std::path::Path::new(saved).is_absolute() && saved.ends_with("/expenses.csv"), "{saved}");
+    // The first copy is there from the start, and only its owner can read it.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Tick while unchanged -> does NOT wake the model or notify.
+    let tick1 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick1.code, 0, "{}", tick1.stderr);
+    assert!(fake.calls().is_empty(), "unchanged file must not wake model: {:?}", fake.calls());
+    assert!(fake.log().is_empty(), "unchanged file must not notify: {}", fake.log());
+
+    // Append a row -> tick wakes the model with the `.prev` snapshot path and notifies.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\n").unwrap();
+    let tick2 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick2.code, 0, "{}", tick2.stderr);
+    let [Call::Prompt(p)] = &fake.calls()[..] else { panic!("expected 1 prompt call, got {:?}", fake.calls()) };
+    assert!(p.text.contains("expenses.csv"), "{}", p.text);
+    assert!(p.text.contains("watch-expenses.prev"), "prompt should reference .prev snapshot: {}", p.text);
+    assert!(fake.log().contains("Added row: lunch, 14"), "{}", fake.log());
+
+    // The copy now holds what the run saw, for the next comparison.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\n");
+
+    // Next tick with no further changes -> silent again.
+    let tick3 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick3.code, 0, "{}", tick3.stderr);
+    assert_eq!(fake.calls().len(), 1);
+
+    // A change made while a run is under way is not lost: the copy is from when that run
+    // started, and the next tick fires for what came after.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\ndinner,30\n").unwrap();
+    *edit_during_run.lock().unwrap() = Some(csv.clone());
+    let tick4 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick4.code, 0, "{}", tick4.stderr);
+    assert_eq!(fake.calls().len(), 2);
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\ndinner,30\n");
+    let tick5 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick5.code, 0, "{}", tick5.stderr);
+    assert_eq!(fake.calls().len(), 3, "the row added during the run must fire the trigger again");
+    assert!(std::fs::read_to_string(&prev).unwrap().ends_with("taxi,9\n"));
+
+    // A file that has grown past the copy limit is still watched, but no stale copy is handed out.
+    std::fs::write(&csv, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let tick6 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick6.code, 0, "{}", tick6.stderr);
+    assert_eq!(fake.calls().len(), 4);
+    assert!(!prev.exists(), "a copy of an older version must not stay behind");
+    let tick7 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick7.code, 0, "{}", tick7.stderr);
+    assert_eq!(fake.calls().len(), 4);
+
+    // Removing the trigger removes its copy and its state.
+    std::fs::write(&csv, "item,amount\n").unwrap();
+    assert_eq!(run_trigger(&fake, &["tick"]).code, 0);
+    assert!(prev.exists());
+    assert_eq!(run_trigger(&fake, &["remove", "watch-expenses"]).code, 0);
+    assert!(!prev.exists());
+}
+
+#[test]
+fn trigger_pre_conditions_skip_silently_when_unmet_and_notify_when_met() {
+    let reply_text = Arc::new(Mutex::new("NONE".to_string()));
+    let reply_ref = reply_text.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            let text = reply_ref.lock().unwrap().clone();
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text, stopped: StopReason::Done })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    // 1. `--when` shell pre-check failing skips execution without running command or notifying.
+    let marker = fake.dir.path().join("ran.txt");
+    let add_when = run_trigger(
+        &fake,
+        &[
+            "add",
+            "guarded-cmd",
+            "--every",
+            "1h",
+            "--when",
+            "false",
+            "--command",
+            &format!("echo ran > {}; echo executed", marker.display()),
+            "--yes",
+        ],
+    );
+    assert_eq!(add_when.code, 0, "{}", add_when.stderr);
+    let skipped = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(skipped.code, 0, "{}", skipped.stderr);
+    assert!(!marker.exists(), "--when failure must prevent command execution");
+    assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
+    assert!(fake.log().is_empty(), "skipped run must not call notify-send: {}", fake.log());
+
+    // A check that keeps saying no is written to the log once, not once a minute for ever.
+    let again = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    let log = std::fs::read_to_string(fake.dir.path().join("state/triggers/guarded-cmd.log")).unwrap();
+    assert_eq!(log.matches(" skipped\n").count(), 1, "{log}");
+
+    // `--force` bypasses `--when` and runs the command.
+    let forced = run_trigger(&fake, &["run", "guarded-cmd", "--force"]);
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert!(marker.exists(), "--force must execute command");
+    assert!(fake.log().contains("executed"), "{}", fake.log());
+
+    // 2. `--if` semantic condition on `--prompt`: `NONE` skips notification cleanly, non-NONE notifies.
+    let add_if = run_trigger(
+        &fake,
+        &[
+            "add",
+            "my-tasks-9am",
+            "--at",
+            "09:00",
+            "--if",
+            "there is a task with my name",
+            "--prompt",
+            "List my tasks",
+            "--yes",
+        ],
+    );
+    assert_eq!(add_if.code, 0, "{}", add_if.stderr);
+    let log_before = fake.log();
+    let run_none = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_none.code, 0, "{}", run_none.stderr);
+    assert!(run_none.stderr.contains("skipped: condition not met"), "{}", run_none.stderr);
+    assert_eq!(fake.log(), log_before, "NONE reply must not raise notify-send");
+
+    // Verify the prompt sent to the daemon instructs `NONE` on unmet condition.
+    let Call::Prompt(p) = &fake.calls()[0] else { panic!("{:?}", fake.calls()) };
+    assert!(p.text.contains("there is a task with my name") && p.text.contains("NONE"), "{}", p.text);
+
+    // Now the condition IS met -> notifies with the task summary.
+    *reply_text.lock().unwrap() = "1 open task: Review Q4 roadmap".into();
+    let run_hit = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_hit.code, 0, "{}", run_hit.stderr);
+    assert!(fake.log().contains("Review Q4 roadmap"), "{}", fake.log());
+}
+
 #[test]
 fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     use std::sync::{Arc, Mutex};
@@ -1411,13 +1652,69 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     let empty_send = run_cli(&["channel", "send", "telegram"]);
     assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
 
+    // A reminder with --channel sends its text, and a one-shot is done after it.
+    let sent_before = seen.lock().unwrap().len();
+    let tea = run_cli(&["trigger", "add", "tea-time", "--in", "5m", "--remind", "Tea is ready", "--channel", "telegram", "--yes"]);
+    assert_eq!(tea.code, 0, "stderr={}", tea.stderr);
+    assert!(tea.stdout.contains("delivers to channel: telegram (always)"), "{}", tea.stdout);
+    assert_eq!(run_cli(&["trigger", "run", "tea-time"]).code, 0);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), sent_before + 1, "{sent:?}");
+        assert!(sent[sent_before].contains("<b>tea-time</b>") && sent[sent_before].contains("Tea is ready"), "{}", sent[sent_before]);
+    }
+    let rows: Vec<serde_json::Value> = lines(&run_cli(&["trigger", "list", "--json"]).stdout);
+    let tea_row = rows.iter().find(|r| r["name"] == "tea-time").unwrap();
+    assert_eq!((&tea_row["enabled"], &tea_row["channel"], &tea_row["schedule"].as_str().map(|s| s.starts_with("once at"))), (&false.into(), &"telegram".into(), &Some(true)));
+
+    // A wall-clock prompt trigger in a Space, watching nothing: the Space and the answer both arrive.
+    let at = run_cli(&["trigger", "add", "evening-brief", "--at", "17:00", "--prompt", "Summarize", "--space", "briefing", "--channel", "telegram", "--yes"]);
+    assert_eq!(at.code, 0, "stderr={}", at.stderr);
+    assert_eq!(run_cli(&["trigger", "run", "evening-brief"]).code, 0);
+    assert!(seen.lock().unwrap().last().unwrap().contains("<b>evening-brief</b>"));
+
+    // A run skipped by --when sends nothing, whatever --notify-on says, and is not a failure.
+    let sent_before = seen.lock().unwrap().len();
+    for (name, notify_on) in [("skip-always", "always"), ("skip-failure", "failure")] {
+        let add = run_cli(&["trigger", "add", name, "--every", "1h", "--when", "false", "--command", "echo ran", "--channel", "telegram", "--notify-on", notify_on, "--yes"]);
+        assert_eq!(add.code, 0, "stderr={}", add.stderr);
+        let skipped = run_cli(&["trigger", "run", name]);
+        assert_eq!(skipped.code, 0, "stderr={}", skipped.stderr);
+        assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
+    }
+    assert_eq!(seen.lock().unwrap().len(), sent_before, "a skipped run must not reach the channel");
+
+    // A one-shot is done even when the chat cannot be reached, and the run keeps its result.
+    let down = omakai_channels::store::ChannelFile {
+        kind: "telegram".into(),
+        enabled: true,
+        chat_id: Some(777),
+        base_url: "http://127.0.0.1:1".into(),
+        ..omakai_channels::store::ChannelFile::default()
+    };
+    omakai_channels::store::save(&ch_dir, "down", &down).unwrap();
+    omakai_channels::store::save_key(&ch_dir, "down", "123:tok").unwrap();
+    assert_eq!(run_cli(&["trigger", "add", "lost-note", "--in", "5m", "--remind", "Nobody hears this", "--channel", "down", "--yes"]).code, 0);
+    let lost = run_cli(&["trigger", "run", "lost-note"]);
+    assert_eq!(lost.code, 0, "stderr={}", lost.stderr);
+    assert!(lost.stderr.contains("delivery to channel `down` failed"), "{}", lost.stderr);
+    let rows: Vec<serde_json::Value> = lines(&run_cli(&["trigger", "list", "--json"]).stdout);
+    let lost_row = rows.iter().find(|r| r["name"] == "lost-note").unwrap();
+    assert_eq!((&lost_row["enabled"], &lost_row["last_ok"]), (&false.into(), &true.into()));
+
+    // A reminder does not run Omakai, so it cannot be bound to a Space.
+    let no_space = run_cli(&["trigger", "add", "spaced-note", "--in", "5m", "--remind", "x", "--space", "briefing", "--yes"]);
+    assert_eq!(no_space.code, 2, "stderr={}", no_space.stderr);
+    assert!(no_space.stderr.contains("--space only goes with --prompt"), "{}", no_space.stderr);
+
     // A Space removed after the trigger was added fails the run with what to do, and the
     // failure still reaches the channel.
+    let sent_before = seen.lock().unwrap().len();
     std::fs::remove_dir_all(data_dir.join("spaces").join("briefing")).unwrap();
     let gone = run_cli(&["trigger", "run", "daily-brief"]);
     assert_eq!(gone.code, 1, "stderr={}", gone.stderr);
     assert!(gone.stderr.contains("Space `briefing` no longer exists") && gone.stderr.contains("omakai space new briefing"), "{}", gone.stderr);
     let sent = seen.lock().unwrap();
-    assert_eq!(sent.len(), 3, "expected the failure to be delivered: {sent:?}");
-    assert!(sent[2].contains("<b>daily-brief failed</b>"), "{}", sent[2]);
+    assert_eq!(sent.len(), sent_before + 1, "expected the failure to be delivered: {sent:?}");
+    assert!(sent[sent_before].contains("<b>daily-brief failed</b>"), "{}", sent[sent_before]);
 }

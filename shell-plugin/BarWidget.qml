@@ -25,7 +25,8 @@ import qs.Ui
 //                                          output is shown as plain text
 //                                          (/keep, /skills, /triggers and /connectors
 //                                          are shorter names: omakai model keep,
-//                                          skill, trigger list and mcp)
+//                                          skill, trigger list and mcp; /schedule is
+//                                          /triggers, or omakai trigger <words>)
 //                                          (/spaces and /artifacts are omakai space
 //                                          list and artifact list; /space <name> and
 //                                          /space off pick the Space that ask uses)
@@ -286,7 +287,7 @@ BarWidget {
     "/yolo on|off          stop or resume asking for approval",
     "/keep always|smart    keep the model loaded, or let it sleep",
     "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
-    "/triggers             what runs on a schedule",
+    "/triggers             what runs on a schedule (also: /schedule)",
     "/trigger run <name>   run a trigger now (also: log, show, enable, disable, remove)",
     "/mcp                  MCP servers (also: /connectors, /mcp catalog, /mcp add --preset <id>)",
     "/channel list         chats that reach Omakai, such as WhatsApp",
@@ -317,6 +318,7 @@ BarWidget {
     var argv = name === "keep" ? ["model", "keep"].concat(args)
       : name === "skills" ? (args.length === 0 ? ["skill", "list"] : ["skill"].concat(args))
       : name === "triggers" ? ["trigger", "list"]
+      : (name === "schedule" || name === "schedules") ? (args.length === 0 ? ["trigger", "list"] : ["trigger"].concat(args))
       : name === "connectors" ? ["mcp"].concat(args)
       : name === "spaces" ? ["space"].concat(args)
       : name === "artifacts" ? ["artifact", "list"]
@@ -407,7 +409,9 @@ BarWidget {
   }
 
   function triggerDetail(trigger) {
-    var parts = ["every " + String(trigger.every || "?")]
+    // `schedule` says when it runs in words ("daily at 07:00", "watch budget.csv"); an older
+    // CLI only sends `every`.
+    var parts = [String(trigger.schedule || ("every " + String(trigger.every || "?")))]
     if (trigger.enabled === false) parts.push("paused")
     if (trigger.runs > 0) parts.push((trigger.last_ok ? "ok: " : "") + String(trigger.last_summary || ""))
     else parts.push("not run yet")
