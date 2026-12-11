@@ -92,9 +92,9 @@ headless = false         # set true for headless automation
 allow_remote = false     # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000
-tailscale = false        # live view for channels on your tailnet; same as `omakaid --tailscale`
+tailscale = false        # live view for channels on your tailnet (and, with the vault on, the form to enter a secret); same as `omakaid --tailscale`
 tailscale_port = 8443    # HTTPS port `tailscale serve` uses
 live_bind = ""           # where the live view listens; loopback only, 127.0.0.1:18443 when empty
 live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
-live_allowed_users = []  # Tailscale logins that may open the live view; empty means the owner of this machine
+live_allowed_users = []  # Tailscale logins that may open the live view and the secret form; empty means the owner of this machine
 ```

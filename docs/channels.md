@@ -89,7 +89,17 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 
 Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link is the only key and works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network. `live_allowed_users` is still checked if you set it, against the `Tailscale-User-Login` header of each request; that protects only when your proxy sets the header itself and drops the one a client sends, as Tailscale Serve does.
 
-When `[vault] enabled = true` is also on, the same `--tailscale` / `live_public_url` server serves single-use **Secure Store** links (`/v/<token>`) whenever a channel turn calls `vault__request`. On Telegram this appears as an **Enter credentials** button (Mini App); on WhatsApp as a private HTTPS link. The credential is submitted directly over HTTPS to your local vault (or held in memory for the session only) and never passes through the chat service or the model. Each link is single-use, expires after 10 minutes, and is revoked immediately if answered on the desktop or when the turn ends.
+### Entering a secret from the chat
+
+When the [vault](vault.md) is on (`[vault] enabled = true`) and Omakai needs a credential during a request from a channel, the chat gets a link to a form instead of a note to go to the desktop. It uses the same server and the same setup as the live view: `--tailscale`, or your own proxy in `live_public_url`. It does not need the browser or `previews` to be on. With the vault on and the browser off, `--tailscale` still publishes the Tailscale Serve address, for this form only; the live view stays off.
+
+- On Telegram the message has an **Enter credentials** button; on WhatsApp it carries the link. What you type goes over HTTPS to this machine and into the vault, or into the daemon's memory for this conversation if you untick saving. It does not pass through the chat service and the model never sees it.
+- The form names the vault entry, its kind and the one site the secret will be bound to, as the vault will record them. The reason shown is the assistant's own wording, and a web page it has read can shape that wording. Check the entry and the site, and press **Cancel** if you did not expect the request.
+- **Who can use the link** is the same as above, with both checks: the link, and under `--tailscale` (or with `live_allowed_users`) the Tailscale login of whoever opens it. With your own proxy and no `live_allowed_users`, the link is the only key; anyone who gets it within its ten minutes can put a secret of their choosing into that entry, so keep that proxy private. A proxy of your own may also write the link into its access log.
+- A link takes one secret, once. It stops working when it is used or cancelled, when the request is answered on the desktop, when the request ends or is stopped, when the daemon stops, and after 10 minutes at the latest. When it runs out unanswered, or after five posts that fail, the request for the secret is cancelled and Omakai says so in the chat; ask again to get a new link. It can still be answered on the desktop until then.
+- The link is offered only over HTTPS. With no `https://` address there is no link, and the chat is told to open `omakai` on the desktop.
+- A read-only channel gets no link: it cannot ask for a secret at all.
+- A secret can be up to about 4,000 characters. Add a longer one on the desktop with `omakai vault add`.
 
 ## Manage
 
