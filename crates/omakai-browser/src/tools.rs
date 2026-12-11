@@ -1068,7 +1068,7 @@ const MOVING_KEYS: &[&str] = &["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Ho
 /// (`co.uk`, `com.br`): a domain under any other ending is allowed host by host.
 const PLAIN_TLDS: &[&str] = &[
     "com", "org", "net", "edu", "gov", "mil", "int", "info", "biz", "dev", "app", "page", "xyz",
-    "de", "nl", "ch", "dk", "cz", "eu",
+    "ai", "de", "nl", "ch", "dk", "cz", "eu",
 ];
 
 /// Two-part endings under which a name is registered (`bbc.co.uk`), so the last three labels
@@ -1083,6 +1083,7 @@ const TWO_PART_SUFFIXES: &[&str] = &[
     "com.mx", "com.ar", "com.cn", "com.tw", "com.hk", "com.sg",
     "com.tr", "com.pl", "com.es", "com.ua", "com.co", "com.pe",
     "co.id", "co.il", "co.th",
+    "com.ai", "net.ai", "org.ai", "off.ai",
 ];
 
 /// Domains that hand out subdomains to anyone (`alice.github.io`, a storage bucket, a blog).

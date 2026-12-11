@@ -50,7 +50,7 @@
     <div id="ripple"></div>
   </div>
 </main>
-<div class="hint" id="hint">You are in control: tap the page to click, swipe to scroll, or type below.</div>
+<div class="hint" id="hint">You are in control: click or tap the page, scroll with mouse wheel or swipe, or type below.</div>
 <div class="controls" id="controls">
   <button class="cbtn" id="btnBack" title="Back">&#8592;</button>
   <button class="cbtn" id="btnReload" title="Reload">&#8635;</button>
@@ -141,14 +141,34 @@ btnStop.addEventListener("click", async () => {
   } catch (_) {}
 });
 
-function sendTapAt(clientX, clientY) {
-  if (!inControl) return;
+function renderedRect() {
   const rect = img.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
-  const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-  ripple.style.left = (clientX - rect.left) + "px";
-  ripple.style.top = (clientY - rect.top) + "px";
+  if (!rect.width || !rect.height) return null;
+  const nw = img.naturalWidth, nh = img.naturalHeight;
+  if (!nw || !nh) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  const scale = Math.min(rect.width / nw, rect.height / nh);
+  const w = nw * scale, h = nh * scale;
+  return {
+    left: rect.left + (rect.width - w) / 2,
+    top: rect.top + (rect.height - h) / 2,
+    width: w,
+    height: h,
+  };
+}
+
+function sendTapAt(clientX, clientY) {
+  if (!inControl) {
+    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    return;
+  }
+  const box = renderedRect();
+  if (!box) return;
+  if (clientX < box.left || clientX > box.left + box.width || clientY < box.top || clientY > box.top + box.height) return;
+  const nx = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
+  const ny = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
+  const stageRect = img.parentElement.getBoundingClientRect();
+  ripple.style.left = (clientX - stageRect.left) + "px";
+  ripple.style.top = (clientY - stageRect.top) + "px";
   ripple.classList.remove("show");
   void ripple.offsetWidth;
   ripple.classList.add("show");
@@ -160,6 +180,24 @@ img.addEventListener("click", (e) => {
   if (touchMoved) { touchMoved = false; return; }
   sendTapAt(e.clientX, e.clientY);
 });
+
+let wheelAccum = 0, wheelTimer = null;
+img.addEventListener("wheel", (e) => {
+  if (!inControl) {
+    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    return;
+  }
+  e.preventDefault();
+  wheelAccum += e.deltaY;
+  if (!wheelTimer) {
+    wheelTimer = setTimeout(() => {
+      const dy = wheelAccum;
+      wheelAccum = 0;
+      wheelTimer = null;
+      if (dy !== 0) sendInput({ kind: "scroll", dy });
+    }, 50);
+  }
+}, { passive: false });
 
 img.addEventListener("touchstart", (e) => {
   if (!inControl || e.touches.length !== 1) return;
