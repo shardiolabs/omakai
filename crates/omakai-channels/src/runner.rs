@@ -163,6 +163,9 @@ impl Runner {
             }
             self.host.browser_turn_ended(&self.name);
         }
+        if self.previews {
+            self.host.browser_session_ended(&self.name);
+        }
     }
 
     /// Refresh the typing indicator beside the loop and set when the next one is due. It
@@ -255,19 +258,27 @@ impl Runner {
 
         if matches!(word, "/new" | "new") {
             let _ = std::fs::remove_file(&self.session_file);
+            if self.previews {
+                self.host.browser_session_ended(&self.name);
+            }
             let _ = self.say("Started a new conversation.").await;
             return;
         }
 
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
+        let session = self.session();
         // Only a channel that shows the page gets a way to watch it, and a read-only one
-        // can watch and stop but not act: taking control changes things.
+        // can watch and stop but not act: taking control changes things. A fresh conversation
+        // drops any previous live-view link first.
         if self.previews {
+            if session.is_none() {
+                self.host.browser_session_ended(&self.name);
+            }
             self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
         }
         let params = PromptParams {
-            session: self.session(),
+            session,
             text: text.to_string(),
             cwd: std::env::var("HOME").ok(),
             space: None,
@@ -485,10 +496,15 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
-                // The turn is over, so is its live view: the last picture carries no link.
+                let was_cancelled = turn.as_ref().is_some_and(|t| t.cancel.is_cancelled());
                 if self.previews {
-                    self.host.browser_turn_ended(&self.name);
-                    self.host.set_browser_activity("Completed");
+                    if was_cancelled {
+                        self.host.browser_session_ended(&self.name);
+                        self.host.set_browser_activity("Stopped");
+                    } else {
+                        self.host.browser_turn_ended(&self.name);
+                        self.host.set_browser_activity("Completed");
+                    }
                 }
                 if let Some(mut done) = turn.take() {
                     for id in &done.pending_secrets {

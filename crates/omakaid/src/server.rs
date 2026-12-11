@@ -94,6 +94,12 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
+    fn browser_session_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_session_ended(channel);
+        }
+    }
+
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
     }

@@ -215,13 +215,15 @@ async function poll() {
         inControl = false;
         isRunning = false;
         updateUi(undefined, "");
-        empty.textContent = "This live view has ended. A link works for one request and for a short time; the next picture in the chat carries a new one.";
+        empty.textContent = "This live view has ended. Start a new browser request in chat to open a fresh one.";
         empty.style.display = "block";
         img.style.display = "none";
         return;
       }
       const ctrlHdr = res.headers.get("X-Control");
       if (ctrlHdr !== null) inControl = ctrlHdr === "1";
+      const runHdr = res.headers.get("X-Running");
+      if (runHdr !== null) isRunning = runHdr === "1";
       if (res.status === 200) {
         const nextSeq = Number(res.headers.get("X-Seq") || "0");
         const host = res.headers.get("X-Host") || "";

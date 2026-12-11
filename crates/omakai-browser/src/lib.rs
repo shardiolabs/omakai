@@ -72,11 +72,19 @@ impl BrowserHost {
         }
     }
 
-    /// The channel's turn is over: its link stops working and control taken through it
-    /// goes back to the agent.
+    /// The channel's turn finished. Keeps the live-view link open across turns in the same
+    /// conversation unless the turn was cancelled.
     pub fn live_turn_ended(&self, channel: &str) {
         if let Some(live) = &self.live {
             live.turn_ended(channel);
+        }
+    }
+
+    /// The channel's conversation ended (e.g. `/new`, stop, or channel shutdown): its link
+    /// stops working immediately and control taken through it goes back to the agent.
+    pub fn live_session_ended(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.session_ended(channel);
         }
     }
 

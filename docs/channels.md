@@ -76,8 +76,8 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 
 - On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
-- **Stop task** stops the request the link came with, like sending `stop`.
-- A link is for one request. It stops working when that request ends or is stopped, and after 15 minutes at the latest; the next request gets a new one.
+- **Stop task** stops the running request and ends the live view, like sending `stop`.
+- A link lasts for the conversation across follow-up messages (up to 15 minutes from the last request) so you can watch or guide the browser between turns. Sending `/new`, sending `stop` (or tapping **Stop task**), or starting a fresh conversation after the idle timeout ends the link immediately; the next conversation gets a new one.
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
 - Only the browser Omakai started itself is shown, and only web pages.
 

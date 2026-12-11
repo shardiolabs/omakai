@@ -80,13 +80,15 @@ struct FrameState {
     activity: String,
 }
 
-/// One running channel turn that may be watched.
+/// One channel's live browser session, shared across turns in the same conversation so the
+/// person can inspect and guide the browser between turns without the link expiring.
 struct LiveTurn {
-    /// The channel the turn came from.
+    /// The channel the session came from.
     owner: String,
-    cancel: CancellationToken,
-    /// False for a read-only channel: its link shows the page and can stop the turn, but
-    /// cannot change anything.
+    /// Present while a turn of `owner` is actively running; `None` while idle between turns.
+    cancel: Option<CancellationToken>,
+    /// False for a read-only channel: its link shows the page and can stop a running turn,
+    /// but cannot take control.
     may_control: bool,
     link: Option<Link>,
 }
@@ -98,7 +100,7 @@ struct Link {
 
 impl LiveTurn {
     fn alive(&self) -> bool {
-        !self.cancel.is_cancelled()
+        self.cancel.as_ref().is_none_or(|c| !c.is_cancelled())
     }
 }
 
@@ -113,7 +115,7 @@ struct Control {
 /// What a request with a valid token may do.
 struct Access {
     owner: String,
-    cancel: CancellationToken,
+    cancel: Option<CancellationToken>,
     may_control: bool,
 }
 
@@ -443,15 +445,70 @@ impl LiveServer {
         Some(Arc::new(Self { shared }))
     }
 
-    /// A channel turn began. Until it ends, `viewer_url` gives that channel a link.
+    /// A channel turn began. Reuses the channel's active live-view link across turns in the
+    /// same conversation (extending its expiry), or starts a fresh session if none is active.
     pub(crate) fn turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
-        self.turn_ended(owner);
-        lock(&self.shared.turns).push(LiveTurn { owner: owner.to_string(), cancel, may_control, link: None });
+        let now = Instant::now();
+        lock(&self.shared.secrets).retain(|s| s.owner != owner);
+        {
+            let mut turns = lock(&self.shared.turns);
+            if let Some(existing) = turns
+                .iter_mut()
+                .find(|t| t.owner == owner && t.alive() && t.link.as_ref().is_none_or(|l| l.expires_at > now))
+            {
+                existing.cancel = Some(cancel);
+                existing.may_control = may_control;
+                if let Some(link) = existing.link.as_mut() {
+                    link.expires_at = now + TOKEN_TTL;
+                }
+            } else {
+                turns.retain(|t| t.owner != owner);
+                turns.push(LiveTurn {
+                    owner: owner.to_string(),
+                    cancel: Some(cancel),
+                    may_control,
+                    link: None,
+                });
+            }
+        }
         self.shared.broadcast_meta();
     }
 
-    /// The turn is over: its link stops working, and control taken through it goes back.
+    /// A turn finished. Pending Secure Store links for the turn are revoked immediately.
+    /// If the turn was cancelled, the live-view session ends immediately too; otherwise the
+    /// live-view link stays open across turns in the same conversation until `TOKEN_TTL` or
+    /// `session_ended` (e.g. `/new` or shutdown) so the user can watch or guide the browser
+    /// between turns.
     pub(crate) fn turn_ended(&self, owner: &str) {
+        lock(&self.shared.secrets).retain(|s| s.owner != owner);
+        let was_cancelled = {
+            let mut turns = lock(&self.shared.turns);
+            let mut cancelled = false;
+            for turn in turns.iter_mut().filter(|t| t.owner == owner) {
+                if turn.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    cancelled = true;
+                } else {
+                    turn.cancel = None;
+                }
+            }
+            cancelled
+        };
+        if was_cancelled {
+            self.session_ended(owner);
+            return;
+        }
+        // Release any active takeover from the finished turn so the next turn starts unblocked;
+        // the viewer link stays open so the person can still watch or tap Take control again.
+        let held = lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner);
+        if held {
+            self.shared.release_control();
+        }
+        self.shared.broadcast_meta();
+    }
+
+    /// End the channel's conversation live-view session (on `/new`, stop/cancel, or channel
+    /// shutdown): its link stops working at once and control goes back to the agent.
+    pub(crate) fn session_ended(&self, owner: &str) {
         let none_left = {
             let mut turns = lock(&self.shared.turns);
             turns.retain(|t| t.owner != owner);
@@ -459,7 +516,7 @@ impl LiveServer {
         };
         lock(&self.shared.secrets).retain(|s| s.owner != owner);
         if none_left {
-            // The next turn's viewer must not open on the last page of this one.
+            // The next conversation's viewer must not open on the last page of this one.
             self.shared.frames_tx.send_modify(|f| f.preview = None);
         }
         let held = lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner);
@@ -766,6 +823,7 @@ where
                 frame = Some(rx.borrow().clone()).filter(ready);
             }
             let ctrl = if shared.controlled_by(&access.owner) { "1" } else { "0" };
+            let running = if access.cancel.is_some() { "1" } else { "0" };
             match frame {
                 Some(FrameState { seq, preview: Some(p), activity }) => {
                     let seq_s = seq.to_string();
@@ -778,11 +836,19 @@ where
                         ("X-Title", title.as_str()),
                         ("X-Activity", act.as_str()),
                         ("X-Control", ctrl),
+                        ("X-Running", running),
                     ];
                     let _ = write_response(&mut stream, "200 OK", "image/jpeg", &extra, &p.jpeg).await;
                 }
                 _ => {
-                    let _ = write_response(&mut stream, "204 No Content", "text/plain", &[("X-Control", ctrl)], b"").await;
+                    let _ = write_response(
+                        &mut stream,
+                        "204 No Content",
+                        "text/plain",
+                        &[("X-Control", ctrl), ("X-Running", running)],
+                        b"",
+                    )
+                    .await;
                 }
             }
         }
@@ -820,7 +886,7 @@ where
                 }
             } else if shared.controlled_by(&access.owner) {
                 shared.release_control();
-                shared.set_activity("Resuming agent...");
+                shared.set_activity(if access.cancel.is_some() { "Resuming agent..." } else { "Completed" });
             }
             shared.wake_pump.notify_one();
             respond_json(&mut stream, "200 OK", json!({ "control": shared.controlled_by(&access.owner) })).await;
@@ -877,8 +943,11 @@ where
             }
         }
         (true, "stop") => {
-            // Only the turn this link was made for. Cancelling it also ends the link.
-            access.cancel.cancel();
+            // Only the channel session this link was made for. Stopping ends the link too.
+            if let Some(cancel) = &access.cancel {
+                cancel.cancel();
+            }
+            lock(&shared.turns).retain(|t| t.owner != access.owner);
             if lock(&shared.control).as_ref().is_some_and(|c| c.owner == access.owner) {
                 shared.release_control();
             }

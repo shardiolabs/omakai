@@ -143,8 +143,16 @@ async fn a_link_belongs_to_one_running_turn() {
     assert_eq!(live.get(&format!("{url}/control")).await, 404);
     assert!(!cancel.is_cancelled());
 
-    // The turn ends: the link is dead, and the next turn gets another.
+    // When a turn finishes normally, the link stays open across follow-up turns in the same
+    // conversation so the person can inspect or guide the browser between turns.
     live.server.turn_ended("phone");
+    assert_eq!(live.get(&url).await, 200);
+    let (_cancel2, same) = live.turn("phone", true);
+    assert_eq!(same, url, "follow-up turns in the same conversation reuse the live link");
+
+    // Ending the conversation (e.g. /new or channel shutdown) revokes the link at once,
+    // and the next conversation gets a fresh link.
+    live.server.session_ended("phone");
     assert_eq!(live.get(&url).await, 403);
     assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
     let (cancel, next) = live.turn("phone", true);

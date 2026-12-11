@@ -67,6 +67,8 @@ struct Daemon {
     offer_live: Mutex<bool>,
     /// The channel turns the live view was told about, as they began and ended.
     live_turns: Mutex<Vec<String>>,
+    /// Channel names whose live-view conversation sessions were explicitly ended.
+    ended_sessions: Mutex<Vec<String>>,
     /// Secret entry URL offered for `vault__request` during tests.
     secret_url: Mutex<Option<String>>,
     /// Secret request ids revoked by the runner.
@@ -181,6 +183,10 @@ impl Host for Daemon {
 
     fn browser_turn_ended(&self, channel: &str) {
         self.live_turns.lock().unwrap().push(format!("ended {channel}"));
+    }
+
+    fn browser_session_ended(&self, channel: &str) {
+        self.ended_sessions.lock().unwrap().push(channel.to_string());
     }
 
     fn browser_live_url(&self, channel: &str) -> Option<String> {
@@ -302,6 +308,10 @@ async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
     s.say("hello");
     assert_eq!(s.next().await, "echo: hello");
     assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    // Sending /new ends the conversation's live browser session immediately.
+    s.say("/new");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    assert!(s.daemon.ended_sessions.lock().unwrap().iter().any(|c| c == "test"));
     s.stop.cancel();
 }
 
