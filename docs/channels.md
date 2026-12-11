@@ -51,6 +51,8 @@ Answers are shown in the chat app's own formatting: bold, code and links as the 
 
 A question about a change is never reformatted. It shows the command exactly as it will run, character for character, so what you allow is what you read.
 
+A question asked in a channel does not count as a no after two minutes, as one at the desktop does. It waits until you answer it or send `stop`, so you can answer after a meeting. While it waits the model stays loaded and the bar shows an approval waiting; it can also be answered at the desktop. To have an unanswered question count as a no after a while, set `channel_timeout_secs` under `[approvals]` in [`config.toml`](configuration.md).
+
 ## Seeing the browser
 
 With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer. On Telegram the pictures of one turn replace each other in a single message.
@@ -70,7 +72,7 @@ A picture is one moment. To watch Omakai's browser as it works from your phone, 
 omakaid --tailscale
 ```
 
-Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops; after a crash, remove it with `tailscale serve --https=8443 off`.
+Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops. After a crash, the next start of `omakaid` turns off the rule on the port the last run recorded; to do it yourself, run `tailscale serve --https=8443 off`.
 
 - On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
@@ -79,9 +81,13 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
 - Only the browser Omakai started itself is shown, and only web pages.
 
-**Who can use the link.** The link is the only key. It travels through Telegram or WhatsApp, and there is no second check. While it works, anyone who has it and can reach the address sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. With `--tailscale` the address is reachable only from devices on your tailnet, including those of people you share it with. Do not forward the picture or the link.
+**Who can use the link.** The link is the first key: it is made for one request and travels through Telegram or WhatsApp. With `--tailscale` there is a second check. Tailscale Serve tells Omakai which Tailscale user opened the page, and only the user who owns this machine gets in, so another person on a shared tailnet cannot use a forwarded link. To let other logins in, list them: `live_allowed_users = ["you@example.com"]` under `[browser]` replaces the owner. A request with no Tailscale user is refused, and that includes a device that is tagged instead of signed in as a user.
 
-Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network.
+- A machine that is itself tagged has no owner. There the live view stays off until `live_allowed_users` is set; the log says so.
+- The check is about other devices on the tailnet. A program already running on this machine can reach `127.0.0.1:18443` directly and claim any login, so there the link is the only key.
+- While a link works, whoever passes both checks sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. Do not forward the picture or the link.
+
+Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link is the only key and works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network. `live_allowed_users` is still checked if you set it, against the `Tailscale-User-Login` header of each request; that protects only when your proxy sets the header itself and drops the one a client sends, as Tailscale Serve does.
 
 ## Manage
 
@@ -92,6 +98,8 @@ omakai channel enable whatsapp
 omakai channel approvals whatsapp ask         ask in the chat before changes (the default)
 omakai channel approvals whatsapp yolo        make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
+omakai channel send whatsapp "Backup done"    send a message to the channel's own chat
+omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 

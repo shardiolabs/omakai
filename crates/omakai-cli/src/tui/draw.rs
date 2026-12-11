@@ -10,8 +10,9 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, Kind, MENU_ROWS, Menu, Overlay, SessionList};
 use super::mcp::{McpModal, McpTab};
 use super::picker::Picker;
-use super::spaces::{ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
+use super::schedule::{Confirm, ScheduleOverlay};
 use super::skills::{SkillsModal, SkillsView};
+use super::spaces::{ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
 use super::vault::{self, AddField, SecretPromptField, SecretPromptModal, VaultMode, VaultOverlay};
 use crate::render;
 
@@ -280,6 +281,10 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
                 skills_detail(frame, inner, modal, detail, *scroll);
             }
         },
+        Overlay::Schedule(ov) => {
+            let inner = popup(frame, transcript, " Triggers & Schedules ", ov.items.len().max(1) + 6);
+            schedule_overlay(frame, inner, ov);
+        }
     }
 }
 
@@ -738,6 +743,88 @@ fn mcp_modal(frame: &mut Frame, area: Rect, modal: &McpModal) {
     frame.render_widget(Paragraph::new(Line::styled(modal.footer(), footer_style)).wrap(wrap), footer_area);
 }
 
+fn schedule_overlay(frame: &mut Frame, area: Rect, ov: &ScheduleOverlay) {
+    let [list_area, _, detail_area, _, footer_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let width = usize::from(list_area.width);
+    let room = usize::from(list_area.height);
+    if ov.items.is_empty() {
+        let empty = Line::styled(
+            render::truncate("Nothing is scheduled. To add a trigger, see: omakai trigger add --help", width),
+            dim(),
+        );
+        frame.render_widget(Paragraph::new(empty), list_area);
+    } else {
+        let name_w = ov.items.iter().map(|s| s.name.width()).max().unwrap_or(0);
+        let sched_w = ov.items.iter().map(|s| s.schedule.width()).max().unwrap_or(0);
+        let first = (ov.selected + 1).saturating_sub(room);
+        let lines: Vec<Line> = ov
+            .items
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(room)
+            .map(|(i, item)| {
+                let selected = i == ov.selected;
+                let marker = if selected { "› " } else { "  " };
+                let (badge, badge_style) = if item.enabled {
+                    ("[on]  ", Style::new().fg(Color::Green))
+                } else if item.done_once {
+                    ("[done]", dim())
+                } else {
+                    ("[off] ", Style::new().fg(Color::Yellow))
+                };
+                let name_style = match (selected, item.enabled) {
+                    (true, true) => Style::new().add_modifier(Modifier::BOLD),
+                    (true, false) => Style::new().add_modifier(Modifier::BOLD | Modifier::DIM),
+                    (false, false) => dim(),
+                    (false, true) => Style::new(),
+                };
+                let prefix_w = 2 + 6 + 2 + name_w + 2 + sched_w + 2;
+                let tail = render::truncate(&item.next, width.saturating_sub(prefix_w));
+                Line::from(vec![
+                    Span::styled(marker, name_style),
+                    Span::styled(format!("{badge}  "), badge_style),
+                    Span::styled(format!("{:<name_w$}  ", item.name), name_style),
+                    Span::styled(format!("{:<sched_w$}  ", item.schedule), if selected { Style::new() } else { dim() }),
+                    Span::styled(tail, dim()),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if let Some(item) = ov.current() {
+        let line1 = match &item.condition {
+            Some(cond) => format!("{}  ({cond})", item.action),
+            None => item.action.clone(),
+        };
+        let detail = vec![
+            Line::styled(render::truncate(&line1, width), dim()),
+            Line::styled(render::truncate(&format!("last: {}", item.last), width), dim()),
+        ];
+        frame.render_widget(Paragraph::new(detail), detail_area);
+    }
+
+    let ask = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let (footer_text, footer_style) = match (&ov.confirm, &ov.message) {
+        (Some(Confirm::Remove(name)), _) => (format!("Remove `{name}`?  [y]es  [n]o"), ask),
+        (Some(Confirm::Run(name)), _) => (format!("Run `{name}` now?  [y]es  [n]o"), ask),
+        // What the command answered, which may be that it failed: no colour claims otherwise.
+        (None, Some(msg)) => (msg.clone(), Style::new()),
+        (None, None) if ov.items.is_empty() => ("Esc close".to_string(), dim()),
+        (None, None) => ("Space pause/resume · r run now · d remove · Esc close".to_string(), dim()),
+    };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&footer_text, width), footer_style)), footer_area);
+}
+
 fn skills_list(frame: &mut Frame, area: Rect, modal: &SkillsModal) {
     let [rows_area, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let room = usize::from(rows_area.height);
@@ -906,7 +993,7 @@ mod tests {
         app.input = "/tr".into();
         let lines = screen(&mut app, 60, 10);
         assert_eq!(lines[5], "› /trigger   /trigger list, run, log, show, enable, disable…");
-        assert_eq!(lines[6], "  /triggers  list the triggers");
+        assert_eq!(lines[6], "  /triggers  manage schedules, reminders and watches");
         assert_eq!(lines[7], "─".repeat(60));
         assert_eq!(lines[8], "> /tr");
         // A long list scrolls with the highlighted row, and a small window keeps its input.
@@ -1178,5 +1265,72 @@ mod tests {
         let rendered = screen(&mut app, 80, 6).join("\n");
         assert!(rendered.contains("terminal too small") && !rendered.contains("[y]es"), "{rendered}");
         assert!(app.approval_hidden);
+    }
+
+    #[test]
+    fn schedule_overlay_renders_items_conditions_and_delete_confirmation() {
+        use crate::tui::schedule::{ScheduleItem, ScheduleOverlay};
+        let mut app = App::new(false, None);
+        let items = vec![
+            ScheduleItem {
+                name: "my-tasks-9am".into(),
+                schedule: "daily at 09:00".into(),
+                action: "asks Omakai: List my open tasks".into(),
+                condition: Some("if there is a task with my name".into()),
+                next: "in 10h 15m".into(),
+                enabled: true,
+                done_once: false,
+                last: "skipped: condition not met".into(),
+            },
+            ScheduleItem {
+                name: "take-vitamins".into(),
+                schedule: "once at 07:00".into(),
+                action: "reminds: Take your vitamins".into(),
+                condition: None,
+                next: "done".into(),
+                enabled: false,
+                done_once: true,
+                last: "ok: Take your vitamins".into(),
+            },
+            ScheduleItem {
+                name: "watch-budget".into(),
+                schedule: "watch budget.xlsx".into(),
+                action: "asks Omakai: check new rows".into(),
+                condition: None,
+                next: "paused".into(),
+                enabled: false,
+                done_once: false,
+                last: "not run yet".into(),
+            },
+        ];
+        let mut ov = ScheduleOverlay::new(items);
+        app.overlay = Overlay::Schedule(ov.clone());
+        let rendered = screen(&mut app, 96, 24).join("\n");
+        assert!(rendered.contains("Triggers & Schedules"), "{rendered}");
+        assert!(rendered.contains("[on]") && rendered.contains("my-tasks-9am") && rendered.contains("daily at 09:00"), "{rendered}");
+        assert!(rendered.contains("[done]") && rendered.contains("take-vitamins"), "{rendered}");
+        assert!(rendered.contains("[off]") && rendered.contains("watch-budget"), "{rendered}");
+        assert!(rendered.contains("if there is a task with my name"), "{rendered}");
+        assert!(rendered.contains("skipped: condition not met"), "{rendered}");
+
+        ov.confirm = Some(Confirm::Remove("my-tasks-9am".into()));
+        app.overlay = Overlay::Schedule(ov.clone());
+        let confirm = screen(&mut app, 96, 24).join("\n");
+        assert!(confirm.contains("Remove `my-tasks-9am`?  [y]es  [n]o"), "{confirm}");
+        ov.confirm = Some(Confirm::Run("my-tasks-9am".into()));
+        app.overlay = Overlay::Schedule(ov.clone());
+        let confirm = screen(&mut app, 96, 24).join("\n");
+        assert!(confirm.contains("Run `my-tasks-9am` now?  [y]es  [n]o"), "{confirm}");
+        // A full list in a window too small for it still draws.
+        for (w, h) in [(20, 6), (4, 3), (1, 1)] {
+            assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
+        }
+
+        app.overlay = Overlay::Schedule(ScheduleOverlay::new(vec![]));
+        let empty = screen(&mut app, 96, 24).join("\n");
+        assert!(empty.contains("Nothing is scheduled. To add a trigger, see: omakai trigger add --help"), "{empty}");
+        for (w, h) in [(20, 6), (4, 3), (1, 1)] {
+            assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
+        }
     }
 }

@@ -113,7 +113,8 @@ impl Host for Daemon {
         }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, site: params.text.contains("site").then(|| "shop.example".to_string()) };
+            let always_ask = !params.text.contains("session");
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask, site: params.text.contains("site").then(|| "shop.example".to_string()) };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
@@ -356,6 +357,14 @@ async fn an_approval_is_asked_in_the_chat_and_answered_with_yes() {
     assert_eq!(s.next().await, "Changed.");
     assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "the yes was not sent to the model");
+
+    // When session-allow is permitted (`always_ask == false`), tell the user `always` is available.
+    s.say("change session");
+    let q2 = s.next().await;
+    assert!(q2.contains("Reply yes, always (for this chat), or no."), "{q2}");
+    s.say("always");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().last(), Some(&("a1".to_string(), Decision::AllowSession)));
 }
 
 #[tokio::test]
@@ -1228,4 +1237,105 @@ async fn typing_indicator_refreshes_while_working_and_pauses_while_waiting_for_a
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(pings.load(Ordering::SeqCst) > paused_count, "answering approval should re-light typing indicator");
     stop.cancel();
+}
+
+#[tokio::test]
+async fn send_to_delivers_to_enabled_channel_and_refuses_disabled_or_missing() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":7}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+
+    // Missing channel fails clearly.
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "hi").await.unwrap_err();
+    assert!(err.to_string().contains("no channel named `telegram`"), "{err}");
+
+    let mut file = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(4242), base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &file).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+
+    // Enabled channel delivers formatted Markdown.
+    omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "**morning-brief**\n\nAll green.").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendMessage "));
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+        assert_eq!(body["chat_id"], 4242);
+        assert_eq!(body["text"], "<b>morning-brief</b>\n\nAll green.");
+    }
+
+    // Disabled channel refuses without contacting the service.
+    file.enabled = false;
+    store::save(&cfg, "telegram", &file).unwrap();
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "should not send").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (wa_base, wa_seen) = fake_service(|path| {
+        if path == "/media" {
+            r#"{"id":"media-42"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.1"}]}"#.into()
+        }
+    })
+    .await;
+    let (tg_base, tg_seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":9}}"#.into()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    // Fake PNG file.
+    let chart = dir.path().join("memory-breakdown.png");
+    std::fs::write(&chart, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+
+    // WhatsApp channel with an existing user cursor.
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &chart, "**Memory at 82%**\nTop: chrome 4.2 GiB")
+        .await
+        .unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /media "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"image/png"));
+        assert!(contains(&seen[0].1, b"memory-breakdown.png"));
+        assert!(contains(&seen[0].1, b"fake-png-bytes"));
+        assert!(seen[1].0.starts_with("POST /messages "), "{}", seen[1].0);
+        let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+        assert_eq!(body["to"], "user:1");
+        assert_eq!(body["type"], "image");
+        assert_eq!(body["image"]["id"], "media-42");
+        assert_eq!(body["image"]["caption"], "*Memory at 82%*\nTop: chrome 4.2 GiB");
+    }
+
+    // Telegram channel delivers via multipart sendPhoto.
+    let tg = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(777), base_url: tg_base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &tg).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+    omakai_channels::send_image_to_in_dirs(&cfg, &state, "telegram", &chart, "**Memory at 82%**").await.unwrap();
+    {
+        let seen = tg_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendPhoto "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"image/png"));
+        assert!(contains(&seen[0].1, b"<b>Memory at 82%</b>"));
+    }
+
+    // Rejects unsupported formats cleanly before hitting the network.
+    let txt = dir.path().join("notes.txt");
+    std::fs::write(&txt, b"hello").unwrap();
+    let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &txt, "hi").await.unwrap_err();
+    assert!(err.to_string().contains("Unsupported image format"), "{err}");
 }

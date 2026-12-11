@@ -5,6 +5,7 @@ pub mod app;
 mod draw;
 pub mod mcp;
 pub mod picker;
+pub mod schedule;
 pub mod skills;
 pub mod vault;
 pub mod spaces;
