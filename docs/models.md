@@ -12,7 +12,7 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 Omakai ships two `llamacpp` recipes for an 8 GB NVIDIA GPU and marks the model it suggests for your machine in `omakai model`:
 
-- **`gemma4-26b-8gib`** (recommended on an 8 GB GPU with 16 GB or more of RAM): Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 6.7 GB peak VRAM, 13.5 GB download. Thinking is off by default so tool calls answer quickly without a 1.5-bit quantization penalty.
+- **`gemma4-26b-8gib`** (recommended on an 8 GB GPU with 16 GB or more of RAM): Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 6.7 GB peak VRAM, 13.5 GB download. Thinking is off by default so tool calls answer quickly.
 - **`qwen4-35b-a3b-8gib`** (8 GB GPU with 20 GB or more of RAM): Qwen4 35B-A3B `UD-IQ1_S`, 32k context, about 40 tokens a second, 6.8 GB peak VRAM, 20 GB download.
 - **Otherwise:** one of Omarchy's local models that is already set up.
 
