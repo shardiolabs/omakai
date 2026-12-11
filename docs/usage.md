@@ -21,7 +21,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
 | `/spaces` / `/space <name>` | switch, create, or detach the active Space (`/space off`; `/space list`, `new`, `show`, `instructions`, `remove`) |
 | `/artifacts` | browse artifacts in the active Space and open them in the preview panel (`/artifact list`, `show`, `history`, `diff`, `open`, `remove`) |
-| `/schedule` / `/triggers` | open the interactive Triggers & Schedules modal in chat (pause/resume, run, cancel; or `/trigger run\|log\|show\|enable\|disable\|remove <name>`) |
+| `/triggers` / `/schedule` | a window with the triggers in the chat, to pause, run or remove one; the list in the widget (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |

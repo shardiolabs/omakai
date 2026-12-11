@@ -1,5 +1,8 @@
 //! Interactive `/schedule` overlay in the chat: see active schedules, reminders and watched
-//! files, pause or resume one, run one now, or cancel (delete) one with confirmation.
+//! files, pause or resume one, and run or remove one after a yes.
+//!
+//! The overlay only reads the trigger files. Every change goes through the `omakai trigger`
+//! command, so the chat and the command line cannot drift apart.
 
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -61,23 +64,36 @@ pub enum ScheduleOutcome {
     Remove(String),
 }
 
+/// What is waiting for a yes: neither runs on one key press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    Run(String),
+    Remove(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleOverlay {
     pub items: Vec<ScheduleItem>,
     pub selected: usize,
-    pub confirm_delete: Option<String>,
+    pub confirm: Option<Confirm>,
     pub message: Option<String>,
 }
 
 impl ScheduleOverlay {
     pub fn load() -> Self {
+        Self::new(Self::read_items())
+    }
+
+    /// The triggers as they are on disk now. A file that cannot be read is left out without
+    /// a word: printing here would land in the middle of the chat screen, and
+    /// `omakai trigger list` says what is wrong with it.
+    pub fn read_items() -> Vec<ScheduleItem> {
         let now = triggers::now();
-        let items = triggers::load_all().iter().map(|t| ScheduleItem::from_trigger(t, now)).collect();
-        Self::new(items)
+        triggers::load_each().into_iter().filter_map(|(_, loaded)| loaded.ok()).map(|t| ScheduleItem::from_trigger(&t, now)).collect()
     }
 
     pub fn new(items: Vec<ScheduleItem>) -> Self {
-        Self { items, selected: 0, confirm_delete: None, message: None }
+        Self { items, selected: 0, confirm: None, message: None }
     }
 
     pub fn refresh(&mut self, items: Vec<ScheduleItem>, message: Option<String>) {
@@ -85,7 +101,7 @@ impl ScheduleOverlay {
         if self.selected >= self.items.len() {
             self.selected = self.items.len().saturating_sub(1);
         }
-        self.confirm_delete = None;
+        self.confirm = None;
         self.message = message;
     }
 
@@ -94,14 +110,17 @@ impl ScheduleOverlay {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> ScheduleOutcome {
-        if let Some(name) = self.confirm_delete.clone() {
+        if let Some(confirm) = self.confirm.clone() {
             return match key.code {
                 KeyCode::Char('y' | 'Y') => {
-                    self.confirm_delete = None;
-                    ScheduleOutcome::Remove(name)
+                    self.confirm = None;
+                    match confirm {
+                        Confirm::Run(name) => ScheduleOutcome::Run(name),
+                        Confirm::Remove(name) => ScheduleOutcome::Remove(name),
+                    }
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.confirm_delete = None;
+                    self.confirm = None;
                     ScheduleOutcome::Stay
                 }
                 _ => ScheduleOutcome::Stay,
@@ -125,13 +144,15 @@ impl ScheduleOverlay {
                 let Some(item) = self.current() else { return ScheduleOutcome::Stay };
                 ScheduleOutcome::Toggle { name: item.name.clone(), enabled: !item.enabled }
             }
-            KeyCode::Char('r') | KeyCode::Enter => {
-                let Some(item) = self.current() else { return ScheduleOutcome::Stay };
-                ScheduleOutcome::Run(item.name.clone())
+            KeyCode::Char('r') => {
+                if let Some(item) = self.current() {
+                    self.confirm = Some(Confirm::Run(item.name.clone()));
+                }
+                ScheduleOutcome::Stay
             }
             KeyCode::Char('d' | 'x') | KeyCode::Delete => {
                 if let Some(item) = self.current() {
-                    self.confirm_delete = Some(item.name.clone());
+                    self.confirm = Some(Confirm::Remove(item.name.clone()));
                 }
                 ScheduleOutcome::Stay
             }
@@ -183,18 +204,36 @@ mod tests {
         // Space toggles pause/resume.
         assert_eq!(ov.on_key(key(KeyCode::Char(' '))), ScheduleOutcome::Toggle { name: "take-vitamins".into(), enabled: false });
 
-        // `r` runs now.
-        assert_eq!(ov.on_key(key(KeyCode::Char('r'))), ScheduleOutcome::Run("take-vitamins".into()));
+        // `r` asks first, and only a yes runs it. Enter runs nothing.
+        assert_eq!(ov.on_key(key(KeyCode::Enter)), ScheduleOutcome::Stay);
+        assert_eq!(ov.confirm, None);
+        assert_eq!(ov.on_key(key(KeyCode::Char('r'))), ScheduleOutcome::Stay);
+        assert_eq!(ov.confirm, Some(Confirm::Run("take-vitamins".into())));
+        for other in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('r'), KeyCode::Down] {
+            assert_eq!(ov.on_key(key(other)), ScheduleOutcome::Stay);
+            assert_eq!(ov.confirm, Some(Confirm::Run("take-vitamins".into())), "{other:?} must not answer");
+        }
+        assert_eq!(ov.on_key(key(KeyCode::Char('y'))), ScheduleOutcome::Run("take-vitamins".into()));
+        assert_eq!(ov.confirm, None);
 
-        // `d` asks for confirmation first; `n` aborts, `y` cancels/removes.
+        // `d` asks for confirmation first; `n` aborts, `y` removes.
         assert_eq!(ov.on_key(key(KeyCode::Char('d'))), ScheduleOutcome::Stay);
-        assert_eq!(ov.confirm_delete.as_deref(), Some("take-vitamins"));
+        assert_eq!(ov.confirm, Some(Confirm::Remove("take-vitamins".into())));
         assert_eq!(ov.on_key(key(KeyCode::Char('n'))), ScheduleOutcome::Stay);
-        assert_eq!(ov.confirm_delete, None);
+        assert_eq!(ov.confirm, None);
 
         assert_eq!(ov.on_key(key(KeyCode::Char('d'))), ScheduleOutcome::Stay);
         assert_eq!(ov.on_key(key(KeyCode::Char('y'))), ScheduleOutcome::Remove("take-vitamins".into()));
 
         assert_eq!(ov.on_key(key(KeyCode::Esc)), ScheduleOutcome::Close);
+    }
+
+    #[test]
+    fn nothing_happens_on_an_empty_list() {
+        let mut ov = ScheduleOverlay::new(vec![]);
+        for code in [KeyCode::Char(' '), KeyCode::Char('r'), KeyCode::Char('d'), KeyCode::Enter, KeyCode::Down, KeyCode::Up] {
+            assert_eq!(ov.on_key(key(code)), ScheduleOutcome::Stay);
+            assert_eq!(ov.confirm, None);
+        }
     }
 }

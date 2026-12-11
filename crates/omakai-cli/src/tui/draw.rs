@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, Kind, MENU_ROWS, Menu, Overlay, SessionList};
 use super::mcp::{McpModal, McpTab};
 use super::picker::Picker;
-use super::schedule::ScheduleOverlay;
+use super::schedule::{Confirm, ScheduleOverlay};
 use super::skills::{SkillsModal, SkillsView};
 use super::spaces::{ArtifactOverlay, NewSpaceField, SpaceMode, SpaceOverlay};
 use super::vault::{self, AddField, SecretPromptField, SecretPromptModal, VaultMode, VaultOverlay};
@@ -757,7 +757,7 @@ fn schedule_overlay(frame: &mut Frame, area: Rect, ov: &ScheduleOverlay) {
     let room = usize::from(list_area.height);
     if ov.items.is_empty() {
         let empty = Line::styled(
-            render::truncate("No scheduled tasks yet. Ask Omakai in chat to schedule a briefing, reminder, or file watch.", width),
+            render::truncate("Nothing is scheduled. To add a trigger, see: omakai trigger add --help", width),
             dim(),
         );
         frame.render_widget(Paragraph::new(empty), list_area);
@@ -813,17 +813,14 @@ fn schedule_overlay(frame: &mut Frame, area: Rect, ov: &ScheduleOverlay) {
         frame.render_widget(Paragraph::new(detail), detail_area);
     }
 
-    let (footer_text, footer_style) = if let Some(name) = &ov.confirm_delete {
-        (
-            format!("Cancel and remove `{name}`?  [y]es  [n]o"),
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        )
-    } else if let Some(msg) = &ov.message {
-        (msg.clone(), Style::new().fg(Color::Green))
-    } else if ov.items.is_empty() {
-        ("Esc close".to_string(), dim())
-    } else {
-        ("Space pause/resume · r run now · d cancel/remove · Esc close".to_string(), dim())
+    let ask = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let (footer_text, footer_style) = match (&ov.confirm, &ov.message) {
+        (Some(Confirm::Remove(name)), _) => (format!("Remove `{name}`?  [y]es  [n]o"), ask),
+        (Some(Confirm::Run(name)), _) => (format!("Run `{name}` now?  [y]es  [n]o"), ask),
+        // What the command answered, which may be that it failed: no colour claims otherwise.
+        (None, Some(msg)) => (msg.clone(), Style::new()),
+        (None, None) if ov.items.is_empty() => ("Esc close".to_string(), dim()),
+        (None, None) => ("Space pause/resume · r run now · d remove · Esc close".to_string(), dim()),
     };
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(&footer_text, width), footer_style)), footer_area);
 }
@@ -1316,14 +1313,22 @@ mod tests {
         assert!(rendered.contains("if there is a task with my name"), "{rendered}");
         assert!(rendered.contains("skipped: condition not met"), "{rendered}");
 
-        ov.confirm_delete = Some("my-tasks-9am".into());
-        app.overlay = Overlay::Schedule(ov);
+        ov.confirm = Some(Confirm::Remove("my-tasks-9am".into()));
+        app.overlay = Overlay::Schedule(ov.clone());
         let confirm = screen(&mut app, 96, 24).join("\n");
-        assert!(confirm.contains("Cancel and remove `my-tasks-9am`?"), "{confirm}");
+        assert!(confirm.contains("Remove `my-tasks-9am`?  [y]es  [n]o"), "{confirm}");
+        ov.confirm = Some(Confirm::Run("my-tasks-9am".into()));
+        app.overlay = Overlay::Schedule(ov.clone());
+        let confirm = screen(&mut app, 96, 24).join("\n");
+        assert!(confirm.contains("Run `my-tasks-9am` now?  [y]es  [n]o"), "{confirm}");
+        // A full list in a window too small for it still draws.
+        for (w, h) in [(20, 6), (4, 3), (1, 1)] {
+            assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
+        }
 
         app.overlay = Overlay::Schedule(ScheduleOverlay::new(vec![]));
         let empty = screen(&mut app, 96, 24).join("\n");
-        assert!(empty.contains("No scheduled tasks yet"), "{empty}");
+        assert!(empty.contains("Nothing is scheduled. To add a trigger, see: omakai trigger add --help"), "{empty}");
         for (w, h) in [(20, 6), (4, 3), (1, 1)] {
             assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
         }

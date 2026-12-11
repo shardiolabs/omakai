@@ -579,35 +579,18 @@ impl App {
                 match ov.on_key(key) {
                     ScheduleOutcome::Stay => {}
                     ScheduleOutcome::Close => self.overlay = Overlay::None,
+                    // Each change is the `omakai trigger` command itself, so the timer is looked
+                    // after as it is from a terminal. The list is read again when it has answered.
                     ScheduleOutcome::Toggle { name, enabled } => {
-                        let msg = match crate::triggers::load(&name).and_then(|mut t| {
-                            t.enabled = enabled;
-                            crate::triggers::save(&t)
-                        }) {
-                            Ok(()) => format!("`{name}` is {}.", if enabled { "active" } else { "paused" }),
-                            Err(e) => format!("Could not update `{name}`: {e:#}"),
-                        };
-                        let fresh = ScheduleOverlay::load().items;
-                        if let Overlay::Schedule(ov) = &mut self.overlay {
-                            ov.refresh(fresh, Some(msg));
-                        }
+                        let verb = if enabled { "enable" } else { "disable" };
+                        self.run_cli(&format!("trigger {verb} {name}"), vec!["trigger".into(), verb.into(), name]);
                     }
                     ScheduleOutcome::Run(name) => {
                         self.overlay = Overlay::None;
-                        self.run_cli(&format!("schedule run {name}"), vec!["trigger".into(), "run".into(), name]);
+                        self.run_cli(&format!("trigger run {name}"), vec!["trigger".into(), "run".into(), name]);
                     }
                     ScheduleOutcome::Remove(name) => {
-                        let msg = match crate::triggers::remove(&name) {
-                            Ok(()) => {
-                                self.notice(format!("Cancelled scheduled task `{name}`."));
-                                format!("Removed `{name}`.")
-                            }
-                            Err(e) => format!("Could not remove `{name}`: {e:#}"),
-                        };
-                        let fresh = ScheduleOverlay::load().items;
-                        if let Overlay::Schedule(ov) = &mut self.overlay {
-                            ov.refresh(fresh, Some(msg));
-                        }
+                        self.run_cli(&format!("trigger remove {name}"), vec!["trigger".into(), "remove".into(), name]);
                     }
                 }
                 return vec![];
@@ -967,6 +950,10 @@ impl App {
     /// The loop ran an `omakai` command for a slash command: show what it printed.
     pub fn on_command_output(&mut self, output: String) {
         let output = output.trim_end();
+        // A command the schedule window started has answered: show its triggers as they are now.
+        if let Overlay::Schedule(overlay) = &mut self.overlay {
+            overlay.refresh(ScheduleOverlay::read_items(), output.lines().next().map(str::to_string));
+        }
         self.entries.push(Entry::Output(if output.is_empty() { "Done.".to_string() } else { output.to_string() }));
         self.scroll = 0;
     }
@@ -2776,23 +2763,33 @@ mod tests {
             }])
         };
 
-        // Space toggles inside the overlay and reports feedback in-place.
+        let argv = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        app.to_run.clear();
+
+        // Space pauses through `omakai trigger disable`; the window stays open and shows the answer.
         app.overlay = Overlay::Schedule(sample());
         assert!(app.on_key(key(KeyCode::Char(' '))).is_empty());
-        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.message.is_some()));
+        assert_eq!(app.to_run.pop(), argv(&["trigger", "disable", "nonexistent-test-schedule-xyz"]));
+        app.on_command_output("nonexistent-test-schedule-xyz is paused.\n".into());
+        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.message.as_deref() == Some("nonexistent-test-schedule-xyz is paused.")));
 
-        // `d` asks for confirmation; `y` attempts cancellation inside the overlay.
+        // `d` alone removes nothing; after a `y` it is `omakai trigger remove`.
         app.overlay = Overlay::Schedule(sample());
         assert!(app.on_key(key(KeyCode::Char('d'))).is_empty());
-        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.confirm_delete.as_deref() == Some("nonexistent-test-schedule-xyz")));
+        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.confirm.is_some()));
+        assert!(app.to_run.is_empty());
         assert!(app.on_key(key(KeyCode::Char('y'))).is_empty());
-        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.confirm_delete.is_none() && ov.message.is_some()));
+        assert_eq!(app.to_run.pop(), argv(&["trigger", "remove", "nonexistent-test-schedule-xyz"]));
 
-        // `r` closes the overlay and queues `omakai trigger run <name>`.
+        // `r` alone runs nothing, and neither does Enter; after a `y` the window closes and
+        // `omakai trigger run <name>` is queued.
         app.overlay = Overlay::Schedule(sample());
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
         assert!(app.on_key(key(KeyCode::Char('r'))).is_empty());
+        assert!(app.to_run.is_empty());
+        assert!(app.on_key(key(KeyCode::Char('y'))).is_empty());
         assert_eq!(app.overlay, Overlay::None);
-        assert_eq!(app.to_run.pop(), Some(vec!["trigger".into(), "run".into(), "nonexistent-test-schedule-xyz".into()]));
+        assert_eq!(app.to_run.pop(), argv(&["trigger", "run", "nonexistent-test-schedule-xyz"]));
 
         // Esc closes.
         app.overlay = Overlay::Schedule(sample());
