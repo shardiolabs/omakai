@@ -51,6 +51,8 @@ Answers are shown in the chat app's own formatting: bold, code and links as the 
 
 A question about a change is never reformatted. It shows the command exactly as it will run, character for character, so what you allow is what you read.
 
+A question asked in a channel does not count as a no after two minutes, as one at the desktop does. It waits until you answer it or send `stop`, so you can answer after a meeting. While it waits the model stays loaded and the bar shows an approval waiting; it can also be answered at the desktop. To have an unanswered question count as a no after a while, set `channel_timeout_secs` under `[approvals]` in [`config.toml`](configuration.md).
+
 ## Seeing the browser
 
 With [browser navigation](browser.md) on, a request from the chat can send Omakai to a web page. You are not at the screen, so the chat can get a picture of the page with its title and site name under it: after Omakai opens a page, and after a click, typed text, key press or history step changes it. Pictures are a few seconds apart at least; when the page changes faster than that, the last page is shown just before the answer. On Telegram the pictures of one turn replace each other in a single message.

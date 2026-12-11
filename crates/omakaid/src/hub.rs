@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use omakai_core::{Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester};
 use omakai_proto::{Approval, Decision, KeepMode, SecretRequest, State, Status};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -23,6 +23,8 @@ struct Inner {
     pending: BTreeMap<String, Pending>,
     pending_secrets: BTreeMap<String, PendingSecret>,
     busy: Vec<String>,
+    /// Active sessions whose running turn came from an async channel (WhatsApp / Telegram).
+    channel_sessions: BTreeSet<String>,
     keep: KeepMode,
     asleep: Option<String>,
     loading: bool,
@@ -33,7 +35,8 @@ pub struct Hub {
     inner: Mutex<Inner>,
     /// Bumped on every change; subscribers recompute the status when it moves.
     changed: watch::Sender<u64>,
-    timeout: Duration,
+    timeout: Option<Duration>,
+    channel_timeout: Option<Duration>,
     notify: bool,
     /// Allow without asking. Set in the config or with `omakai yolo`, which is remembered in `yolo_file`.
     yolo: std::sync::atomic::AtomicBool,
@@ -71,7 +74,8 @@ impl Hub {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             changed: watch::channel(0).0,
-            timeout: Duration::from_secs(config.approvals.timeout_secs),
+            timeout: (config.approvals.timeout_secs > 0).then(|| Duration::from_secs(config.approvals.timeout_secs)),
+            channel_timeout: (config.approvals.channel_timeout_secs > 0).then(|| Duration::from_secs(config.approvals.channel_timeout_secs)),
             notify: config.approvals.notify,
             yolo: std::sync::atomic::AtomicBool::new(match std::fs::read_to_string(&yolo_file).as_deref().map(str::trim) {
                 Ok("on") => true,
@@ -141,18 +145,29 @@ impl Hub {
 
     /// Mark a session as running a turn. False when it already is.
     pub fn begin(&self, session: &str) -> bool {
+        self.begin_origin(session, false)
+    }
+
+    /// Mark a session as running a turn, noting whether it came from an async channel.
+    pub fn begin_origin(&self, session: &str, is_channel: bool) -> bool {
         let mut inner = self.lock();
         if inner.busy.iter().any(|s| s == session) {
             return false;
         }
         inner.busy.push(session.to_string());
+        if is_channel {
+            inner.channel_sessions.insert(session.to_string());
+        }
         drop(inner);
         self.touch();
         true
     }
 
     pub fn end(&self, session: &str) {
-        self.lock().busy.retain(|s| s != session);
+        let mut inner = self.lock();
+        inner.busy.retain(|s| s != session);
+        inner.channel_sessions.remove(session);
+        drop(inner);
         self.touch();
     }
 
@@ -217,7 +232,12 @@ impl Approver for Hub {
         }
         let (answer, wait) = oneshot::channel();
         let id = approval.id.clone();
-        self.lock().pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
+        let is_channel = {
+            let mut inner = self.lock();
+            let ch = inner.channel_sessions.contains(&approval.session);
+            inner.pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
+            ch
+        };
         let _cleanup = PendingGuard { hub: self, id: id.clone() };
         self.touch();
 
@@ -237,10 +257,18 @@ impl Approver for Hub {
             }
         };
 
+        let limit = if is_channel { self.channel_timeout } else { self.timeout };
+        let timed_out = async {
+            match limit {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+
         let decision = tokio::select! {
             answered = wait => answered.unwrap_or(Decision::Deny),
             decision = notification => decision,
-            _ = tokio::time::sleep(self.timeout) => {
+            _ = timed_out => {
                 tracing::info!(approval = %id, "approval timed out; denying");
                 Decision::Deny
             }
@@ -258,12 +286,17 @@ impl SecretRequester for Hub {
         self.lock().pending_secrets.insert(id.clone(), PendingSecret { request, answer });
         self.touch();
 
-        // Give the user enough time to look up a credential in a password manager (at least 10 minutes).
-        let wait_limit = self.timeout.max(Duration::from_secs(600));
+        // Give the user enough time to look up a credential in a password manager (at least 10 minutes, or no limit when timeout_secs = 0).
+        let timed_out = async {
+            match self.timeout {
+                Some(d) => tokio::time::sleep(d.max(Duration::from_secs(600))).await,
+                None => std::future::pending().await,
+            }
+        };
         let outcome = tokio::select! {
             answered = wait => answered.unwrap_or(SecretOutcome::Cancelled),
             _ = cancel.cancelled() => SecretOutcome::Cancelled,
-            _ = tokio::time::sleep(wait_limit) => {
+            _ = timed_out => {
                 tracing::info!(secret_request = %id, "secret request timed out; cancelling");
                 SecretOutcome::Cancelled
             }
@@ -271,5 +304,95 @@ impl SecretRequester for Hub {
         self.lock().pending_secrets.remove(&id);
         self.touch();
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    fn hub(timeout_secs: u64, channel_timeout_secs: u64) -> Arc<Hub> {
+        let mut config = Config::default();
+        config.approvals.timeout_secs = timeout_secs;
+        config.approvals.channel_timeout_secs = channel_timeout_secs;
+        config.approvals.notify = false;
+        Hub::new(&config)
+    }
+
+    /// Marked `always_ask`, so a yolo file in the state directory of the machine running
+    /// the tests cannot answer in the test's place.
+    fn approval(id: &str, session: &str) -> Approval {
+        Approval {
+            id: id.into(),
+            session: session.into(),
+            tool: "shell".into(),
+            summary: "echo hi".into(),
+            reason: "runs a command".into(),
+            always_ask: true,
+            site: None,
+        }
+    }
+
+    // The clock is paused in these tests: a wait of a day takes no time, and nothing
+    // depends on how loaded the machine is.
+
+    #[tokio::test(start_paused = true)]
+    async fn a_desktop_approval_times_out_as_a_no_and_a_channel_one_waits_for_its_answer() {
+        let hub = hub(120, 0);
+
+        assert!(hub.begin("desktop-s"));
+        assert_eq!(hub.request(approval("a-desk", "desktop-s")).await, Decision::Deny);
+        assert!(!hub.resolve("a-desk", Decision::Allow), "a timed-out approval is gone");
+        hub.end("desktop-s");
+
+        assert!(hub.begin_origin("chan-s", true));
+        let h = hub.clone();
+        let ask = tokio::spawn(async move { h.request(approval("a-chan", "chan-s")).await });
+        tokio::time::sleep(DAY).await;
+        assert!(!ask.is_finished(), "nobody answered, so nothing was decided");
+        assert!(hub.resolve("a-chan", Decision::Allow));
+        assert_eq!(ask.await.unwrap(), Decision::Allow);
+        hub.end("chan-s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_approval_with_a_limit_times_out_as_a_no() {
+        let hub = hub(120, 300);
+        assert!(hub.begin_origin("chan-s", true));
+        let started = tokio::time::Instant::now();
+        assert_eq!(hub.request(approval("a-chan", "chan-s")).await, Decision::Deny);
+        assert_eq!(started.elapsed(), Duration::from_secs(300), "the channel's limit, not the desktop's");
+        assert!(!hub.resolve("a-chan", Decision::Allow));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_turn_begun_by_a_channel_gets_the_channel_wait() {
+        let hub = hub(120, 0);
+        // The same session, once the channel's turn is over, run from the desktop.
+        assert!(hub.begin_origin("s", true));
+        hub.end("s");
+        assert!(hub.begin("s"));
+        assert_eq!(hub.request(approval("a1", "s")).await, Decision::Deny);
+        hub.end("s");
+        // A session the hub was never told about is the desktop's.
+        assert_eq!(hub.request(approval("a2", "unknown")).await, Decision::Deny);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_wait_ends_when_the_turn_is_stopped_and_leaves_nothing_pending() {
+        let hub = hub(0, 0);
+        assert!(hub.begin("desktop-s"));
+        let h = hub.clone();
+        let ask = tokio::spawn(async move { h.request(approval("a-desk", "desktop-s")).await });
+        tokio::time::sleep(DAY).await;
+        assert!(!ask.is_finished(), "timeout_secs = 0 waits");
+        // A stopped turn drops the request, as the agent does when its turn is cancelled.
+        ask.abort();
+        let _ = ask.await;
+        assert!(!hub.resolve("a-desk", Decision::Allow), "a late yes finds nothing to allow");
+        hub.end("desktop-s");
+        assert!(!hub.busy());
     }
 }

@@ -47,7 +47,8 @@ start_timeout_secs = 300
 stop_timeout_secs = 60
 
 [approvals]
-timeout_secs = 120             # an unanswered request counts as a no
+timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
+channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 yolo = false                   # allow everything that would ask
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
