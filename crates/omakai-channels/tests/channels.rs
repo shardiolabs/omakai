@@ -975,6 +975,12 @@ async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400(
 /// A chat service on a local port that answers every request with `answer(path)` and keeps
 /// what it was sent, whole: a picture does not fit in one read.
 async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    fake_service_with(move |path, _| (200, answer(path))).await
+}
+
+/// [`fake_service`] whose answer also sees what was sent and chooses the status.
+async fn fake_service_with(answer: impl Fn(&str, &[u8]) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    let answer = Arc::new(answer);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -983,6 +989,7 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let keep = keep.clone();
+            let answer = answer.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -1011,11 +1018,11 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
                 }
                 let head = String::from_utf8_lossy(&request[..head_end]).to_string();
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                let body = answer(&path);
+                let (status, body) = answer(&path, &request[head_end..]);
                 keep.lock()
                     .unwrap()
                     .push((head, request[head_end..].to_vec()));
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             });
         }
     });
@@ -1690,4 +1697,52 @@ async fn send_file_to_sends_a_document_under_its_own_name_on_whatsapp_and_telegr
     let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "").await.unwrap_err();
     assert!(err.to_string().contains("disabled"), "{err}");
     assert_eq!(wa_seen.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_name() {
+    use omakai_channels::store::{self, ChannelFile};
+    const REFUSED: &str = r#"{"error":{"message":"(#131053) The declared media type is not one WhatsApp can render","code":131053,"type":"OAuthException","error_data":{"messaging_product":"whatsapp","details":"text/html is not a supported media type"}}}"#;
+    // Like the service: it goes by the declared type, and takes only a few.
+    let (base, seen) = fake_service_with(|path, body| {
+        if path != "/media" {
+            (200, r#"{"messages":[{"id":"wamid.1"}]}"#.into())
+        } else if contains(body, b"application/octet-stream") || contains(body, b"application/pdf") {
+            (200, r#"{"id":"media-9"}"#.into())
+        } else {
+            (400, REFUSED.into())
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    let page = dir.path().join("snake.html");
+    std::fs::write(&page, b"<!doctype html><h1>snake</h1>").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &page, "The game").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "refused upload, upload as plain bytes, message");
+        assert!(contains(&seen[0].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"application/octet-stream") && !contains(&seen[1].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"filename=\"snake.html\"") && contains(&seen[1].1, b"<h1>snake</h1>"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[2].1).unwrap();
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-9");
+        assert_eq!(body["document"]["filename"], "snake.html");
+    }
+
+    // A picture is not sent as something else: the refusal is reported, once.
+    let before = seen.lock().unwrap().len();
+    let picture = dir.path().join("chart.png");
+    std::fs::write(&picture, b"\x89PNG fake").unwrap();
+    let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
+    assert!(err.to_string().contains("not a supported media type"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
 }
