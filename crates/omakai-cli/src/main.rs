@@ -7,6 +7,7 @@ mod client;
 mod commands;
 mod oneshot;
 mod render;
+mod sudo;
 mod triggers;
 mod tui;
 
@@ -132,6 +133,11 @@ enum Cmd {
     Vault {
         #[command(subcommand)]
         action: Option<VaultCmd>,
+    },
+    /// Let Omakai install packages, update the system and restart services as root: status, setup, remove
+    Sudo {
+        #[command(subcommand)]
+        action: Option<SudoCmd>,
     },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
@@ -366,6 +372,16 @@ pub enum ChannelCmd {
     /// The older spelling of `approvals`: `on` is yolo, `off` is ask
     #[command(hide = true)]
     Yolo { name: String, mode: String },
+}
+
+#[derive(Subcommand)]
+pub enum SudoCmd {
+    /// Say whether Omakai may run anything as root
+    Status,
+    /// Install the root helper and its sudoers rule, and turn root on (asks for your password)
+    Setup,
+    /// Remove the root helper and its sudoers rule (asks for your password)
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -734,6 +750,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Artifact { action } => commands::artifact(action).await?,
         Cmd::Site { action } => commands::site(action).await?,
         Cmd::Vault { action } => commands::vault(action).await?,
+        Cmd::Sudo { action } => sudo::run(action)?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,

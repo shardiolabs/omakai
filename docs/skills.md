@@ -52,6 +52,7 @@ Bundled, `~/.agents/skills`, and Omarchy skills are never deleted by `remove`; u
 | `omarchy-displays` | Monitors, scale, resolution |
 | `omarchy-windows` | Windows and workspaces |
 | `omarchy-troubleshooting` | Wi-Fi, Bluetooth, sound and other problems |
+| `root-commands` | Installing packages, updating the system and restarting services as root; only while [root is turned on](sudo.md) |
 | `find-files` | Finding files by name, content, size or date |
 | `manage-triggers` | Chores on a schedule |
 | `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |

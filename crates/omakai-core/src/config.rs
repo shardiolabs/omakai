@@ -19,6 +19,7 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub spaces: SpacesConfig,
     pub vault: VaultConfig,
+    pub sudo: SudoConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -369,6 +370,27 @@ impl Default for VaultConfig {
         Self { enabled: false, timeout_secs: 60, output_bytes: 8000 }
     }
 }
+
+/// Running a few named things as root. Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SudoConfig {
+    /// Let the `shell` tool install packages, update the system and restart services as
+    /// root, through the helper `omakai sudo setup` installs. Nothing else runs as root.
+    pub enabled: bool,
+    /// Seconds one root command may run. A system update takes far longer than a shell command.
+    pub timeout_secs: u64,
+}
+
+impl Default for SudoConfig {
+    fn default() -> Self {
+        Self { enabled: false, timeout_secs: 1800 }
+    }
+}
+
+/// The root-owned helper sudo is allowed to run without a password. The path is fixed:
+/// the sudoers rule names it, and a path from a file the user can write would not do.
+pub const ROOT_HELPER: &str = "/usr/local/lib/omakai/omakai-root";
 
 impl Config {
     pub fn path() -> PathBuf {

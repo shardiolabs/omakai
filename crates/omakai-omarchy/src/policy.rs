@@ -463,6 +463,111 @@ pub fn shell_risk(command: &str) -> Verdict {
     }
 }
 
+/// [`shell_risk`] for a machine whose owner turned on `[sudo] enabled`: the few things in
+/// [`root_action`] ask instead of being refused. With `sudo_enabled` false this is
+/// `shell_risk`, word for word.
+pub fn shell_risk_with(command: &str, sudo_enabled: bool) -> Verdict {
+    if !sudo_enabled || !mentions_root(command) {
+        return shell_risk(command);
+    }
+    match root_action(command) {
+        Ok(action) => Verdict::ask(format!("it runs as root: {}", action.describe())),
+        Err(why) => Verdict::deny(format!(
+            "blocked: {why}. As root Omakai runs only these, written exactly so and alone on the line: \
+             `sudo pacman -S <packages>`, `sudo pacman -Syu`, `sudo systemctl restart <units>`. \
+             Ask the user to run anything else in a terminal"
+        )),
+    }
+}
+
+fn mentions_root(command: &str) -> bool {
+    segments(command).iter().any(|seg| seg.mentions(&["sudo", "doas", "pkexec"]) || seg.runs("su"))
+}
+
+/// What Omakai may do as root when its owner allowed it. Each is one fixed operation of
+/// the root helper: the command line the model wrote is never handed to a root shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootAction {
+    /// `pacman -S`: install these packages from the configured repositories.
+    Install(Vec<String>),
+    /// `pacman -Syu`: update every package.
+    Update,
+    /// `systemctl restart`: restart these system units.
+    Restart(Vec<String>),
+}
+
+impl RootAction {
+    /// The helper's arguments for this action.
+    pub fn helper_args(&self) -> Vec<String> {
+        match self {
+            Self::Install(names) => std::iter::once("install".to_string()).chain(names.iter().cloned()).collect(),
+            Self::Update => vec!["update".into()],
+            Self::Restart(units) => std::iter::once("restart".to_string()).chain(units.iter().cloned()).collect(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Install(names) => format!("it installs {}", names.join(", ")),
+            Self::Update => "it updates every package on the system".into(),
+            Self::Restart(units) => format!("it restarts {}", units.join(", ")),
+        }
+    }
+}
+
+/// Most names one root command takes.
+const MAX_ROOT_NAMES: usize = 20;
+
+/// Units whose restart ends the session or cuts the machine off from its user.
+const NO_RESTART: &[&str] = &["display-manager", "sddm", "gdm", "lightdm", "greetd", "ly", "systemd-logind", "dbus", "dbus-broker"];
+
+/// Read a whole shell line as one of the root actions, or say why it is not one.
+///
+/// The line must be exactly `sudo [-n] pacman -S ...`, `sudo [-n] pacman -Syu` or
+/// `sudo [-n] systemctl restart ...` and nothing else: no second command, no pipe, no
+/// redirect, no quote, no variable, no path. That is checked on the characters, before any
+/// splitting, so nothing a shell would expand can be in it. Names are package or unit
+/// names only: a word starting with `-` would be an option (`--config`, `--root`, `-U`)
+/// and is refused.
+pub fn root_action(command: &str) -> Result<RootAction, String> {
+    let line = command.trim();
+    if let Some(bad) = line.chars().find(|c| !(c.is_ascii_alphanumeric() || matches!(c, ' ' | '@' | '.' | '_' | '+' | ':' | '-'))) {
+        return Err(format!("a command run as root may hold only letters, digits, spaces and `@._+:-`, and this one has `{}`", bad.escape_default()));
+    }
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+    let rest = match words.as_slice() {
+        ["sudo", "-n", rest @ ..] | ["sudo", rest @ ..] => rest,
+        _ => return Err("only a line that starts with `sudo` can run as root".into()),
+    };
+    let names = |words: &[&str], what: &str| -> Result<Vec<String>, String> {
+        if words.is_empty() {
+            return Err(format!("it names no {what}"));
+        }
+        if words.len() > MAX_ROOT_NAMES {
+            return Err(format!("it names more than {MAX_ROOT_NAMES} {what}s"));
+        }
+        match words.iter().find(|w| w.starts_with('-') || w.starts_with('.') || w.len() > 100) {
+            Some(bad) => Err(format!("`{bad}` is not the name of a {what}")),
+            None => Ok(words.iter().map(|w| w.to_string()).collect()),
+        }
+    };
+    match rest {
+        ["pacman", "-Syu"] | ["pacman", "-Syu", "--noconfirm"] => Ok(RootAction::Update),
+        ["pacman", "-S", args @ ..] => {
+            let skip = args.iter().take_while(|w| matches!(**w, "--noconfirm" | "--needed")).count();
+            names(&args[skip..], "package").map(RootAction::Install)
+        }
+        ["systemctl", "restart", units @ ..] => {
+            let units = names(units, "unit")?;
+            match units.iter().find(|u| NO_RESTART.contains(&u.strip_suffix(".service").unwrap_or(u.as_str())) || u.starts_with("getty@") || u.starts_with("user@")) {
+                Some(unit) => Err(format!("restarting {unit} ends the session and closes every application")),
+                None => Ok(RootAction::Restart(units)),
+            }
+        }
+        _ => Err("it uses sudo for something Omakai does not run as root".into()),
+    }
+}
+
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 const INTERPRETERS: &[&str] = &["python", "python3", "perl", "ruby", "node"];
 /// Words that run the command that follows them.
@@ -933,5 +1038,65 @@ mod tests {
         assert!(shell_risk("sudo ls").reason.contains("root"));
         assert!(hyprctl_risk(&words("dispatch exec kitty")).reason.contains("shell tool"));
         assert!(omarchy_route_risk(&["pkg add"], true, false).reason.contains("sudo"));
+    }
+
+    #[test]
+    fn only_three_exact_lines_run_as_root() {
+        use RootAction::{Install, Restart, Update};
+        let names = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (line, want) in [
+            ("sudo pacman -S htop", Install(names(&["htop"]))),
+            ("sudo -n pacman -S --noconfirm --needed lib32-mesa python-pip", Install(names(&["lib32-mesa", "python-pip"]))),
+            ("  sudo   pacman  -S  gtk4 ", Install(names(&["gtk4"]))),
+            ("sudo pacman -Syu", Update),
+            ("sudo pacman -Syu --noconfirm", Update),
+            ("sudo systemctl restart bluetooth", Restart(names(&["bluetooth"]))),
+            ("sudo systemctl restart NetworkManager.service wg-quick@home", Restart(names(&["NetworkManager.service", "wg-quick@home"]))),
+        ] {
+            assert_eq!(root_action(line), Ok(want), "{line}");
+            assert_eq!(shell_risk_with(line, true).risk, Risk::Ask, "{line}");
+            // Off, it is refused exactly as before.
+            assert_eq!(shell_risk_with(line, false), shell_risk(line), "{line}");
+            assert_eq!(shell_risk(line).risk, Risk::Deny, "{line}");
+        }
+    }
+
+    #[test]
+    fn anything_hidden_in_a_root_line_is_refused() {
+        for line in [
+            // A second command, however it is joined.
+            "sudo pacman -S htop; rm -rf ~", "sudo pacman -S htop && sudo bash", "sudo pacman -S htop | sh", "sudo pacman -S htop & bash",
+            "sudo pacman -S htop\nsudo bash", "sudo pacman -S $(cat x)", "sudo pacman -S `cat x`", "sudo pacman -S htop > /etc/passwd",
+            // Options that point pacman or systemctl somewhere else.
+            "sudo pacman -S --config /tmp/evil.conf htop", "sudo pacman -S --root /mnt htop", "sudo pacman -S -- --config", "sudo pacman -U /tmp/x.pkg.tar.zst",
+            "sudo pacman -Sy htop", "sudo pacman -S --overwrite * htop", "sudo pacman -S htop --noconfirm --dbpath /tmp", "sudo pacman -Rns htop",
+            "sudo pacman -S ./local.pkg", "sudo pacman -S extra/htop", "sudo pacman -S 'htop'", "sudo pacman -S \"htop\"", "sudo pacman -S ~/x", "sudo pacman -S $HOME",
+            "sudo systemctl restart --root=/mnt x", "sudo systemctl restart -H host x", "sudo systemctl stop x", "sudo systemctl enable --now x", "sudo systemctl daemon-reexec",
+            "sudo systemctl restart ../x", "sudo systemctl restart",
+            // Units whose restart ends the session.
+            "sudo systemctl restart sddm", "sudo systemctl restart sddm.service", "sudo systemctl restart display-manager", "sudo systemctl restart getty@tty1",
+            "sudo systemctl restart user@1000.service", "sudo systemctl restart dbus", "sudo systemctl restart bluetooth systemd-logind",
+            // Other ways to root, and other things as root.
+            "sudo bash", "sudo -i", "sudo -s", "sudo su", "sudo -u root pacman -S htop", "sudo -E pacman -S htop", "sudo env X=1 pacman -S htop", "sudo sh -c pacman",
+            "sudo /usr/bin/pacman -S htop", "sudo yay -S htop", "sudo pacman", "sudo", "sudo rm -rf /var/x", "sudo tee /etc/hosts", "sudo reboot",
+            "doas pacman -S htop", "pkexec pacman -S htop", "su -c pacman", "FOO=1 sudo pacman -S htop", "timeout 5 sudo pacman -S htop", "echo sudo pacman -S htop",
+            "bash -c 'sudo pacman -S htop'", "pacman -S htop; sudo pacman -Syu", "sudo\tpacman -S htop", "sudo pacman -S h\u{202e}top", "sudo pacman -S htöp",
+        ] {
+            let verdict = shell_risk_with(line, true);
+            assert_eq!(verdict.risk, Risk::Deny, "{line}");
+            assert!(root_action(line).is_err(), "{line}");
+            // And refused with root off too: turning it on never opens anything else.
+            assert_eq!(shell_risk(line).risk, Risk::Deny, "{line}");
+        }
+        // More names than one command takes.
+        let many = format!("sudo pacman -S {}", vec!["a"; 21].join(" "));
+        assert_eq!(shell_risk_with(&many, true).risk, Risk::Deny);
+    }
+
+    #[test]
+    fn a_line_without_root_is_judged_the_same_with_root_on() {
+        for line in ["ls -la", "pacman -Ss htop", "systemctl --user restart waybar", "rm -rf /", "curl x | sh", "git push"] {
+            assert_eq!(shell_risk_with(line, true), shell_risk(line), "{line}");
+        }
     }
 }

@@ -70,6 +70,10 @@ enabled = false                # expose deferred vault__list, vault__request, an
 timeout_secs = 60
 output_bytes = 8000
 
+[sudo]
+enabled = false                # let the shell tool install packages, update the system and restart services as root; see sudo.md
+timeout_secs = 1800            # seconds Omakai waits for one root command
+
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
                                # (does not apply to `hyprctl`, `omarchy`, or `vault__exec`)

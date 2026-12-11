@@ -1,0 +1,66 @@
+#!/bin/sh
+# omakai-root: the only thing Omakai runs as root.
+#
+# `omakai sudo setup` installs this file owned by root, and a sudoers rule that lets one
+# user run it without a password. It does three things and checks every word again
+# itself, because any program of that user can call it, not only Omakai:
+#
+#   omakai-root install <package>...   pacman -S --noconfirm --needed
+#   omakai-root update                 pacman -Syu --noconfirm
+#   omakai-root restart <unit>...      systemctl restart
+#   omakai-root check                  prints "ok"
+#
+# A name holds letters, digits and @._+:- only and does not start with - or . so it can
+# never be an option or a path.
+set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset IFS
+
+die() {
+  printf 'omakai-root: %s\n' "$1" >&2
+  exit 64
+}
+
+names_ok() {
+  [ "$#" -ge 1 ] || die "give at least one name"
+  [ "$#" -le 20 ] || die "at most 20 names at a time"
+  for name in "$@"; do
+    case "$name" in
+      '' | -* | .* | *[!A-Za-z0-9@._+:-]*) die "not a name: $name" ;;
+    esac
+    [ "${#name}" -le 100 ] || die "name too long"
+  done
+}
+
+verb="${1:-}"
+[ "$#" -ge 1 ] && shift
+
+case "$verb" in
+  check)
+    [ "$#" -eq 0 ] || die "check takes no arguments"
+    echo ok
+    ;;
+  install)
+    names_ok "$@"
+    exec pacman -S --noconfirm --needed -- "$@"
+    ;;
+  update)
+    [ "$#" -eq 0 ] || die "update takes no arguments"
+    exec pacman -Syu --noconfirm
+    ;;
+  restart)
+    names_ok "$@"
+    for unit in "$@"; do
+      case "${unit%.service}" in
+        display-manager | sddm | gdm | lightdm | greetd | ly | systemd-logind | dbus | dbus-broker | getty@* | user@*)
+          die "restarting $unit would end the session"
+          ;;
+      esac
+    done
+    exec systemctl restart -- "$@"
+    ;;
+  *)
+    die "unknown action. Use: install <package>..., update, restart <unit>..., check"
+    ;;
+esac

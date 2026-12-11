@@ -56,7 +56,7 @@ omakai site list            # the sites you allowed with "always"
 omakai site remove <site>   # ask again before each step there
 ```
 
-Commands that need `sudo` open in a terminal window, where you type the password yourself.
+Commands that need `sudo` open in a terminal window, where you type the password yourself. You can let Omakai install packages, update the system and restart services as root by itself: see [Commands as root](sudo.md).
 
 A request that comes in over a channel is asked about in that chat: reply `yes` or `no` there.
 

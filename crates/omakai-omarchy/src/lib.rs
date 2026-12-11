@@ -116,7 +116,7 @@ pub async fn core_tools_and_hints_with(config: &Config, options: Options) -> (Ve
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(tools::OmarchyTool::new(catalog, env.clone(), cap)),
         Arc::new(tools::HyprctlTool::new(env.clone(), cap)),
-        Arc::new(tools::ShellTool::new(env, cap, config.sandbox.clone())),
+        Arc::new(tools::ShellTool::new(env, cap, config.sandbox.clone(), config.sudo.clone())),
     ];
     (tools, hints)
 }
