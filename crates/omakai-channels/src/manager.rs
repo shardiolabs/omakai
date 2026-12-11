@@ -1,14 +1,59 @@
 //! Starts a runner for every enabled channel file, and starts them again when the files change.
 
-use crate::runner::{Live, Runner};
+use crate::runner::{Live, Runner, split_message};
 use crate::store::{self, ChannelFile};
 use crate::{Channel, Host, telegram::Telegram, whatsapp::WhatsApp};
+use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::CancellationToken;
 use omakai_proto::ChannelInfo;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Maximum time one proactive outbound message (such as a trigger delivery) may wait on a chat service.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf) -> Arc<dyn Channel> {
+    match file.kind.as_str() {
+        "telegram" => Arc::new(Telegram::new(key, file.chat_id.unwrap_or(0), &file.base_url, cursor)),
+        _ => Arc::new(WhatsApp::new(key, &file.base_url, cursor)),
+    }
+}
+
+/// Send one proactive message (e.g. a trigger result) to a configured, enabled channel.
+/// Independent of the daemon's inbound polling loop: sends directly using the channel's
+/// stored config and key, splitting long messages to the service's limit.
+pub async fn send_to(name: &str, text: &str) -> Result<()> {
+    send_to_in_dirs(&store::dir(), &store::state_dir(), name, text).await
+}
+
+/// [`send_to`] with explicit config and state directories (for tests).
+pub async fn send_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, text: &str) -> Result<()> {
+    store::check_name(name)?;
+    let path = dir.join(format!("{name}.toml"));
+    if !path.is_file() {
+        bail!("There is no channel named `{name}`. See: omakai channel");
+    }
+    let file = store::load(&path).with_context(|| format!("channel `{name}` cannot be loaded"))?;
+    if !file.enabled {
+        bail!("Channel `{name}` is disabled. Enable it with: omakai channel enable {name}");
+    }
+    let key = store::read_key(dir, name)?;
+    let cursor = state_dir.join(format!("{name}.cursor"));
+    let channel = build_channel(&file, key, cursor);
+    let body = text.trim();
+    if body.is_empty() {
+        return Ok(());
+    }
+    for part in split_message(body, channel.max_len()) {
+        tokio::time::timeout(SEND_TIMEOUT, channel.send(&part))
+            .await
+            .map_err(|_| anyhow!("sending to channel `{name}` timed out after {} s", SEND_TIMEOUT.as_secs()))?
+            .map_err(|e| anyhow!("channel `{name}` refused the message: {e}"))?;
+    }
+    Ok(())
+}
 
 struct Running {
     file: ChannelFile,
@@ -96,10 +141,7 @@ impl Manager {
                     return;
                 }
                 let cursor = state_dir.join(format!("{run_name}.cursor"));
-                let channel: Arc<dyn Channel> = match run_file.kind.as_str() {
-                    "telegram" => Arc::new(Telegram::new(run_key, run_file.chat_id.unwrap_or(0), &run_file.base_url, cursor)),
-                    _ => Arc::new(WhatsApp::new(run_key, &run_file.base_url, cursor)),
-                };
+                let channel = build_channel(&run_file, run_key, cursor);
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let runner = Runner {
                     name: run_name,

@@ -49,6 +49,8 @@ omakai artifact open japan-trip dashboard
 omakai artifact serve japan-trip --open dashboard
 ```
 
+Scheduled [triggers](triggers.md) can also run inside a Space with `omakai trigger add <name> --every 1d --prompt '...' --space <slug>` (add `--allow 'artifact write <slug>/<file>*'` to let a trigger update a specific artifact unattended, and `--channel <name>` to send the summary to Telegram or WhatsApp).
+
 ## Local preview server and security
 
 When `[spaces] artifact_server = true` (the default), `omakaid` listens on loopback (`127.0.0.1`) with two ephemeral ports. Other local accounts on the same machine can connect to those loopback ports and are stopped only by the per-daemon token and single-use launch tickets.

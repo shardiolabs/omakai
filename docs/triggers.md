@@ -23,6 +23,8 @@ A prompt trigger's sessions are left out of `omakai sessions` and `omakai -c`. `
 omakai trigger list
 omakai trigger add clean-downloads --every 3d --command '<command>'
 omakai trigger add morning-report --every 1d --prompt '<request>' --allow '<pattern>'
+omakai trigger add morning-brief --every 1d --prompt '<request>' --space briefing --channel telegram
+omakai trigger add disk-watch --every 1h --command 'df -h /' --channel telegram --notify-on failure
 omakai trigger show <name>
 omakai trigger run <name>          # run now
 omakai trigger log <name>          # what the last runs printed
@@ -33,6 +35,12 @@ omakai trigger remove <name>
 
 `--every` takes a number and a unit: `30m`, `12h`, `3d`, `1w`. The first run is one interval after you add the trigger. `add` shows what the trigger will do and asks before saving; `--yes` skips the question.
 
+## Delivering to a channel or Space
+
+- **`--channel <name>`** sends the trigger's result directly to an enabled [channel](channels.md) (Telegram or WhatsApp), in addition to the local log and desktop notification. For a `--prompt` trigger, only the final answer is sent (the tool trace stays in `omakai trigger log`).
+- **`--notify-on always|failure`** controls when `--channel` sends: `always` (default) sends every run; `failure` stays quiet while runs succeed and pings your phone only when a check fails.
+- **`--space <slug>`** (with `--prompt`) runs the trigger inside an existing [Space](spaces.md) so the model receives that Space's instructions and can read its artifacts (`space__read`, `artifact__list`, `artifact__read`). To let a scheduled trigger update a specific artifact, grant it explicitly with `--allow`, e.g. `--allow 'artifact write briefing/daily.md*'`.
+
 ## Staying in control
 
 Nobody is there to approve anything when a trigger runs, so the rules are fixed when you create it:
@@ -42,16 +50,18 @@ Nobody is there to approve anything when a trigger runs, so the rules are fixed 
 - Yolo mode does not apply to triggers.
 - Prefer the trash (`gio trash`) over deleting, so a wrong rule can be undone.
 
-Every run is logged and raises a notification with a one-line result.
+Every run is logged and raises a notification with a one-line result (and delivers to `channel` when set).
 
 ## How it works
 
 Each trigger is a file in `~/.config/omakai/triggers/`:
 
-```
+```toml
 description = "Trash Downloads not opened for 5 days"
 every = "3d"
 command = 'find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -print0 | xargs -0 -r gio trash'
+channel = "telegram"
+notify_on = "failure"
 enabled = true
 timeout_secs = 600
 ```

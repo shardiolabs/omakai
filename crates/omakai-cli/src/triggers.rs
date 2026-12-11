@@ -18,6 +18,43 @@ const SERVICE: &str = "omakai-triggers.service";
 const TICK_SECS: u64 = 600;
 /// Output kept per run, in bytes: enough to see what happened.
 const OUTPUT_LIMIT: usize = 16_000;
+/// Maximum characters sent in one proactive channel notification.
+const CHANNEL_MESSAGE_LIMIT: usize = 3600;
+
+/// When a trigger delivers its result to its configured channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotifyOn {
+    #[default]
+    Always,
+    Failure,
+}
+
+impl NotifyOn {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Always)
+    }
+
+    pub fn should_notify(&self, ok: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Failure => !ok,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+impl std::fmt::Display for NotifyOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +75,15 @@ pub struct Trigger {
     /// With `prompt`: the commands that may run, `*` standing for anything (`gio trash *`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// With `prompt`: bind the session to a local Space (its instructions and artifacts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    /// Optional channel name (such as `telegram` or `whatsapp`) to send the result to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// When to send to `channel`: `always` (default) or `failure`.
+    #[serde(default, skip_serializing_if = "NotifyOn::is_default")]
+    pub notify_on: NotifyOn,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default = "default_timeout")]
@@ -106,6 +152,17 @@ impl Trigger {
         }
         if self.command.is_some() && !self.allow.is_empty() {
             bail!("--allow only goes with --prompt: a command trigger runs its one command.");
+        }
+        if let Some(space) = &self.space {
+            if self.command.is_some() {
+                bail!("--space only goes with --prompt: a command trigger does not run Omakai.");
+            }
+            omakai_spaces::check_slug(space)?;
+        }
+        if let Some(channel) = &self.channel {
+            omakai_channels::store::check_name(channel)?;
+        } else if self.notify_on != NotifyOn::Always {
+            bail!("--notify-on only goes with --channel.");
         }
         Ok(())
     }
@@ -232,11 +289,35 @@ pub fn set_state(name: &str, state: &RunState) -> Result<()> {
     Ok(())
 }
 
-/// The outcome of one run: whether it worked, one line for people, and everything it printed.
+/// The outcome of one run: whether it worked, one line for people, everything it printed,
+/// and the clean reply text for channel delivery.
 pub struct Outcome {
     pub ok: bool,
     pub summary: String,
     pub output: String,
+    pub message: String,
+}
+
+/// Build the message sent to a configured channel for one trigger run.
+pub fn format_channel_message(trigger: &Trigger, outcome: &Outcome) -> String {
+    let header = if outcome.ok {
+        format!("**{}**", trigger.name)
+    } else {
+        format!("**{} failed**", trigger.name)
+    };
+    let raw = if outcome.ok {
+        let m = outcome.message.trim();
+        if m.is_empty() { outcome.summary.trim() } else { m }
+    } else {
+        let m = outcome.summary.trim();
+        if m.is_empty() { "failed" } else { m }
+    };
+    if raw.chars().count() <= CHANNEL_MESSAGE_LIMIT {
+        format!("{header}\n\n{raw}")
+    } else {
+        let cut: String = raw.chars().take(CHANNEL_MESSAGE_LIMIT).collect();
+        format!("{header}\n\n{cut}\n\n(trimmed — see `omakai trigger log {}`)", trigger.name)
+    }
 }
 
 /// The last line that says something, cut to fit a notification.
@@ -277,7 +358,9 @@ pub async fn run_command(command: &str, timeout: Duration) -> Outcome {
         output.truncate(cut);
         output.push_str("\n[output cut]");
     }
-    Outcome { ok, summary: summarise(ok, &output), output }
+    let summary = summarise(ok, &output);
+    let message = output.trim().to_string();
+    Outcome { ok, summary, output, message }
 }
 
 /// Record a run: its state, a log entry, and a desktop notification when there is a desktop.
@@ -308,6 +391,16 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
         .stderr(std::process::Stdio::null())
         .status()
         .await;
+    if let Some(channel) = &trigger.channel
+        && trigger.notify_on.should_notify(outcome.ok)
+    {
+        let body = format_channel_message(trigger, outcome);
+        if let Err(e) = omakai_channels::send_to(channel, &body).await {
+            let line = format!("delivery to channel `{channel}` failed: {e:#}\n");
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name)).and_then(|mut f| f.write_all(line.as_bytes()));
+            eprintln!("omakai: trigger `{}`: {line}", trigger.name);
+        }
+    }
     Ok(())
 }
 
@@ -407,6 +500,9 @@ mod tests {
             command: Some("true".into()),
             prompt: None,
             allow: vec![],
+            space: None,
+            channel: None,
+            notify_on: NotifyOn::Always,
             enabled: true,
             timeout_secs: 600,
         }
@@ -448,6 +544,28 @@ mod tests {
         assert!(Trigger { every: "soon".into(), ..trigger() }.check().is_err());
         assert!(Trigger { every: "5m".into(), ..trigger() }.check().is_err());
         assert!(Trigger { every: "10m".into(), ..trigger() }.check().is_ok());
+        // --space only goes with --prompt, and must be a valid slug.
+        assert!(Trigger { space: Some("briefing".into()), ..trigger() }.check().is_err());
+        assert!(Trigger { command: None, prompt: Some("summarize".into()), space: Some("briefing".into()), ..trigger() }.check().is_ok());
+        assert!(Trigger { command: None, prompt: Some("summarize".into()), space: Some("../bad".into()), ..trigger() }.check().is_err());
+        // --channel validates name; --notify-on failure requires --channel.
+        assert!(Trigger { channel: Some("telegram".into()), notify_on: NotifyOn::Failure, ..trigger() }.check().is_ok());
+        assert!(Trigger { channel: Some("Bad_Channel".into()), ..trigger() }.check().is_err());
+        assert!(Trigger { notify_on: NotifyOn::Failure, ..trigger() }.check().is_err());
+    }
+
+    #[test]
+    fn channel_delivery_respects_notify_on_and_formats_cleanly() {
+        assert!(NotifyOn::Always.should_notify(true));
+        assert!(NotifyOn::Always.should_notify(false));
+        assert!(!NotifyOn::Failure.should_notify(true));
+        assert!(NotifyOn::Failure.should_notify(false));
+
+        let t = Trigger { name: "morning-brief".into(), channel: Some("telegram".into()), ..trigger() };
+        let ok = Outcome { ok: true, summary: "All green".into(), output: "· shell: df -h\nAll green".into(), message: "Disk 42% used.\nAll green.".into() };
+        assert_eq!(format_channel_message(&t, &ok), "**morning-brief**\n\nDisk 42% used.\nAll green.");
+        let fail = Outcome { ok: false, summary: "failed: disk full".into(), output: "disk full".into(), message: "disk full".into() };
+        assert_eq!(format_channel_message(&t, &fail), "**morning-brief failed**\n\nfailed: disk full");
     }
 
     #[test]

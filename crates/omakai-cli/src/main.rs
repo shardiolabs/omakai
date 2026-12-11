@@ -453,6 +453,21 @@ pub enum SkillCmd {
     Reload,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum NotifyOnArg {
+    Always,
+    Failure,
+}
+
+impl From<NotifyOnArg> for triggers::NotifyOn {
+    fn from(v: NotifyOnArg) -> Self {
+        match v {
+            NotifyOnArg::Always => Self::Always,
+            NotifyOnArg::Failure => Self::Failure,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum TriggerCmd {
     /// Every trigger with its interval, next run and last result
@@ -477,6 +492,15 @@ pub enum TriggerCmd {
         /// With --prompt: a command that may run, `*` for anything (repeat for more)
         #[arg(long, value_name = "PATTERN")]
         allow: Vec<String>,
+        /// With --prompt: bind the run to this Space (its instructions and artifacts)
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
+        /// Deliver each run's result to a configured channel (e.g. telegram or whatsapp)
+        #[arg(long, value_name = "CHANNEL")]
+        channel: Option<String>,
+        /// When to deliver to --channel: always (default) or failure
+        #[arg(long, value_enum, default_value_t = NotifyOnArg::Always)]
+        notify_on: NotifyOnArg,
         /// What it is for, in a few words
         #[arg(long, default_value = "")]
         description: String,

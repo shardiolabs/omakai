@@ -12,7 +12,7 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::Manager;
+pub use manager::{Manager, send_to, send_to_in_dirs};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;

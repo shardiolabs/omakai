@@ -1153,3 +1153,38 @@ async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_h
     assert!(contains(&seen[1].1, b"Open browser"));
     assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
 }
+
+#[tokio::test]
+async fn send_to_delivers_to_enabled_channel_and_refuses_disabled_or_missing() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":7}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+
+    // Missing channel fails clearly.
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "hi").await.unwrap_err();
+    assert!(err.to_string().contains("no channel named `telegram`"), "{err}");
+
+    let mut file = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(4242), base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &file).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+
+    // Enabled channel delivers formatted Markdown.
+    omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "**morning-brief**\n\nAll green.").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendMessage "));
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+        assert_eq!(body["chat_id"], 4242);
+        assert_eq!(body["text"], "<b>morning-brief</b>\n\nAll green.");
+    }
+
+    // Disabled channel refuses without contacting the service.
+    file.enabled = false;
+    store::save(&cfg, "telegram", &file).unwrap();
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "should not send").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
