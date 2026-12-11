@@ -421,16 +421,52 @@ async fn no_denies_the_approval() {
 }
 
 #[tokio::test]
-async fn a_second_message_waits_and_stop_cancels() {
+async fn a_second_message_is_queued_and_stop_cancels_both() {
     let mut s = start(false);
     s.say("wait");
+    // Let the first turn start before sending a follow-up and then `stop`.
+    tokio::time::sleep(Duration::from_millis(40)).await;
     s.say("are you there?");
-    assert!(s.next().await.contains("Still working"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
     s.say("stop");
     assert_eq!(s.next().await, "Stopping.");
     assert_eq!(s.next().await, "Stopped.");
     assert!(*s.daemon.cancelled.lock().unwrap());
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn multiple_messages_during_a_turn_are_appended_and_processed_next() {
+    let mut s = start(false);
+    // "browse first" sleeps briefly while the turn runs so follow-up messages arrive mid-turn.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("That is not the event");
+    s.say("Do you see Nike holiday challenge?");
+
+    // Wait for the first turn's preview/answer, then the combined follow-up answer.
+    let mut replies = Vec::new();
+    for _ in 0..8 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") {
+            replies.push(msg);
+            if replies.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            "echo: browse first".to_string(),
+            "echo: That is not the event\nDo you see Nike holiday challenge?".to_string(),
+        ]
+    );
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "That is not the event\nDo you see Nike holiday challenge?");
+    assert_eq!(prompts[1].session.as_deref(), Some("s1"));
+    s.stop.cancel();
 }
 
 #[tokio::test]

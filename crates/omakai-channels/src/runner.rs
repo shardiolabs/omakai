@@ -87,6 +87,8 @@ const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
 const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
 /// One refresh of the typing indicator. A service that does not answer is left alone.
 const TYPING_LIMIT: Duration = Duration::from_secs(5);
+/// Cap follow-up messages buffered while a turn is running so memory stays bounded.
+const MAX_QUEUED_MESSAGES: usize = 16;
 
 impl Turn {
     fn actively_working(&self) -> bool {
@@ -136,6 +138,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
+        let mut queued: Vec<String> = Vec::new();
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -146,8 +149,8 @@ impl Runner {
             };
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut queued, &mut inbox, &notes_tx).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut queued, &mut inbox, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -193,7 +196,14 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+    async fn on_message(
+        &self,
+        message: Inbound,
+        turn: &mut Option<Turn>,
+        queued: &mut Vec<String>,
+        inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
+    ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
         // Ignore stale or orphaned taps so an old button can never approve a later prompt
         // or start a stray turn.
@@ -237,6 +247,7 @@ impl Runner {
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
+                        queued.clear();
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
@@ -246,19 +257,50 @@ impl Runner {
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
                 running.stop();
+                queued.clear();
                 let _ = self.say("Stopping.").await;
-            } else {
-                let _ = self.say("Still working on your last message. Send stop to cancel it.").await;
+            } else if queued.len() < MAX_QUEUED_MESSAGES {
+                queued.push(text.to_string());
             }
             return;
         }
 
         if matches!(word, "/new" | "new") {
+            queued.clear();
             let _ = std::fs::remove_file(&self.session_file);
             let _ = self.say("Started a new conversation.").await;
             return;
         }
 
+        // If the person sent several short messages back to back before the turn began,
+        // combine consecutive plain messages so the model sees the full thought at once.
+        let mut combined = text.to_string();
+        let mut deferred_control: Option<Inbound> = None;
+        while let Ok(next) = inbox.try_recv() {
+            if next.approval_reply.is_some() {
+                continue;
+            }
+            let next_text = next.text.trim();
+            if next_text.is_empty() {
+                continue;
+            }
+            let next_word = next_text.to_lowercase();
+            let next_word = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            if is_control_word(next_word) {
+                deferred_control = Some(next);
+                break;
+            }
+            combined.push('\n');
+            combined.push_str(next_text);
+        }
+
+        self.start_turn(&combined, turn, notes);
+        if let Some(ctrl) = deferred_control {
+            Box::pin(self.on_message(ctrl, turn, queued, inbox, notes)).await;
+        }
+    }
+
+    fn start_turn(&self, text: &str, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
         // Only a channel that shows the page gets a way to watch it, and a read-only one
@@ -326,7 +368,14 @@ impl Runner {
         *turn = Some(running);
     }
 
-    async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
+    async fn on_note(
+        &self,
+        note: Note,
+        turn: &mut Option<Turn>,
+        queued: &mut Vec<String>,
+        inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
+    ) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
@@ -485,6 +534,7 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
+                let was_cancelled = turn.as_ref().is_some_and(|t| t.cancel.is_cancelled());
                 // The turn is over, so is its live view: the last picture carries no link.
                 if self.previews {
                     self.host.browser_turn_ended(&self.name);
@@ -509,6 +559,7 @@ impl Runner {
                         }
                     }
                 }
+                let ok_turn = result.is_ok();
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -519,6 +570,12 @@ impl Runner {
                     Err(why) => {
                         let _ = self.say(&format!("That did not work: {why}")).await;
                     }
+                }
+                if was_cancelled || !ok_turn {
+                    queued.clear();
+                } else if !queued.is_empty() {
+                    let follow_up = std::mem::take(queued).join("\n");
+                    self.start_turn(&follow_up, turn, notes);
                 }
             }
         }
@@ -646,6 +703,10 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn is_control_word(word: &str) -> bool {
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 fn browser_activity_label(tool: &str, summary: &str) -> String {
