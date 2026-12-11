@@ -19,6 +19,7 @@ pub struct Parts {
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
     pub browser: Arc<omakai_browser::BrowserHost>,
+    pub spaces: Arc<omakai_spaces::Spaces>,
     pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
@@ -106,6 +107,50 @@ impl omakai_channels::Host for ChannelHost {
         if let Some(daemon) = self.0.upgrade() {
             daemon.parts.browser.revoke_secret_url(request_id);
         }
+    }
+
+    fn list_spaces(&self) -> Vec<omakai_channels::SpaceSummary> {
+        let Some(daemon) = self.0.upgrade() else { return Vec::new() };
+        daemon
+            .parts
+            .spaces
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sp| omakai_channels::SpaceSummary {
+                name: sp.name,
+                description: sp.description,
+                artifacts: sp.artifacts as usize,
+            })
+            .collect()
+    }
+
+    fn list_space_artifacts(&self, space: &str) -> Option<Vec<omakai_channels::ArtifactSummary>> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        let detail = daemon.parts.spaces.get_space(space).ok()??;
+        Some(
+            detail
+                .artifacts
+                .into_iter()
+                .map(|a| omakai_channels::ArtifactSummary {
+                    space: a.space,
+                    name: a.name,
+                    format: a.format,
+                    version: a.version,
+                })
+                .collect(),
+        )
+    }
+
+    fn artifact_view_url(&self, _channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        daemon.parts.browser.artifact_view_url(space, file)
     }
 }
 

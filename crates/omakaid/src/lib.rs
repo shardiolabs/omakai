@@ -229,6 +229,9 @@ pub async fn build(config: Config) -> Result<Built> {
         }));
     }
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
+    if config.spaces.artifact_server {
+        browser.set_artifact_provider(Arc::new(SpacesArtifactProvider(spaces.clone())));
+    }
     let artifact_server = if config.spaces.artifact_server {
         match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
             Ok(srv) => {
@@ -274,8 +277,17 @@ pub async fn build(config: Config) -> Result<Built> {
         let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
         keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
     };
-    let daemon =
-        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
+    let daemon = Daemon::new(Parts {
+        config: config.clone(),
+        hub: hub.clone(),
+        agent: agent.clone(),
+        models: models.clone(),
+        mcp: mcp.clone(),
+        browser: browser.clone(),
+        spaces: spaces.clone(),
+        skills,
+        keeper: keeper.clone(),
+    });
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
@@ -328,6 +340,56 @@ pub(crate) async fn prime(
     let _work = hub.track_work();
     if let Err(e) = agent.prime(session.as_deref(), wait).await {
         tracing::warn!("could not prime the model: {e:#}");
+    }
+}
+
+/// Read-only adapter exposing Space artifacts to `omakai-browser`'s authenticated `/a/<token>`
+/// remote viewer without coupling `omakai-browser` to `omakai-spaces`.
+struct SpacesArtifactProvider(Arc<omakai_spaces::Spaces>);
+
+impl omakai_browser::ArtifactProvider for SpacesArtifactProvider {
+    fn space_json(&self, space: &str) -> Option<serde_json::Value> {
+        omakai_spaces::check_slug(space).ok()?;
+        let detail = self.0.get_space(space).ok()??;
+        Some(serde_json::json!({
+            "space": detail.info,
+            "artifacts": detail.artifacts,
+        }))
+    }
+
+    fn read_file(&self, space: &str, file: &str) -> Option<omakai_browser::ArtifactFile> {
+        omakai_spaces::check_slug(space).ok()?;
+        if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') || file.contains('\0') {
+            return None;
+        }
+        let artifacts_dir = self.0.root().join(space).join("artifacts");
+        let canonical_root = std::fs::canonicalize(self.0.root()).ok()?;
+        let canonical_dir = std::fs::canonicalize(&artifacts_dir).ok()?;
+        let canonical_file = std::fs::canonicalize(canonical_dir.join(file)).ok()?;
+        if !canonical_dir.starts_with(&canonical_root) || !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+            return None;
+        }
+        let bytes = std::fs::read(&canonical_file).ok()?;
+        let content_type = match canonical_file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "html" | "htm" => "text/html; charset=utf-8",
+            "json" => "application/json; charset=utf-8",
+            "js" | "mjs" => "application/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "svg" => "image/svg+xml",
+            "csv" => "text/csv; charset=utf-8",
+            "md" | "markdown" => "text/markdown; charset=utf-8",
+            "yaml" | "yml" => "text/yaml; charset=utf-8",
+            _ => "text/plain; charset=utf-8",
+        };
+        Some(omakai_browser::ArtifactFile { content_type, bytes })
+    }
+
+    fn diff_file(&self, space: &str, file: &str) -> Option<String> {
+        omakai_spaces::check_slug(space).ok()?;
+        if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') || file.contains('\0') {
+            return None;
+        }
+        self.0.diff_artifact(space, file, None, None).ok()
     }
 }
 

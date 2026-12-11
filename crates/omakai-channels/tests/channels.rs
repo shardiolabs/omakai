@@ -71,6 +71,12 @@ struct Daemon {
     secret_url: Mutex<Option<String>>,
     /// Secret request ids revoked by the runner.
     revoked_secrets: Mutex<Vec<String>>,
+    /// Spaces returned by `Host::list_spaces` during tests.
+    spaces: Mutex<Vec<omakai_channels::SpaceSummary>>,
+    /// Artifacts per space returned by `Host::list_space_artifacts`.
+    space_artifacts: Mutex<std::collections::HashMap<String, Vec<omakai_channels::ArtifactSummary>>>,
+    /// Optional base URL returned by `Host::artifact_view_url`.
+    artifact_base_url: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -196,6 +202,20 @@ impl Host for Daemon {
 
     fn revoke_secret_url(&self, request_id: &str) {
         self.revoked_secrets.lock().unwrap().push(request_id.to_string());
+    }
+
+    fn list_spaces(&self) -> Vec<omakai_channels::SpaceSummary> {
+        self.spaces.lock().unwrap().clone()
+    }
+
+    fn list_space_artifacts(&self, space: &str) -> Option<Vec<omakai_channels::ArtifactSummary>> {
+        self.space_artifacts.lock().unwrap().get(space).cloned()
+    }
+
+    fn artifact_view_url(&self, _channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        let base = self.artifact_base_url.lock().unwrap().clone()?;
+        let suffix = file.unwrap_or("index");
+        Some(format!("{base}/a/{space}-{suffix}"))
     }
 }
 
@@ -1745,4 +1765,122 @@ async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_na
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
     assert!(err.to_string().contains("not a supported media type"), "{err}");
     assert_eq!(seen.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn spaces_command_lists_spaces_resolves_numeric_pick_and_links_artifacts() {
+    use omakai_channels::{ArtifactSummary, SpaceSummary};
+
+    let mut s = start(false);
+    *s.daemon.spaces.lock().unwrap() = vec![
+        SpaceSummary { name: "research".into(), description: "Project notes".into(), artifacts: 2 },
+        SpaceSummary { name: "finance".into(), description: String::new(), artifacts: 1 },
+    ];
+    s.daemon.space_artifacts.lock().unwrap().insert(
+        "research".into(),
+        vec![
+            ArtifactSummary { space: "research".into(), name: "dashboard".into(), format: "html".into(), version: 2 },
+            ArtifactSummary { space: "research".into(), name: "summary".into(), format: "md".into(), version: 1 },
+        ],
+    );
+    *s.daemon.artifact_base_url.lock().unwrap() = Some("https://box.tail.ts.net:8443".into());
+
+    s.say("/spaces");
+    let spaces_reply = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(spaces_reply.contains("1. research (2 artifacts)"), "{spaces_reply}");
+    assert!(spaces_reply.contains("2. finance (1 artifact)"), "{spaces_reply}");
+
+    // Replying `1` opens the first space's artifacts with HTTPS viewer links (no LLM turn started).
+    s.say("1");
+    let artifacts_reply = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(artifacts_reply.contains("dashboard.html (v2) — https://box.tail.ts.net:8443/a/research-dashboard.html"), "{artifacts_reply}");
+    assert!(artifacts_reply.contains("summary.md (v1) — https://box.tail.ts.net:8443/a/research-summary.md"), "{artifacts_reply}");
+    assert!(s.daemon.prompts.lock().unwrap().is_empty(), "/spaces does not invoke the model");
+
+    // Without Tailscale / HTTPS viewer URL, falls back cleanly to listing artifacts + CLI hint.
+    *s.daemon.artifact_base_url.lock().unwrap() = None;
+    s.say("/spaces research");
+    let fallback = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(fallback.contains("dashboard.html (v2)") && fallback.contains("omakaid --tailscale"), "{fallback}");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_callbacks() {
+    use omakai_channels::telegram::Telegram;
+    use omakai_channels::{MenuAction, MenuItem};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_clone = seen.clone();
+    let poll_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_clone = poll_num.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push((path.clone(), body));
+            let resp_body = if path.ends_with("/getUpdates") {
+                let idx = poll_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    r#"{"ok":true,"result":[]}"#.to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            {
+                                "update_id": 50,
+                                "callback_query": {
+                                    "id": "cb-space",
+                                    "from": { "id": 4242 },
+                                    "message": { "chat": { "id": 4242 }, "message_id": 88 },
+                                    "data": "cmd:/spaces research"
+                                }
+                            }
+                        ]
+                    })
+                    .to_string()
+                }
+            } else {
+                r#"{"ok":true,"result":{"message_id":99}}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = Telegram::new("TEST_TOKEN".into(), 4242, &format!("http://{addr}"), dir.path().join("tg.cursor"));
+
+    tg.send_menu(
+        "Spaces",
+        &[
+            MenuItem { label: "research (2 artifacts)".into(), action: MenuAction::Command("/spaces research".into()) },
+            MenuItem { label: "dashboard.html (v2)".into(), action: MenuAction::OpenUrl("https://box.tail.ts.net:8443/a/tok1".into()) },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let msgs = tg.receive().await.unwrap();
+    assert_eq!(msgs, [Inbound::text("/spaces research")]);
+    server.abort();
+
+    let log = seen.lock().unwrap();
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_TOKEN/sendMessage"
+        && b.contains("\"callback_data\":\"cmd:/spaces research\"")
+        && b.contains("\"web_app\":{\"url\":\"https://box.tail.ts.net:8443/a/tok1\"}")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_TOKEN/answerCallbackQuery" && b.contains("cb-space")));
+    assert!(!log.iter().any(|(p, _)| p == "/botTEST_TOKEN/editMessageReplyMarkup"), "menu buttons stay tappable");
 }

@@ -2,7 +2,7 @@
 //! a turn runs the loop keeps listening, because the next message may be the answer to an
 //! approval or a request to stop.
 
-use crate::{Channel, ChannelError, Host, Inbound};
+use crate::{Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
 use std::collections::HashSet;
@@ -136,6 +136,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
+        let mut pending_menu: Vec<String> = Vec::new();
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -147,7 +148,7 @@ impl Runner {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut pending_menu, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -193,7 +194,13 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+    async fn on_message(
+        &self,
+        message: Inbound,
+        turn: &mut Option<Turn>,
+        pending_menu: &mut Vec<String>,
+        notes: &mpsc::Sender<Note>,
+    ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
         // Ignore stale or orphaned taps so an old button can never approve a later prompt
         // or start a stray turn.
@@ -254,10 +261,29 @@ impl Runner {
         }
 
         if matches!(word, "/new" | "new") {
+            pending_menu.clear();
             let _ = std::fs::remove_file(&self.session_file);
             let _ = self.say("Started a new conversation.").await;
             return;
         }
+
+        // Resolve a numeric reply (`1`, `2`, ...) against the last text menu shown (e.g. WhatsApp `/spaces`).
+        if !pending_menu.is_empty()
+            && let Ok(idx) = text.parse::<usize>()
+            && idx >= 1
+            && idx <= pending_menu.len()
+        {
+            let chosen = pending_menu[idx - 1].clone();
+            pending_menu.clear();
+            Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, notes)).await;
+            return;
+        }
+
+        if let Some(arg) = parse_spaces_command(text) {
+            self.handle_spaces_command(arg, pending_menu).await;
+            return;
+        }
+        pending_menu.clear();
 
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
@@ -544,6 +570,90 @@ impl Runner {
         })
     }
 
+    async fn handle_spaces_command(&self, space: Option<&str>, pending_menu: &mut Vec<String>) {
+        pending_menu.clear();
+        match space {
+            None => {
+                let spaces = self.host.list_spaces();
+                if spaces.is_empty() {
+                    let _ = self.say("No spaces yet. Ask me to create one, or run: omakai space new <name>").await;
+                    return;
+                }
+                let mut items = Vec::with_capacity(spaces.len());
+                for sp in spaces {
+                    let count = if sp.artifacts == 1 {
+                        "1 artifact".to_string()
+                    } else {
+                        format!("{} artifacts", sp.artifacts)
+                    };
+                    let label = if sp.description.trim().is_empty() {
+                        format!("{} ({count})", sp.name)
+                    } else {
+                        let desc: String = sp.description.trim().chars().take(40).collect();
+                        format!("{} ({count}) — {desc}", sp.name)
+                    };
+                    let cmd = format!("/spaces {}", sp.name);
+                    pending_menu.push(cmd.clone());
+                    items.push(MenuItem { label, action: MenuAction::Command(cmd) });
+                }
+                let header = "Spaces — choose one to view its artifacts (or send /spaces <name>):";
+                if let Err(e) = self.channel.send_menu(header, &items).await {
+                    tracing::warn!(channel = %self.name, "could not send spaces menu: {e}");
+                }
+            }
+            Some(slug) => {
+                let Some(artifacts) = self.host.list_space_artifacts(slug) else {
+                    let _ = self.say(&format!("No space named `{slug}`. Send /spaces to list existing spaces.")).await;
+                    return;
+                };
+                if artifacts.is_empty() {
+                    let items = vec![MenuItem {
+                        label: "All spaces".into(),
+                        action: MenuAction::Command("/spaces".into()),
+                    }];
+                    pending_menu.push("/spaces".into());
+                    let _ = self
+                        .channel
+                        .send_menu(&format!("Space `{slug}` has no artifacts yet."), &items)
+                        .await;
+                    return;
+                }
+                let mut items = Vec::new();
+                let mut has_links = false;
+                for art in &artifacts {
+                    let fname = format!("{}.{}", art.name, art.format);
+                    if let Some(url) = self.host.artifact_view_url(&self.name, slug, Some(&fname)) {
+                        has_links = true;
+                        items.push(MenuItem {
+                            label: format!("{fname} (v{})", art.version),
+                            action: MenuAction::OpenUrl(url),
+                        });
+                    }
+                }
+                if has_links {
+                    items.push(MenuItem {
+                        label: "All spaces".into(),
+                        action: MenuAction::Command("/spaces".into()),
+                    });
+                    pending_menu.push("/spaces".into());
+                    let header = format!("Space `{slug}` — open an artifact:");
+                    if let Err(e) = self.channel.send_menu(&header, &items).await {
+                        tracing::warn!(channel = %self.name, "could not send artifacts menu: {e}");
+                    }
+                } else {
+                    let mut lines = vec![format!("Space `{slug}` artifacts:")];
+                    for art in &artifacts {
+                        lines.push(format!("- {}.{} (v{})", art.name, art.format, art.version));
+                    }
+                    lines.push(format!(
+                        "Start `omakaid --tailscale` to open artifacts from chat, or run: omakai artifact open {slug} <name>"
+                    ));
+                    let _ = self.say(&lines.join("\n")).await;
+                }
+            }
+        }
+    }
+
     /// The session to continue: the last one, unless it has been quiet for too long.
     fn session(&self) -> Option<String> {
         let age = std::fs::metadata(&self.session_file).and_then(|m| m.modified()).ok()?;
@@ -646,6 +756,20 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn parse_spaces_command(text: &str) -> Option<Option<&str>> {
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let head = parts.next()?.to_ascii_lowercase();
+    if head != "/spaces" && head != "/space" {
+        return None;
+    }
+    let arg = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(arg)
 }
 
 fn browser_activity_label(tool: &str, summary: &str) -> String {

@@ -4,7 +4,7 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, store};
+use crate::{Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown, store};
 use async_trait::async_trait;
 use omakai_proto::{Decision, SecretRequest};
 use reqwest::StatusCode;
@@ -307,11 +307,13 @@ impl Channel for Telegram {
                     continue;
                 }
                 self.answer_callback(&cb.id).await;
-                if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
-                    self.clear_keyboard(chat_id, msg_id).await;
-                }
                 if let Some(parsed) = cb.data.as_deref().and_then(parse_approval_callback) {
+                    if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
+                        self.clear_keyboard(chat_id, msg_id).await;
+                    }
                     inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed) });
+                } else if let Some(cmd) = cb.data.as_deref().and_then(|d| d.strip_prefix("cmd:")).map(str::trim).filter(|c| !c.is_empty()) {
+                    inbound.push(Inbound::text(cmd));
                 }
             }
         }
@@ -530,6 +532,42 @@ impl Channel for Telegram {
                 return Ok(());
             }
             return Err(Self::classify_http(fallback_status, &fallback_body));
+        }
+        Err(Self::classify_http(status, &body))
+    }
+
+    async fn send_menu(&self, text: &str, items: &[MenuItem]) -> Result<(), ChannelError> {
+        let mut rows = Vec::new();
+        for item in items {
+            match &item.action {
+                MenuAction::Command(cmd) => {
+                    let data = format!("cmd:{cmd}");
+                    if data.len() <= 64 {
+                        rows.push(vec![json!({ "text": item.label, "callback_data": data })]);
+                    }
+                }
+                MenuAction::OpenUrl(url) if url.starts_with("https://") => {
+                    rows.push(vec![json!({ "text": item.label, "web_app": { "url": url } })]);
+                }
+                MenuAction::OpenUrl(_) => {}
+            }
+        }
+        if rows.is_empty() {
+            return self.send(&format_text_menu(text, items)).await;
+        }
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": { "inline_keyboard": rows },
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::BAD_REQUEST {
+            tracing::warn!("Telegram rejected inline menu ({status}); falling back to plain text");
+            return self.send(&format_text_menu(text, items)).await;
         }
         Err(Self::classify_http(status, &body))
     }

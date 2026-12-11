@@ -796,3 +796,112 @@ async fn the_vault_alone_gets_the_secret_form_but_never_the_live_view() {
     assert!(plain.secret_entry_url("phone", &request).is_none());
     plain.shutdown().await;
 }
+
+struct FakeArtifacts;
+
+impl ArtifactProvider for FakeArtifacts {
+    fn space_json(&self, space: &str) -> Option<Value> {
+        if space != "research" {
+            return None;
+        }
+        Some(json!({
+            "space": { "name": "research", "description": "Notes" },
+            "artifacts": [
+                { "space": "research", "name": "dashboard", "format": "html", "version": 2, "updated_at": 100, "bytes": 42 },
+                { "space": "research", "name": "data", "format": "json", "version": 1, "updated_at": 90, "bytes": 12 }
+            ]
+        }))
+    }
+
+    fn read_file(&self, space: &str, file: &str) -> Option<ArtifactFile> {
+        if space != "research" {
+            return None;
+        }
+        match file {
+            "dashboard.html" => Some(ArtifactFile { content_type: "text/html; charset=utf-8", bytes: b"<h1>Dashboard</h1>".to_vec() }),
+            "data.json" => Some(ArtifactFile { content_type: "application/json; charset=utf-8", bytes: b"{\"ok\":true}".to_vec() }),
+            _ => None,
+        }
+    }
+
+    fn diff_file(&self, space: &str, file: &str) -> Option<String> {
+        (space == "research" && file == "dashboard.html").then(|| "--- v1\n+++ v2\n+ <h1>Dashboard</h1>\n".into())
+    }
+}
+
+#[tokio::test]
+async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() {
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["alice@example.com".into()];
+    });
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+
+    let url = live
+        .server
+        .artifact_view_url_over("research", Some("dashboard.html"), true)
+        .expect("artifact viewer url");
+    // Reuses the active token for the same (space, file).
+    assert_eq!(live.server.artifact_view_url_over("research", Some("dashboard.html"), true).as_deref(), Some(url.as_str()));
+
+    // Missing or wrong Tailscale login is refused.
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "bob@example.com").send().await.unwrap().status(), 403);
+
+    // Allowed login gets the viewer shell (with nonce CSP, no token embedded in HTML).
+    let page = live.http.get(&url).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let csp = page.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("frame-ancestors https://web.telegram.org") && csp.contains("nonce-"));
+    let token = url.rsplit('/').next().unwrap();
+    let html = page.text().await.unwrap();
+    assert!(!html.contains(token), "token must not appear in viewer HTML");
+
+    // Space JSON includes initial_file.
+    let meta: Value = live
+        .http
+        .get(format!("{url}/api/space"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["initial_file"], "dashboard.html");
+    assert_eq!(meta["artifacts"].as_array().unwrap().len(), 2);
+
+    // Sibling raw files and diffs work; traversal/dotfiles and POSTs are refused.
+    let raw = live
+        .http
+        .get(format!("{url}/raw/data.json"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 200);
+    assert_eq!(raw.text().await.unwrap(), "{\"ok\":true}");
+
+    let diff = live
+        .http
+        .get(format!("{url}/api/diff/dashboard.html"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff.status(), 200);
+    assert!(diff.text().await.unwrap().contains("+ <h1>Dashboard</h1>"));
+
+    assert_eq!(
+        live.http.get(format!("{url}/raw/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        live.http.get(format!("{url}/raw/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        live.http.post(format!("{url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        405
+    );
+    live.server.shutdown().await;
+}

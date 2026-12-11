@@ -44,6 +44,7 @@ These work for every kind of channel:
 | `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web site, `yes` covers that site until the answer arrives, and `always` keeps it allowed in every conversation, at the desktop too, until `omakai site remove <site>` is run on the computer; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
+| `/spaces` | Lists your [Spaces](spaces.md); pick one to list and open its artifacts |
 
 A conversation left alone for four hours starts fresh by itself. Only text messages are read for now. While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
@@ -100,6 +101,14 @@ When the [vault](vault.md) is on (`[vault] enabled = true`) and Omakai needs a c
 - The link is offered only over HTTPS. With no `https://` address there is no link, and the chat is told to open `omakai` on the desktop.
 - A read-only channel gets no link: it cannot ask for a secret at all.
 - A secret can be up to about 4,000 characters. Add a longer one on the desktop with `omakai vault add`.
+
+### Browsing Spaces and artifacts (`/spaces`)
+
+Send `/spaces` in the chat to list existing [Spaces](spaces.md), or `/spaces <name>` to jump straight to one Space's artifacts.
+
+- **Telegram**: `/spaces` sends inline buttons for each Space. Tapping a Space lists its artifacts as **Mini App** buttons that open the artifact viewer (`Preview`, `Code`, and `Diff`, with sibling artifact tabs) directly inside Telegram.
+- **WhatsApp**: `/spaces` sends a numbered list; reply with the number (or `/spaces <name>`) to list the Space's artifacts with clickable HTTPS links that open the viewer in your browser.
+- **Setup and access**: Artifact links use the same HTTPS server and Tailscale login checks as the live view (`omakaid --tailscale`, or `live_public_url`). Links expire after 30 minutes and are scoped to one Space (read-only). When `--tailscale` / `live_public_url` is off, `/spaces <name>` still lists the artifacts and their versions.
 
 ## Manage
 

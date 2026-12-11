@@ -12,7 +12,7 @@ mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
-pub use live::{SecretHandler, SecretSubmission};
+pub use live::{ArtifactFile, ArtifactProvider, SecretHandler, SecretSubmission};
 pub use preview::Preview;
 
 use async_trait::async_trait;
@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 pub struct BrowserHost {
     enabled: bool,
+    vault_enabled: bool,
+    spaces_enabled: bool,
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
     live: Option<Arc<LiveServer>>,
@@ -40,8 +42,20 @@ impl BrowserHost {
         let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        let live = if config.browser.enabled || config.vault.enabled { LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone()) } else { None };
-        Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live, tailscale_marker: marker })
+        let live = if config.browser.enabled || config.vault.enabled || config.spaces.artifact_server {
+            LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone())
+        } else {
+            None
+        };
+        Arc::new(Self {
+            enabled: config.browser.enabled,
+            vault_enabled: config.vault.enabled,
+            spaces_enabled: config.spaces.artifact_server,
+            cdp,
+            tools,
+            live,
+            tailscale_marker: marker,
+        })
     }
 
     /// If a previous run crashed with Tailscale Serve on and the live view is off now, remove
@@ -101,6 +115,9 @@ impl BrowserHost {
     /// Mint a single-use HTTPS link (`/v/<token>`) for a pending `vault__request` during a
     /// channel turn. Returns `None` when remote HTTPS serving is off or no handler is wired.
     pub fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
+        if !self.vault_enabled {
+            return None;
+        }
         self.live.as_ref()?.secret_entry_url(channel, request)
     }
 
@@ -109,6 +126,22 @@ impl BrowserHost {
         if let Some(live) = &self.live {
             live.revoke_secret(request_id);
         }
+    }
+
+    /// Register the read-only Spaces/Artifacts provider for `/a/<token>`.
+    pub fn set_artifact_provider(&self, provider: Arc<dyn ArtifactProvider>) {
+        if let Some(live) = &self.live {
+            live.set_artifact_provider(provider);
+        }
+    }
+
+    /// Mint (or reuse) a scoped HTTPS viewer link (`/a/<token>`) for a Space and optional
+    /// initial artifact filename (e.g. `dashboard.html`).
+    pub fn artifact_view_url(&self, space: &str, file: Option<&str>) -> Option<String> {
+        if !self.spaces_enabled {
+            return None;
+        }
+        self.live.as_ref()?.artifact_view_url(space, file)
     }
 
     /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").

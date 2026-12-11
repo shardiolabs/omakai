@@ -35,6 +35,39 @@ impl Inbound {
     }
 }
 
+/// Summary of one Space, for `/spaces` in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    pub name: String,
+    pub description: String,
+    pub artifacts: usize,
+}
+
+/// Summary of one artifact inside a Space, for `/spaces <space>` in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactSummary {
+    pub space: String,
+    pub name: String,
+    pub format: String,
+    pub version: u32,
+}
+
+/// Action attached to a channel menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Send a channel command back into the runner when tapped/selected (e.g. `"/spaces notes"`).
+    Command(String),
+    /// Open an HTTPS viewer page (Telegram Mini App `web_app` button; WhatsApp clickable URL).
+    OpenUrl(String),
+}
+
+/// One interactive option in a channel menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub label: String,
+    pub action: MenuAction,
+}
+
 /// A picture of the web page the agent is on, to show in the chat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
@@ -94,6 +127,15 @@ pub trait Channel: Send + Sync {
     async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
         let text = default_secret_message(request, url);
         self.send(&text).await
+    }
+
+    /// Send a message with interactive choices. Transports with inline buttons (Telegram)
+    /// render callback / Mini App buttons; others render a numbered or linked plain-text list.
+    async fn send_menu(&self, text: &str, items: &[MenuItem]) -> Result<(), ChannelError> {
+        for part in split_message(&format_text_menu(text, items), self.max_len()) {
+            self.send(&part).await?;
+        }
+        Ok(())
     }
 
     /// Send a standalone image (e.g. a generated chart) with an optional caption.
@@ -159,6 +201,39 @@ pub trait Host: Send + Sync {
     }
     /// Invalidate any pending mobile Secure Store link for `request_id`.
     fn revoke_secret_url(&self, _request_id: &str) {}
+    /// List existing Spaces (for `/spaces`).
+    fn list_spaces(&self) -> Vec<SpaceSummary> {
+        Vec::new()
+    }
+    /// List artifacts in one Space (for `/spaces <name>`). Returns `None` if no such Space exists.
+    fn list_space_artifacts(&self, _space: &str) -> Option<Vec<ArtifactSummary>> {
+        None
+    }
+    /// Mint (or reuse) an HTTPS viewer link (`/a/<token>`) for one Space and optional artifact file.
+    fn artifact_view_url(&self, _channel: &str, _space: &str, _file: Option<&str>) -> Option<String> {
+        None
+    }
+}
+
+/// Format a menu for text-only channels such as WhatsApp.
+pub fn format_text_menu(text: &str, items: &[MenuItem]) -> String {
+    if items.is_empty() {
+        return text.to_string();
+    }
+    let mut lines = vec![text.to_string()];
+    let mut num = 1usize;
+    for item in items {
+        match &item.action {
+            MenuAction::Command(_) => {
+                lines.push(format!("{num}. {}", item.label));
+                num += 1;
+            }
+            MenuAction::OpenUrl(url) => {
+                lines.push(format!("- {} — {url}", item.label));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// Plain-text fallback for a Secure Store prompt, with or without a mobile HTTPS entry link.

@@ -46,6 +46,10 @@ const DEFAULT_BIND: &str = "127.0.0.1:18443";
 const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long a single-use mobile Secure Store link works before expiring.
 const SECRET_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a mobile Space artifact viewer link (`/a/<token>`) works before expiring.
+const ARTIFACT_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+/// Maximum concurrent artifact viewer links kept in memory.
+const MAX_ARTIFACT_LINKS: usize = 32;
 /// Keep capturing live frames for this long after the last request from a viewer.
 const VIEWER_LEASE: Duration = Duration::from_secs(12);
 /// Capture cadence while at least one viewer is watching.
@@ -137,6 +141,31 @@ pub struct SecretSubmission {
 pub type SecretHandler =
     Arc<dyn Fn(SecretSubmission) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// One artifact file returned by [`ArtifactProvider`] for the mobile viewer (`/a/<token>`).
+#[derive(Debug, Clone)]
+pub struct ArtifactFile {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Read-only callback interface wired by `omakaid` so `/a/<token>` can serve one Space's
+/// artifacts and diffs without coupling `omakai-browser` to `omakai-spaces`.
+pub trait ArtifactProvider: Send + Sync {
+    /// JSON payload `{ "space": ..., "artifacts": [...] }` for one Space.
+    fn space_json(&self, space: &str) -> Option<Value>;
+    /// Read one artifact file inside `space`'s `artifacts/` directory.
+    fn read_file(&self, space: &str, file: &str) -> Option<ArtifactFile>;
+    /// Unified diff text for one artifact file inside `space`.
+    fn diff_file(&self, space: &str, file: &str) -> Option<String>;
+}
+
+struct PendingArtifactLink {
+    token: String,
+    space: String,
+    initial_file: Option<String>,
+    expires_at: Instant,
+}
+
 struct PendingSecretLink {
     token: String,
     owner: String,
@@ -172,6 +201,8 @@ struct Shared {
     frames_rx: watch::Receiver<FrameState>,
     secret_handler: Mutex<Option<SecretHandler>>,
     secrets: Mutex<Vec<PendingSecretLink>>,
+    artifact_provider: Mutex<Option<Arc<dyn ArtifactProvider>>>,
+    artifacts: Mutex<Vec<PendingArtifactLink>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -361,6 +392,8 @@ impl LiveServer {
             frames_rx,
             secret_handler: Mutex::new(None),
             secrets: Mutex::new(Vec::new()),
+            artifact_provider: Mutex::new(None),
+            artifacts: Mutex::new(Vec::new()),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -435,6 +468,7 @@ impl LiveServer {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         watch_shared.expire_control(CONTROL_IDLE);
                         expire_secrets(&watch_shared, Instant::now()).await;
+                        expire_artifacts(&watch_shared, Instant::now());
                     }
                 }
             }
@@ -534,6 +568,49 @@ impl LiveServer {
         lock(&self.shared.secrets).retain(|s| s.request.id != request_id);
     }
 
+    /// Register the read-only Spaces/Artifacts provider for `/a/<token>`.
+    pub(crate) fn set_artifact_provider(&self, provider: Arc<dyn ArtifactProvider>) {
+        *lock(&self.shared.artifact_provider) = Some(provider);
+    }
+
+    /// Mint (or reuse) a scoped HTTPS link (`/a/<token>`) to view a Space's artifacts.
+    pub(crate) fn artifact_view_url(&self, space: &str, initial_file: Option<&str>) -> Option<String> {
+        self.artifact_view_url_over(space, initial_file, false)
+    }
+
+    /// `plain_http` is for the tests, which have no HTTPS proxy in front of the server.
+    fn artifact_view_url_over(&self, space: &str, initial_file: Option<&str>, plain_http: bool) -> Option<String> {
+        if lock(&self.shared.artifact_provider).is_none() {
+            return None;
+        }
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        if !plain_http && !base.starts_with("https://") {
+            return None;
+        }
+        let now = Instant::now();
+        let initial = initial_file.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut links = lock(&self.shared.artifacts);
+        links.retain(|l| l.expires_at > now);
+        if let Some(existing) = links.iter().find(|l| {
+            l.space == space
+                && l.initial_file == initial
+                && l.expires_at.saturating_duration_since(now) > Duration::from_secs(10 * 60)
+        }) {
+            return Some(format!("{base}/a/{}", existing.token));
+        }
+        let token = new_token()?;
+        while links.len() >= MAX_ARTIFACT_LINKS {
+            links.remove(0);
+        }
+        links.push(PendingArtifactLink {
+            token: token.clone(),
+            space: space.to_string(),
+            initial_file: initial,
+            expires_at: now + ARTIFACT_TOKEN_TTL,
+        });
+        Some(format!("{base}/a/{token}"))
+    }
+
     /// Update the short status label shown in the live viewer header (e.g. "Opening example.org...").
     pub(crate) fn set_activity(&self, status: &str) {
         let clean = sanitize_header_value(status);
@@ -546,6 +623,7 @@ impl LiveServer {
     pub(crate) async fn shutdown(&self) {
         lock(&self.shared.turns).clear();
         lock(&self.shared.secrets).clear();
+        lock(&self.shared.artifacts).clear();
         self.shared.release_control();
         self.shared.stop.cancel();
         let tailscale = lock(&self.shared.tailscale).take();
@@ -721,6 +799,10 @@ where
     // Everything lives under a token. There is no index, health or static path to find.
     if let Some(rest) = path.strip_prefix("/v/") {
         handle_secret(&mut stream, &request, rest, &shared).await;
+        return;
+    }
+    if let Some(rest) = path.strip_prefix("/a/") {
+        handle_artifact(&mut stream, &request, rest, &shared).await;
         return;
     }
     let Some(rest) = path.strip_prefix("/s/") else {
@@ -984,6 +1066,9 @@ const VIEWER_HTML: &str = include_str!("viewer.html");
 /// The mobile Secure Store entry page (`/v/<token>`).
 const SECRET_HTML: &str = include_str!("secret.html");
 
+/// The mobile Space Artifact viewer page (`/a/<token>`).
+const ARTIFACT_HTML: &str = include_str!("artifact.html");
+
 fn origin_allowed(request: &Request, shared: &Shared) -> bool {
     let Some(origin) = &request.origin else {
         return true;
@@ -1203,6 +1288,149 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
             let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
         }
     }
+}
+
+fn expire_artifacts(shared: &Shared, now: Instant) {
+    lock(&shared.artifacts).retain(|entry| entry.expires_at > now);
+}
+
+fn find_artifact_link(shared: &Shared, candidate: &str) -> Option<(String, Option<String>)> {
+    let now = Instant::now();
+    let links = lock(&shared.artifacts);
+    let mut matched = None;
+    for entry in links.iter() {
+        let same = constant_time_eq(entry.token.as_bytes(), candidate.as_bytes());
+        if same && entry.expires_at > now {
+            matched = Some((entry.space.clone(), entry.initial_file.clone()));
+        }
+    }
+    matched
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn safe_artifact_file(raw: &str) -> Option<String> {
+    let decoded = percent_decode(raw);
+    if decoded.is_empty()
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.starts_with('.')
+        || decoded.contains('\0')
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
+    let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some((space, initial_file)) = find_artifact_link(shared, token) else {
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"this artifact link has expired").await;
+        return;
+    };
+    if !shared.user_allowed(request.tailscale_user.as_deref()) {
+        let _ = write_response(
+            stream,
+            "403 Forbidden",
+            "text/plain",
+            &[],
+            b"this artifact viewer is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
+        )
+        .await;
+        return;
+    }
+    if request.method != "GET" {
+        let _ = write_response(stream, "405 Method Not Allowed", "text/plain", &[], b"method not allowed").await;
+        return;
+    }
+    let Some(provider) = lock(&shared.artifact_provider).clone() else {
+        let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"artifacts unavailable").await;
+        return;
+    };
+
+    if sub.is_empty() {
+        let Some(nonce) = new_token() else {
+            let _ = write_response(stream, "503 Service Unavailable", "text/plain", &[], b"try again").await;
+            return;
+        };
+        let html = ARTIFACT_HTML.replace("__NONCE__", &nonce);
+        let csp = format!(
+            "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org"
+        );
+        let _ = write_response_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], html.as_bytes()).await;
+        return;
+    }
+    if sub == "api/space" {
+        let Some(mut data) = provider.space_json(&space) else {
+            respond_json(stream, "404 Not Found", json!({ "error": "space not found" })).await;
+            return;
+        };
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("initial_file".into(), json!(initial_file));
+        }
+        respond_json(stream, "200 OK", data).await;
+        return;
+    }
+    if let Some(raw_name) = sub.strip_prefix("api/diff/") {
+        let Some(file) = safe_artifact_file(raw_name) else {
+            let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"forbidden").await;
+            return;
+        };
+        match provider.diff_file(&space, &file) {
+            Some(diff) => {
+                let _ = write_response(stream, "200 OK", "text/plain; charset=utf-8", &[], diff.as_bytes()).await;
+            }
+            None => {
+                let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+            }
+        }
+        return;
+    }
+    if let Some(raw_name) = sub.strip_prefix("raw/") {
+        let Some(file) = safe_artifact_file(raw_name) else {
+            let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"forbidden").await;
+            return;
+        };
+        match provider.read_file(&space, &file) {
+            Some(art) => {
+                // Scoped to this Space's `/a/<token>/raw/` directory: sibling fetches work,
+                // external network requests and framing outside this viewer are blocked.
+                let raw_csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+                let _ = write_response_csp(stream, "200 OK", art.content_type, raw_csp, &[], &art.bytes).await;
+            }
+            None => {
+                let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+            }
+        }
+        return;
+    }
+    let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
 }
 
 #[cfg(test)]
