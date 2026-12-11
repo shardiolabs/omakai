@@ -69,6 +69,9 @@ pub struct Trigger {
     /// Optional semantic condition for `--prompt` triggers: if unmet, Omakai replies `NONE` and no notification is raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    /// Minimum time between actual (non-skipped) fires, e.g. `15m` or `1h`, so a `1m` threshold check does not spam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<String>,
     /// A shell command, run with `bash -lc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -99,6 +102,9 @@ fn default_timeout() -> u64 {
 pub struct RunState {
     /// Unix seconds of the last run, or of the trigger's creation when it has not run.
     pub last_run: u64,
+    /// Unix seconds of the last non-skipped fire (used to enforce `--cooldown`).
+    #[serde(default)]
+    pub last_fired: u64,
     pub runs: u64,
     pub ok: bool,
     pub summary: String,
@@ -447,11 +453,18 @@ impl Trigger {
                 bail!("--if only goes with --prompt (use --when for a shell pre-check).");
             }
         }
+        if let Some(cd) = &self.cooldown {
+            parse_every(cd)?;
+        }
         Ok(())
     }
 
     pub fn interval(&self) -> Option<u64> {
         self.every.as_deref().and_then(|e| parse_every(e).ok())
+    }
+
+    pub fn cooldown_secs(&self) -> Option<u64> {
+        self.cooldown.as_deref().and_then(|c| parse_every(c).ok())
     }
 
     /// Next scheduled run as Unix seconds, or `None` for pure `--watch` triggers or completed one-shots.
@@ -486,6 +499,12 @@ impl Trigger {
 
     pub fn due_with_tz<Tz: TimeZone>(&self, state: &RunState, now_ts: u64, tz: &Tz) -> bool {
         if !self.enabled {
+            return false;
+        }
+        if let Some(cd) = self.cooldown_secs()
+            && state.last_fired > 0
+            && now_ts.saturating_sub(state.last_fired) < cd
+        {
             return false;
         }
         if let Some(raw_watch) = &self.watch {
@@ -808,6 +827,7 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
         &trigger.name,
         &RunState {
             last_run: started,
+            last_fired: if outcome.skipped { before.last_fired } else { started },
             runs: before.runs + 1,
             ok: outcome.ok,
             summary: outcome.summary.clone(),
@@ -952,6 +972,7 @@ mod tests {
             watch: None,
             when: None,
             condition: None,
+            cooldown: None,
             command: Some("true".into()),
             prompt: None,
             remind: None,
@@ -1094,6 +1115,22 @@ mod tests {
         assert!(Trigger { when: Some("   ".into()), ..trigger() }.check().is_err());
         assert!(Trigger { condition: Some("there is a task for me".into()), ..trigger() }.check().is_err(), "--if requires --prompt");
         assert!(Trigger { command: None, prompt: Some("list tasks".into()), condition: Some("there is a task for me".into()), ..trigger() }.check().is_ok());
+        assert!(Trigger { cooldown: Some("15m".into()), ..trigger() }.check().is_ok());
+        assert!(Trigger { cooldown: Some("nope".into()), ..trigger() }.check().is_err());
+    }
+
+    #[test]
+    fn cooldown_suppresses_repeats_only_after_an_actual_fire() {
+        let t = Trigger { every: Some("1m".into()), cooldown: Some("15m".into()), ..trigger() };
+        // Skipped checks update last_run, not last_fired -> next 1m tick still runs.
+        let after_skip = RunState { last_run: 1_000, last_fired: 0, runs: 1, ok: true, ..RunState::default() };
+        assert!(t.due(&after_skip, 1_060));
+
+        // Actual fire sets last_fired -> suppressed until 15m (900s) elapse.
+        let after_fire = RunState { last_run: 1_060, last_fired: 1_060, runs: 2, ok: true, ..RunState::default() };
+        assert!(!t.due(&after_fire, 1_060 + 60));
+        assert!(!t.due(&after_fire, 1_060 + 899));
+        assert!(t.due(&after_fire, 1_060 + 900));
     }
 
     #[tokio::test]

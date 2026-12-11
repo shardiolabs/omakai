@@ -26,10 +26,19 @@ Pick one schedule flag:
 - `--every <interval>` (`30m`, `12h`, `3d`, `1w`) for repeating intervals.
 - `--watch <path>` to fire only when a file or folder's contents change (works with Excel/CSV/logs; Omakai saves a `.prev` copy so a prompt can diff newly added rows).
 
-## Pre-execution conditions
+## Pre-execution conditions and cadence
 
+Pick the cadence from the user's ask instead of guessing an arbitrary interval:
+
+- **Threshold / system alerts** (RAM > 80%, disk full, service down): `--every 1m --when '<shell check>' --cooldown 15m --command '<alert command>'` (fast check every minute, zero model cost while below threshold, `--cooldown` avoids repeat spam).
+- **File / spreadsheet watches**: `--watch <path>`.
+- **Briefings, reminders, task checks**: `--at HH:MM` (plus `--days` or `--once`).
+- **Housekeeping / cleanup**: `--every 1d` or `--every 3d`.
+
+Condition flags:
 - `--when '<shell check>'`: run before any trigger; non-zero exit skips execution without waking the model or notifying.
 - `--if '<condition>'` (with `--prompt`): Omakai checks the condition first and stays silent if it is not met.
+- `--cooldown <duration>`: minimum wait between actual (non-skipped) fires, e.g. `15m` or `1h`.
 
 ## See what exists
 

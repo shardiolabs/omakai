@@ -39,6 +39,7 @@ Conditions let a trigger stay silent when there is nothing to act on:
 
 - `--when '<shell check>'` — runs a shell command (`bash -lc`) before executing the trigger action. Exit code `0` runs the trigger; any non-zero exit skips execution cleanly without waking the model or sending a notification. Works with `--command`, `--prompt`, and `--remind`.
 - `--if '<condition>'` (with `--prompt`) — Omakai evaluates the condition first; if it is not met, Omakai replies `NONE`, records `skipped: condition not met` in the log, and sends no notification.
+- `--cooldown <duration>` — minimum time between actual (non-skipped) fires (e.g. `--every 1m --when '<RAM > 80%>' --cooldown 15m`), so threshold alerts react within a minute without repeating every minute while the condition stays true.
 
 ## Commands
 

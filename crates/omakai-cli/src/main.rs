@@ -519,6 +519,9 @@ pub struct TriggerAddArgs {
     /// With --prompt: condition Omakai checks first; if unmet, skips notification quietly
     #[arg(long = "if", value_name = "CONDITION")]
     pub condition: Option<String>,
+    /// Minimum wait between actual (non-skipped) fires, e.g. 15m or 1h (prevents spam on 1m alerts)
+    #[arg(long, value_name = "DURATION")]
+    pub cooldown: Option<String>,
     /// A shell command to run as it is, without the model
     #[arg(long, conflicts_with_all = ["prompt", "remind"])]
     pub command: Option<String>,

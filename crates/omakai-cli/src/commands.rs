@@ -1166,7 +1166,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                     say(&serde_json::json!({
                         "name": t.name, "description": t.description, "every": t.every, "at": t.at, "days": t.days,
                         "once": t.once, "once_at": t.once_at, "watch": t.watch, "when": t.when, "condition": t.condition,
-                        "schedule": t.schedule_label(), "enabled": t.enabled, "command": t.command, "prompt": t.prompt,
+                        "cooldown": t.cooldown, "schedule": t.schedule_label(), "enabled": t.enabled, "command": t.command, "prompt": t.prompt,
                         "remind": t.remind, "allow": t.allow, "next_run": t.next_run(&state), "runs": state.runs,
                         "last_ok": state.ok, "last_summary": state.summary,
                     }).to_string());
@@ -1203,6 +1203,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 watch,
                 when,
                 condition,
+                cooldown,
                 command,
                 prompt,
                 remind,
@@ -1242,6 +1243,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 watch,
                 when,
                 condition,
+                cooldown,
                 command,
                 prompt,
                 remind,
@@ -1265,6 +1267,9 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             say(&format!("Trigger {}: {}, {}", trigger.name, trigger.schedule_label(), trigger.action()));
             if let Some(cond) = trigger.condition_label() {
                 say(&format!("  condition: {cond}"));
+            }
+            if let Some(cd) = &trigger.cooldown {
+                say(&format!("  cooldown: {cd}"));
             }
             if trigger.prompt.is_some() {
                 say(&match trigger.allow.is_empty() {
@@ -1318,6 +1323,9 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             }
             if let Some(cond) = t.condition_label() {
                 say(&format!("  condition: {cond}"));
+            }
+            if let Some(cd) = &t.cooldown {
+                say(&format!("  cooldown: {cd}"));
             }
             if t.prompt.is_some() {
                 say(&format!("  may run: {}", if t.allow.is_empty() { "nothing that would ask".to_string() } else { t.allow.join(" | ") }));
