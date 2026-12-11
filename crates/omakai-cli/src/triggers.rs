@@ -229,11 +229,12 @@ pub fn next_wall_clock_after<Tz: TimeZone>(after_unix: u64, hour: u32, minute: u
         let candidate = match tz.from_local_datetime(&naive) {
             chrono::LocalResult::Single(dt) => dt,
             chrono::LocalResult::Ambiguous(early, _) => early,
-            // Spring-forward DST gap: pick the next valid minute after the gap.
-            chrono::LocalResult::None => {
-                let shifted = NaiveDateTime::new(date, target_time) + chrono::Duration::hours(1);
-                tz.from_local_datetime(&shifted).earliest()?
-            }
+            // Spring-forward DST gap: that time does not exist today, so run an hour later.
+            // A gap wider than that leaves no time today; the next day is tried instead.
+            chrono::LocalResult::None => match tz.from_local_datetime(&(naive + chrono::Duration::hours(1))).earliest() {
+                Some(dt) => dt,
+                None => continue,
+            },
         };
         if candidate.timestamp() > after_i64 {
             return u64::try_from(candidate.timestamp()).ok();
@@ -248,15 +249,32 @@ pub fn valid_name(name: &str) -> bool {
         && name.split('-').all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
 }
 
-/// Expand a leading `~/` to the user's `$HOME`.
+/// Expand `~` or a leading `~/` to the user's `$HOME`.
 pub fn expand_watch_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
+    if let Some(rest) = trimmed.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with('/'))
         && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
     {
-        return PathBuf::from(home).join(rest);
+        return PathBuf::from(home).join(rest.trim_start_matches('/'));
     }
     PathBuf::from(trimmed)
+}
+
+/// The timer runs somewhere else than the terminal the trigger was added in, so a watched
+/// path is only meaningful when it does not depend on the current directory.
+fn watch_path_is_full(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "~" || trimmed.starts_with("~/") || Path::new(trimmed).is_absolute()
+}
+
+/// A watched path as it is saved: `~/...` and full paths as given, anything else made full
+/// from the directory the command was run in.
+pub fn full_watch_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if watch_path_is_full(trimmed) {
+        return trimmed.to_string();
+    }
+    std::path::absolute(trimmed).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| trimmed.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,32 +370,69 @@ pub fn watch_prev_file(name: &str) -> PathBuf {
     state_dir().join(format!("{name}.prev"))
 }
 
-/// Save a private (`0600`) copy of a watched regular file (up to `WATCH_SNAPSHOT_LIMIT`)
-/// so the next run can diff what changed (e.g. newly added rows in a CSV or spreadsheet).
-pub fn snapshot_watch_file(name: &str, path: &Path) {
+/// The copy taken when a run starts; it becomes `<name>.prev` once the run is recorded.
+fn watch_next_file(name: &str) -> PathBuf {
+    state_dir().join(format!("{name}.next"))
+}
+
+/// What a watched path looked like when a run started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchSeen {
+    meta: String,
+    hash: String,
+}
+
+/// Fingerprint a watched path at the start of a run and stage a private copy of a small
+/// regular file. Both are taken before the action, so a change made while it runs is seen at
+/// the next check instead of being lost. `None` when the path is missing or cannot be read.
+pub fn observe_watch(name: &str, path: &Path) -> Option<WatchSeen> {
+    let WatchProbe::Changed { meta, hash, is_file, .. } = probe_watch(path, None, None) else { return None };
+    let _ = std::fs::remove_file(watch_next_file(name));
+    if is_file {
+        stage_watch_copy(name, path);
+    }
+    Some(WatchSeen { meta, hash })
+}
+
+/// Copy a watched regular file of at most `WATCH_SNAPSHOT_LIMIT` bytes to `<name>.next`.
+/// The copy is created private (`0600`) and is never larger than the limit, even when the
+/// file grows while it is read.
+fn stage_watch_copy(name: &str, path: &Path) {
     if !valid_name(name) {
         return;
     }
-    let Ok(md) = std::fs::metadata(path) else { return };
-    if !md.is_file() || md.len() > WATCH_SNAPSHOT_LIMIT {
+    let Ok(source) = std::fs::File::open(path) else { return };
+    let Ok(md) = source.metadata() else { return };
+    if !md.is_file() || md.len() > WATCH_SNAPSHOT_LIMIT || std::fs::create_dir_all(state_dir()).is_err() {
         return;
     }
-    let Ok(bytes) = std::fs::read(path) else { return };
-    let dir = state_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    let next = watch_next_file(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut copy) = options.open(&next) else { return };
+    match std::io::copy(&mut source.take(WATCH_SNAPSHOT_LIMIT + 1), &mut copy) {
+        Ok(bytes) if bytes <= WATCH_SNAPSHOT_LIMIT => {}
+        _ => {
+            let _ = std::fs::remove_file(&next);
+        }
+    }
+}
+
+/// Make the staged copy the previous one. Without a staged copy (a folder, or a file that
+/// is now too large) the old copy is removed, so a run is never handed a stale one.
+pub fn commit_watch_copy(name: &str) {
+    if !valid_name(name) {
         return;
     }
-    let dest = watch_prev_file(name);
-    let tmp = dir.join(format!(".{name}.{}.prev.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    let (next, prev) = (watch_next_file(name), watch_prev_file(name));
+    if std::fs::rename(&next, &prev).is_err() {
+        let _ = std::fs::remove_file(&next);
+        let _ = std::fs::remove_file(&prev);
     }
 }
 
@@ -421,6 +476,12 @@ impl Trigger {
         }
         if has_at && (has_every || has_watch) {
             bail!("Choose one schedule: --every, --at, --in, or --watch.");
+        }
+        if has_watch && !watch_path_is_full(self.watch.as_deref().unwrap_or_default()) {
+            bail!(
+                "`{}` is not a full path: the trigger does not run in this directory. Write the whole path to watch, like ~/Documents/budget.csv.",
+                self.watch.as_deref().unwrap_or_default().trim()
+            );
         }
         if !has_every && !has_at && !has_once_at && !has_watch {
             bail!("A trigger needs a schedule: --every <interval>, --at <HH:MM>, --in <duration>, or --watch <path>.");
@@ -606,15 +667,20 @@ pub fn load(name: &str) -> Result<Trigger> {
     Ok(trigger)
 }
 
-/// Every trigger, by name. A file that cannot be read is reported and skipped.
-pub fn load_all() -> Vec<Trigger> {
+/// Every trigger file, by name, with what reading it gave.
+pub fn load_each() -> Vec<(String, Result<Trigger>)> {
     let Ok(entries) = std::fs::read_dir(dir()) else { return vec![] };
     let mut names: Vec<String> =
         entries.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".toml").map(str::to_string)).collect();
     names.sort();
-    names
+    names.into_iter().map(|name| (name.clone(), load(&name))).collect()
+}
+
+/// Every trigger, by name. A file that cannot be read is reported and skipped.
+pub fn load_all() -> Vec<Trigger> {
+    load_each()
         .into_iter()
-        .filter_map(|name| match load(&name) {
+        .filter_map(|(name, loaded)| match loaded {
             Ok(trigger) => Some(trigger),
             Err(e) => {
                 eprintln!("omakai: skipping trigger {name}: {e:#}");
@@ -644,6 +710,7 @@ pub fn remove(name: &str) -> Result<()> {
     std::fs::remove_file(file(name))?;
     let _ = std::fs::remove_file(state_dir().join(format!("{name}.json")));
     let _ = std::fs::remove_file(watch_prev_file(name));
+    let _ = std::fs::remove_file(watch_next_file(name));
     Ok(())
 }
 
@@ -805,24 +872,32 @@ pub fn run_reminder(message: &str) -> Outcome {
     Outcome { ok: true, skipped: false, summary: summarise(true, trimmed), output: trimmed.to_string() }
 }
 
-/// Record a run: its state (including updated watch fingerprint/snapshot), a log entry,
-/// and a desktop notification when there is a desktop.
-pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Result<()> {
+/// The state of a trigger that was just added: the clock starts at `now_ts`, and a watched
+/// path is remembered as it is, with its first private copy.
+pub fn start_state(trigger: &Trigger, now_ts: u64) -> RunState {
+    let seen = trigger.watch.as_deref().and_then(|raw| observe_watch(&trigger.name, &expand_watch_path(raw)));
+    if seen.is_some() {
+        commit_watch_copy(&trigger.name);
+    }
+    let (watch_meta, watch_hash) = seen.map(|seen| (seen.meta, seen.hash)).unzip();
+    RunState { last_run: now_ts, watch_meta, watch_hash, ..RunState::default() }
+}
+
+/// Record a run: its state, a log entry, and a desktop notification when there is a desktop.
+/// `seen` is what the watched path looked like when the run started: that becomes the
+/// fingerprint and the previous copy the next check compares with.
+pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64, seen: Option<WatchSeen>) -> Result<()> {
     let before = state(&trigger.name);
-    let (watch_meta, watch_hash) = if let Some(raw_watch) = &trigger.watch {
-        let path = expand_watch_path(raw_watch);
-        match probe_watch(&path, None, None) {
-            WatchProbe::Changed { meta, hash, is_file, .. } => {
-                if is_file {
-                    snapshot_watch_file(&trigger.name, &path);
-                }
-                (Some(meta), Some(hash))
-            }
-            _ => (before.watch_meta, before.watch_hash),
+    let (watch_meta, watch_hash) = match seen {
+        Some(seen) => {
+            commit_watch_copy(&trigger.name);
+            (Some(seen.meta), Some(seen.hash))
         }
-    } else {
-        (None, None)
+        None => (before.watch_meta.clone(), before.watch_hash.clone()),
     };
+    // A check that runs every minute and is skipped every time would fill the log with the
+    // same entry: only the first skip in a row is written down.
+    let repeated_skip = outcome.skipped && before.runs > 0 && before.summary == outcome.summary;
     set_state(
         &trigger.name,
         &RunState {
@@ -851,7 +926,9 @@ pub async fn record(trigger: &Trigger, outcome: &Outcome, started: u64) -> Resul
         outcome.output.trim_end()
     );
     use std::io::Write;
-    std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name))?.write_all(entry.as_bytes())?;
+    if !repeated_skip {
+        std::fs::OpenOptions::new().create(true).append(true).open(log_file(&trigger.name))?.write_all(entry.as_bytes())?;
+    }
     if outcome.skipped {
         return Ok(());
     }
@@ -930,6 +1007,8 @@ pub async fn ensure_timer() -> Result<()> {
     }
     if changed {
         systemctl(&["daemon-reload"]).await;
+        // A timer that is already running keeps its old schedule until it is restarted.
+        systemctl(&["try-restart", TIMER]).await;
     }
     if !systemctl(&["enable", "--now", TIMER]).await {
         bail!("The trigger is saved, but the timer could not be started (is systemd running for your user?). Until it is, run due triggers by hand with: omakai trigger tick");
@@ -1061,6 +1140,114 @@ mod tests {
         assert!(once_7am.due_with_tz(&s_before, fri_1700, &utc));
         assert_eq!(once_7am.next_run_with_tz(&s_after, &utc), None);
         assert!(!once_7am.due_with_tz(&s_after, mon_1700, &utc));
+    }
+
+    /// A zone with one spring-forward (02:00 becomes 03:00 on 2026-03-08) and one fall-back
+    /// (02:00 becomes 01:00 on 2026-11-01), so the tests do not depend on the machine's zone.
+    #[derive(Debug, Clone, Copy)]
+    struct Dst;
+
+    impl Dst {
+        fn standard() -> FixedOffset {
+            FixedOffset::west_opt(5 * 3600).unwrap()
+        }
+        fn summer() -> FixedOffset {
+            FixedOffset::west_opt(4 * 3600).unwrap()
+        }
+        fn is_summer(utc: &NaiveDateTime) -> bool {
+            let day = |m, d, h| NaiveDate::from_ymd_opt(2026, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap();
+            (day(3, 8, 7)..day(11, 1, 6)).contains(utc)
+        }
+        fn at(m: u32, d: u32, h: u32, min: u32) -> u64 {
+            Dst.with_ymd_and_hms(2026, m, d, h, min, 0).earliest().unwrap().timestamp() as u64
+        }
+    }
+
+    impl TimeZone for Dst {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            Dst
+        }
+        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> chrono::LocalResult<FixedOffset> {
+            let fits = |offset: FixedOffset, summer: bool| Self::is_summer(&(*local - offset)) == summer;
+            match (fits(Self::summer(), true), fits(Self::standard(), false)) {
+                (true, true) => chrono::LocalResult::Ambiguous(Self::summer(), Self::standard()),
+                (true, false) => chrono::LocalResult::Single(Self::summer()),
+                (false, true) => chrono::LocalResult::Single(Self::standard()),
+                (false, false) => chrono::LocalResult::None,
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            if Self::is_summer(utc) { Self::summer() } else { Self::standard() }
+        }
+    }
+
+    #[test]
+    fn a_time_the_clock_skips_or_repeats_fires_once_that_day() {
+        let daily = |at: &str| Trigger { every: None, at: Some(at.into()), ..trigger() };
+        let ran = |at: u64| RunState { last_run: at, runs: 1, ..RunState::default() };
+
+        // 02:30 does not exist on the day the clock goes forward: it runs at 03:30, once.
+        let skipped = daily("02:30");
+        let before = ran(Dst::at(3, 7, 12, 0));
+        assert_eq!(skipped.next_run_with_tz(&before, &Dst), Some(Dst::at(3, 8, 3, 30)));
+        assert!(!skipped.due_with_tz(&before, Dst::at(3, 8, 1, 59), &Dst));
+        assert!(skipped.due_with_tz(&before, Dst::at(3, 8, 3, 30), &Dst));
+        let after = ran(Dst::at(3, 8, 3, 30) + 5);
+        assert_eq!(skipped.next_run_with_tz(&after, &Dst), Some(Dst::at(3, 9, 2, 30)));
+
+        // 01:30 happens twice on the day the clock goes back: it runs the first time only.
+        let repeated = daily("01:30");
+        let first = Dst::at(11, 1, 1, 30);
+        let second = first + 3600;
+        let before = ran(Dst::at(10, 31, 12, 0));
+        assert_eq!(repeated.next_run_with_tz(&before, &Dst), Some(first));
+        let after = ran(first + 5);
+        assert!(!repeated.due_with_tz(&after, second + 30, &Dst));
+        assert_eq!(repeated.next_run_with_tz(&after, &Dst), Some(Dst::at(11, 2, 1, 30)));
+    }
+
+    #[test]
+    fn a_missed_time_runs_late_once_and_never_twice_in_a_minute() {
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let at = |d: u32, h: u32, m: u32, s: u32| utc.with_ymd_and_hms(2026, 12, d, h, m, s).unwrap().timestamp() as u64;
+        let t = Trigger { every: None, at: Some("07:00".into()), ..trigger() };
+
+        // The machine slept from the 10th to the 13th: one late run, not one for each day missed.
+        let asleep = RunState { last_run: at(10, 7, 0, 4), runs: 1, ..RunState::default() };
+        assert!(t.due_with_tz(&asleep, at(13, 9, 15, 0), &utc));
+        let woke = RunState { last_run: at(13, 9, 15, 0), runs: 2, ..RunState::default() };
+        assert!(!t.due_with_tz(&woke, at(13, 9, 16, 0), &utc));
+        assert_eq!(t.next_run_with_tz(&woke, &utc), Some(at(14, 7, 0, 0)));
+
+        // A second look within the minute it ran in finds nothing due.
+        let ran = RunState { last_run: at(14, 7, 0, 3), runs: 3, ..RunState::default() };
+        assert!(!t.due_with_tz(&ran, at(14, 7, 0, 40), &utc));
+        // A late timer still finds it: the check is "at or after", not "in that minute".
+        assert!(t.due_with_tz(&woke, at(14, 7, 3, 20), &utc));
+    }
+
+    #[test]
+    fn a_watched_path_must_not_depend_on_the_current_directory() {
+        let watching = |path: &str| Trigger { every: None, watch: Some(path.into()), ..trigger() };
+        assert!(watching("~/budget.xlsx").check().is_ok());
+        assert!(watching("/srv/budget.xlsx").check().is_ok());
+        let relative = watching("budget.xlsx").check().unwrap_err().to_string();
+        assert!(relative.contains("not a full path") && relative.contains("~/Documents/budget.csv"), "{relative}");
+        assert!(watching("../budget.xlsx").check().is_err());
+
+        // `add` saves what was typed when it is already full, and the whole path otherwise.
+        assert_eq!(full_watch_path("~/budget.xlsx"), "~/budget.xlsx");
+        assert_eq!(full_watch_path(" /srv/budget.xlsx "), "/srv/budget.xlsx");
+        let made_full = full_watch_path("budget.xlsx");
+        assert!(Path::new(&made_full).is_absolute() && made_full.ends_with("budget.xlsx"), "{made_full}");
+        assert_eq!(expand_watch_path("/srv/budget.xlsx"), PathBuf::from("/srv/budget.xlsx"));
     }
 
     #[test]

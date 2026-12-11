@@ -1147,7 +1147,7 @@ pub async fn doctor() -> Result<i32> {
 // ---- triggers ----
 
 use crate::TriggerCmd;
-use crate::triggers::{self, Outcome, RunState, Trigger};
+use crate::triggers::{self, Outcome, Trigger};
 
 pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
     match action {
@@ -1240,7 +1240,8 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 days,
                 once,
                 once_at,
-                watch,
+                // The timer does not run in this directory: a path given from here is saved in full.
+                watch: watch.as_deref().map(triggers::full_watch_path),
                 when,
                 condition,
                 cooldown,
@@ -1252,15 +1253,12 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 timeout_secs: timeout.max(1),
             };
             trigger.check().map_err(|e| Usage(format!("{e:#}")))?;
-            let (init_watch_meta, init_watch_hash) = if let Some(raw_watch) = &trigger.watch {
+            if let Some(raw_watch) = &trigger.watch {
                 let path = triggers::expand_watch_path(raw_watch);
-                match triggers::probe_watch(&path, None, None) {
-                    triggers::WatchProbe::Changed { meta, hash, .. } => (Some(meta), Some(hash)),
-                    _ => return Err(Usage(format!("Watched path `{}` does not exist.", path.display())).into()),
+                if !path.exists() {
+                    return Err(Usage(format!("There is nothing to watch at `{}`. Create the file or folder first, or check the path.", path.display())).into());
                 }
-            } else {
-                (None, None)
-            };
+            }
             if triggers::exists(&trigger.name) && !replace {
                 return Err(Usage(format!("A trigger named `{}` exists. Choose another name, or add --replace.", trigger.name)).into());
             }
@@ -1290,16 +1288,9 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 }
             }
             triggers::save(&trigger)?;
-            if let Some(raw_watch) = &trigger.watch {
-                triggers::snapshot_watch_file(&trigger.name, &triggers::expand_watch_path(raw_watch));
-            }
-            // The clock starts now: intervals count from now, wall-clock schedules pick the next occurrence after now.
-            let initial_state = RunState {
-                last_run: now_ts,
-                watch_meta: init_watch_meta,
-                watch_hash: init_watch_hash,
-                ..RunState::default()
-            };
+            // The clock starts now: intervals count from now, wall-clock schedules pick the next occurrence
+            // after now, and a watch starts from what is there now, so adding it does not fire it.
+            let initial_state = triggers::start_state(&trigger, now_ts);
             triggers::set_state(&trigger.name, &initial_state)?;
             let first = match trigger.next_run(&initial_state) {
                 Some(ts) => format!("First run in {}.", triggers::span(ts.saturating_sub(now_ts))),
@@ -1404,6 +1395,8 @@ async fn run_trigger(trigger: &Trigger, force: bool) -> Outcome {
     let watch_path = trigger.watch.as_deref().map(triggers::expand_watch_path);
     let watch_prev = watch_path.as_ref().map(|_| triggers::watch_prev_file(&trigger.name)).filter(|p| p.is_file());
     let watch_env = watch_path.as_deref().map(|p| (p, watch_prev.as_deref()));
+    // Taken before anything runs: a change made during the run then fires the trigger again.
+    let seen = watch_path.as_deref().and_then(|path| triggers::observe_watch(&trigger.name, path));
 
     // Fast shell pre-check: if `--when` exits non-zero, skip execution without waking the model or notifying.
     let pre_check_outcome = if !force
@@ -1450,7 +1443,7 @@ async fn run_trigger(trigger: &Trigger, force: bool) -> Outcome {
             _ => Outcome { ok: false, skipped: false, summary: "failed: nothing to do".into(), output: String::new() },
         }
     };
-    if let Err(e) = triggers::record(trigger, &outcome, started).await {
+    if let Err(e) = triggers::record(trigger, &outcome, started, seen).await {
         note(&format!("could not record the run of {}: {e:#}", trigger.name));
     }
     if trigger.once && trigger.enabled {

@@ -1352,20 +1352,42 @@ fn trigger_wall_clock_and_one_shot_reminder_fire_and_auto_disable() {
 
 #[test]
 fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
-    let fake = Fake::start(|r| match &r.call {
-        Call::Prompt(_) => vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })],
+    // The second run finds the file changed again while the model was still answering.
+    let edit_during_run: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let edit = edit_during_run.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            if let Some(path) = edit.lock().unwrap().take() {
+                std::fs::write(path, "item,amount\ncoffee,5\nlunch,14\ndinner,30\ntaxi,9\n").unwrap();
+            }
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })]
+        }
         _ => vec![ok(r.id, Reply::Ok)],
     });
     fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
 
     let csv = fake.dir.path().join("expenses.csv");
     std::fs::write(&csv, "item,amount\ncoffee,5\n").unwrap();
+    let prev = fake.dir.path().join("state/triggers/watch-expenses.prev");
 
-    let add = run_trigger(
-        &fake,
-        &["add", "watch-expenses", "--watch", csv.to_str().unwrap(), "--prompt", "Tell me newly added rows", "--yes"],
-    );
+    // Nothing there to watch: say so, and save nothing.
+    let missing = run_trigger(&fake, &["add", "watch-nothing", "--watch", "no-such-file.csv", "--remind", "changed", "--yes"]);
+    assert_eq!(missing.code, 2, "{}", missing.stderr);
+    assert!(missing.stderr.contains("There is nothing to watch at") && missing.stderr.contains("Create the file or folder first"), "{}", missing.stderr);
+
+    // A path given from the current directory is saved in full: the timer runs somewhere else.
+    let add = run_trigger(&fake, &["add", "watch-expenses", "--watch", "expenses.csv", "--prompt", "Tell me newly added rows", "--yes"]);
     assert_eq!(add.code, 0, "{}", add.stderr);
+    let show = run_trigger(&fake, &["show", "watch-expenses"]);
+    let saved = show.stdout.lines().find_map(|l| l.trim().strip_prefix("watch: ")).unwrap_or_else(|| panic!("{}", show.stdout));
+    assert!(std::path::Path::new(saved).is_absolute() && saved.ends_with("/expenses.csv"), "{saved}");
+    // The first copy is there from the start, and only its owner can read it.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     // Tick while unchanged -> does NOT wake the model or notify.
     let tick1 = run_trigger(&fake, &["tick"]);
@@ -1382,10 +1404,43 @@ fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
     assert!(p.text.contains("watch-expenses.prev"), "prompt should reference .prev snapshot: {}", p.text);
     assert!(fake.log().contains("Added row: lunch, 14"), "{}", fake.log());
 
+    // The copy now holds what the run saw, for the next comparison.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\n");
+
     // Next tick with no further changes -> silent again.
     let tick3 = run_trigger(&fake, &["tick"]);
     assert_eq!(tick3.code, 0, "{}", tick3.stderr);
     assert_eq!(fake.calls().len(), 1);
+
+    // A change made while a run is under way is not lost: the copy is from when that run
+    // started, and the next tick fires for what came after.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\ndinner,30\n").unwrap();
+    *edit_during_run.lock().unwrap() = Some(csv.clone());
+    let tick4 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick4.code, 0, "{}", tick4.stderr);
+    assert_eq!(fake.calls().len(), 2);
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\ndinner,30\n");
+    let tick5 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick5.code, 0, "{}", tick5.stderr);
+    assert_eq!(fake.calls().len(), 3, "the row added during the run must fire the trigger again");
+    assert!(std::fs::read_to_string(&prev).unwrap().ends_with("taxi,9\n"));
+
+    // A file that has grown past the copy limit is still watched, but no stale copy is handed out.
+    std::fs::write(&csv, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let tick6 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick6.code, 0, "{}", tick6.stderr);
+    assert_eq!(fake.calls().len(), 4);
+    assert!(!prev.exists(), "a copy of an older version must not stay behind");
+    let tick7 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick7.code, 0, "{}", tick7.stderr);
+    assert_eq!(fake.calls().len(), 4);
+
+    // Removing the trigger removes its copy and its state.
+    std::fs::write(&csv, "item,amount\n").unwrap();
+    assert_eq!(run_trigger(&fake, &["tick"]).code, 0);
+    assert!(prev.exists());
+    assert_eq!(run_trigger(&fake, &["remove", "watch-expenses"]).code, 0);
+    assert!(!prev.exists());
 }
 
 #[test]
@@ -1423,6 +1478,12 @@ fn trigger_pre_conditions_skip_silently_when_unmet_and_notify_when_met() {
     assert!(!marker.exists(), "--when failure must prevent command execution");
     assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
     assert!(fake.log().is_empty(), "skipped run must not call notify-send: {}", fake.log());
+
+    // A check that keeps saying no is written to the log once, not once a minute for ever.
+    let again = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    let log = std::fs::read_to_string(fake.dir.path().join("state/triggers/guarded-cmd.log")).unwrap();
+    assert_eq!(log.matches(" skipped\n").count(), 1, "{log}");
 
     // `--force` bypasses `--when` and runs the command.
     let forced = run_trigger(&fake, &["run", "guarded-cmd", "--force"]);
