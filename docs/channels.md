@@ -29,6 +29,7 @@ These work for every kind of channel:
 --name <name>      what to call it here (default: the service's name)
 --key-file <file>  read the key from a file instead of asking
 --read-only        answer questions only; refuse every change
+--auto             let the CapyCTL decision model decide when to ask
 --yolo             make changes without asking in the chat
 ```
 
@@ -44,6 +45,7 @@ These work for every kind of channel:
 | `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web site, `yes` covers that site until the answer arrives, and `always` keeps it allowed in every conversation, at the desktop too, until `omakai site remove <site>` is run on the computer; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
+| `/mode [ask\|auto\|yolo]` | Shows or switches the channel's approval mode (`ask`, `auto` with CapyCTL decision model, or `yolo`) and starts a fresh conversation. Refused on `read-only` channels |
 
 A conversation left alone for four hours starts fresh by itself. Only text messages are read for now. While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
@@ -108,6 +110,7 @@ omakai channel                      list channels and whether each is connected
 omakai channel disable whatsapp     stop listening, keep the key
 omakai channel enable whatsapp
 omakai channel approvals whatsapp ask         ask in the chat before changes (the default)
+omakai channel approvals whatsapp auto        let the CapyCTL decision model decide when to ask
 omakai channel approvals whatsapp yolo        make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel send whatsapp "Backup done"    send a message to the channel's own chat

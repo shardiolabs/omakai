@@ -56,6 +56,7 @@ struct State {
 struct Loaded {
     meta: SkillMeta,
     body: String,
+    approval_policy: Option<String>,
     origin: SkillOrigin,
     files: Vec<String>,
 }
@@ -433,6 +434,14 @@ impl SkillSource for Skills {
         *self.state.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
         Ok(true)
     }
+
+    fn approval_policy(&self, name: &str) -> Option<String> {
+        let st = self.read();
+        if st.disabled.contains(name) {
+            return None;
+        }
+        st.skills.get(name).and_then(|s| s.approval_policy.clone())
+    }
 }
 
 fn list_all_from(state: &State) -> Vec<SkillInfo> {
@@ -574,7 +583,16 @@ fn scan(
                     }
                     let companions = path.parent().map(manage::collect_companion_files).unwrap_or_default();
                     let meta = SkillMeta { name: parsed.name.clone(), description: parsed.description, path };
-                    state.skills.insert(parsed.name, Loaded { meta, body: parsed.body, origin, files: companions });
+                    state.skills.insert(
+                        parsed.name,
+                        Loaded {
+                            meta,
+                            body: parsed.body,
+                            approval_policy: parsed.approval_policy,
+                            origin,
+                            files: companions,
+                        },
+                    );
                 }
                 Err(reason) => state.warn(format!("Skipped skill {}: {reason}.", path.display())),
             }

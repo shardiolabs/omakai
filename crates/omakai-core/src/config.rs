@@ -217,17 +217,72 @@ pub struct ApprovalConfig {
     pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
-    /// Allow everything that would ask, without asking. What Omakai refuses outright is
-    /// still refused. `omakai yolo on|off` changes it without editing this file.
+    /// Approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo`.
+    /// `omakai mode <ask|auto|yolo>` changes it without editing this file.
+    pub mode: omakai_proto::ApprovalMode,
+    /// Legacy alias for `mode = "yolo"`. `omakai yolo on|off` still works.
     pub yolo: bool,
     /// Ask for approval on state-changing tools after a session reads untrusted MCP tool
-    /// output or metadata, even when `yolo` or session-allow is on.
+    /// output or metadata, even when `yolo`, `auto`, or session-allow is on.
     pub ask_after_untrusted: bool,
+    /// Decision model settings used when approval mode is `auto`.
+    pub decision: DecisionModelConfig,
 }
 
 impl Default for ApprovalConfig {
     fn default() -> Self {
-        Self { timeout_secs: 120, channel_timeout_secs: 0, notify: true, yolo: false, ask_after_untrusted: true }
+        Self {
+            timeout_secs: 120,
+            channel_timeout_secs: 0,
+            notify: true,
+            mode: omakai_proto::ApprovalMode::Ask,
+            yolo: false,
+            ask_after_untrusted: true,
+            decision: DecisionModelConfig::default(),
+        }
+    }
+}
+
+impl ApprovalConfig {
+    /// Effective configured mode, honouring legacy `yolo = true` when `mode` is left at default.
+    pub fn effective_mode(&self) -> omakai_proto::ApprovalMode {
+        if self.mode == omakai_proto::ApprovalMode::Ask && self.yolo {
+            omakai_proto::ApprovalMode::Yolo
+        } else {
+            self.mode
+        }
+    }
+}
+
+/// Decision model configuration for `auto` approval mode (CapyCTL `POST /v1/systemone`,
+/// e.g. `clef-flash-q4km-8gib`). Always fails closed to asking the user on error or low confidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecisionModelConfig {
+    /// CapyCTL deployment name to query at `POST /v1/systemone`.
+    pub model: String,
+    /// Optional inference base URL override. Empty uses `[capyctl] base_url`.
+    pub base_url: String,
+    /// Optional API key file override. Empty uses `[capyctl] api_key_file`.
+    pub api_key_file: Option<PathBuf>,
+    /// Minimum calibrated `allow` probability required to execute without asking (0.0..=1.0).
+    pub min_allow_probability: f64,
+    /// HTTP timeout in seconds per decision call.
+    pub timeout_secs: u64,
+    /// Optional skill name whose body/policy encodes custom auto-approval rules.
+    pub policy_skill: String,
+}
+
+impl Default for DecisionModelConfig {
+    fn default() -> Self {
+        Self {
+            model: "clef-flash-q4km-8gib".into(),
+            base_url: String::new(),
+            api_key_file: None,
+            min_allow_probability: 0.85,
+            timeout_secs: 15,
+            policy_skill: String::new(),
+        }
     }
 }
 

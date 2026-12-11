@@ -244,6 +244,7 @@ fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo,
+        auto: false,
         read_only,
         previews,
         session_file: dir.path().join("state/test.session"),
@@ -595,6 +596,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
@@ -661,6 +663,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
@@ -719,6 +722,7 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: true,
         previews: true,
         session_file: dir.path().join("s"),
@@ -842,6 +846,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
@@ -890,6 +895,7 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: false,
         session_file: dir.path().join("s"),
@@ -1389,6 +1395,7 @@ impl Typing {
             channel: chat.clone(),
             host: daemon.clone(),
             yolo: false,
+            auto: false,
             read_only: false,
             previews: false,
             session_file: dir.path().join("s"),
@@ -1745,4 +1752,40 @@ async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_na
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
     assert!(err.to_string().contains("not a supported media type"), "{err}");
     assert_eq!(seen.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn mode_command_switches_channel_approval_mode_and_refuses_read_only() {
+    let mut s = start(false);
+
+    s.say("/mode");
+    assert!(s.next().await.contains("Mode: ask"));
+
+    s.say("/mode auto");
+    assert!(s.next().await.contains("Mode set to auto"));
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(s.daemon.prompts.lock().unwrap().last().unwrap().asking, Some(Asking::Auto));
+
+    s.say("/mode yolo");
+    assert!(s.next().await.contains("Mode set to yolo"));
+    s.say("again");
+    assert_eq!(s.next().await, "echo: again");
+    assert_eq!(s.daemon.prompts.lock().unwrap().last().unwrap().asking, Some(Asking::Never));
+
+    s.say("/mode ask");
+    assert!(s.next().await.contains("Mode set to ask"));
+    s.say("back");
+    assert_eq!(s.next().await, "echo: back");
+    assert_eq!(s.daemon.prompts.lock().unwrap().last().unwrap().asking, Some(Asking::Ask));
+    s.stop.cancel();
+
+    // A read-only channel refuses `/mode` completely.
+    let mut ro = start_runner(false, false, true);
+    ro.say("/mode yolo");
+    assert!(ro.next().await.contains("read-only"));
+    ro.say("still ro");
+    assert_eq!(ro.next().await, "echo: still ro");
+    assert_eq!(ro.daemon.prompts.lock().unwrap().last().unwrap().asking, Some(Asking::ReadOnly));
+    ro.stop.cancel();
 }

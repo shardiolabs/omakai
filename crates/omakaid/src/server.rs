@@ -347,6 +347,10 @@ impl Daemon {
                 p.hub.set_yolo(on).map_err(|e| Failure::new("internal", format!("cannot remember the yolo setting: {e}")))?;
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
             }
+            Call::Mode { mode } => {
+                p.hub.set_mode(mode).map_err(|e| Failure::new("internal", format!("cannot remember the approval mode: {e}")))?;
+                Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
+            }
             Call::ModelKeep { mode } => {
                 p.keeper.set_mode(mode).await?;
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })

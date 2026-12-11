@@ -9,10 +9,10 @@ use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
 use omakai_core::{
-    Approver, CancellationToken, ChatRequest, Config, Message, ModelEvent, ModelManager, Risk, Role, SkillSource, Tool,
-    ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
+    ApprovalJudge, Approver, CancellationToken, ChatRequest, Config, JudgeRequest, JudgeVerdict, Message, ModelEvent,
+    ModelManager, Risk, Role, SkillSource, Tool, ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -65,6 +65,8 @@ pub struct AgentDeps {
 
 pub struct Agent {
     deps: AgentDeps,
+    /// Optional decision model judge used in `auto` approval mode.
+    judge: Option<Arc<dyn ApprovalJudge>>,
     /// Core tools by name, with the specs captured once at construction.
     core: Vec<(String, Arc<dyn Tool>)>,
     /// Tool specs for new sessions: the core tools, then `find_tools` and `call_tool`.
@@ -92,17 +94,20 @@ impl Drop for Running<'_> {
 /// What one turn carries around.
 struct Turn<'a> {
     session: &'a str,
+    user_prompt: &'a str,
     cwd: PathBuf,
     space: Option<String>,
     events: &'a mpsc::Sender<Event>,
     cancel: &'a CancellationToken,
     /// Set when nobody is there to approve: what may run anyway.
     unattended: Option<&'a omakai_core::proto::Unattended>,
-    asking: Option<omakai_core::proto::Asking>,
+    asking: Option<Asking>,
     /// True once this session has read untrusted external content.
     tainted: AtomicBool,
     /// Web sites the user allowed for this turn only.
     sites: Mutex<HashSet<String>>,
+    /// Skills loaded during this turn, used to pass skill `approval_policy` hints to `auto` mode.
+    loaded_skills: Mutex<Vec<String>>,
 }
 
 impl Turn<'_> {
@@ -118,6 +123,7 @@ impl Agent {
         specs.extend(prompt::meta_tool_specs());
         Self {
             deps,
+            judge: None,
             core,
             specs,
             allowed: Mutex::default(),
@@ -126,6 +132,12 @@ impl Agent {
             model_slot: Default::default(),
             prime_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Attach a decision-model [`ApprovalJudge`] for `auto` approval mode.
+    pub fn with_judge(mut self, judge: Arc<dyn ApprovalJudge>) -> Self {
+        self.judge = Some(judge);
+        self
     }
 
     /// The sessions started at the desktop, or with `all` every session.
@@ -218,6 +230,7 @@ impl Agent {
         let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
         let turn = Turn {
             session: &session.id,
+            user_prompt: params.text.trim(),
             cwd: params
                 .cwd
                 .as_deref()
@@ -232,6 +245,7 @@ impl Agent {
             asking: params.asking,
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
+            loaded_skills: Mutex::default(),
         };
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
@@ -632,7 +646,7 @@ impl Agent {
                             decision.summary
                         )));
                     }
-                } else if turn.asking == Some(omakai_core::proto::Asking::ReadOnly) {
+                } else if turn.asking == Some(Asking::ReadOnly) {
                     tracing::info!(tool = name, summary = %decision.summary, "refused: read-only channel");
                     return done(ToolOutput::error(format!(
                         "Not run: `{}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries.",
@@ -640,10 +654,15 @@ impl Agent {
                     )));
                 } else {
                     let yolo_would_allow = match turn.asking {
-                        Some(omakai_core::proto::Asking::ReadOnly) => false,
-                        Some(omakai_core::proto::Asking::Never) => true,
+                        Some(Asking::ReadOnly) | Some(Asking::Auto) => false,
+                        Some(Asking::Never) => true,
                         // Yolo covers a channel that asks as it covers the desktop.
-                        Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
+                        Some(Asking::Ask) | None => self.deps.approver.allows_everything(),
+                    };
+                    let auto_would_judge = match turn.asking {
+                        Some(Asking::ReadOnly) | Some(Asking::Never) => false,
+                        Some(Asking::Auto) => true,
+                        Some(Asking::Ask) | None => self.deps.approver.approval_mode() == ApprovalMode::Auto,
                     };
                     let yolo_allowed = !force_ask && yolo_would_allow;
                     let session_would_allow = self.is_allowed(turn.session, &key);
@@ -651,10 +670,50 @@ impl Agent {
                     // The one thing that outlasts `force_ask`: the person was asked about this
                     // site by name and said the agent may move around in it.
                     let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
+                    let mut auto_note: Option<String> = None;
+                    let auto_allowed = if !yolo_allowed && !site_allowed && !session_allowed && !force_ask && auto_would_judge {
+                        if let Some(judge) = &self.judge {
+                            let req = JudgeRequest {
+                                user_prompt: turn.user_prompt.to_string(),
+                                tool: name.to_string(),
+                                summary: decision.summary.clone(),
+                                args_json: key.1.clone(),
+                                reason: decision.reason.clone(),
+                                tainted: turn.is_tainted(),
+                                site: decision.site.clone(),
+                                skill_policies: self.skill_policies(turn),
+                            };
+                            let verdict = tokio::select! {
+                                verdict = judge.judge(&req) => Some(verdict),
+                                _ = turn.cancel.cancelled() => None,
+                            };
+                            match verdict {
+                                Some(JudgeVerdict::Allow { probability, note }) => {
+                                    tracing::info!(tool = name, summary = %decision.summary, probability, %note, "allowed without asking (auto)");
+                                    true
+                                }
+                                Some(JudgeVerdict::Ask { reason }) => {
+                                    tracing::info!(tool = name, summary = %decision.summary, %reason, "auto mode escalated to user approval");
+                                    auto_note = Some(reason);
+                                    false
+                                }
+                                None => {
+                                    return done(ToolOutput::error("Stopped: the user cancelled."));
+                                }
+                            }
+                        } else {
+                            auto_note = Some("auto mode has no decision model configured".into());
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     if yolo_allowed {
                         tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
                     } else if site_allowed {
                         tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
+                    } else if auto_allowed {
+                        // Already logged above.
                     } else if !session_allowed {
                         let reason = if let Some(site) = &decision.site {
                             // The answer covers more than this step, so the question says so.
@@ -662,11 +721,13 @@ impl Agent {
                                 "{} (Allowing also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
                                 decision.reason
                             )
-                        } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {
+                        } else if tainted && !decision.always_ask && (yolo_would_allow || auto_would_judge || session_would_allow) {
                             format!(
-                                "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
+                                "{} (This session read untrusted external content; asking even with yolo, auto, or session-allow on.)",
                                 decision.reason
                             )
+                        } else if let Some(note) = auto_note {
+                            format!("{} ({note})", decision.reason)
                         } else {
                             decision.reason.clone()
                         };
@@ -678,7 +739,9 @@ impl Agent {
                             reason,
                             // A question about a site is for a person: nothing that answers
                             // in their place (yolo) may be what allows the site.
-                            always_ask: force_ask || decision.site.is_some() || turn.asking == Some(omakai_core::proto::Asking::Ask),
+                            always_ask: force_ask
+                                || decision.site.is_some()
+                                || matches!(turn.asking, Some(Asking::Ask | Asking::Auto)),
                             site: decision.site.clone(),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
@@ -722,15 +785,68 @@ impl Agent {
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
+        let loaded_skill_name = if name == "load_skill" {
+            args.get("name").and_then(Value::as_str).map(str::to_string)
+        } else {
+            None
+        };
         let output = tokio::select! {
             output = tool.call(args, &ctx) => output,
             _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),
         };
+        if !output.is_error
+            && let Some(skill_name) = loaded_skill_name
+        {
+            let mut skills = turn.loaded_skills.lock().unwrap_or_else(|p| p.into_inner());
+            if !skills.iter().any(|s| s == &skill_name) {
+                skills.push(skill_name);
+            }
+        }
         let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
         if produced_untrusted {
             self.mark_tainted(turn);
         }
         done(output)
+    }
+
+    /// Collect auto-approval policies from `[approvals.decision] policy_skill` (or a skill named
+    /// `auto-approval`) and any skills loaded during this turn that carry `approval_policy:`.
+    fn skill_policies(&self, turn: &Turn<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let configured = self.deps.config.approvals.decision.policy_skill.trim();
+        let global_skill = if !configured.is_empty() { Some(configured) } else { Some("auto-approval") };
+        if let Some(name) = global_skill
+            && seen.insert(name.to_string())
+        {
+            if let Some(policy) = self.deps.skills.approval_policy(name) {
+                out.push(format!("{name}: {policy}"));
+            } else if !configured.is_empty()
+                && let Ok(body) = self.deps.skills.load(name)
+            {
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    out.push(format!("{name}: {trimmed}"));
+                }
+            } else if configured.is_empty()
+                && !self.deps.skills.is_disabled(name)
+                && let Ok(body) = self.deps.skills.load(name)
+            {
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    out.push(format!("{name}: {trimmed}"));
+                }
+            }
+        }
+        let loaded = turn.loaded_skills.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for name in loaded {
+            if seen.insert(name.clone())
+                && let Some(policy) = self.deps.skills.approval_policy(&name)
+            {
+                out.push(format!("{name}: {policy}"));
+            }
+        }
+        out
     }
 
     fn core_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {

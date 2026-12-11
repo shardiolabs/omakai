@@ -253,20 +253,24 @@ pub async fn build(config: Config) -> Result<Built> {
         deferred.push(spaces_host);
     }
     let spaces_for_ctx = spaces.clone();
-    let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
-        config: config.clone(),
-        store,
-        models: models.clone(),
-        core_tools,
-        deferred,
-        skills: model_skills,
-        approver: hub.clone(),
-        hints: Some(hints),
-        context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
-        space_context: Some(Arc::new(move |name: &str| {
-            spaces_for_ctx.context_block(name).unwrap_or_default()
-        })),
-    }));
+    let judge = Arc::new(omakai_model::CapyctlDecisionJudge::from_config(&config.approvals.decision, &config.capyctl));
+    let agent = Arc::new(
+        omakai_agent::Agent::new(omakai_agent::AgentDeps {
+            config: config.clone(),
+            store,
+            models: models.clone(),
+            core_tools,
+            deferred,
+            skills: model_skills,
+            approver: hub.clone(),
+            hints: Some(hints),
+            context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+            space_context: Some(Arc::new(move |name: &str| {
+                spaces_for_ctx.context_block(name).unwrap_or_default()
+            })),
+        })
+        .with_judge(judge),
+    );
 
     let keeper = {
         let model_config = config.model.clone();

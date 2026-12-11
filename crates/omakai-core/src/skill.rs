@@ -25,4 +25,9 @@ pub trait SkillSource: Send + Sync {
     fn refresh_if_changed(&self) -> Result<bool> {
         Ok(false)
     }
+    /// Optional auto-approval guidance encoded in the skill's `SKILL.md` front matter
+    /// (`approval_policy:`). Used by `auto` mode's decision model; never added to the system prompt.
+    fn approval_policy(&self, _name: &str) -> Option<String> {
+        None
+    }
 }

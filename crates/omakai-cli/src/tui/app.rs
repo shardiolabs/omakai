@@ -39,6 +39,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("sessions", "open an earlier session", Runs::Native),
     ("quit", "leave the chat", Runs::Native),
     ("status", "what is running", Runs::Cli),
+    ("mode", "/mode ask, /mode auto, or /mode yolo: choose how approvals work", Runs::Cli),
     ("yolo", "/yolo on or /yolo off: stop or resume asking for approval", Runs::Cli),
     ("keep", "/keep always or /keep smart: keep the model loaded, or let it sleep", Runs::Alias(&["model", "keep"])),
     ("skill", "/skill list, show, enable, disable, install, remove, new, reload", Runs::Cli),
@@ -52,7 +53,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("spaces", "browse and switch Spaces", Runs::Native),
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
-    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
+    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|yolo|read-only", Runs::Cli),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("schedule", "see active schedules, reminders and file watches; pause, run or cancel them", Runs::Native),
     ("schedules", "the same as /schedule", Runs::Native),
@@ -122,6 +123,14 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("remove", "remove <space> <name> and its history"),
         ],
     ),
+    (
+        "mode",
+        &[
+            ("ask", "ask before every state-changing action"),
+            ("auto", "let the CapyCTL decision model decide when to ask"),
+            ("yolo", "stop asking for approval"),
+        ],
+    ),
     ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
     ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
     ("skill", SKILL_WORDS),
@@ -142,7 +151,7 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("enable", "enable <name>"),
             ("disable", "disable <name>"),
             ("remove", "remove <name>: disconnect and delete its key"),
-            ("approvals", "approvals <name> ask, yolo or read-only"),
+            ("approvals", "approvals <name> ask, auto, yolo or read-only"),
         ],
     ),
     ("daemon", &[("status", "is the service running"), ("restart", "restart the service")]),
@@ -267,6 +276,7 @@ pub struct App {
     pub context_used: Option<u32>,
     /// The rest of the daemon's status, for the header.
     pub yolo: bool,
+    pub approval_mode: omakai_proto::ApprovalMode,
     pub keep: omakai_proto::KeepMode,
     pub asleep: Option<String>,
     pub skills: Option<usize>,
@@ -1251,6 +1261,11 @@ impl App {
         self.state = Some(status.state);
         self.model = status.model;
         self.yolo = status.yolo;
+        self.approval_mode = if status.approval_mode == omakai_proto::ApprovalMode::Ask && status.yolo {
+            omakai_proto::ApprovalMode::Yolo
+        } else {
+            status.approval_mode
+        };
         self.keep = status.keep;
         self.asleep = status.asleep;
         if status.artifacts_url.is_some() {
@@ -1539,7 +1554,11 @@ impl App {
             (None, None, _) => "no model · choose one with /model".into(),
         };
         let mut second = vec![
-            if self.yolo { "approvals: yolo, nothing is asked".to_string() } else { "approvals: asks first".to_string() },
+            match self.approval_mode {
+                omakai_proto::ApprovalMode::Yolo => "approvals: yolo, nothing is asked".to_string(),
+                omakai_proto::ApprovalMode::Auto => "approvals: auto (decision model)".to_string(),
+                omakai_proto::ApprovalMode::Ask => "approvals: asks first".to_string(),
+            },
             match self.keep {
                 omakai_proto::KeepMode::Smart => "model: sleeps while unused".to_string(),
                 omakai_proto::KeepMode::AlwaysOn => "model: always on".to_string(),
@@ -1714,6 +1733,7 @@ mod tests {
             busy_sessions: vec![],
             keep: Default::default(),
             yolo: false,
+            approval_mode: Default::default(),
             asleep: None,
             artifacts_url: None,
             fixed_prompt_tokens: None,

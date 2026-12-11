@@ -1668,3 +1668,108 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     assert!(seen[6].reason.contains("omakai site remove a.example"), "{}", seen[6].reason);
     assert_eq!(step.0.load(Ordering::SeqCst), 9, "nobody answered, so the step did not run");
 }
+
+#[tokio::test]
+async fn auto_mode_uses_decision_judge_forwards_skill_policies_and_protects_always_ask() {
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{Asking, Decision, PromptParams};
+    use omakai_core::{ApprovalJudge, CancellationToken, Config, JudgeRequest, JudgeVerdict};
+    use std::sync::{Arc, Mutex};
+
+    struct FakeJudge {
+        seen: Mutex<Vec<JudgeRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl ApprovalJudge for FakeJudge {
+        async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
+            self.seen.lock().unwrap().push(req.clone());
+            if req.args_json.contains("set chart") {
+                JudgeVerdict::Allow { probability: 0.96, note: "writes chart to /tmp".into() }
+            } else {
+                JudgeVerdict::Ask { reason: "system change needs confirmation".into() }
+            }
+        }
+    }
+
+    struct PolicySkills;
+    impl omakai_core::SkillSource for PolicySkills {
+        fn index(&self) -> Vec<omakai_core::SkillMeta> {
+            vec![omakai_core::SkillMeta { name: "charts".into(), description: "Charts".into(), path: "/x/SKILL.md".into() }]
+        }
+        fn load(&self, name: &str) -> anyhow::Result<String> {
+            match name {
+                "charts" => Ok("Render charts in /tmp.".into()),
+                _ => anyhow::bail!("missing"),
+            }
+        }
+        fn reload(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn approval_policy(&self, name: &str) -> Option<String> {
+            (name == "charts").then(|| "Allow ps/free inspection; ask before deleting files.".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let shell = FakeTool::new("shell", "shell", "ok");
+    let load_skill = FakeTool::new("load_skill", "load_skill", "Render charts in /tmp.");
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::Deny].into()),
+        seen: Mutex::default(),
+        everything: Mutex::new(false),
+    });
+    let judge = Arc::new(FakeJudge { seen: Mutex::new(Vec::new()) });
+
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            FakeTool::new("omarchy", "omarchy", "ok"),
+            FakeTool::new("hyprctl", "hyprctl", "ok"),
+            shell.clone(),
+            load_skill,
+        ],
+        deferred: vec![],
+        skills: Arc::new(PolicySkills),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { String::new() })),
+        space_context: None,
+    })
+    .with_judge(judge.clone());
+
+    // Load skill, run an Ask command auto-allowed by judge, an Ask command escalated to approver,
+    // and a Deny command (must stay hard-blocked without reaching the judge).
+    model.push(vec![
+        Step::Calls(vec![("c1", "load_skill", r#"{"name":"charts"}"#)]),
+        Step::Calls(vec![("c2", "shell", r#"{"command":"set chart"}"#)]),
+        Step::Calls(vec![("c3", "shell", r#"{"command":"set theme"}"#)]),
+        Step::Calls(vec![("c4", "shell", r#"{"command":"rm -rf /"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let params = PromptParams {
+        session: None,
+        text: "show top memory processes".into(),
+        cwd: None,
+        space: None,
+        unattended: None,
+        asking: Some(Asking::Auto),
+    };
+    agent.run_turn(params, tx, CancellationToken::new()).await.unwrap();
+
+    let judged = judge.seen.lock().unwrap();
+    assert_eq!(judged.len(), 2, "Deny commands must never reach the decision judge");
+    assert_eq!(judged[0].user_prompt, "show top memory processes");
+    assert_eq!(
+        judged[0].skill_policies,
+        vec!["charts: Allow ps/free inspection; ask before deleting files.".to_string()]
+    );
+    // Only `set chart` executed; `set theme` escalated to approver (denied); `rm` was hard-denied.
+    assert_eq!(shell.calls().len(), 1);
+    assert_eq!(approver.seen().len(), 1);
+    assert!(approver.seen()[0].reason.contains("system change needs confirmation"));
+}

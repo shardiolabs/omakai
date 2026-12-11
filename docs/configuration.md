@@ -50,8 +50,17 @@ stop_timeout_secs = 60
 timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
 channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
-yolo = false                   # allow everything that would ask
-ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
+mode = "ask"                   # "ask" (default), "auto" (decision model via CapyCTL), or "yolo"
+yolo = false                   # legacy alias for mode = "yolo"
+ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo or auto on
+
+[approvals.decision]
+model = "clef-flash-q4km-8gib" # CapyCTL deployment name queried at POST /v1/systemone in auto mode
+base_url = ""                  # optional inference URL override; empty uses [capyctl] base_url
+# api_key_file = "~/.local/state/capyctl/identity/credentials"  # empty uses [capyctl] api_key_file
+min_allow_probability = 0.85   # minimum calibrated P(allow) to run without asking (always fails closed)
+timeout_secs = 15              # timeout per decision call; timeouts fall back to asking
+policy_skill = ""              # optional skill name whose instructions/approval_policy guide auto mode
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents

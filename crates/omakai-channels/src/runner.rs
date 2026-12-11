@@ -4,7 +4,7 @@
 
 use crate::{Channel, ChannelError, Host, Inbound};
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
+use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,8 @@ pub struct Runner {
     pub channel: Arc<dyn Channel>,
     pub host: Arc<dyn Host>,
     pub yolo: bool,
+    /// When true, the configured decision model decides whether `Ask` tool calls run automatically.
+    pub auto: bool,
     /// When true, every state-changing approval is denied automatically without prompting.
     pub read_only: bool,
     /// Send a picture of the page while the agent works in the browser.
@@ -136,6 +138,13 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
+        let mut mode = if self.yolo {
+            ApprovalMode::Yolo
+        } else if self.auto {
+            ApprovalMode::Auto
+        } else {
+            ApprovalMode::Ask
+        };
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -147,7 +156,7 @@ impl Runner {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut mode, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -193,7 +202,13 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+    async fn on_message(
+        &self,
+        message: Inbound,
+        turn: &mut Option<Turn>,
+        mode: &mut ApprovalMode,
+        notes: &mpsc::Sender<Note>,
+    ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
         // Ignore stale or orphaned taps so an old button can never approve a later prompt
         // or start a stray turn.
@@ -259,6 +274,50 @@ impl Runner {
             return;
         }
 
+        let mut parts = text.split_whitespace();
+        if parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
+            if self.read_only {
+                let _ = self
+                    .say(&format!(
+                        "This channel is read-only. Change it on the computer with: omakai channel approvals {} ask|auto|yolo",
+                        self.name
+                    ))
+                    .await;
+                return;
+            }
+            match parts.next() {
+                None => {
+                    let desc = match *mode {
+                        ApprovalMode::Ask => "ask (asks before changes)",
+                        ApprovalMode::Auto => "auto (decision model decides when to ask)",
+                        ApprovalMode::Yolo => "yolo (nothing is asked)",
+                    };
+                    let _ = self.say(&format!("Mode: {desc}. Use /mode ask, /mode auto, or /mode yolo.")).await;
+                }
+                Some(raw) => match ApprovalMode::parse(raw) {
+                    Some(next) if next == *mode => {
+                        let _ = self.say(&format!("Already in {} mode.", next.as_str())).await;
+                    }
+                    Some(next) => {
+                        *mode = next;
+                        let _ = std::fs::remove_file(&self.session_file);
+                        let msg = match next {
+                            ApprovalMode::Ask => "Mode set to ask. Started a new conversation.",
+                            ApprovalMode::Auto => "Mode set to auto (decision model decides when to ask). Started a new conversation.",
+                            ApprovalMode::Yolo => "Mode set to yolo (nothing is asked). Started a new conversation.",
+                        };
+                        let _ = self.say(msg).await;
+                    }
+                    None => {
+                        let _ = self
+                            .say(&format!("Unknown mode `{raw}`. Use: /mode ask, /mode auto, or /mode yolo."))
+                            .await;
+                    }
+                },
+            }
+            return;
+        }
+
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
         // Only a channel that shows the page gets a way to watch it, and a read-only one
@@ -274,10 +333,12 @@ impl Runner {
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly
-            } else if self.yolo {
-                Asking::Never
             } else {
-                Asking::Ask
+                match *mode {
+                    ApprovalMode::Ask => Asking::Ask,
+                    ApprovalMode::Auto => Asking::Auto,
+                    ApprovalMode::Yolo => Asking::Never,
+                }
             }),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);

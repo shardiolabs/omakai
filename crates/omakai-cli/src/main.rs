@@ -103,6 +103,8 @@ enum Cmd {
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
     Yolo { mode: Option<String> },
+    /// Set approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo` (ask nothing). Without a word: show which
+    Mode { mode: Option<String> },
     /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
     #[command(visible_alias = "schedule")]
     Trigger {
@@ -341,8 +343,11 @@ pub enum ChannelCmd {
         #[arg(long, value_name = "FILE")]
         key_file: Option<std::path::PathBuf>,
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
-        #[arg(long, conflicts_with = "read_only")]
+        #[arg(long, conflicts_with_all = ["read_only", "auto"])]
         yolo: bool,
+        /// Let the configured decision model (CapyCTL) decide which changes need approval
+        #[arg(long, conflicts_with_all = ["read_only", "yolo"])]
+        auto: bool,
         /// Deny all state-changing tool calls from this chat automatically (queries only)
         #[arg(long)]
         read_only: bool,
@@ -351,8 +356,8 @@ pub enum ChannelCmd {
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
-    /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
-    #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
+    /// What a chat may change: `ask` (asks in the chat first), `auto` (decision model), `yolo` (asks nothing) or `read-only` (refuses every change)
+    #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals whatsapp auto\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
     /// Send a message, a picture or a file to an enabled channel (e.g. from a trigger)
     #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"\n  omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"")]
@@ -744,6 +749,7 @@ async fn run(cli: Cli) -> Result<i32> {
             commands::approve(id, decision).await?;
         }
         Cmd::Yolo { mode } => commands::yolo(mode).await?,
+        Cmd::Mode { mode } => commands::mode(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,
         Cmd::Space { action } => commands::space(action)?,

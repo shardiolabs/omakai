@@ -35,6 +35,8 @@ pub enum Call {
     /// Turn asking for approval off (`on: true`: everything that would ask is allowed) or
     /// back on. -> `Reply::Status`
     Yolo { on: bool },
+    /// Set the approval mode (`ask`, `auto`, or `yolo`). -> `Reply::Status`
+    Mode { mode: ApprovalMode },
     /// Answer a pending approval. -> `Reply::Ok`
     Approve { approval_id: String, decision: Decision },
     /// Answer a pending `Event::SecretRequested` prompt. When `saved` is true, the client
@@ -137,12 +139,48 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask in the chat the turn came from, unless yolo is on.
+    /// Ask in the chat the turn came from, unless yolo or auto is on.
     Ask,
+    /// Use the configured decision model (CapyCTL `/v1/systemone`) to decide whether an
+    /// `Ask` action can run automatically or requires explicit approval.
+    Auto,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
     ReadOnly,
+}
+
+/// How Omakai decides whether state-changing tool calls ask the user first.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Ask before every state-changing action (the default).
+    #[default]
+    Ask,
+    /// Consult the configured decision model (e.g. Clef-Flash via CapyCTL) to decide
+    /// whether a state-changing action can run automatically or needs user approval.
+    Auto,
+    /// Allow every `Ask` action without prompting (hard-denied and `always_ask` actions stay protected).
+    Yolo,
+}
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
 }
 
 /// The rules of a turn that runs with nobody watching.
@@ -416,6 +454,9 @@ pub struct Status {
     /// Approvals are off: everything that would ask is allowed.
     #[serde(default)]
     pub yolo: bool,
+    /// Active approval mode (`ask`, `auto`, or `yolo`). Older daemons omit this and only set `yolo`.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     #[serde(default)]
     pub keep: KeepMode,
     /// The model that is asleep and loads on demand, when one is.

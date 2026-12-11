@@ -143,6 +143,52 @@ pub trait Approver: Send + Sync {
     fn allows_everything(&self) -> bool {
         false
     }
+    /// Current global approval mode (`ask`, `auto`, or `yolo`).
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        if self.allows_everything() {
+            omakai_proto::ApprovalMode::Yolo
+        } else {
+            omakai_proto::ApprovalMode::Ask
+        }
+    }
+}
+
+/// Context sent to an [`ApprovalJudge`] in `auto` mode to decide whether a `Risk::Ask`
+/// tool call can execute automatically or requires explicit user approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeRequest {
+    /// Original user request for the current turn.
+    pub user_prompt: String,
+    /// Tool name (e.g. `shell`, `omarchy`, `browser__click`).
+    pub tool: String,
+    /// Exact human-readable summary of the command/action.
+    pub summary: String,
+    /// Serialized JSON arguments of the tool call.
+    pub args_json: String,
+    /// Policy reason why this call is classified `Ask`.
+    pub reason: String,
+    /// True if this session has already read untrusted external content.
+    pub tainted: bool,
+    /// Web site covered by the action, if any.
+    pub site: Option<String>,
+    /// Approval policy hints from skills loaded in this turn or `[approvals.decision] policy_skill`.
+    pub skill_policies: Vec<String>,
+}
+
+/// Fail-closed verdict returned by an [`ApprovalJudge`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeVerdict {
+    /// Calibrated probability cleared the threshold: run without asking.
+    Allow { probability: f64, note: String },
+    /// Ask the human user (also used on low confidence, timeout, or transport error).
+    Ask { reason: String },
+}
+
+/// Evaluates whether a `Risk::Ask` tool call can run automatically in `auto` mode
+/// (e.g. backed by a CapyCTL decision model such as Clef-Flash at `POST /v1/systemone`).
+#[async_trait]
+pub trait ApprovalJudge: Send + Sync {
+    async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict;
 }
 
 /// Outcome of an interactive [`SecretRequester`] prompt.

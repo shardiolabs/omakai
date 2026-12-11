@@ -287,6 +287,7 @@ impl Manager {
                     channel,
                     host,
                     yolo: run_file.yolo(),
+                    auto: run_file.auto(),
                     read_only: run_file.read_only(),
                     previews: run_file.previews,
                     session_file,

@@ -79,6 +79,20 @@ omakai skill reload           # optional: force a reload now
 
 Changes under `~/.config/omakai/skills/` are picked up automatically when a new chat starts or when you list or show skills. Open chats keep the prompt they started with.
 
+### Auto-approval guidance in a skill
+
+In `auto` mode (`omakai mode auto` or `/mode auto`), Omakai asks the configured CapyCTL decision model (for example `clef-flash-q4km-8gib` at `POST /v1/systemone`) whether a state-changing action can run automatically or should ask you first. Any skill can include an optional `approval_policy:` line in its `SKILL.md` front matter:
+
+```yaml
+---
+name: system-charts
+description: Render system charts into /tmp.
+approval_policy: Read-only commands (ps, free, df) and writing charts to /tmp can run automatically; deleting files or changing settings requires approval.
+---
+```
+
+When the skill is loaded during a turn, its `approval_policy` is passed to the decision model without changing the system prompt. You can also create a skill named `auto-approval` (or point `[approvals.decision] policy_skill` at any skill) to apply global auto-approval rules. Hard-denied commands and `always_ask` actions (such as vault login fills) are never auto-approved.
+
 ```
 ---
 name: my-skill
