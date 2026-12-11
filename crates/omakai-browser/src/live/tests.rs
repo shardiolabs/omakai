@@ -422,3 +422,37 @@ async fn live_allowed_users_requires_matching_tailscale_user_login_header() {
     assert!(cancel.is_cancelled());
     live.server.shutdown().await;
 }
+
+#[test]
+fn a_required_login_fails_closed() {
+    let alice = vec!["alice@example.com".to_string()];
+    // A proxy of the person's own with no list: the link is the only key, as before.
+    assert!(login_allowed(false, &[], None));
+    assert!(login_allowed(false, &[], Some("anyone@example.com")));
+    // Required with nobody on the list (the owner is not known yet, or cannot be): nobody.
+    assert!(!login_allowed(true, &[], None));
+    assert!(!login_allowed(true, &[], Some("alice@example.com")));
+    assert!(!login_allowed(true, &[], Some("")));
+    // A request that did not come through Tailscale Serve carries no login.
+    assert!(!login_allowed(true, &alice, None));
+    assert!(login_allowed(true, &alice, Some(" Alice@Example.COM ")));
+    for bad in ["", " ", "bob@example.com", "alice@example.com,bob@example.com", "alice@example.com bob@example.com", "alice@example.com\0", "=?utf-8?q?alice@example.com?=", "alice%40example.com", "tagged-devices", "ålice@example.com"] {
+        assert!(!login_allowed(true, &alice, Some(bad)), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_with_no_usable_login_lets_nobody_in() {
+    // Written, but nothing in it is a login: it must not fall back to "the link is enough".
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["tagged-devices".into(), "two words".into()];
+    });
+    let (cancel, url) = live.turn("telegram", true);
+    assert_eq!(live.get(&url).await, 403);
+    for login in ["tagged-devices", "two words", "alice@example.com"] {
+        assert_eq!(live.http.get(&url).header("Tailscale-User-Login", login).send().await.unwrap().status(), 403, "{login}");
+    }
+    assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
+    assert!(!cancel.is_cancelled());
+    live.server.shutdown().await;
+}

@@ -116,9 +116,12 @@ struct Shared {
     stop: CancellationToken,
     /// The address links are made with. Unset until Tailscale Serve is up.
     public: Mutex<Option<Public>>,
-    /// Lowercased `Tailscale-User-Login` names allowed to use `/s/<token>`. Empty means no
-    /// proxy-identity header is required (used for custom `live_public_url` proxies without
-    /// `live_allowed_users`, or tagged Tailscale nodes without an explicit allowlist).
+    /// Whether a request must carry a `Tailscale-User-Login` that is in `allowed_users`:
+    /// always under Tailscale Serve, and whenever `live_allowed_users` is set. Only a
+    /// `live_public_url` proxy with no `live_allowed_users` goes without.
+    identity_required: bool,
+    /// Lowercased `Tailscale-User-Login` names allowed to use `/s/<token>`. While it is
+    /// empty and `identity_required` is set, every request is refused.
     allowed_users: Mutex<Vec<String>>,
     local_origin: String,
     tailscale: Mutex<Option<TailscaleServe>>,
@@ -198,16 +201,8 @@ impl Shared {
         }
     }
 
-    /// Check `Tailscale-User-Login` when an allowlist is active.
     fn user_allowed(&self, header: Option<&str>) -> bool {
-        let allowed = lock(&self.allowed_users);
-        if allowed.is_empty() {
-            return true;
-        }
-        let Some(login) = header.and_then(tailscale::normalize_login) else {
-            return false;
-        };
-        allowed.iter().any(|u| u == &login)
+        login_allowed(self.identity_required, &lock(&self.allowed_users), header)
     }
 
     fn touch(&self, owner: &str) {
@@ -223,6 +218,20 @@ impl Shared {
 
 pub(crate) struct LiveServer {
     shared: Arc<Shared>,
+}
+
+/// Whether a request with this `Tailscale-User-Login` may use the live view. When a login is
+/// required, a missing or malformed header and an empty list are refusals: a request that
+/// did not come through Tailscale Serve (straight to the loopback port, or through Funnel)
+/// carries no login, and a list nobody could fill must not mean "everyone".
+fn login_allowed(required: bool, allowed: &[String], header: Option<&str>) -> bool {
+    if !required {
+        return true;
+    }
+    let Some(login) = header.and_then(tailscale::normalize_login) else {
+        return false;
+    };
+    allowed.iter().any(|u| u == &login)
 }
 
 impl LiveServer {
@@ -281,10 +290,25 @@ impl LiveServer {
         let (frames_tx, frames_rx) = watch::channel(FrameState { seq: 0, preview: None, activity: "Completed".into() });
         let needs_tailscale = public.is_none();
         let configured_users: Vec<String> = config.live_allowed_users.iter().filter_map(|u| tailscale::normalize_login(u)).collect();
+        if configured_users.len() != config.live_allowed_users.len() {
+            tracing::warn!(
+                "some entries of `live_allowed_users` under [browser] in config.toml are not Tailscale logins and are ignored. Write each as the login Tailscale shows, like `you@example.com`."
+            );
+        }
+        // A list that was written but holds no usable login still asks for one: nobody gets in.
+        let identity_required = needs_tailscale || !config.live_allowed_users.is_empty();
+        if identity_required && !needs_tailscale {
+            tracing::warn!(
+                "`live_allowed_users` is checked against the `Tailscale-User-Login` header your proxy sends. It protects the live view only if the proxy sets that header itself and drops the one a client sends, as Tailscale Serve does."
+            );
+        }
+        // Under Tailscale Serve with no list, the owner of this machine is the list.
+        let need_owner = configured_users.is_empty();
         let shared = Arc::new(Shared {
             cdp,
             stop: stop.clone(),
             public: Mutex::new(public),
+            identity_required,
             allowed_users: Mutex::new(configured_users),
             local_origin: format!("http://{bound}"),
             tailscale: Mutex::new(None),
@@ -305,7 +329,7 @@ impl LiveServer {
                 let local = bound.to_string();
                 let started = tokio::select! {
                     _ = shared.stop.cancelled() => return,
-                    started = TailscaleServe::start(&local, port, marker) => started,
+                    started = TailscaleServe::start(&local, port, marker, need_owner) => started,
                 };
                 match started.and_then(|ts| check_public_url(ts.public_url()).map(|public| (ts, public)).map_err(anyhow::Error::msg)) {
                     Ok((ts, public)) => {
@@ -315,17 +339,15 @@ impl LiveServer {
                         }
                         // Lock access to the node owner's Tailscale login before publishing
                         // `public`, unless the user explicitly configured `live_allowed_users`.
+                        // `start` refuses a machine with no owner when the list is empty, and
+                        // an empty list refuses every request, so no link is ever open to all.
                         {
                             let mut allowed = lock(&shared.allowed_users);
-                            if allowed.is_empty() {
-                                if let Some(owner) = ts.owner_login() {
-                                    allowed.push(owner.to_string());
-                                    tracing::info!(owner = %owner, "live browser view restricted to Tailscale user");
-                                } else {
-                                    tracing::warn!(
-                                        "Tailscale reported no owner login (tagged node); set `live_allowed_users` under [browser] in config.toml to restrict who on the tailnet may open the live view"
-                                    );
-                                }
+                            if allowed.is_empty()
+                                && let Some(owner) = ts.owner_login()
+                            {
+                                allowed.push(owner.to_string());
+                                tracing::info!(owner = %owner, "live browser view restricted to Tailscale user");
                             }
                         }
                         tracing::info!(public_url = %public.url, "live browser view is reachable on the tailnet");
@@ -618,7 +640,7 @@ where
             "403 Forbidden",
             "text/plain",
             &[],
-            b"this live view is restricted to the Tailscale owner; add your login to live_allowed_users under [browser] if needed",
+            b"this live view is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
         )
         .await;
         return;

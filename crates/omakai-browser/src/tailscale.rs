@@ -82,13 +82,24 @@ fn write_marker(path: &Path, https_port: u16) {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, body).is_ok() {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    // Private from the first byte, not after the write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let written = open.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, &body));
+    if written.is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -132,11 +143,15 @@ async fn cleanup_stale_with(bin: &str, marker: PathBuf, active_port: Option<u16>
 impl TailscaleServe {
     /// Discover this machine's Tailscale DNS name and owner login, and configure
     /// `tailscale serve --bg` to proxy `https://<dns_name>:<https_port>` to `http://<bind_addr>`.
-    pub(crate) async fn start(bind_addr: &str, https_port: u16, marker: PathBuf) -> Result<Self> {
-        Self::start_with("tailscale", bind_addr, https_port, marker).await
+    ///
+    /// With `need_owner`, a machine Tailscale gives no user for (a tagged node) is refused
+    /// before any rule is set: the owner is who may open the live view, and without one the
+    /// address would be open to the whole tailnet.
+    pub(crate) async fn start(bind_addr: &str, https_port: u16, marker: PathBuf, need_owner: bool) -> Result<Self> {
+        Self::start_with("tailscale", bind_addr, https_port, marker, need_owner).await
     }
 
-    async fn start_with(bin: &str, bind_addr: &str, https_port: u16, marker: PathBuf) -> Result<Self> {
+    async fn start_with(bin: &str, bind_addr: &str, https_port: u16, marker: PathBuf, need_owner: bool) -> Result<Self> {
         let port = effective_port(https_port);
         // Clean up any leftover rule on a different port before setting the new one.
         cleanup_stale_with(bin, marker.clone(), Some(port)).await;
@@ -147,6 +162,11 @@ impl TailscaleServe {
             bail!("`tailscale status --json` failed: {}. Run `tailscale up` first.", err.trim());
         }
         let identity = parse_tailscale_status(&String::from_utf8_lossy(&status_out.stdout))?;
+        if need_owner && identity.owner_login.is_none() {
+            bail!(
+                "Tailscale names no user for this machine (a tagged node has none), so nobody could be let in. Set `live_allowed_users` under [browser] in config.toml to the Tailscale logins that may open the live view, like `[\"you@example.com\"]`, then restart omakaid."
+            );
+        }
 
         let target = format!("http://{bind_addr}");
         let https = format!("--https={port}");
@@ -331,7 +351,7 @@ exit 0
         assert_eq!(read_marker(&marker), Some(9443));
 
         // Starting on 8443 removes stale 9443 first, starts 8443, and records 8443.
-        let ts = TailscaleServe::start_with(&bin_s, "127.0.0.1:18443", 8443, marker.clone()).await.unwrap();
+        let ts = TailscaleServe::start_with(&bin_s, "127.0.0.1:18443", 8443, marker.clone(), true).await.unwrap();
         assert_eq!(ts.public_url(), "https://box.tail.ts.net:8443");
         assert_eq!(ts.owner_login(), Some("owner@example.com"));
         assert_eq!(read_marker(&marker), Some(8443));
@@ -356,5 +376,65 @@ exit 0
                 "serve --https=8443 off",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_is_private_and_a_port_that_is_not_a_number_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("tailscale-serve.json");
+        write_marker(&marker, 8443);
+        assert_eq!(std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+        for bad in [r#"{"https_port":"8443 off; true"}"#, r#"{"https_port":70000}"#, r#"{"https_port":-1}"#, r#"{"https_port":0}"#, "8443", ""] {
+            std::fs::write(&marker, bad).unwrap();
+            assert_eq!(read_marker(&marker), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_without_an_owner_gets_no_rule_unless_users_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let bin = dir.path().join("fake-tailscale");
+        let marker = dir.path().join("tailscale-serve.json");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{}"
+if [ "$1" = "status" ]; then
+  echo '{{"BackendState":"Running","Self":{{"DNSName":"box.tail.ts.net.","UserID":7}},"User":{{"7":{{"LoginName":"tagged-devices"}}}}}}'
+fi
+exit 0
+"#,
+            log.display()
+        );
+        omakai_testkit::write_executable(&bin, &script);
+        let bin_s = bin.to_string_lossy().to_string();
+
+        // No owner and no list: refused before `tailscale serve` runs, with what to set.
+        let Err(err) = TailscaleServe::start_with(&bin_s, "127.0.0.1:18443", 8443, marker.clone(), true).await else {
+            panic!("a tagged node with no list must not be served");
+        };
+        assert!(err.to_string().contains("live_allowed_users"), "{err}");
+        assert_eq!(read_marker(&marker), None);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), vec!["status --json"]);
+
+        // With a list the caller holds, the rule is set and there is still no owner.
+        let ts = TailscaleServe::start_with(&bin_s, "127.0.0.1:18443", 8443, marker.clone(), false).await.unwrap();
+        assert_eq!(ts.owner_login(), None);
+        assert_eq!(read_marker(&marker), Some(8443));
+    }
+
+    #[tokio::test]
+    async fn cleanup_without_tailscale_or_without_a_marker_does_nothing_and_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("tailscale-serve.json");
+        let missing = dir.path().join("no-such-tailscale").to_string_lossy().to_string();
+        // No marker: the program is not even looked for.
+        cleanup_stale_with(&missing, marker.clone(), None).await;
+        // A marker but no Tailscale on the machine: it stays for a later start.
+        write_marker(&marker, 8443);
+        cleanup_stale_with(&missing, marker.clone(), None).await;
+        assert_eq!(read_marker(&marker), Some(8443));
     }
 }
