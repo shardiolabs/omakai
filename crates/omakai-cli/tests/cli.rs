@@ -1282,3 +1282,168 @@ fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_st
     assert!(first.contains("Cache-Control: no-store"), "{first}");
     assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "{second}");
 }
+
+// ---- scheduled tasks, reminders, file watches, and pre-execution conditions ----
+
+fn run_trigger(fake: &Fake, args: &[&str]) -> Run {
+    let state_dir = fake.dir.path().join("state");
+    let _ = std::fs::create_dir_all(&state_dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .arg("trigger")
+        .args(args)
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.dir.path().join("bin").display()))
+        .env("STUB_LOG", fake.dir.path().join("log"))
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run::from(out)
+}
+
+#[test]
+fn trigger_wall_clock_and_one_shot_reminder_fire_and_auto_disable() {
+    let fake = Fake::down();
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let add_briefing = run_trigger(
+        &fake,
+        &["add", "school-briefing", "--at", "17:00", "--days", "weekdays", "--prompt", "Summarise school activities", "--yes"],
+    );
+    assert_eq!(add_briefing.code, 0, "{}", add_briefing.stderr);
+    assert!(add_briefing.stdout.contains("weekdays at 17:00"), "{}", add_briefing.stdout);
+
+    let add_rem = run_trigger(&fake, &["add", "take-vitamins", "--at", "07:00", "--once", "--remind", "Take your vitamins", "--yes"]);
+    assert_eq!(add_rem.code, 0, "{}", add_rem.stderr);
+    assert!(add_rem.stdout.contains("once at 07:00"), "{}", add_rem.stdout);
+
+    // Running the one-shot reminder notifies and disables itself automatically.
+    let run = run_trigger(&fake, &["run", "take-vitamins"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Take your vitamins"), "{}", run.stdout);
+    assert!(fake.log().contains("Omakai reminder: take-vitamins"), "{}", fake.log());
+
+    let list = run_trigger(&fake, &["list", "--json"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    let rows: Vec<serde_json::Value> = lines(&list.stdout);
+    let rem = rows.iter().find(|r| r["name"] == "take-vitamins").unwrap();
+    assert_eq!(rem["enabled"], false);
+    assert_eq!(rem["once"], true);
+    assert_eq!(rem["runs"], 1);
+}
+
+#[test]
+fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
+    let fake = Fake::start(|r| match &r.call {
+        Call::Prompt(_) => vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })],
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let csv = fake.dir.path().join("expenses.csv");
+    std::fs::write(&csv, "item,amount\ncoffee,5\n").unwrap();
+
+    let add = run_trigger(
+        &fake,
+        &["add", "watch-expenses", "--watch", csv.to_str().unwrap(), "--prompt", "Tell me newly added rows", "--yes"],
+    );
+    assert_eq!(add.code, 0, "{}", add.stderr);
+
+    // Tick while unchanged -> does NOT wake the model or notify.
+    let tick1 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick1.code, 0, "{}", tick1.stderr);
+    assert!(fake.calls().is_empty(), "unchanged file must not wake model: {:?}", fake.calls());
+    assert!(fake.log().is_empty(), "unchanged file must not notify: {}", fake.log());
+
+    // Append a row -> tick wakes the model with the `.prev` snapshot path and notifies.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\n").unwrap();
+    let tick2 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick2.code, 0, "{}", tick2.stderr);
+    let [Call::Prompt(p)] = &fake.calls()[..] else { panic!("expected 1 prompt call, got {:?}", fake.calls()) };
+    assert!(p.text.contains("expenses.csv"), "{}", p.text);
+    assert!(p.text.contains("watch-expenses.prev"), "prompt should reference .prev snapshot: {}", p.text);
+    assert!(fake.log().contains("Added row: lunch, 14"), "{}", fake.log());
+
+    // Next tick with no further changes -> silent again.
+    let tick3 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick3.code, 0, "{}", tick3.stderr);
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
+fn trigger_pre_conditions_skip_silently_when_unmet_and_notify_when_met() {
+    let reply_text = Arc::new(Mutex::new("NONE".to_string()));
+    let reply_ref = reply_text.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            let text = reply_ref.lock().unwrap().clone();
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text, stopped: StopReason::Done })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    // 1. `--when` shell pre-check failing skips execution without running command or notifying.
+    let marker = fake.dir.path().join("ran.txt");
+    let add_when = run_trigger(
+        &fake,
+        &[
+            "add",
+            "guarded-cmd",
+            "--every",
+            "1h",
+            "--when",
+            "false",
+            "--command",
+            &format!("echo ran > {}; echo executed", marker.display()),
+            "--yes",
+        ],
+    );
+    assert_eq!(add_when.code, 0, "{}", add_when.stderr);
+    let skipped = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(skipped.code, 0, "{}", skipped.stderr);
+    assert!(!marker.exists(), "--when failure must prevent command execution");
+    assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
+    assert!(fake.log().is_empty(), "skipped run must not call notify-send: {}", fake.log());
+
+    // `--force` bypasses `--when` and runs the command.
+    let forced = run_trigger(&fake, &["run", "guarded-cmd", "--force"]);
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert!(marker.exists(), "--force must execute command");
+    assert!(fake.log().contains("executed"), "{}", fake.log());
+
+    // 2. `--if` semantic condition on `--prompt`: `NONE` skips notification cleanly, non-NONE notifies.
+    let add_if = run_trigger(
+        &fake,
+        &[
+            "add",
+            "my-tasks-9am",
+            "--at",
+            "09:00",
+            "--if",
+            "there is a task with my name",
+            "--prompt",
+            "List my tasks",
+            "--yes",
+        ],
+    );
+    assert_eq!(add_if.code, 0, "{}", add_if.stderr);
+    let log_before = fake.log();
+    let run_none = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_none.code, 0, "{}", run_none.stderr);
+    assert!(run_none.stderr.contains("skipped: condition not met"), "{}", run_none.stderr);
+    assert_eq!(fake.log(), log_before, "NONE reply must not raise notify-send");
+
+    // Verify the prompt sent to the daemon instructs `NONE` on unmet condition.
+    let Call::Prompt(p) = &fake.calls()[0] else { panic!("{:?}", fake.calls()) };
+    assert!(p.text.contains("there is a task with my name") && p.text.contains("NONE"), "{}", p.text);
+
+    // Now the condition IS met -> notifies with the task summary.
+    *reply_text.lock().unwrap() = "1 open task: Review Q4 roadmap".into();
+    let run_hit = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_hit.code, 0, "{}", run_hit.stderr);
+    assert!(fake.log().contains("Review Q4 roadmap"), "{}", fake.log());
+}

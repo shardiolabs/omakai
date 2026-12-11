@@ -462,34 +462,7 @@ pub enum TriggerCmd {
         json: bool,
     },
     /// Schedule something. Shows what it will do and asks before saving
-    Add {
-        /// Lowercase words joined by hyphens, like clean-downloads
-        name: String,
-        /// How often: a number and m, h, d or w (30m, 12h, 3d, 1w)
-        #[arg(long)]
-        every: String,
-        /// A shell command to run as it is, without the model
-        #[arg(long, conflicts_with = "prompt")]
-        command: Option<String>,
-        /// A request for Omakai, run with nobody to approve
-        #[arg(long)]
-        prompt: Option<String>,
-        /// With --prompt: a command that may run, `*` for anything (repeat for more)
-        #[arg(long, value_name = "PATTERN")]
-        allow: Vec<String>,
-        /// What it is for, in a few words
-        #[arg(long, default_value = "")]
-        description: String,
-        /// Stop a run that takes longer than this many seconds
-        #[arg(long, default_value_t = 600)]
-        timeout: u64,
-        /// Replace a trigger of the same name
-        #[arg(long)]
-        replace: bool,
-        /// Do not ask before saving (needed without a terminal)
-        #[arg(long)]
-        yes: bool,
-    },
+    Add(Box<TriggerAddArgs>),
     /// Show one trigger in full
     Show { name: String },
     /// Delete a trigger
@@ -499,7 +472,12 @@ pub enum TriggerCmd {
     /// Pause a trigger without deleting it
     Disable { name: String },
     /// Run a trigger now, whatever its schedule
-    Run { name: String },
+    Run {
+        name: String,
+        /// Skip any --when pre-check and execute immediately
+        #[arg(long)]
+        force: bool,
+    },
     /// What the last runs printed
     Log {
         name: String,
@@ -510,6 +488,60 @@ pub enum TriggerCmd {
     /// Run every trigger that is due (the timer calls this)
     #[command(hide = true)]
     Tick,
+}
+
+#[derive(clap::Args)]
+pub struct TriggerAddArgs {
+    /// Lowercase words joined by hyphens, like clean-downloads
+    pub name: String,
+    /// Repeat on a fixed interval: a number and m, h, d or w (30m, 12h, 3d, 1w)
+    #[arg(long)]
+    pub every: Option<String>,
+    /// Fire at a local wall-clock time (24-hour HH:MM, like 07:00 or 17:00)
+    #[arg(long, value_name = "HH:MM")]
+    pub at: Option<String>,
+    /// With --at: daily (default), weekdays, weekends, or mon,wed,fri
+    #[arg(long)]
+    pub days: Option<String>,
+    /// Fire once and disable automatically (with --at)
+    #[arg(long)]
+    pub once: bool,
+    /// Fire once after this duration from now (e.g. 45m, 2h, 1d)
+    #[arg(long = "in", value_name = "DURATION")]
+    pub in_delay: Option<String>,
+    /// Watch a file or directory and fire only when its contents change
+    #[arg(long, value_name = "PATH")]
+    pub watch: Option<String>,
+    /// Optional shell pre-check run first; non-zero exit skips execution without waking the model or notifying
+    #[arg(long, value_name = "CMD")]
+    pub when: Option<String>,
+    /// With --prompt: condition Omakai checks first; if unmet, skips notification quietly
+    #[arg(long = "if", value_name = "CONDITION")]
+    pub condition: Option<String>,
+    /// A shell command to run as it is, without the model
+    #[arg(long, conflicts_with_all = ["prompt", "remind"])]
+    pub command: Option<String>,
+    /// A request for Omakai, run with nobody to approve
+    #[arg(long, conflicts_with = "remind")]
+    pub prompt: Option<String>,
+    /// A plain reminder message (desktop notification, no shell or model)
+    #[arg(long)]
+    pub remind: Option<String>,
+    /// With --prompt: a command that may run, `*` for anything (repeat for more)
+    #[arg(long, value_name = "PATTERN")]
+    pub allow: Vec<String>,
+    /// What it is for, in a few words
+    #[arg(long, default_value = "")]
+    pub description: String,
+    /// Stop a run that takes longer than this many seconds
+    #[arg(long, default_value_t = 600)]
+    pub timeout: u64,
+    /// Replace a trigger of the same name
+    #[arg(long)]
+    pub replace: bool,
+    /// Do not ask before saving (needed without a terminal)
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Subcommand)]

@@ -12,6 +12,7 @@ use omakai_proto::{
 
 use super::mcp::{McpModal, McpOutcome};
 use super::picker::{Outcome, Picker};
+use super::schedule::{ScheduleOutcome, ScheduleOverlay};
 use super::skills::{SkillsModal, SkillsOutcome};
 use super::vault::{AddForm, SecretPromptModal, SecretPromptOutcome, VaultOutcome, VaultOverlay, detect_pasted_secret};
 use super::spaces::{ArtifactOutcome, ArtifactOverlay, SpaceOutcome, SpaceOverlay};
@@ -53,6 +54,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
+    ("schedule", "see active schedules, reminders and file watches; pause, run or cancel them", Runs::Native),
+    ("schedules", "the same as /schedule", Runs::Native),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
@@ -86,6 +89,15 @@ const SPACE_WORDS: &[(&str, &str)] = &[
     ("instructions", "instructions <name>: print them, or replace them with the words after"),
     ("remove", "remove <name> and its artifacts"),
 ];
+const TRIGGER_WORDS: &[(&str, &str)] = &[
+    ("list", "every scheduled task and its next run"),
+    ("run", "run <name> now"),
+    ("log", "log <name>: what the last runs printed"),
+    ("show", "show <name> in full"),
+    ("enable", "enable <name>"),
+    ("disable", "disable <name>: pause it"),
+    ("remove", "remove <name>"),
+];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
     (
@@ -114,18 +126,9 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
     ("skill", SKILL_WORDS),
     ("skills", SKILL_WORDS),
-    (
-        "trigger",
-        &[
-            ("list", "every trigger and its next run"),
-            ("run", "run <name> now"),
-            ("log", "log <name>: what the last runs printed"),
-            ("show", "show <name> in full"),
-            ("enable", "enable <name>"),
-            ("disable", "disable <name>: pause it"),
-            ("remove", "remove <name>"),
-        ],
-    ),
+    ("trigger", TRIGGER_WORDS),
+    ("schedule", TRIGGER_WORDS),
+    ("schedules", TRIGGER_WORDS),
     ("mcp", MCP_WORDS),
     ("connectors", MCP_WORDS),
     (
@@ -229,6 +232,7 @@ pub enum Overlay {
     Models(Picker),
     Sessions(SessionList),
     Mcp(McpModal),
+    Schedule(ScheduleOverlay),
     Skills(SkillsModal),
     Vault(VaultOverlay),
     SecretPrompt(SecretPromptModal),
@@ -570,6 +574,43 @@ impl App {
                         vec![]
                     }
                 };
+            }
+            Overlay::Schedule(ov) => {
+                match ov.on_key(key) {
+                    ScheduleOutcome::Stay => {}
+                    ScheduleOutcome::Close => self.overlay = Overlay::None,
+                    ScheduleOutcome::Toggle { name, enabled } => {
+                        let msg = match crate::triggers::load(&name).and_then(|mut t| {
+                            t.enabled = enabled;
+                            crate::triggers::save(&t)
+                        }) {
+                            Ok(()) => format!("`{name}` is {}.", if enabled { "active" } else { "paused" }),
+                            Err(e) => format!("Could not update `{name}`: {e:#}"),
+                        };
+                        let fresh = ScheduleOverlay::load().items;
+                        if let Overlay::Schedule(ov) = &mut self.overlay {
+                            ov.refresh(fresh, Some(msg));
+                        }
+                    }
+                    ScheduleOutcome::Run(name) => {
+                        self.overlay = Overlay::None;
+                        self.run_cli(&format!("schedule run {name}"), vec!["trigger".into(), "run".into(), name]);
+                    }
+                    ScheduleOutcome::Remove(name) => {
+                        let msg = match crate::triggers::remove(&name) {
+                            Ok(()) => {
+                                self.notice(format!("Cancelled scheduled task `{name}`."));
+                                format!("Removed `{name}`.")
+                            }
+                            Err(e) => format!("Could not remove `{name}`: {e:#}"),
+                        };
+                        let fresh = ScheduleOverlay::load().items;
+                        if let Overlay::Schedule(ov) = &mut self.overlay {
+                            ov.refresh(fresh, Some(msg));
+                        }
+                    }
+                }
+                return vec![];
             }
             Overlay::Vault(vault) => {
                 match vault.on_key(key) {
@@ -1037,6 +1078,14 @@ impl App {
             }
             "artifacts" => {
                 self.open_artifacts_overlay();
+                vec![]
+            }
+            "schedule" | "schedules" => {
+                if args.is_empty() {
+                    self.overlay = Overlay::Schedule(ScheduleOverlay::load());
+                } else {
+                    self.run_cli(command, cli(&["trigger"]));
+                }
                 vec![]
             }
             "quit" | "q" | "exit" => {
@@ -2187,6 +2236,7 @@ mod tests {
                 _ if *name == "skills" => vec!["skill"],
                 _ if *name == "connectors" => vec!["mcp"],
                 _ if *name == "spaces" => vec!["space"],
+                _ if *name == "schedule" || *name == "schedules" => vec!["trigger"],
                 _ => vec![*name],
             };
             let command = path.iter().fold(&cli, |at, word| at.find_subcommand(word).unwrap_or_else(|| panic!("omakai has no `{}`", path.join(" "))));
@@ -2701,5 +2751,53 @@ mod tests {
         assert!(type_text(&mut app, "/mcp secret clear docs api_key").is_empty());
         let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(app.to_run, [argv(&["mcp", "secret", "list", "docs"]), argv(&["mcp", "secret", "clear", "docs", "api_key"])]);
+    }
+
+    #[test]
+    fn slash_schedule_opens_overlay_and_runs_pause_run_and_cancel() {
+        use crate::tui::schedule::{ScheduleItem, ScheduleOverlay};
+        let mut app = App::new(false, None);
+        assert!(type_text(&mut app, "/schedule").is_empty());
+        assert!(matches!(app.overlay, Overlay::Schedule(_)));
+
+        let sample = || {
+            ScheduleOverlay::new(vec![ScheduleItem {
+                name: "nonexistent-test-schedule-xyz".into(),
+                schedule: "daily at 09:00".into(),
+                action: "asks Omakai: list my tasks".into(),
+                condition: Some("if there is a task with my name".into()),
+                next: "in 5h 10m".into(),
+                enabled: true,
+                done_once: false,
+                last: "not run yet".into(),
+            }])
+        };
+
+        // Space toggles inside the overlay and reports feedback in-place.
+        app.overlay = Overlay::Schedule(sample());
+        assert!(app.on_key(key(KeyCode::Char(' '))).is_empty());
+        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.message.is_some()));
+
+        // `d` asks for confirmation; `y` attempts cancellation inside the overlay.
+        app.overlay = Overlay::Schedule(sample());
+        assert!(app.on_key(key(KeyCode::Char('d'))).is_empty());
+        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.confirm_delete.as_deref() == Some("nonexistent-test-schedule-xyz")));
+        assert!(app.on_key(key(KeyCode::Char('y'))).is_empty());
+        assert!(matches!(app.overlay, Overlay::Schedule(ref ov) if ov.confirm_delete.is_none() && ov.message.is_some()));
+
+        // `r` closes the overlay and queues `omakai trigger run <name>`.
+        app.overlay = Overlay::Schedule(sample());
+        assert!(app.on_key(key(KeyCode::Char('r'))).is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.to_run.pop(), Some(vec!["trigger".into(), "run".into(), "nonexistent-test-schedule-xyz".into()]));
+
+        // Esc closes.
+        app.overlay = Overlay::Schedule(sample());
+        assert!(app.on_key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.overlay, Overlay::None);
+
+        // `/schedule log <name>` forwards to `omakai trigger log <name>`.
+        assert!(type_text(&mut app, "/schedule log my-tasks-9am").is_empty());
+        assert_eq!(app.to_run.pop(), Some(vec!["trigger".into(), "log".into(), "my-tasks-9am".into()]));
     }
 }
