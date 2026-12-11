@@ -348,6 +348,18 @@ pub enum ChannelCmd {
     /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
+    /// Send a message and/or image chart to an enabled channel (e.g. from a trigger)
+    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"")]
+    Send {
+        /// Configured channel name (e.g. whatsapp or telegram)
+        name: String,
+        /// Optional PNG, JPEG, or WebP image to attach (e.g. a generated chart)
+        #[arg(long, value_name = "PATH")]
+        image: Option<std::path::PathBuf>,
+        /// Message text (or image caption when --image is given)
+        #[arg(value_name = "MESSAGE")]
+        message: Vec<String>,
+    },
     /// The older spelling of `approvals`: `on` is yolo, `off` is ask
     #[command(hide = true)]
     Yolo { name: String, mode: String },
@@ -454,6 +466,21 @@ pub enum SkillCmd {
     Reload,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum NotifyOnArg {
+    Always,
+    Failure,
+}
+
+impl From<NotifyOnArg> for triggers::NotifyOn {
+    fn from(v: NotifyOnArg) -> Self {
+        match v {
+            NotifyOnArg::Always => Self::Always,
+            NotifyOnArg::Failure => Self::Failure,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum TriggerCmd {
     /// Every trigger with its interval, next run and last result
@@ -534,6 +561,15 @@ pub struct TriggerAddArgs {
     /// With --prompt: a command that may run, `*` for anything (repeat for more)
     #[arg(long, value_name = "PATTERN")]
     pub allow: Vec<String>,
+    /// With --prompt: bind the run to this Space (its instructions and artifacts)
+    #[arg(long, value_name = "SPACE")]
+    pub space: Option<String>,
+    /// Deliver each run's result to a configured channel (e.g. telegram or whatsapp)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
+    /// When to deliver to --channel: always (default) or failure
+    #[arg(long, value_enum, default_value_t = NotifyOnArg::Always)]
+    pub notify_on: NotifyOnArg,
     /// What it is for, in a few words
     #[arg(long, default_value = "")]
     pub description: String,

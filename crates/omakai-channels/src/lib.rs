@@ -12,7 +12,7 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::Manager;
+pub use manager::{Manager, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
@@ -87,6 +87,15 @@ pub trait Channel: Send + Sync {
     /// no pictures: nothing is sent.
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
         Ok(())
+    }
+    /// Send a standalone image (e.g. a generated chart) with an optional caption.
+    /// Defaults to sending the caption text for transports that do not accept image uploads.
+    async fn send_image(&self, _mime: &str, _filename: &str, _bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        if caption.trim().is_empty() {
+            Ok(())
+        } else {
+            self.send(caption).await
+        }
     }
     /// Called at the start of each new turn so channels can reset per-turn state (such as
     /// tracking a single in-place browser preview card).

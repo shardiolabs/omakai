@@ -61,6 +61,8 @@ omakai trigger add take-vitamins --at 07:00 --remind 'Take your vitamins'
 omakai trigger add check-oven --in 30m --remind 'Check the oven'
 omakai trigger add watch-expenses --watch ~/Documents/expenses.csv --prompt 'Say which rows were added' --allow 'diff *'
 omakai trigger add my-tasks --at 09:00 --if 'a task is assigned to me' --prompt '<request>'
+omakai trigger add morning-brief --at 08:00 --prompt '<request>' --space briefing --channel telegram
+omakai trigger add disk-watch --every 1h --command 'df -h /' --channel telegram --notify-on failure
 omakai trigger show <name>
 omakai trigger run <name>          # run now
 omakai trigger run <name> --force  # run now, without the --when check
@@ -74,6 +76,15 @@ omakai trigger remove <name>
 
 In the chat, `/schedule` (or `/triggers`) opens a window with every trigger, when it runs next and how its last run went. `Space` pauses or resumes the selected one; `r` runs it now and `d` removes it, each after you answer `y`; `Esc` closes the window.
 
+## Sending the result to a channel, and running in a Space
+
+- `--channel <name>` sends each run's result to a [channel](channels.md) (Telegram or WhatsApp), as well as the log and the desktop notification. A `--prompt` trigger sends its final answer; the commands it ran stay in `omakai trigger log`. A `--command` trigger sends what the command printed, so do not point one that prints secrets at a chat. A failed run sends its one-line result. A long result is cut at 3,600 characters.
+- `--notify-on always|failure` says when `--channel` sends: `always` (the default) on every run, `failure` only when a run fails.
+- A skipped run sends nothing, with either setting: a `--when` check that said no, or an `--if` condition that did not hold, is not a result and not a failure. A `--when` check that could not run is a failure and is sent. A `--remind` trigger sends its text.
+- The message goes to the one chat the channel is locked to: the Telegram `chat_id`, or the person who created the WhatsApp agent, who must have written to it once. It is sent whatever the channel's approvals mode is, since nothing in it asks the computer to do anything. A disabled channel sends nothing. A message that cannot be sent within 15 seconds is given up; the reason is written to `omakai trigger log <name>` and the run keeps its own result.
+- `--space <slug>` (with `--prompt` only) runs the trigger in an existing [Space](spaces.md): the model is given the Space's instructions and the names of its artifacts. Reading and writing artifacts needs `[spaces] tools = true`, as in a chat. A Space does not widen what the run may do: writing an artifact is still refused unless an `--allow` pattern covers it, such as `--allow 'artifact write briefing/daily.md*'`. If the Space is removed later, the run fails and says so.
+- A command trigger can send a message or a picture (PNG, JPEG or WebP, up to 10 MiB) itself with `omakai channel send <name> --image <path> "<caption>"`, for example a chart it has just drawn.
+
 ## Staying in control
 
 Nobody is there to approve anything when a trigger runs, so the rules are fixed when you create it:
@@ -86,16 +97,18 @@ Nobody is there to approve anything when a trigger runs, so the rules are fixed 
 
 When Omakai itself sets up, changes or runs a trigger for you in a conversation, it asks first, as for any shell command (unless yolo is on).
 
-Every run is logged, and a run that did something raises a notification with a one-line result. A skipped run raises none, and of several skips in a row only the first is written to the log.
+Every run is logged, and a run that did something raises a notification with a one-line result. A skipped run raises none, and of several skips in a row only the first is written to the log. With `--channel`, a run that did something is also sent to that chat.
 
 ## How it works
 
 Each trigger is a file in `~/.config/omakai/triggers/`:
 
-```
+```toml
 description = "Trash Downloads not opened for 5 days"
 every = "3d"
 command = 'find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -print0 | xargs -0 -r gio trash'
+channel = "telegram"
+notify_on = "failure"
 enabled = true
 timeout_secs = 600
 ```
