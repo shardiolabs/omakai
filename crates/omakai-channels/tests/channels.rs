@@ -113,7 +113,8 @@ impl Host for Daemon {
         }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, site: params.text.contains("site").then(|| "shop.example".to_string()) };
+            let always_ask = !params.text.contains("session");
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask, site: params.text.contains("site").then(|| "shop.example".to_string()) };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
@@ -356,6 +357,14 @@ async fn an_approval_is_asked_in_the_chat_and_answered_with_yes() {
     assert_eq!(s.next().await, "Changed.");
     assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "the yes was not sent to the model");
+
+    // When session-allow is permitted (`always_ask == false`), tell the user `always` is available.
+    s.say("change session");
+    let q2 = s.next().await;
+    assert!(q2.contains("Reply yes, always (for this chat), or no."), "{q2}");
+    s.say("always");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().last(), Some(&("a1".to_string(), Decision::AllowSession)));
 }
 
 #[tokio::test]

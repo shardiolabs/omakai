@@ -43,7 +43,7 @@ Omakai sorts every action into one of three kinds:
 | Changes something | Asks you first |
 | Dangerous by design (for example a download piped into a shell) | Refused, always |
 
-When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
+When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered desktop request counts as a no after two minutes (`timeout_secs = 0` disables it); requests over async channels (WhatsApp, Telegram) wait until answered or cancelled with `stop` (`channel_timeout_secs = 0` by default).
 
 Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
