@@ -49,7 +49,7 @@ omakai artifact open japan-trip dashboard
 omakai artifact serve japan-trip --open dashboard
 ```
 
-Scheduled [triggers](triggers.md) can also run inside a Space with `omakai trigger add <name> --every 1d --prompt '...' --space <slug>` (add `--allow 'artifact write <slug>/<file>*'` to let a trigger update a specific artifact unattended, and `--channel <name>` to send the summary to Telegram or WhatsApp).
+A scheduled [trigger](triggers.md) can run in a Space: `omakai trigger add <name> --every 1d --prompt '<request>' --space <slug>`. It gets the Space's instructions; with `[spaces] tools = true` it can also read the artifacts, and write one only when an `--allow` pattern covers it, such as `--allow 'artifact write <slug>/<file>*'`.
 
 ## Local preview server and security
 
