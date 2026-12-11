@@ -101,6 +101,11 @@ fn error_of(body: &str) -> (Option<i64>, String) {
     }
 }
 
+/// The service's error code for a file whose declared type it does not show.
+const TYPE_NOT_TAKEN: i64 = 131053;
+/// The type a file is declared with when the service does not take its own.
+const PLAIN_BYTES: &str = "application/octet-stream";
+
 const KEY_HELP: &str = "WhatsApp did not accept the key. Open the agent's chat in WhatsApp, Chat info, API key, generate a new one and run: omakai channel add whatsapp";
 
 /// Turn a failed poll into what the runner should do about it.
@@ -203,33 +208,43 @@ impl WhatsApp {
     }
 
     /// Hand the service a picture; the id it gives back goes into a message.
-    async fn upload(&self, mime: &str, filename: &str, bytes: &[u8]) -> Result<String, ChannelError> {
-        let (content_type, body) = Form::new()
-            .text("messaging_product", "whatsapp")
-            .text("type", mime)
-            .file("file", filename, mime, bytes)
-            .finish();
-        let response = self
-            .http
-            .post(format!("{}/media", self.base_url))
-            .bearer_auth(&self.key)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .timeout(Duration::from_secs(60))
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            return Err(send_error(status, &text));
+    /// Upload a file and return the id the service gives it. The service takes only the
+    /// types it can show (pictures, PDF, plain text, office files) and refuses the rest by
+    /// the type they are declared with, not by what is in them. With `any_type`, a refused
+    /// file is offered once more as plain bytes, which it takes: the chat still shows it
+    /// under its own name, so an HTML page or an archive arrives whole.
+    async fn upload(&self, mime: &str, filename: &str, bytes: &[u8], any_type: bool) -> Result<String, ChannelError> {
+        let mut declared = mime;
+        loop {
+            let (content_type, body) = Form::new()
+                .text("messaging_product", "whatsapp")
+                .text("type", declared)
+                .file("file", filename, declared, bytes)
+                .finish();
+            let response = self
+                .http
+                .post(format!("{}/media", self.base_url))
+                .bearer_auth(&self.key)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .timeout(Duration::from_secs(60))
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                if any_type && declared != PLAIN_BYTES && error_of(&text).0 == Some(TYPE_NOT_TAKEN) {
+                    declared = PLAIN_BYTES;
+                    continue;
+                }
+                return Err(send_error(status, &text));
+            }
+            return serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["id"].as_str().map(str::to_string))
+                .ok_or_else(|| ChannelError::Temporary("WhatsApp took the file but gave no id for it".into()));
         }
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["id"].as_str().map(str::to_string))
-            .ok_or_else(|| {
-                ChannelError::Temporary("WhatsApp took the file but gave no id for it".into())
-            })
     }
 }
 
@@ -243,7 +258,7 @@ impl WhatsApp {
                 "nobody has written to this agent yet, so there is nobody to answer".into(),
             ));
         };
-        let id = self.upload(mime, filename, bytes).await?;
+        let id = self.upload(mime, filename, bytes, kind == "document").await?;
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         let formatted = to_whatsapp(caption.trim());
         let trimmed: String = formatted.chars().take(MAX_CAPTION).collect();
@@ -343,7 +358,7 @@ impl Channel for WhatsApp {
                 "nobody has written to this agent yet, so there is nobody to answer".into(),
             ));
         };
-        let id = self.upload("image/jpeg", "page.jpg", &preview.jpeg).await?;
+        let id = self.upload("image/jpeg", "page.jpg", &preview.jpeg, false).await?;
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         let base_caption = preview.caption();
         let include_live = preview.live_url.is_some() && !self.live_link_sent.swap(true, Ordering::AcqRel);
