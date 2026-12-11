@@ -40,6 +40,55 @@ omakai trigger remove <name>
 - **`--channel <name>`** sends the trigger's result directly to an enabled [channel](channels.md) (Telegram or WhatsApp), in addition to the local log and desktop notification. For a `--prompt` trigger, only the final answer is sent (the tool trace stays in `omakai trigger log`).
 - **`--notify-on always|failure`** controls when `--channel` sends: `always` (default) sends every run; `failure` stays quiet while runs succeed and pings your phone only when a check fails.
 - **`--space <slug>`** (with `--prompt`) runs the trigger inside an existing [Space](spaces.md) so the model receives that Space's instructions and can read its artifacts (`space__read`, `artifact__list`, `artifact__read`). To let a scheduled trigger update a specific artifact, grant it explicitly with `--allow`, e.g. `--allow 'artifact write briefing/daily.md*'`.
+- **Sending charts and images:** any trigger (or script) can attach a PNG, JPEG, or WebP image with a caption directly via `omakai channel send <name> --image <path> "<caption text>"`.
+
+### Example: WhatsApp memory breakdown chart when RAM exceeds 75%
+
+Ask in chat: *"Check my memory every 10 minutes; if usage goes above 75%, render a memory breakdown chart and send it to me on WhatsApp."*
+
+Or register it directly as a command trigger (no model wakeup while memory stays below 75%):
+
+```bash
+omakai trigger add memory-alert --every 10m \
+  --description 'Send a WhatsApp memory breakdown chart when RAM exceeds 75%' \
+  --command 'python3 - <<'\''PY'\''
+import subprocess, sys
+mem = {}
+for line in open("/proc/meminfo"):
+    k, v = line.split(":", 1)
+    mem[k] = int(v.split()[0]) / 1048576.0
+total, avail = mem["MemTotal"], mem["MemAvailable"]
+used = total - avail
+pct = used * 100.0 / total
+if pct < 75.0:
+    print(f"memory ok: {pct:.0f}% ({used:.1f}/{total:.1f} GiB)")
+    sys.exit(0)
+ps = subprocess.check_output(["ps", "-eo", "rss,comm", "--sort=-rss"], text=True).splitlines()[1:]
+top = {}
+for row in ps:
+    rss, name = row.strip().split(None, 1)
+    top[name] = top.get(name, 0.0) + int(rss) / 1048576.0
+items = sorted(top.items(), key=lambda kv: kv[1], reverse=True)[:6]
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+labels = [k for k, _ in items][::-1]
+vals = [v for _, v in items][::-1]
+fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=150)
+ax.barh(labels, vals, color="#7493f7")
+ax.set_xlabel("Memory (GiB)")
+ax.set_title(f"Memory usage: {pct:.0f}% ({used:.1f} / {total:.1f} GiB)")
+fig.tight_layout()
+out = "/tmp/omakai-memory.png"
+fig.savefig(out)
+summary = ", ".join(f"{k} {v:.1f} GiB" for k, v in items[:3])
+caption = f"**Memory alert: {pct:.0f}%** ({used:.1f} / {total:.1f} GiB)\nTop: {summary}"
+subprocess.run(["omakai", "channel", "send", "whatsapp", "--image", out, caption], check=True)
+print(f"alerted whatsapp: {pct:.0f}% ({used:.1f}/{total:.1f} GiB)")
+PY' --yes
+```
+
+When memory is below 75%, nothing is sent to WhatsApp. Once it crosses 75%, Omakai renders the chart and delivers the image and breakdown caption straight to your WhatsApp chat.
 
 ## Staying in control
 

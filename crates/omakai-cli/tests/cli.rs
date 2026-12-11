@@ -1394,4 +1394,20 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     let quiet_run = run_cli(&["trigger", "run", "quiet-check"]);
     assert_eq!(quiet_run.code, 0, "stderr={}", quiet_run.stderr);
     assert_eq!(seen.lock().unwrap().len(), 1, "notify-on failure must stay silent when ok");
+
+    // `omakai channel send` delivers a message or image+caption directly to an enabled channel.
+    let chart = fake.dir.path().join("memory-breakdown.png");
+    std::fs::write(&chart, b"\x89PNG\r\n\x1a\nfake-chart-bytes").unwrap();
+    let img_run = run_cli(&["channel", "send", "telegram", "--image", chart.to_str().unwrap(), "Memory at 82%"]);
+    assert_eq!(img_run.code, 0, "stderr={}", img_run.stderr);
+    assert!(img_run.stdout.contains("Sent image to `telegram`"), "{}", img_run.stdout);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "expected 2 Telegram calls: {sent:?}");
+        assert!(sent[1].contains("Memory at 82%"), "{}", sent[1]);
+    }
+
+    // Neither message nor --image is a usage error (exit 2).
+    let empty_send = run_cli(&["channel", "send", "telegram"]);
+    assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
 }

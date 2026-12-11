@@ -347,6 +347,18 @@ pub enum ChannelCmd {
     /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
+    /// Send a message and/or image chart to an enabled channel (e.g. from a trigger)
+    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"")]
+    Send {
+        /// Configured channel name (e.g. whatsapp or telegram)
+        name: String,
+        /// Optional PNG, JPEG, or WebP image to attach (e.g. a generated chart)
+        #[arg(long, value_name = "PATH")]
+        image: Option<std::path::PathBuf>,
+        /// Message text (or image caption when --image is given)
+        #[arg(value_name = "MESSAGE")]
+        message: Vec<String>,
+    },
     /// The older spelling of `approvals`: `on` is yolo, `off` is ask
     #[command(hide = true)]
     Yolo { name: String, mode: String },

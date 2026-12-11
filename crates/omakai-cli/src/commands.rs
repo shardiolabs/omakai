@@ -514,6 +514,20 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             connects = true;
         }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
+        Some(ChannelCmd::Send { name, image, message }) => {
+            let text = message.join(" ");
+            if image.is_none() && text.trim().is_empty() {
+                return Err(Usage("Give a message, --image <path>, or both. Example: omakai channel send whatsapp --image /tmp/chart.png \"Memory at 82%\"".into()).into());
+            }
+            if let Some(path) = image {
+                omakai_channels::send_image_to(&name, &path, &text).await?;
+                say(&format!("Sent image to `{name}`."));
+            } else {
+                omakai_channels::send_to(&name, &text).await?;
+                say(&format!("Sent message to `{name}`."));
+            }
+            return Ok(());
+        }
         Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
             let approvals = approvals_mode(&mode).map_err(Usage)?;
             let mut before = String::new();
@@ -1283,10 +1297,10 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             let mut t = triggers::load(&name).map_err(|e| Usage(format!("{e:#}")))?;
             t.enabled = enable;
             triggers::save(&t)?;
-            if enable {
-                if let Err(e) = triggers::ensure_timer().await {
-                    note(&format!("{e:#}"));
-                }
+            if enable
+                && let Err(e) = triggers::ensure_timer().await
+            {
+                note(&format!("{e:#}"));
             }
             say(&format!("{name} is {}.", if enable { "on" } else { "paused" }));
         }

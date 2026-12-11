@@ -496,6 +496,52 @@ impl Channel for Telegram {
         Err(Self::classify_http(status, &resp_body))
     }
 
+    async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        let trimmed = caption.trim();
+        let mut form = Form::new().text("chat_id", &self.chat_id.to_string());
+        if !trimmed.is_empty() {
+            let html: String = to_telegram_html(trimmed).chars().take(1000).collect();
+            form = form.text("caption", &html).text("parse_mode", "HTML");
+        }
+        let (content_type, body) = form.file("photo", filename, mime, bytes).finish();
+        let resp = self
+            .http
+            .post(self.url("sendPhoto"))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let err_body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::BAD_REQUEST && !trimmed.is_empty() {
+            let plain: String = trimmed.chars().take(1000).collect();
+            let (ct, fb_body) = Form::new()
+                .text("chat_id", &self.chat_id.to_string())
+                .text("caption", &plain)
+                .file("photo", filename, mime, bytes)
+                .finish();
+            let fb = self
+                .http
+                .post(self.url("sendPhoto"))
+                .header(reqwest::header::CONTENT_TYPE, ct)
+                .body(fb_body)
+                .send()
+                .await
+                .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+            let fb_status = fb.status();
+            if fb_status.is_success() {
+                return Ok(());
+            }
+            let fb_text = fb.text().await.unwrap_or_default();
+            return Err(Self::classify_http(fb_status, &fb_text));
+        }
+        Err(Self::classify_http(status, &err_body))
+    }
+
     async fn working(&self) {
         let _ = self
             .http

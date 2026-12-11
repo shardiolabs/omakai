@@ -92,6 +92,8 @@ omakai channel enable whatsapp
 omakai channel approvals whatsapp ask         ask in the chat before changes (the default)
 omakai channel approvals whatsapp yolo        make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
+omakai channel send whatsapp "Backup done"    send a proactive message to a channel
+omakai channel send whatsapp --image /tmp/mem.png "Memory at 82%"   send a PNG/JPEG/WebP image with caption
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
