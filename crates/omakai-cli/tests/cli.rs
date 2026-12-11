@@ -1333,6 +1333,21 @@ fn trigger_wall_clock_and_one_shot_reminder_fire_and_auto_disable() {
     assert_eq!(rem["enabled"], false);
     assert_eq!(rem["once"], true);
     assert_eq!(rem["runs"], 1);
+
+    // `omakai schedule` is a visible CLI alias for `omakai trigger`.
+    let state_dir = fake.dir.path().join("state");
+    let alias_out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["schedule", "list", "--json"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let alias_run = Run::from(alias_out);
+    assert_eq!(alias_run.code, 0, "{}", alias_run.stderr);
+    assert_eq!(alias_run.stdout, list.stdout);
 }
 
 #[test]

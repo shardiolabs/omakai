@@ -12,7 +12,7 @@ The easiest way is to ask Omakai directly in chat:
 - **Conditional alerts:** *"Notify me every day at 9am if you see a task with my name."* Omakai checks the condition first and stays quiet if nothing matches.
 - **Recurring chores:** *"Every 3 days clean up my Downloads folder. Keep files I opened in the last 5 days."* Omakai previews what would be affected, proposes the exact command, and schedules it once you agree.
 
-Type `/schedule` (or `/schedules`) in the chat anytime to open the interactive schedule list where you can see active, paused, and completed schedules, pause or resume (`Space`), run immediately (`r`), or cancel and remove one (`d` then `y`).
+Type `/schedule`, `/schedules`, or `/triggers` in the chat anytime to open the interactive **Triggers & Schedules** modal where you can see active, paused, and completed items, pause or resume (`Space`), run immediately (`r`), or cancel and remove one (`d` then `y`).
 
 ## Three kinds
 
@@ -41,6 +41,8 @@ Conditions let a trigger stay silent when there is nothing to act on:
 - `--if '<condition>'` (with `--prompt`) — Omakai evaluates the condition first; if it is not met, Omakai replies `NONE`, records `skipped: condition not met` in the log, and sends no notification.
 
 ## Commands
+
+`omakai schedule` is an alias for `omakai trigger`.
 
 ```
 omakai trigger list

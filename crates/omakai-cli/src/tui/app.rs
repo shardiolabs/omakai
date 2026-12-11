@@ -44,7 +44,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("skill", "/skill list, show, enable, disable, install, remove, new, reload", Runs::Cli),
     ("skills", "manage skills; or /skills <subcommand>", Runs::Native),
     ("trigger", "/trigger list, run, log, show, enable, disable, remove <name>", Runs::Cli),
-    ("triggers", "list the triggers", Runs::Alias(&["trigger", "list"])),
+    ("triggers", "manage schedules, reminders and watches", Runs::Native),
     ("mcp", "manage the MCP servers; or: /mcp list, catalog, add, remove, enable, disable, login, secret list|clear", Runs::Native),
     ("connectors", "the same as /mcp", Runs::Native),
     ("vault", "open credential vault; or: /vault add [name], list, check, remove", Runs::Native),
@@ -1080,7 +1080,7 @@ impl App {
                 self.open_artifacts_overlay();
                 vec![]
             }
-            "schedule" | "schedules" => {
+            "triggers" | "schedule" | "schedules" => {
                 if args.is_empty() {
                     self.overlay = Overlay::Schedule(ScheduleOverlay::load());
                 } else {
@@ -2099,7 +2099,7 @@ mod tests {
         let mut app = App::new(false, None);
         assert!(type_text(&mut app, "/yolo on").is_empty());
         assert!(type_text(&mut app, "/keep always").is_empty());
-        assert!(type_text(&mut app, "/triggers").is_empty());
+        assert!(type_text(&mut app, "/triggers list").is_empty());
         assert!(type_text(&mut app, "/model use fast").is_empty());
         let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(app.to_run, [argv(&["yolo", "on"]), argv(&["model", "keep", "always"]), argv(&["trigger", "list"]), argv(&["model", "use", "fast"])]);
@@ -2757,6 +2757,9 @@ mod tests {
     fn slash_schedule_opens_overlay_and_runs_pause_run_and_cancel() {
         use crate::tui::schedule::{ScheduleItem, ScheduleOverlay};
         let mut app = App::new(false, None);
+        assert!(type_text(&mut app, "/triggers").is_empty());
+        assert!(matches!(app.overlay, Overlay::Schedule(_)));
+        app.overlay = Overlay::None;
         assert!(type_text(&mut app, "/schedule").is_empty());
         assert!(matches!(app.overlay, Overlay::Schedule(_)));
 

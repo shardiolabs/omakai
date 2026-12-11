@@ -102,7 +102,8 @@ enum Cmd {
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
     Yolo { mode: Option<String> },
-    /// Things Omakai does by itself on a schedule: list, add, remove, pause, run, log
+    /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
+    #[command(visible_alias = "schedule")]
     Trigger {
         #[command(subcommand)]
         action: Option<TriggerCmd>,

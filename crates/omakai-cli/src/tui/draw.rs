@@ -282,7 +282,7 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             }
         },
         Overlay::Schedule(ov) => {
-            let inner = popup(frame, transcript, " Scheduled Tasks ", ov.items.len().max(1) + 6);
+            let inner = popup(frame, transcript, " Triggers & Schedules ", ov.items.len().max(1) + 6);
             schedule_overlay(frame, inner, ov);
         }
     }
@@ -996,7 +996,7 @@ mod tests {
         app.input = "/tr".into();
         let lines = screen(&mut app, 60, 10);
         assert_eq!(lines[5], "› /trigger   /trigger list, run, log, show, enable, disable…");
-        assert_eq!(lines[6], "  /triggers  list the triggers");
+        assert_eq!(lines[6], "  /triggers  manage schedules, reminders and watches");
         assert_eq!(lines[7], "─".repeat(60));
         assert_eq!(lines[8], "> /tr");
         // A long list scrolls with the highlighted row, and a small window keeps its input.
@@ -1309,7 +1309,7 @@ mod tests {
         let mut ov = ScheduleOverlay::new(items);
         app.overlay = Overlay::Schedule(ov.clone());
         let rendered = screen(&mut app, 96, 24).join("\n");
-        assert!(rendered.contains("Scheduled Tasks"), "{rendered}");
+        assert!(rendered.contains("Triggers & Schedules"), "{rendered}");
         assert!(rendered.contains("[on]") && rendered.contains("my-tasks-9am") && rendered.contains("daily at 09:00"), "{rendered}");
         assert!(rendered.contains("[done]") && rendered.contains("take-vitamins"), "{rendered}");
         assert!(rendered.contains("[off]") && rendered.contains("watch-budget"), "{rendered}");
