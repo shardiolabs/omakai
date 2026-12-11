@@ -203,11 +203,11 @@ impl WhatsApp {
     }
 
     /// Hand the service a picture; the id it gives back goes into a message.
-    async fn upload(&self, mime: &str, bytes: &[u8]) -> Result<String, ChannelError> {
+    async fn upload(&self, mime: &str, filename: &str, bytes: &[u8]) -> Result<String, ChannelError> {
         let (content_type, body) = Form::new()
             .text("messaging_product", "whatsapp")
             .text("type", mime)
-            .file("file", "page.jpg", mime, bytes)
+            .file("file", filename, mime, bytes)
             .finish();
         let response = self
             .http
@@ -316,7 +316,7 @@ impl Channel for WhatsApp {
                 "nobody has written to this agent yet, so there is nobody to answer".into(),
             ));
         };
-        let id = self.upload("image/jpeg", &preview.jpeg).await?;
+        let id = self.upload("image/jpeg", "page.jpg", &preview.jpeg).await?;
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
         let base_caption = preview.caption();
         let include_live = preview.live_url.is_some() && !self.live_link_sent.swap(true, Ordering::AcqRel);
@@ -331,6 +331,25 @@ impl Channel for WhatsApp {
     /// Send the Secure Store prompt unconverted so the URL and prompt arrive intact.
     async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
         self.send_text(&default_secret_message(request, url)).await
+    }
+
+    async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary(
+                "nobody has written to this agent yet, so there is nobody to answer".into(),
+            ));
+        };
+        let id = self.upload(mime, filename, bytes).await?;
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        let formatted = to_whatsapp(caption.trim());
+        let trimmed: String = formatted.chars().take(MAX_CAPTION).collect();
+        let image = if trimmed.is_empty() {
+            json!({ "id": id })
+        } else {
+            json!({ "id": id, "caption": trimmed })
+        };
+        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": image })).await
     }
 
     async fn working(&self) {

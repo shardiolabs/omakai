@@ -129,6 +129,7 @@ pub async fn build(config: Config) -> Result<Built> {
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
     let browser = omakai_browser::BrowserHost::new(&config);
+    browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config(&config)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
     let hidden = hidden_skills(&config);

@@ -189,7 +189,8 @@ impl Runner {
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
-                        let _ = self.say(&format!("Waiting for your answer about `{}`. Reply yes or no.", approval.summary)).await;
+                        let hint = if approval.always_ask { "Reply yes or no." } else { "Reply yes, always, or no." };
+                        let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
@@ -315,7 +316,11 @@ impl Runner {
                         "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
                         approval.summary
                     ),
-                    None => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None if approval.always_ask => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None => format!(
+                        "Allow this?\n`{}`\n{}\nReply yes, always (for this chat), or no.",
+                        approval.summary, approval.reason
+                    ),
                 };
                 let sent = match self.channel.send_approval(&approval.id, &prompt).await {
                     Ok(()) => Ok(()),

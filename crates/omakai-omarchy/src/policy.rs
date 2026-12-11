@@ -852,6 +852,25 @@ mod tests {
         }
     }
 
+    /// A trigger runs later with nobody to ask, so setting one up, or running one past its
+    /// own check, is asked about whichever of its flags is used.
+    #[test]
+    fn scheduling_something_is_always_asked_about() {
+        for c in [
+            "omakai trigger add tidy --every 1d --command 'gio trash ~/Downloads/old' --yes",
+            "omakai trigger add tidy --every 1m --when 'test -f ~/flag' --command 'true' --yes",
+            "omakai trigger add note --in 5m --remind 'tea' --yes",
+            "omakai trigger add note --at 07:00 --once --remind 'tea' --yes",
+            "omakai trigger add budget --watch ~/budget.csv --if 'a row was added' --prompt 'say which' --allow '*' --yes",
+            "omakai schedule add tidy --every 1d --command 'true' --yes",
+            "omakai trigger run tidy --force",
+            "omakai trigger enable tidy",
+            "omakai trigger remove tidy",
+        ] {
+            assert_eq!(shell(c), Risk::Ask, "{c}");
+        }
+    }
+
     #[test]
     fn shell_deny_patterns() {
         for c in [

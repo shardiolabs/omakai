@@ -497,10 +497,11 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
-        if let Some(session) = &params.session {
-            if !p.hub.begin(session) {
-                return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
-            }
+        let is_channel = matches!(origin, Origin::Channel(_));
+        if let Some(session) = &params.session
+            && !p.hub.begin_origin(session, is_channel)
+        {
+            return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
         }
 
         let cancel = closed.child_token();
@@ -519,7 +520,7 @@ impl Daemon {
 
         while let Some(event) = events.recv().await {
             if let (Event::Session { session }, None) = (&event, &known) {
-                p.hub.begin(session);
+                p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
             }

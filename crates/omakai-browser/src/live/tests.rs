@@ -26,7 +26,7 @@ fn start_with(change: impl FnOnce(&mut BrowserConfig)) -> Live {
     };
     change(&mut cfg);
     let cdp = Arc::new(CdpClient::new(cfg.clone(), dir.path().to_path_buf()));
-    let server = LiveServer::maybe_start(&cfg, cdp.clone()).expect("live server started");
+    let server = LiveServer::maybe_start(&cfg, cdp.clone(), dir.path().join("tailscale-serve.json")).expect("live server started");
     // The port is the system's choice, so the public address is known only now.
     let local = server.shared.local_origin.clone();
     let addr = local.strip_prefix("http://").unwrap().parse().unwrap();
@@ -74,7 +74,7 @@ async fn the_live_view_is_off_unless_asked_for_and_listens_on_loopback_only() {
     let dir = tempfile::tempdir().unwrap();
     let started = |cfg: BrowserConfig| {
         let cdp = Arc::new(CdpClient::new(cfg.clone(), dir.path().to_path_buf()));
-        LiveServer::maybe_start(&cfg, cdp).is_some()
+        LiveServer::maybe_start(&cfg, cdp, dir.path().join("tailscale-serve.json")).is_some()
     };
     assert!(!started(BrowserConfig { enabled: true, ..BrowserConfig::default() }), "off by default");
     assert!(!started(config(false, "127.0.0.1:0", "")), "a bind address alone turns nothing on");
@@ -488,5 +488,92 @@ async fn secret_entry_cancel_revoke_and_turn_end_invalidate_links() {
     live.server.turn_ended("phone");
     assert_eq!(live.get(&phone_url).await, 403);
     assert_eq!(live.get(&tablet_url).await, 200);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_allowed_users_requires_matching_tailscale_user_login_header() {
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["Alice@Example.com".into()];
+    });
+    let (cancel, url) = live.turn("telegram", true);
+    let path = url.strip_prefix(&format!("http://{}", live.addr)).unwrap();
+
+    // Without the Tailscale identity header, every endpoint is refused (403) and the turn stays alive.
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.get(&format!("{url}/frame")).await, 403);
+    assert_eq!(live.post(&format!("{url}/control"), json!({ "active": true })).await, 403);
+    assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
+    assert!(!cancel.is_cancelled());
+
+    // Another user on a shared tailnet is also refused (403).
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "bob@example.com").send().await.unwrap().status(), 403);
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "tagged-devices").send().await.unwrap().status(), 403);
+
+    // Duplicate Tailscale-User-Login headers are rejected as 400 Bad Request.
+    let dup = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nTailscale-User-Login: bob@example.com\r\nTailscale-User-Login: alice@example.com\r\n\r\n"
+    );
+    assert!(live.raw(dup.as_bytes()).await.contains("400"));
+
+    // Exact match (case-insensitive) is allowed on HTML, control, and stop.
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(), 200);
+    assert_eq!(
+        live.http
+            .post(format!("{url}/control"))
+            .header("Tailscale-User-Login", "ALICE@EXAMPLE.COM")
+            .json(&json!({ "active": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        live.http
+            .post(format!("{url}/stop"))
+            .header("Tailscale-User-Login", "alice@example.com")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(cancel.is_cancelled());
+    live.server.shutdown().await;
+}
+
+#[test]
+fn a_required_login_fails_closed() {
+    let alice = vec!["alice@example.com".to_string()];
+    // A proxy of the person's own with no list: the link is the only key, as before.
+    assert!(login_allowed(false, &[], None));
+    assert!(login_allowed(false, &[], Some("anyone@example.com")));
+    // Required with nobody on the list (the owner is not known yet, or cannot be): nobody.
+    assert!(!login_allowed(true, &[], None));
+    assert!(!login_allowed(true, &[], Some("alice@example.com")));
+    assert!(!login_allowed(true, &[], Some("")));
+    // A request that did not come through Tailscale Serve carries no login.
+    assert!(!login_allowed(true, &alice, None));
+    assert!(login_allowed(true, &alice, Some(" Alice@Example.COM ")));
+    for bad in ["", " ", "bob@example.com", "alice@example.com,bob@example.com", "alice@example.com bob@example.com", "alice@example.com\0", "=?utf-8?q?alice@example.com?=", "alice%40example.com", "tagged-devices", "ålice@example.com"] {
+        assert!(!login_allowed(true, &alice, Some(bad)), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_with_no_usable_login_lets_nobody_in() {
+    // Written, but nothing in it is a login: it must not fall back to "the link is enough".
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["tagged-devices".into(), "two words".into()];
+    });
+    let (cancel, url) = live.turn("telegram", true);
+    assert_eq!(live.get(&url).await, 403);
+    for login in ["tagged-devices", "two words", "alice@example.com"] {
+        assert_eq!(live.http.get(&url).header("Tailscale-User-Login", login).send().await.unwrap().status(), 403, "{login}");
+    }
+    assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
+    assert!(!cancel.is_cancelled());
     live.server.shutdown().await;
 }
