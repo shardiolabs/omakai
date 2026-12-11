@@ -70,12 +70,61 @@ pub(crate) fn host_of(url: &str) -> Option<String> {
 }
 
 fn clean_title(title: &str) -> String {
-    let one_line: String = title
+    let decoded = decode_html_entities(title);
+    let one_line: String = decoded
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let words: Vec<&str> = one_line.split_whitespace().collect();
     words.join(" ").chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// Chrome's `/json` target list returns HTML-entity-encoded titles (`&amp;`, `&#39;`, etc.).
+/// Decode common named and numeric character references in a single pass before displaying.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let mut decoded = None;
+        if let Some(semi) = after.find(';')
+            && semi > 0
+            && semi <= 12
+        {
+            let entity = &after[..semi];
+            let ch = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(c) = ch {
+                decoded = Some((c, semi + 1));
+            }
+        }
+        if let Some((c, consumed)) = decoded {
+            out.push(c);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -106,5 +155,20 @@ mod tests {
             clean_title(&"a".repeat(500)).chars().count(),
             MAX_TITLE_CHARS
         );
+    }
+
+    #[test]
+    fn html_entities_in_cdp_titles_are_decoded() {
+        assert_eq!(clean_title("We&#39;re updating our terms"), "We're updating our terms");
+        assert_eq!(
+            clean_title("Microsoft Outlook: AI Email &amp; Free Calendar App"),
+            "Microsoft Outlook: AI Email & Free Calendar App"
+        );
+        assert_eq!(
+            clean_title("A&nbsp;&quot;test&quot; &#x27;ok&#x27; &lt;1&gt; &unknown; &"),
+            "A \"test\" 'ok' <1> &unknown; &"
+        );
+        // Control characters encoded as numeric entities are still stripped.
+        assert_eq!(clean_title("Line1&#10;Line2&#x0d;End"), "Line1 Line2 End");
     }
 }
