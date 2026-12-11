@@ -35,9 +35,14 @@ impl BrowserHost {
     }
 
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
+        let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone()) } else { None };
+        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone()) } else { None };
+        // If a previous run crashed with Tailscale Serve on and it is off now, remove its rule.
+        if live.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(tailscale::cleanup_stale(marker, None));
+        }
         Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live })
     }
 

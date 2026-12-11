@@ -70,7 +70,7 @@ A picture is one moment. To watch Omakai's browser as it works from your phone, 
 omakaid --tailscale
 ```
 
-Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops; after a crash, remove it with `tailscale serve --https=8443 off`.
+Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops, and any rule left behind by a crash is cleaned up automatically the next time `omakaid` starts (or manually with `tailscale serve --https=8443 off`).
 
 - On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
@@ -79,9 +79,9 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
 - Only the browser Omakai started itself is shown, and only web pages.
 
-**Who can use the link.** The link is the only key. It travels through Telegram or WhatsApp, and there is no second check. While it works, anyone who has it and can reach the address sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. With `--tailscale` the address is reachable only from devices on your tailnet, including those of people you share it with. Do not forward the picture or the link.
+**Who can use the link.** With `--tailscale`, opening the link requires both the per-turn link token and a matching `Tailscale-User-Login` identity header set by Tailscale Serve. By default Omakai restricts it to the Tailscale user who owns this machine (so another person on a shared tailnet cannot open a forwarded link). Set `live_allowed_users = ["you@example.com"]` under `[browser]` to override that list — which is also recommended on tagged Tailscale nodes (`tagged-devices`), which have no single owner login. Even with this check, do not forward the picture or the link.
 
-Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network.
+Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Without `live_allowed_users`, the link is the only key and works from wherever that address is reachable: keep the proxy on a private network.
 
 ## Manage
 

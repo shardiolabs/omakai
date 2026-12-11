@@ -22,11 +22,12 @@
 
 use crate::cdp::CdpClient;
 use crate::preview::{self, Preview};
-use crate::tailscale::TailscaleServe;
+use crate::tailscale::{self, TailscaleServe};
 use omakai_core::CancellationToken;
 use omakai_core::config::BrowserConfig;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -115,6 +116,10 @@ struct Shared {
     stop: CancellationToken,
     /// The address links are made with. Unset until Tailscale Serve is up.
     public: Mutex<Option<Public>>,
+    /// Lowercased `Tailscale-User-Login` names allowed to use `/s/<token>`. Empty means no
+    /// proxy-identity header is required (used for custom `live_public_url` proxies without
+    /// `live_allowed_users`, or tagged Tailscale nodes without an explicit allowlist).
+    allowed_users: Mutex<Vec<String>>,
     local_origin: String,
     tailscale: Mutex<Option<TailscaleServe>>,
     turns: Mutex<Vec<LiveTurn>>,
@@ -193,6 +198,18 @@ impl Shared {
         }
     }
 
+    /// Check `Tailscale-User-Login` when an allowlist is active.
+    fn user_allowed(&self, header: Option<&str>) -> bool {
+        let allowed = lock(&self.allowed_users);
+        if allowed.is_empty() {
+            return true;
+        }
+        let Some(login) = header.and_then(tailscale::normalize_login) else {
+            return false;
+        };
+        allowed.iter().any(|u| u == &login)
+    }
+
     fn touch(&self, owner: &str) {
         *lock(&self.viewer_until) = Some(Instant::now() + VIEWER_LEASE);
         if let Some(control) = lock(&self.control).as_mut()
@@ -212,7 +229,7 @@ impl LiveServer {
     /// Start the live view when `tailscale` is on or `live_public_url` is set. A setup that
     /// cannot work is logged with what to change and leaves the live view off; the daemon
     /// still starts. Reaching Tailscale happens beside the caller, never in its way.
-    pub(crate) fn maybe_start(config: &BrowserConfig, cdp: Arc<CdpClient>) -> Option<Arc<Self>> {
+    pub(crate) fn maybe_start(config: &BrowserConfig, cdp: Arc<CdpClient>, marker: PathBuf) -> Option<Arc<Self>> {
         let explicit_public = config.live_public_url.trim();
         if !config.tailscale && explicit_public.is_empty() {
             return None;
@@ -263,10 +280,12 @@ impl LiveServer {
         let stop = CancellationToken::new();
         let (frames_tx, frames_rx) = watch::channel(FrameState { seq: 0, preview: None, activity: "Completed".into() });
         let needs_tailscale = public.is_none();
+        let configured_users: Vec<String> = config.live_allowed_users.iter().filter_map(|u| tailscale::normalize_login(u)).collect();
         let shared = Arc::new(Shared {
             cdp,
             stop: stop.clone(),
             public: Mutex::new(public),
+            allowed_users: Mutex::new(configured_users),
             local_origin: format!("http://{bound}"),
             tailscale: Mutex::new(None),
             turns: Mutex::new(Vec::new()),
@@ -286,21 +305,39 @@ impl LiveServer {
                 let local = bound.to_string();
                 let started = tokio::select! {
                     _ = shared.stop.cancelled() => return,
-                    started = TailscaleServe::start(&local, port) => started,
+                    started = TailscaleServe::start(&local, port, marker) => started,
                 };
                 match started.and_then(|ts| check_public_url(ts.public_url()).map(|public| (ts, public)).map_err(anyhow::Error::msg)) {
                     Ok((ts, public)) => {
-                        tracing::info!(public_url = %public.url, "live browser view is reachable on the tailnet");
                         if shared.stop.is_cancelled() {
                             ts.stop().await;
                             return;
                         }
+                        // Lock access to the node owner's Tailscale login before publishing
+                        // `public`, unless the user explicitly configured `live_allowed_users`.
+                        {
+                            let mut allowed = lock(&shared.allowed_users);
+                            if allowed.is_empty() {
+                                if let Some(owner) = ts.owner_login() {
+                                    allowed.push(owner.to_string());
+                                    tracing::info!(owner = %owner, "live browser view restricted to Tailscale user");
+                                } else {
+                                    tracing::warn!(
+                                        "Tailscale reported no owner login (tagged node); set `live_allowed_users` under [browser] in config.toml to restrict who on the tailnet may open the live view"
+                                    );
+                                }
+                            }
+                        }
+                        tracing::info!(public_url = %public.url, "live browser view is reachable on the tailnet");
                         *lock(&shared.public) = Some(public);
                         *lock(&shared.tailscale) = Some(ts);
                     }
                     Err(e) => tracing::warn!("live browser view is off: {e:#}"),
                 }
             });
+        } else {
+            // Custom `live_public_url` replaced Tailscale Serve: clean up any leftover Serve rule.
+            tokio::spawn(tailscale::cleanup_stale(marker, None));
         }
 
         let conns = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -471,6 +508,7 @@ struct Request {
     method: String,
     target: String,
     origin: Option<String>,
+    tailscale_user: Option<String>,
     body: Vec<u8>,
 }
 
@@ -507,6 +545,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &
     }
     let mut content_len: Option<usize> = None;
     let mut origin = None;
+    let mut tailscale_user: Option<String> = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { return Err("400 Bad Request") };
         let value = value.trim();
@@ -520,6 +559,11 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &
             }
         } else if name.eq_ignore_ascii_case("origin") {
             origin = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("tailscale-user-login") {
+            // A real Tailscale Serve request carries at most one identity header; reject duplicates.
+            if tailscale_user.replace(value.to_string()).is_some() {
+                return Err("400 Bad Request");
+            }
         }
     }
     let content_len = if method == "POST" { content_len.unwrap_or(0) } else { 0 };
@@ -538,7 +582,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &
     };
     tokio::time::timeout(BODY_LIMIT, read_body).await.map_err(|_| "408 Request Timeout")??;
     let body = buf[body_start..body_start + content_len].to_vec();
-    Ok(Request { method: method.to_string(), target: target.to_string(), origin, body })
+    Ok(Request { method: method.to_string(), target: target.to_string(), origin, tailscale_user, body })
 }
 
 async fn respond_json<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, body: Value) {
@@ -568,6 +612,17 @@ where
         let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"this live view has ended").await;
         return;
     };
+    if !shared.user_allowed(request.tailscale_user.as_deref()) {
+        let _ = write_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            &[],
+            b"this live view is restricted to the Tailscale owner; add your login to live_allowed_users under [browser] if needed",
+        )
+        .await;
+        return;
+    }
     let post = request.method == "POST";
     // The viewer page posts to its own address. A page somewhere else that learned the
     // link still cannot post with it from a browser.

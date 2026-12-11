@@ -96,4 +96,5 @@ tailscale = false        # live view for channels on your tailnet; same as `omak
 tailscale_port = 8443    # HTTPS port `tailscale serve` uses
 live_bind = ""           # where the live view listens; loopback only, 127.0.0.1:18443 when empty
 live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
+live_allowed_users = []  # Tailscale-User-Login allowlist; empty under tailscale=true defaults to this node's owner
 ```
