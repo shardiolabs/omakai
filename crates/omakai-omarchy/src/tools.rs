@@ -5,7 +5,7 @@ use crate::policy::{self, Verdict};
 use crate::run::{self, Env};
 use crate::words;
 use async_trait::async_trait;
-use omakai_core::config::SandboxConfig;
+use omakai_core::config::{SandboxConfig, SudoConfig};
 use omakai_core::{Risk, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -389,11 +389,42 @@ pub struct ShellTool {
     cap: usize,
     timeout: Duration,
     sandbox: SandboxConfig,
+    sudo: SudoConfig,
 }
 
 impl ShellTool {
-    pub(crate) fn new(env: Arc<Env>, cap: usize, sandbox: SandboxConfig) -> Self {
-        Self { env, cap, timeout: COMMAND_TIMEOUT, sandbox }
+    pub(crate) fn new(env: Arc<Env>, cap: usize, sandbox: SandboxConfig, sudo: SudoConfig) -> Self {
+        Self { env, cap, timeout: COMMAND_TIMEOUT, sandbox, sudo }
+    }
+
+    /// Run one of the root actions through the helper. The words the model wrote are not
+    /// passed on: `action` was read from them, and the helper gets its fixed form. No
+    /// shell and no sandbox are involved; `sudo -n` fails at once where a password would
+    /// be asked for.
+    async fn run_as_root(&self, action: &policy::RootAction, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.unattended {
+            return ToolOutput::error("The command was not run: nothing runs as root with nobody there. A trigger cannot install packages, update the system or restart services.");
+        }
+        if ctx.read_only {
+            return ToolOutput::error("The command was not run: this chat is read-only, and nothing runs as root from it.");
+        }
+        let Some(sudo) = self.env.find("sudo") else {
+            return ToolOutput::error("The command was not run: `sudo` was not found on this machine.");
+        };
+        let mut cmd = self.env.command(&sudo);
+        cmd.arg("-n").arg("--").arg(omakai_core::config::ROOT_HELPER).args(action.helper_args());
+        let finished = run::run_sudo(cmd, Duration::from_secs(self.sudo.timeout_secs), self.cap, &ctx.cancel).await;
+        let still_running = matches!(finished.outcome, run::Outcome::TimedOut(_) | run::Outcome::Cancelled);
+        // What sudo says when it would have to ask, or when the helper is not there.
+        let not_set_up = !finished.success()
+            && ["a password is required", "command not found", "is not allowed to", "is not in the sudoers"].iter().any(|s| finished.output.contains(s));
+        let (mut content, is_error) = finished.into_text();
+        if not_set_up {
+            content.push_str("\nRoot access for Omakai is not set up on this machine. The user sets it up once, in a terminal: omakai sudo setup");
+        } else if still_running {
+            content.push_str("\nA command run as root cannot be stopped from here: it may still be running. Do not start it again.");
+        }
+        ToolOutput { content, is_error, untrusted: false }
     }
 
     #[cfg(test)]
@@ -426,7 +457,7 @@ impl Tool for ShellTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match string_arg(args, "command", "ls -la") {
-            Ok(command) => decision(policy::shell_risk(command), command.to_string()),
+            Ok(command) => decision(policy::shell_risk_with(command, self.sudo.enabled), command.to_string()),
             // Still Ask: the shell tool is never below it. `call` returns the error.
             Err(_) => RiskDecision::ask("shell (invalid arguments)", "the arguments could not be read"),
         }
@@ -440,9 +471,14 @@ impl Tool for ShellTool {
         if command.trim().is_empty() {
             return ToolOutput::error("empty command. Pass the bash command line in `command`.");
         }
-        let verdict = policy::shell_risk(command);
+        let verdict = policy::shell_risk_with(command, self.sudo.enabled);
         if verdict.risk == Risk::Deny {
             return ToolOutput::error(format!("The command was not run: {}", verdict.reason));
+        }
+        if self.sudo.enabled
+            && let Ok(action) = policy::root_action(command)
+        {
+            return self.run_as_root(&action, ctx).await;
         }
         let bash = self.env.find("bash").unwrap_or_else(|| "/bin/bash".into());
         let cmd = if self.sandbox.shell {
@@ -469,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_stops_a_command_at_the_timeout() {
-        let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default()).with_timeout(Duration::from_secs(3));
+        let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default(), SudoConfig::default()).with_timeout(Duration::from_secs(3));
         let ctx = ToolCtx::new("s", std::env::temp_dir(), CancellationToken::new());
         let started = std::time::Instant::now();
         let out = tool.call(json!({"command": "echo before; sleep 30; echo finished"}), &ctx).await;

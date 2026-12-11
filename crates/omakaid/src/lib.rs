@@ -21,6 +21,9 @@ pub(crate) const VAULT_SKILL: &str = "vault";
 /// The bundled skill that is only offered while `[spaces] tools = true`.
 pub(crate) const SPACES_SKILL: &str = "spaces";
 
+/// The bundled skill that is only offered while `[sudo] enabled = true`.
+pub(crate) const ROOT_SKILL: &str = "root-commands";
+
 /// A bundled skill left out because its feature is turned off in the configuration.
 pub(crate) struct Hidden {
     pub(crate) name: &'static str,
@@ -41,11 +44,15 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.spaces.tools {
         hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
     }
+    if !config.sudo.enabled {
+        // Reads as a skill that does not exist: the model is not told root could be had.
+        hidden.push(Hidden { name: ROOT_SKILL, says_disabled: false });
+    }
     hidden
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`) so a disabled feature adds nothing to the fixed
+/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
@@ -332,7 +339,7 @@ mod tests {
 
     impl SkillSource for Two {
         fn index(&self) -> Vec<SkillMeta> {
-            [BROWSER_SKILL, VAULT_SKILL, "other"]
+            [BROWSER_SKILL, VAULT_SKILL, ROOT_SKILL, "other"]
                 .into_iter()
                 .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
                 .collect()
@@ -372,6 +379,12 @@ mod tests {
         let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
         assert!(filtered.load(SPACES_SKILL).unwrap_err().to_string().contains("is disabled"));
         config.spaces.tools = true;
+        // Root is off until its owner turns it on, and its skill then reads as not there.
+        assert!(!config.sudo.enabled);
+        assert_eq!(names(&config), [BROWSER_SKILL, VAULT_SKILL, "other"]);
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(ROOT_SKILL).unwrap_err().to_string().contains("No skill named"));
+        config.sudo.enabled = true;
         assert!(hidden_skills(&config).is_empty());
     }
 }

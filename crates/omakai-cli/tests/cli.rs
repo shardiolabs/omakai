@@ -1182,6 +1182,20 @@ fn doctor_says_how_much_of_the_context_is_left_for_a_conversation() {
 }
 
 #[test]
+fn sudo_says_root_is_off_and_how_to_turn_it_on() {
+    let fake = Fake::down();
+    // No sudo on the PATH that lets the helper run: it reads as not set up.
+    fake.stub("sudo", "exit 1");
+    let run = fake.run(&["sudo"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Root is off") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+    std::fs::create_dir_all(fake.config()).unwrap();
+    std::fs::write(fake.config().join("config.toml"), "[sudo]\nenabled = true\n").unwrap();
+    let run = fake.run(&["sudo", "status"]);
+    assert!(run.stdout.contains("Root is on in config.toml, but") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+}
+
+#[test]
 fn doctor_without_the_daemon_is_exit_1() {
     let run = Fake::down().run(&["doctor"]);
     assert_eq!(run.code, 1);

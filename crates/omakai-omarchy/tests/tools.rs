@@ -783,3 +783,83 @@ exit 2
     assert!(err.is_error);
     assert!(err.content.contains("bwrap"), "{}", err.content);
 }
+
+// --------------------------------------------------------------------------- root
+
+/// A `sudo` that writes down what it was asked to run, one argument per line.
+fn sudo_stub(log: &Path) -> String {
+    // `printf`, not `echo`: a shell's `echo -n` prints nothing.
+    format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho done\n", log.display())
+}
+
+async fn shell_with_root(machine: &Machine) -> Arc<dyn Tool> {
+    let mut config = Config::default();
+    config.sudo.enabled = true;
+    core_tools_with(&config, machine.options()).await.remove(2)
+}
+
+#[tokio::test]
+async fn a_root_action_goes_to_the_helper_in_its_fixed_form_and_never_through_a_shell() {
+    let machine = Machine::new();
+    let log = machine.dir.path().join("sudo.log");
+    machine.stub("sudo", &sudo_stub(&log));
+    let shell = shell_with_root(&machine).await;
+
+    assert_eq!(risk(&shell, "command", "sudo pacman -S htop btop"), Risk::Ask);
+    let reason = shell.risk(&json!({"command": "sudo pacman -S htop btop"})).reason;
+    assert!(reason.contains("as root") && reason.contains("htop, btop"), "{reason}");
+
+    let out = shell.call(json!({"command": "sudo pacman -S --noconfirm htop btop"}), &machine.ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran.lines().collect::<Vec<_>>(), ["-n", "--", "/usr/local/lib/omakai/omakai-root", "install", "htop", "btop"]);
+
+    std::fs::remove_file(&log).unwrap();
+    shell.call(json!({"command": "sudo -n pacman -Syu"}), &machine.ctx()).await;
+    shell.call(json!({"command": "  sudo systemctl restart bluetooth.service  "}), &machine.ctx()).await;
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        ran.lines().collect::<Vec<_>>(),
+        ["-n", "--", "/usr/local/lib/omakai/omakai-root", "update", "-n", "--", "/usr/local/lib/omakai/omakai-root", "restart", "bluetooth.service"]
+    );
+}
+
+#[tokio::test]
+async fn root_stays_refused_when_it_is_off_for_a_trigger_and_for_a_read_only_chat() {
+    let machine = Machine::new();
+    let log = machine.dir.path().join("sudo.log");
+    machine.stub("sudo", &sudo_stub(&log));
+
+    // Off, as it is unless its owner turned it on: refused in the old words.
+    let plain = machine.tools().await.remove(2);
+    assert_eq!(risk(&plain, "command", "sudo pacman -S htop"), Risk::Deny);
+    let out = plain.call(json!({"command": "sudo pacman -S htop"}), &machine.ctx()).await;
+    assert!(out.is_error && out.content.contains("Omakai never runs anything as root"), "{}", out.content);
+
+    let shell = shell_with_root(&machine).await;
+    let mut unattended = machine.ctx();
+    unattended.unattended = true;
+    let out = shell.call(json!({"command": "sudo pacman -S htop"}), &unattended).await;
+    assert!(out.is_error && out.content.contains("nobody there"), "{}", out.content);
+    let mut read_only = machine.ctx();
+    read_only.read_only = true;
+    let out = shell.call(json!({"command": "sudo pacman -Syu"}), &read_only).await;
+    assert!(out.is_error && out.content.contains("read-only"), "{}", out.content);
+
+    // On, but not one of the three: refused, and said which three there are.
+    for command in ["sudo rm -rf /etc/x", "sudo pacman -S htop && sudo bash", "sudo pacman -S --config /tmp/x htop", "sudo bash", "sudo systemctl restart sddm"] {
+        assert_eq!(risk(&shell, "command", command), Risk::Deny, "{command}");
+        let out = shell.call(json!({"command": command}), &machine.ctx()).await;
+        assert!(out.is_error && out.content.contains("not run"), "{command}: {}", out.content);
+    }
+    assert!(!log.exists(), "sudo ran: {}", std::fs::read_to_string(&log).unwrap_or_default());
+}
+
+#[tokio::test]
+async fn a_machine_where_root_is_not_set_up_says_how_to_set_it_up() {
+    let machine = Machine::new();
+    machine.stub("sudo", "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n");
+    let shell = shell_with_root(&machine).await;
+    let out = shell.call(json!({"command": "sudo pacman -S htop"}), &machine.ctx()).await;
+    assert!(out.is_error && out.content.contains("omakai sudo setup"), "{}", out.content);
+}
