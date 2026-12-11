@@ -369,3 +369,124 @@ async fn the_person_acts_on_web_pages_only() {
         assert!(cdp.person_may_act_on(url).is_err(), "{url}");
     }
 }
+
+fn sample_secret_request(id: &str) -> SecretRequest {
+    SecretRequest {
+        id: id.into(),
+        session: "sess-1".into(),
+        name: "acme".into(),
+        kind: "login".into(),
+        origin: Some("https://acme.example".into()),
+        username: Some("alice@acme.example".into()),
+        env_var: None,
+        prompt: "Sign in to </script><img src=x onerror=alert(1)>".into(),
+    }
+}
+
+#[tokio::test]
+async fn secret_entry_is_single_use_escapes_html_and_checks_origin() {
+    let live = start();
+    let req = sample_secret_request("sec-1");
+    // No handler wired yet -> no link minted.
+    assert!(live.server.secret_entry_url("phone", &req).is_none());
+
+    let received: Arc<Mutex<Vec<SecretSubmission>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    live.server.set_secret_handler(Arc::new(move |sub| {
+        let sink = sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(sub);
+            Ok(())
+        })
+    }));
+
+    let url = live.server.secret_entry_url("phone", &req).expect("minted secret link");
+    let token = url.rsplit('/').next().unwrap();
+
+    // GET renders the Secure Store form with no-store, strict CSP, no token leakage, and escaped JSON.
+    let page = live.http.get(&url).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(page.headers().get("referrer-policy").unwrap(), "no-referrer");
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Secure Store"));
+    assert!(!html.contains(token), "token must never appear inside the HTML");
+    assert!(!html.contains("sec-1"), "internal request id must not appear inside the HTML");
+    assert!(!html.contains("</script><img"), "prompt must be escaped before embedding in script tag");
+    assert!(html.contains("\\u003c/script\\u003e\\u003cimg"));
+
+    // Cross-origin POST is refused without consuming the token.
+    let wrong_origin = live
+        .http
+        .post(format!("{url}/submit"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "secret": "s3cr3t", "save": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_origin.status(), 403);
+    assert!(received.lock().unwrap().is_empty());
+
+    // Empty secret returns 400 without consuming the token so the user can fix it.
+    let empty = live.post(&format!("{url}/submit"), json!({ "secret": "", "save": true })).await;
+    assert_eq!(empty, 400);
+    assert_eq!(live.get(&url).await, 200);
+
+    // Valid submit succeeds and consumes the token atomically.
+    let ok = live
+        .post(
+            &format!("{url}/submit"),
+            json!({ "username": "bob@acme.example", "secret": "hunter2", "save": false }),
+        )
+        .await;
+    assert_eq!(ok, 200);
+    {
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].cancelled);
+        assert_eq!(items[0].username.as_deref(), Some("bob@acme.example"));
+        assert_eq!(items[0].secret, "hunter2");
+        assert!(!items[0].save);
+    }
+
+    // Replaying GET or POST after single-use consumption returns 403.
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.post(&format!("{url}/submit"), json!({ "secret": "again", "save": true })).await, 403);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_entry_cancel_revoke_and_turn_end_invalidate_links() {
+    let live = start();
+    let cancelled_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = cancelled_ids.clone();
+    live.server.set_secret_handler(Arc::new(move |sub| {
+        let sink = sink.clone();
+        Box::pin(async move {
+            if sub.cancelled {
+                sink.lock().unwrap().push(sub.request.id);
+            }
+            Ok(())
+        })
+    }));
+
+    // Explicit cancel via POST /v/<token>/cancel consumes the token and notifies handler.
+    let url1 = live.server.secret_entry_url("phone", &sample_secret_request("sec-cancel")).unwrap();
+    assert_eq!(live.post(&format!("{url1}/cancel"), json!({})).await, 200);
+    assert_eq!(live.get(&url1).await, 403);
+    assert_eq!(*cancelled_ids.lock().unwrap(), vec!["sec-cancel".to_string()]);
+
+    // Revoking by request_id (e.g. answered on desktop) immediately invalidates the link.
+    let url2 = live.server.secret_entry_url("phone", &sample_secret_request("sec-desktop")).unwrap();
+    assert_eq!(live.get(&url2).await, 200);
+    live.server.revoke_secret("sec-desktop");
+    assert_eq!(live.get(&url2).await, 403);
+
+    // Ending one channel's turn revokes only that channel's pending secret links.
+    let phone_url = live.server.secret_entry_url("phone", &sample_secret_request("sec-phone")).unwrap();
+    let tablet_url = live.server.secret_entry_url("tablet", &sample_secret_request("sec-tablet")).unwrap();
+    live.server.turn_ended("phone");
+    assert_eq!(live.get(&phone_url).await, 403);
+    assert_eq!(live.get(&tablet_url).await, 200);
+    live.server.shutdown().await;
+}

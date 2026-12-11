@@ -25,8 +25,11 @@ use crate::preview::{self, Preview};
 use crate::tailscale::TailscaleServe;
 use omakai_core::CancellationToken;
 use omakai_core::config::BrowserConfig;
+use omakai_proto::SecretRequest;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,6 +40,8 @@ use tokio::sync::{Notify, Semaphore, watch};
 const DEFAULT_BIND: &str = "127.0.0.1:18443";
 /// How long a link works at most. The turn ending or being stopped ends it sooner.
 const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long a single-use mobile Secure Store link works before expiring.
+const SECRET_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 /// Keep capturing live frames for this long after the last request from a viewer.
 const VIEWER_LEASE: Duration = Duration::from_secs(12);
 /// Capture cadence while at least one viewer is watching.
@@ -110,6 +115,27 @@ struct Public {
     origin: String,
 }
 
+/// One submission (or cancellation) from the mobile Secure Store form (`/v/<token>`).
+#[derive(Debug, Clone)]
+pub struct SecretSubmission {
+    pub request: SecretRequest,
+    pub cancelled: bool,
+    pub username: Option<String>,
+    pub secret: String,
+    pub save: bool,
+}
+
+/// Callback invoked when the user submits or cancels a mobile Secure Store entry.
+pub type SecretHandler =
+    Arc<dyn Fn(SecretSubmission) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+struct PendingSecretLink {
+    token: String,
+    owner: String,
+    request: SecretRequest,
+    expires_at: Instant,
+}
+
 struct Shared {
     cdp: Arc<CdpClient>,
     stop: CancellationToken,
@@ -124,6 +150,8 @@ struct Shared {
     wake_pump: Notify,
     frames_tx: watch::Sender<FrameState>,
     frames_rx: watch::Receiver<FrameState>,
+    secret_handler: Mutex<Option<SecretHandler>>,
+    secrets: Mutex<Vec<PendingSecretLink>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -276,6 +304,8 @@ impl LiveServer {
             wake_pump: Notify::new(),
             frames_tx,
             frames_rx,
+            secret_handler: Mutex::new(None),
+            secrets: Mutex::new(Vec::new()),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -353,6 +383,7 @@ impl LiveServer {
             turns.retain(|t| t.owner != owner);
             turns.is_empty()
         };
+        lock(&self.shared.secrets).retain(|s| s.owner != owner);
         if none_left {
             // The next turn's viewer must not open on the last page of this one.
             self.shared.frames_tx.send_modify(|f| f.preview = None);
@@ -386,6 +417,37 @@ impl LiveServer {
         Some(format!("{base}/s/{token}"))
     }
 
+    /// Register the daemon callback that persists or stages a secret submitted via `/v/<token>`.
+    pub(crate) fn set_secret_handler(&self, handler: SecretHandler) {
+        *lock(&self.shared.secret_handler) = Some(handler);
+    }
+
+    /// Mint a single-use HTTPS link (`/v/<token>`) for a channel's pending `vault__request`.
+    /// Returns `None` unless the server has a public HTTPS address and a registered handler.
+    pub(crate) fn secret_entry_url(&self, owner: &str, request: &SecretRequest) -> Option<String> {
+        if lock(&self.shared.secret_handler).is_none() {
+            return None;
+        }
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        let token = new_token()?;
+        let now = Instant::now();
+        let mut secrets = lock(&self.shared.secrets);
+        secrets.retain(|s| s.expires_at > now && s.request.id != request.id);
+        secrets.push(PendingSecretLink {
+            token: token.clone(),
+            owner: owner.to_string(),
+            request: request.clone(),
+            expires_at: now + SECRET_TOKEN_TTL,
+        });
+        Some(format!("{base}/v/{token}"))
+    }
+
+    /// Immediately invalidate any pending mobile Secure Store link for `request_id`
+    /// (for example, after it was answered from the desktop TUI or bar widget).
+    pub(crate) fn revoke_secret(&self, request_id: &str) {
+        lock(&self.shared.secrets).retain(|s| s.request.id != request_id);
+    }
+
     /// Update the short status label shown in the live viewer header (e.g. "Opening example.org...").
     pub(crate) fn set_activity(&self, status: &str) {
         let clean = sanitize_header_value(status);
@@ -397,6 +459,7 @@ impl LiveServer {
 
     pub(crate) async fn shutdown(&self) {
         lock(&self.shared.turns).clear();
+        lock(&self.shared.secrets).clear();
         self.shared.release_control();
         self.shared.stop.cancel();
         let tailscale = lock(&self.shared.tailscale).take();
@@ -559,6 +622,10 @@ where
     };
     let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
     // Everything lives under a token. There is no index, health or static path to find.
+    if let Some(rest) = path.strip_prefix("/v/") {
+        handle_secret(&mut stream, &request, rest, &shared).await;
+        return;
+    }
     let Some(rest) = path.strip_prefix("/s/") else {
         let _ = write_response(&mut stream, "404 Not Found", "text/plain", &[], b"not found").await;
         return;
@@ -571,11 +638,7 @@ where
     let post = request.method == "POST";
     // The viewer page posts to its own address. A page somewhere else that learned the
     // link still cannot post with it from a browser.
-    if post
-        && let Some(origin) = &request.origin
-        && !origin.eq_ignore_ascii_case(&shared.local_origin)
-        && !lock(&shared.public).as_ref().is_some_and(|p| origin.eq_ignore_ascii_case(&p.origin))
-    {
+    if post && !origin_allowed(&request, &shared) {
         let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
         return;
     }
@@ -795,6 +858,169 @@ fn new_token() -> Option<String> {
 /// The viewer page. It is the same for every link: the token is only in its address, and
 /// what comes from the browsed page (title, host) is set as text, never as markup.
 const VIEWER_HTML: &str = include_str!("viewer.html");
+
+/// The mobile Secure Store entry page (`/v/<token>`).
+const SECRET_HTML: &str = include_str!("secret.html");
+
+fn origin_allowed(request: &Request, shared: &Shared) -> bool {
+    let Some(origin) = &request.origin else {
+        return true;
+    };
+    origin.eq_ignore_ascii_case(&shared.local_origin)
+        || lock(&shared.public).as_ref().is_some_and(|p| origin.eq_ignore_ascii_case(&p.origin))
+}
+
+fn find_secret(shared: &Shared, candidate: &str) -> Option<SecretRequest> {
+    let now = Instant::now();
+    let secrets = lock(&shared.secrets);
+    let mut found = None;
+    for entry in secrets.iter() {
+        let same = constant_time_eq(entry.token.as_bytes(), candidate.as_bytes());
+        if same && entry.expires_at > now {
+            found = Some(entry.request.clone());
+        }
+    }
+    found
+}
+
+fn take_secret(shared: &Shared, candidate: &str) -> Option<SecretRequest> {
+    let now = Instant::now();
+    let mut secrets = lock(&shared.secrets);
+    let mut matched = None;
+    for (idx, entry) in secrets.iter().enumerate() {
+        let same = constant_time_eq(entry.token.as_bytes(), candidate.as_bytes());
+        if same && entry.expires_at > now {
+            matched = Some(idx);
+        }
+    }
+    let idx = matched?;
+    Some(secrets.remove(idx).request)
+}
+
+/// Escape JSON so it can be embedded safely inside a `<script type="application/json">` tag
+/// without allowing `</script>` or HTML injection.
+fn escape_json_for_html(json: &str) -> String {
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
+    let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let post = request.method == "POST";
+    if post && !origin_allowed(request, shared) {
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
+        return;
+    }
+
+    match (post, sub) {
+        (false, "") => {
+            let Some(req) = find_secret(shared, token) else {
+                let _ = write_response(
+                    stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    &[],
+                    b"this secure entry link has expired or was already used",
+                )
+                .await;
+                return;
+            };
+            // Never embed the token or internal request id into the HTML page.
+            let meta = json!({
+                "name": req.name,
+                "kind": req.kind,
+                "origin": req.origin,
+                "username": req.username,
+                "env_var": req.env_var,
+                "prompt": req.prompt,
+            });
+            let safe_meta = escape_json_for_html(&meta.to_string());
+            let html = SECRET_HTML.replace("__META_JSON__", &safe_meta);
+            let _ = write_response(stream, "200 OK", "text/html; charset=utf-8", &[], html.as_bytes()).await;
+        }
+        (true, "submit") => {
+            if find_secret(shared, token).is_none() {
+                respond_json(
+                    stream,
+                    "403 Forbidden",
+                    json!({ "error": "This secure link has expired or was already used." }),
+                )
+                .await;
+                return;
+            }
+            // Never log the request body: it carries the user's secret.
+            let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "Invalid request." })).await;
+                return;
+            };
+            let secret = parsed.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
+            if secret.is_empty() {
+                respond_json(stream, "400 Bad Request", json!({ "error": "Enter a secret before continuing." })).await;
+                return;
+            }
+            let username = parsed
+                .get("username")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let save = parsed.get("save").and_then(Value::as_bool).unwrap_or(true);
+
+            // Atomically consume the single-use token before invoking the vault handler.
+            let Some(req) = take_secret(shared, token) else {
+                respond_json(
+                    stream,
+                    "403 Forbidden",
+                    json!({ "error": "This secure link has expired or was already used." }),
+                )
+                .await;
+                return;
+            };
+            let handler = lock(&shared.secret_handler).clone();
+            let Some(handler) = handler else {
+                respond_json(
+                    stream,
+                    "503 Service Unavailable",
+                    json!({ "error": "Secure Store is not available." }),
+                )
+                .await;
+                return;
+            };
+            match handler(SecretSubmission { request: req, cancelled: false, username, secret, save }).await {
+                Ok(()) => respond_json(stream, "200 OK", json!({ "ok": true, "saved": save })).await,
+                Err(msg) => respond_json(stream, "400 Bad Request", json!({ "error": msg })).await,
+            }
+        }
+        (true, "cancel") => {
+            let Some(req) = take_secret(shared, token) else {
+                respond_json(
+                    stream,
+                    "403 Forbidden",
+                    json!({ "error": "This secure link has expired or was already used." }),
+                )
+                .await;
+                return;
+            };
+            let handler = lock(&shared.secret_handler).clone();
+            if let Some(handler) = handler {
+                let _ = handler(SecretSubmission {
+                    request: req,
+                    cancelled: true,
+                    username: None,
+                    secret: String::new(),
+                    save: false,
+                })
+                .await;
+            }
+            respond_json(stream, "200 OK", json!({ "cancelled": true })).await;
+        }
+        _ => {
+            let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

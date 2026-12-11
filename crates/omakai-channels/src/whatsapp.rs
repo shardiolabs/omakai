@@ -7,8 +7,9 @@
 //! it, and it can only write back to them.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, markdown};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown};
 use async_trait::async_trait;
+use omakai_proto::SecretRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -325,6 +326,11 @@ impl Channel for WhatsApp {
         };
         let caption: String = full_caption.chars().take(MAX_CAPTION).collect();
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": { "id": id, "caption": caption } })).await
+    }
+
+    /// Send the Secure Store prompt unconverted so the URL and prompt arrive intact.
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        self.send_text(&default_secret_message(request, url)).await
     }
 
     async fn working(&self) {

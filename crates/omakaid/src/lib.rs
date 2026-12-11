@@ -142,7 +142,84 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
-    let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
+    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
+    let vault = omakai_vault::VaultHost::with_vault_and_requester(&config, vault_store.clone(), Some(hub.clone()));
+    if config.vault.enabled {
+        let hub_for_secret = hub.clone();
+        let vault_for_secret = vault_store.clone();
+        browser.set_secret_handler(Arc::new(move |sub| {
+            let hub = hub_for_secret.clone();
+            let vault = vault_for_secret.clone();
+            Box::pin(async move {
+                if sub.cancelled {
+                    hub.resolve_secret(&sub.request.id, omakai_core::SecretOutcome::Cancelled);
+                    return Ok(());
+                }
+                if sub.secret.is_empty() {
+                    return Err("Enter a secret before continuing.".into());
+                }
+                if !hub.has_pending_secret(&sub.request.id) {
+                    return Err("This credential request is no longer active.".into());
+                }
+                let username = sub
+                    .username
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| sub.request.username.clone());
+                if sub.save {
+                    omakai_vault::check_name(&sub.request.name).map_err(|e| format!("{e:#}"))?;
+                    let kind = match sub.request.kind.as_str() {
+                        "login" => omakai_vault::VaultKind::Login,
+                        "api_key" | "api-key" => omakai_vault::VaultKind::ApiKey,
+                        "totp" => omakai_vault::VaultKind::Totp,
+                        "token" | "" => omakai_vault::VaultKind::Token,
+                        other => return Err(format!("Unsupported vault kind `{other}`.")),
+                    };
+                    let origin = match sub.request.origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => Some(omakai_vault::canonicalize_origin(raw, true).map_err(|e| format!("{e:#}"))?),
+                        None => None,
+                    };
+                    if kind == omakai_vault::VaultKind::Login && origin.is_none() {
+                        return Err("A login vault entry requires a canonical origin.".into());
+                    }
+                    let env_var = sub.request.env_var.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    if let Some(ref var) = env_var {
+                        omakai_vault::check_env_var(var).map_err(|e| format!("{e:#}"))?;
+                    }
+                    let entry = omakai_vault::VaultEntry {
+                        kind,
+                        origin,
+                        username: username.clone(),
+                        env_var,
+                        description: sub.request.prompt.clone(),
+                    };
+                    vault.add(&sub.request.name, entry, &sub.secret).await.map_err(|e| format!("Could not save secret: {e:#}"))?;
+                    if !hub.resolve_secret(
+                        &sub.request.id,
+                        omakai_core::SecretOutcome::Submitted {
+                            entry_name: sub.request.name,
+                            saved: true,
+                            username,
+                            ephemeral_secret: None,
+                        },
+                    ) {
+                        return Err("This credential request is no longer active.".into());
+                    }
+                } else if !hub.resolve_secret(
+                    &sub.request.id,
+                    omakai_core::SecretOutcome::Submitted {
+                        entry_name: sub.request.name,
+                        saved: false,
+                        username,
+                        ephemeral_secret: Some(sub.secret),
+                    },
+                ) {
+                    return Err("This credential request is no longer active.".into());
+                }
+                Ok(())
+            })
+        }));
+    }
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
     let artifact_server = if config.spaces.artifact_server {
         match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {

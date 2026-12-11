@@ -12,6 +12,7 @@ mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
+pub use live::{SecretHandler, SecretSubmission};
 pub use preview::Preview;
 
 use async_trait::async_trait;
@@ -37,7 +38,11 @@ impl BrowserHost {
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone()) } else { None };
+        let live = if config.browser.enabled || config.vault.enabled {
+            LiveServer::maybe_start(&config.browser, cdp.clone())
+        } else {
+            None
+        };
         Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live })
     }
 
@@ -71,7 +76,31 @@ impl BrowserHost {
     /// and reachable. Whoever opens it can watch the browser, so it goes only into the
     /// chat the turn came from.
     pub fn live_url(&self, channel: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
         self.live.as_ref()?.viewer_url(channel)
+    }
+
+    /// Register the callback invoked when a user submits or cancels a mobile Secure Store
+    /// form (`/v/<token>`).
+    pub fn set_secret_handler(&self, handler: SecretHandler) {
+        if let Some(live) = &self.live {
+            live.set_secret_handler(handler);
+        }
+    }
+
+    /// Mint a single-use HTTPS link (`/v/<token>`) for a pending `vault__request` during a
+    /// channel turn. Returns `None` when remote HTTPS serving is off or no handler is wired.
+    pub fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
+        self.live.as_ref()?.secret_entry_url(channel, request)
+    }
+
+    /// Invalidate any pending mobile Secure Store link for `request_id`.
+    pub fn revoke_secret_url(&self, request_id: &str) {
+        if let Some(live) = &self.live {
+            live.revoke_secret(request_id);
+        }
     }
 
     /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").

@@ -4,9 +4,9 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, markdown, store};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, store};
 use async_trait::async_trait;
-use omakai_proto::Decision;
+use omakai_proto::{Decision, SecretRequest};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -494,6 +494,44 @@ impl Channel for Telegram {
             return Err(Self::classify_http(retry_status, &retry_body));
         }
         Err(Self::classify_http(status, &resp_body))
+    }
+
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        let Some(https_url) = url.filter(|u| u.starts_with("https://")) else {
+            return self.send(&default_secret_message(request, url)).await;
+        };
+        let text = format!(
+            "Secure Store\n{}\nTap Enter credentials below to submit privately to your local vault. Never type passwords in chat.",
+            request.prompt
+        );
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": {
+                "inline_keyboard": [[
+                    { "text": "Enter credentials", "web_app": { "url": https_url } }
+                ]]
+            }
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::BAD_REQUEST {
+            tracing::warn!("Telegram rejected Secure Store Mini App button ({status}); falling back to plain link");
+            let plain = json!({
+                "chat_id": self.chat_id,
+                "text": default_secret_message(request, Some(https_url)),
+                "link_preview_options": { "is_disabled": true },
+            });
+            let (fallback_status, fallback_body) = self.post_message(&plain).await?;
+            if fallback_status.is_success() {
+                return Ok(());
+            }
+            return Err(Self::classify_http(fallback_status, &fallback_body));
+        }
+        Err(Self::classify_http(status, &body))
     }
 
     async fn working(&self) {

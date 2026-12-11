@@ -83,6 +83,8 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 
 Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network.
 
+When `[vault] enabled = true` is also on, the same `--tailscale` / `live_public_url` server serves single-use **Secure Store** links (`/v/<token>`) whenever a channel turn calls `vault__request`. On Telegram this appears as an **Enter credentials** button (Mini App); on WhatsApp as a private HTTPS link. The credential is submitted directly over HTTPS to your local vault (or held in memory for the session only) and never passes through the chat service or the model. Each link is single-use, expires after 10 minutes, and is revoked immediately if answered on the desktop or when the turn ends.
+
 ## Manage
 
 ```

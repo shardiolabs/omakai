@@ -56,6 +56,8 @@ struct Turn {
     preview_due: bool,
     /// True once this turn has used any browser tool.
     used_browser: bool,
+    /// Pending `vault__request` ids whose mobile links must be revoked if the turn ends early.
+    pending_secrets: Vec<String>,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -120,7 +122,12 @@ impl Runner {
         reader.abort();
         if let Some(mut turn) = turn {
             turn.stop();
-            self.host.browser_turn_ended(&self.name);
+            for id in &turn.pending_secrets {
+                self.host.revoke_secret_url(id);
+            }
+            if self.previews {
+                self.host.browser_turn_ended(&self.name);
+            }
         }
     }
 
@@ -234,6 +241,7 @@ impl Runner {
                             | Event::ApprovalRequested { .. }
                             | Event::ApprovalResolved { .. }
                             | Event::SecretRequested { .. }
+                            | Event::SecretResolved { .. }
                             | Event::ToolStarted { .. }
                             | Event::ToolFinished { .. }
                     ) {
@@ -249,19 +257,45 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false, used_browser: false });
+        *turn = Some(Turn {
+            cancel,
+            asking: None,
+            browsing: HashSet::new(),
+            last_preview: None,
+            picture: None,
+            preview_due: false,
+            used_browser: false,
+            pending_secrets: Vec::new(),
+        });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
-                let _ = self
-                    .say(&format!(
-                        "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
-                        request.prompt
-                    ))
-                    .await;
+                let url = self.host.secret_entry_url(&self.name, &request);
+                if let Some(running) = turn
+                    && url.is_some()
+                {
+                    running.pending_secrets.push(request.id.clone());
+                }
+                if let Err(e) = self.channel.send_secret_card(&request, url.as_deref()).await {
+                    tracing::warn!(channel = %self.name, "could not send secret prompt: {e}");
+                }
+            }
+            Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
+                self.host.revoke_secret_url(&request_id);
+                if let Some(running) = turn {
+                    running.pending_secrets.retain(|id| id != &request_id);
+                }
+                if submitted {
+                    let msg = if saved {
+                        "Credentials saved to local secure store. Continuing..."
+                    } else {
+                        "Credentials received for this session. Continuing..."
+                    };
+                    let _ = self.say(msg).await;
+                }
             }
             Note::Event(Event::ApprovalRequested { approval }) => {
                 // The question goes first: a picture still on its way would hold the line
@@ -371,6 +405,9 @@ impl Runner {
                     self.host.set_browser_activity("Completed");
                 }
                 if let Some(mut done) = turn.take() {
+                    for id in &done.pending_secrets {
+                        self.host.revoke_secret_url(id);
+                    }
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {
                         done.stop();

@@ -6,7 +6,7 @@ use omakai_channels::{
     Channel, ChannelError, Host, Inbound, Preview, Runner, split_message, store,
 };
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, StopReason};
+use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, SecretRequest, StopReason};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -66,6 +66,10 @@ struct Daemon {
     offer_live: Mutex<bool>,
     /// The channel turns the live view was told about, as they began and ended.
     live_turns: Mutex<Vec<String>>,
+    /// Secret entry URL offered for `vault__request` during tests.
+    secret_url: Mutex<Option<String>>,
+    /// Secret request ids revoked by the runner.
+    revoked_secrets: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -110,6 +114,21 @@ impl Host for Daemon {
             cancel.cancelled().await;
             *self.cancelled.lock().unwrap() = true;
             return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
+        }
+        if params.text == "secret" {
+            let req = SecretRequest {
+                id: "sec-1".into(),
+                session: session.clone(),
+                name: "acme".into(),
+                kind: "login".into(),
+                origin: Some("https://acme.example".into()),
+                username: None,
+                env_var: None,
+                prompt: "Sign in to acme.example".into(),
+            };
+            let _ = events.send(Event::SecretRequested { request: req }).await;
+            let _ = events.send(Event::SecretResolved { request_id: "sec-1".into(), submitted: true, saved: true }).await;
+            return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done });
         }
         let mut text = format!("echo: {}", params.text);
         if params.text.contains("change") {
@@ -156,6 +175,14 @@ impl Host for Daemon {
         let turns = self.live_turns.lock().unwrap();
         let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
         (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
+    }
+
+    fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
+        self.secret_url.lock().unwrap().clone()
+    }
+
+    fn revoke_secret_url(&self, request_id: &str) {
+        self.revoked_secrets.lock().unwrap().push(request_id.to_string());
     }
 }
 
@@ -1152,4 +1179,84 @@ async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_h
     assert!(contains(&seen[1].1, b"name=\"message_id\"\r\n\r\n99\r\n"));
     assert!(contains(&seen[1].1, b"Open browser"));
     assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
+}
+
+fn sample_secret_request() -> SecretRequest {
+    SecretRequest {
+        id: "sec-1".into(),
+        session: "s1".into(),
+        name: "acme".into(),
+        kind: "login".into(),
+        origin: Some("https://acme.example".into()),
+        username: Some("alice@acme.example".into()),
+        env_var: None,
+        prompt: "Sign in to acme.example".into(),
+    }
+}
+
+#[tokio::test]
+async fn telegram_sends_secure_store_mini_app_button_when_https_and_fallback_when_absent() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":77}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+    let req = sample_secret_request();
+
+    chat.send_secret_card(&req, Some("https://box.tailnet.ts.net:8443/v/tok123")).await.unwrap();
+    chat.send_secret_card(&req, None).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+
+    let with_btn: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+    assert!(with_btn["text"].as_str().unwrap().contains("Secure Store"));
+    assert!(with_btn["text"].as_str().unwrap().contains("Sign in to acme.example"));
+    assert_eq!(with_btn["reply_markup"]["inline_keyboard"][0][0]["text"], "Enter credentials");
+    assert_eq!(
+        with_btn["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"],
+        "https://box.tailnet.ts.net:8443/v/tok123"
+    );
+
+    let fallback: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+    assert!(fallback["text"].as_str().unwrap().contains("open <code>omakai</code> on your desktop"));
+    assert!(fallback.get("reply_markup").is_none());
+}
+
+#[tokio::test]
+async fn whatsapp_sends_secure_store_https_link_unconverted() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let (base, seen) = fake_service(|path| {
+        if path.starts_with("/updates") {
+            r#"{"next_offset":5,"entry":[{"changes":[{"value":{"messages":[{"from":"user:1","id":"wamid.A","timestamp":"1","type":"text","text":{"body":"hi"}}]}}]}]}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.B"}]}"#.into()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    let req = sample_secret_request();
+    chat.send_secret_card(&req, Some("https://box.tailnet.ts.net:8443/v/tok_123")).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+    let body = sent["text"]["body"].as_str().unwrap();
+    assert!(body.contains("Secure Store"));
+    assert!(body.contains("https://box.tailnet.ts.net:8443/v/tok_123"));
+}
+
+#[tokio::test]
+async fn runner_sends_secret_card_with_url_and_notifies_when_credentials_saved() {
+    let mut s = start_with(false, false);
+    *s.daemon.secret_url.lock().unwrap() = Some("https://box.tailnet.ts.net:8443/v/secret-tok".into());
+    s.say("secret");
+
+    let card = s.next().await;
+    assert!(card.contains("Secure Store") && card.contains("https://box.tailnet.ts.net:8443/v/secret-tok"), "{card}");
+    assert_eq!(s.next().await, "Credentials saved to local secure store. Continuing...");
+    assert_eq!(s.next().await, "Signed in.");
+    assert_eq!(*s.daemon.revoked_secrets.lock().unwrap(), vec!["sec-1".to_string()]);
+    s.stop.cancel();
 }
