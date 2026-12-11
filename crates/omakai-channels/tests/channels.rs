@@ -316,13 +316,13 @@ async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
     let mut s = start(false);
     *s.daemon.offer_live.lock().unwrap() = true;
     s.say("browse on");
-    // While the turn runs its picture carries the link. The last picture is sent when the
-    // turn is over, and so is the live view: no link that would lead nowhere.
+    // When a live browser session is active, the chat gets one preview card carrying the live
+    // link and skips further static page snapshots while that live session stays open.
     assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
-    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
     assert_eq!(s.next().await, "echo: browse on");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1, "only the initial preview card with the live link");
     assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
-    // A turn that never opens a page still ends its live view.
+    // A turn that never opens a page still ends its live view turn.
     s.say("hello");
     assert_eq!(s.next().await, "echo: hello");
     assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);

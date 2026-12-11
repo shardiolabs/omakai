@@ -140,6 +140,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
+        let mut live_link_sent: Option<String> = None;
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -150,8 +151,8 @@ impl Runner {
             };
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut live_link_sent, &mut inbox).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut live_link_sent, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -200,7 +201,13 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_message(&self, message: Inbound, turn: &mut Option<Turn>, notes: &mpsc::Sender<Note>) {
+    async fn on_message(
+        &self,
+        message: Inbound,
+        turn: &mut Option<Turn>,
+        live_link_sent: &mut Option<String>,
+        notes: &mpsc::Sender<Note>,
+    ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
         // Ignore stale or orphaned taps so an old button can never approve a later prompt
         // or start a stray turn.
@@ -265,6 +272,7 @@ impl Runner {
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
+            *live_link_sent = None;
             let _ = self.say("Started a new conversation.").await;
             return;
         }
@@ -278,6 +286,7 @@ impl Runner {
         if self.previews {
             if session.is_none() {
                 self.host.browser_session_ended(&self.name);
+                *live_link_sent = None;
             }
             self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
         }
@@ -343,7 +352,13 @@ impl Runner {
         *turn = Some(running);
     }
 
-    async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
+    async fn on_note(
+        &self,
+        note: Note,
+        turn: &mut Option<Turn>,
+        live_link_sent: &mut Option<String>,
+        inbox: &mut mpsc::Receiver<Inbound>,
+    ) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
@@ -499,6 +514,18 @@ impl Runner {
                 if !ok || self.host.browser_has_live_viewer(&self.name) {
                     return;
                 }
+                // When a live browser session is active, send one initial preview card carrying
+                // the live link and skip further static snapshots while that session stays open.
+                if let Some(url) = self.host.browser_live_url(&self.name) {
+                    if live_link_sent.as_deref() == Some(url.as_str()) {
+                        return;
+                    }
+                    *live_link_sent = Some(url);
+                    turn.last_preview = Some(Instant::now());
+                    turn.preview_due = false;
+                    turn.picture = Some(self.show_page(PREVIEW_SETTLE));
+                    return;
+                }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
                 if busy || turn.last_preview.is_some_and(|at| at.elapsed() < PREVIEW_GAP) {
                     turn.preview_due = true;
@@ -515,6 +542,7 @@ impl Runner {
                 if self.previews {
                     if was_cancelled {
                         self.host.browser_session_ended(&self.name);
+                        *live_link_sent = None;
                         self.host.set_browser_activity("Stopped");
                     } else {
                         self.host.browser_turn_ended(&self.name);
@@ -535,7 +563,10 @@ impl Runner {
                         if let Some(picture) = done.picture.take() {
                             let _ = picture.await;
                         }
-                        if done.preview_due && !self.host.browser_has_live_viewer(&self.name) {
+                        if done.preview_due
+                            && live_link_sent.is_none()
+                            && !self.host.browser_has_live_viewer(&self.name)
+                        {
                             let _ = self.show_page(Duration::ZERO).await;
                         }
                     }
@@ -554,6 +585,7 @@ impl Runner {
                 }
                 if self.previews && close_live && ok_turn && !was_cancelled {
                     self.host.browser_session_ended(&self.name);
+                    *live_link_sent = None;
                 }
             }
         }
