@@ -26,6 +26,7 @@ pub struct BrowserHost {
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
     live: Option<Arc<LiveServer>>,
+    tailscale_marker: PathBuf,
 }
 
 impl BrowserHost {
@@ -35,10 +36,21 @@ impl BrowserHost {
     }
 
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
+        let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone()) } else { None };
-        Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live })
+        let live = if config.browser.enabled { LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone()) } else { None };
+        Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live, tailscale_marker: marker })
+    }
+
+    /// If a previous run crashed with Tailscale Serve on and the live view is off now, remove
+    /// the rule that run recorded. Only the daemon calls this, once, at start: anything else
+    /// that builds a host (a test, a second process) must not turn off the rule of a daemon
+    /// that is running. It works beside the caller and does nothing without a recorded rule.
+    pub fn remove_stale_tailscale_rule(&self) {
+        if self.live.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(tailscale::cleanup_stale(self.tailscale_marker.clone(), None));
+        }
     }
 
     /// A picture of the page the agent is on, for a client that cannot show the browser
