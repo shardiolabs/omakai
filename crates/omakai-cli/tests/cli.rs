@@ -1648,7 +1648,21 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
         assert!(sent[1].contains("Memory at 82%"), "{}", sent[1]);
     }
 
-    // Neither message nor --image is a usage error (exit 2).
+    // `--file` sends any file as a document, and cannot be given with `--image`.
+    let notes = fake.dir.path().join("notes.pdf");
+    std::fs::write(&notes, b"%PDF-1.7 fake-notes").unwrap();
+    let file_run = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "The notes"]);
+    assert_eq!(file_run.code, 0, "stderr={}", file_run.stderr);
+    assert!(file_run.stdout.contains("Sent file to `telegram`"), "{}", file_run.stdout);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3, "expected 3 Telegram calls: {sent:?}");
+        assert!(sent[2].contains("notes.pdf") && sent[2].contains("The notes"), "{}", sent[2]);
+    }
+    let both = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "--image", chart.to_str().unwrap()]);
+    assert_eq!(both.code, 2, "stderr={}", both.stderr);
+
+    // No message, --image or --file is a usage error (exit 2).
     let empty_send = run_cli(&["channel", "send", "telegram"]);
     assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
 

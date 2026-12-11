@@ -1606,3 +1606,88 @@ async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &txt, "hi").await.unwrap_err();
     assert!(err.to_string().contains("Unsupported image format"), "{err}");
 }
+
+#[tokio::test]
+async fn send_file_to_sends_a_document_under_its_own_name_on_whatsapp_and_telegram() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (wa_base, wa_seen) = fake_service(|path| {
+        if path == "/media" {
+            r#"{"id":"media-7"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.1"}]}"#.into()
+        }
+    })
+    .await;
+    let (tg_base, tg_seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":9}}"#.into()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let report = dir.path().join("march report.pdf");
+    std::fs::write(&report, b"%PDF-1.7 fake-pdf-bytes").unwrap();
+
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "The **March** report").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /media "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"application/pdf"));
+        assert!(contains(&seen[0].1, b"filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+        assert_eq!(body["to"], "user:1");
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-7");
+        assert_eq!(body["document"]["filename"], "march report.pdf");
+        assert_eq!(body["document"]["caption"], "The *March* report");
+        assert!(body.get("image").is_none(), "{body}");
+    }
+
+    // A file of a kind nobody listed still goes, as plain bytes, and with no caption key.
+    let odd = dir.path().join("save.dat");
+    std::fs::write(&odd, b"odd-bytes").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &odd, "  ").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert!(contains(&seen[2].1, b"application/octet-stream"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[3].1).unwrap();
+        assert_eq!(body["document"]["filename"], "save.dat");
+        assert!(body["document"].get("caption").is_none(), "{body}");
+    }
+
+    let tg = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(777), base_url: tg_base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &tg).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "telegram", &report, "The **March** report").await.unwrap();
+    {
+        let seen = tg_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendDocument "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"name=\"document\"; filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        assert!(contains(&seen[0].1, b"The <b>March</b> report"));
+    }
+
+    // What cannot be sent is refused before the service is contacted.
+    let before = wa_seen.lock().unwrap().len();
+    let empty = dir.path().join("empty.pdf");
+    std::fs::write(&empty, b"").unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &empty, "").await.unwrap_err();
+    assert!(err.to_string().contains("is empty"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", dir.path(), "").await.unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &dir.path().join("gone.pdf"), "").await.unwrap_err();
+    assert!(err.to_string().contains("cannot read file"), "{err}");
+    let mut off = store::load(&cfg.join("whatsapp.toml")).unwrap();
+    off.enabled = false;
+    store::save(&cfg, "whatsapp", &off).unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(wa_seen.lock().unwrap().len(), before);
+}

@@ -348,15 +348,18 @@ pub enum ChannelCmd {
     /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
-    /// Send a message and/or image chart to an enabled channel (e.g. from a trigger)
-    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"")]
+    /// Send a message, a picture or a file to an enabled channel (e.g. from a trigger)
+    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"\n  omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"")]
     Send {
         /// Configured channel name (e.g. whatsapp or telegram)
         name: String,
         /// Optional PNG, JPEG, or WebP image to attach (e.g. a generated chart)
         #[arg(long, value_name = "PATH")]
         image: Option<std::path::PathBuf>,
-        /// Message text (or image caption when --image is given)
+        /// Any file to send as it is, under its own name (a PDF, a spreadsheet, an archive)
+        #[arg(long, value_name = "PATH", conflicts_with = "image")]
+        file: Option<std::path::PathBuf>,
+        /// Message text (the caption when --image or --file is given)
         #[arg(value_name = "MESSAGE")]
         message: Vec<String>,
     },

@@ -112,6 +112,7 @@ omakai channel approvals whatsapp yolo        make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel send whatsapp "Backup done"    send a message to the channel's own chat
 omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture
+omakai channel send whatsapp --file <path> "<caption>"    send any file as it is, up to 50 MiB
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 

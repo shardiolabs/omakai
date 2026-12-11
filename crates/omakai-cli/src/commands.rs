@@ -514,14 +514,17 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             connects = true;
         }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
-        Some(ChannelCmd::Send { name, image, message }) => {
+        Some(ChannelCmd::Send { name, image, file, message }) => {
             let text = message.join(" ");
-            if image.is_none() && text.trim().is_empty() {
-                return Err(Usage("Give a message, --image <path>, or both. Example: omakai channel send whatsapp --image /tmp/chart.png \"Memory at 82%\"".into()).into());
+            if image.is_none() && file.is_none() && text.trim().is_empty() {
+                return Err(Usage("Give a message, --image <path> or --file <path>. Example: omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"".into()).into());
             }
             if let Some(path) = image {
                 omakai_channels::send_image_to(&name, &path, &text).await?;
                 say(&format!("Sent image to `{name}`."));
+            } else if let Some(path) = file {
+                omakai_channels::send_file_to(&name, &path, &text).await?;
+                say(&format!("Sent file to `{name}`."));
             } else {
                 omakai_channels::send_to(&name, &text).await?;
                 say(&format!("Sent message to `{name}`."));
