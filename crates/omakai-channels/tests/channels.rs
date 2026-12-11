@@ -216,6 +216,10 @@ fn start(yolo: bool) -> Setup {
 }
 
 fn start_with(yolo: bool, previews: bool) -> Setup {
+    start_runner(yolo, previews, false)
+}
+
+fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
@@ -228,7 +232,7 @@ fn start_with(yolo: bool, previews: bool) -> Setup {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo,
-        read_only: false,
+        read_only,
         previews,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
@@ -1267,6 +1271,18 @@ async fn runner_sends_secret_card_with_url_and_notifies_when_credentials_saved()
     assert_eq!(s.next().await, "Credentials saved to local secure store. Continuing...");
     assert_eq!(s.next().await, "Signed in.");
     assert_eq!(*s.daemon.revoked_secrets.lock().unwrap(), vec!["sec-1".to_string()]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_read_only_channel_is_never_given_a_secret_link() {
+    let mut s = start_runner(false, false, true);
+    *s.daemon.secret_url.lock().unwrap() = Some("https://box.tailnet.ts.net:8443/v/secret-tok".into());
+    s.say("secret");
+
+    let card = s.next().await;
+    assert!(!card.contains("/v/") && !card.contains("https://"), "{card}");
+    assert!(card.contains("on your desktop"), "{card}");
     s.stop.cancel();
 }
 

@@ -125,9 +125,7 @@ impl Runner {
             for id in &turn.pending_secrets {
                 self.host.revoke_secret_url(id);
             }
-            if self.previews {
-                self.host.browser_turn_ended(&self.name);
-            }
+            self.host.browser_turn_ended(&self.name);
         }
     }
 
@@ -274,14 +272,24 @@ impl Runner {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
-                let url = self.host.secret_entry_url(&self.name, &request);
+                // A read-only channel changes nothing, so it is never handed a way to store a
+                // secret (the tool refuses there before it asks; this holds even if it did not).
+                let url = if self.read_only { None } else { self.host.secret_entry_url(&self.name, &request) };
                 if let Some(running) = turn
                     && url.is_some()
                 {
                     running.pending_secrets.push(request.id.clone());
                 }
-                if let Err(e) = self.channel.send_secret_card(&request, url.as_deref()).await {
-                    tracing::warn!(channel = %self.name, "could not send secret prompt: {e}");
+                match self.channel.send_secret_card(&request, url.as_deref()).await {
+                    Ok(()) => {}
+                    Err(_) if url.is_some() => {
+                        // Nobody received the link, so it must not stay open. The error is
+                        // not logged: a service's answer can repeat the address it refused.
+                        self.host.revoke_secret_url(&request.id);
+                        tracing::warn!(channel = %self.name, "could not send the Secure Store link; it was withdrawn");
+                        let _ = self.channel.send_secret_card(&request, None).await;
+                    }
+                    Err(e) => tracing::warn!(channel = %self.name, "could not send secret prompt: {e}"),
                 }
             }
             Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
