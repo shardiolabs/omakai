@@ -207,8 +207,13 @@ impl Default for CloudConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalConfig {
-    /// Seconds an approval waits before it counts as denied.
+    /// Seconds an approval asked at the desktop waits before it counts as denied.
+    /// `0` waits until it is answered or the turn is stopped.
     pub timeout_secs: u64,
+    /// The same for an approval asked in a channel (WhatsApp, Telegram), where the person
+    /// may read the question hours later. `0`, the default, waits until it is answered or
+    /// the turn is stopped; waiting allows nothing.
+    pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
     /// Allow everything that would ask, without asking. What Omakai refuses outright is
@@ -221,7 +226,7 @@ pub struct ApprovalConfig {
 
 impl Default for ApprovalConfig {
     fn default() -> Self {
-        Self { timeout_secs: 120, notify: true, yolo: false, ask_after_untrusted: true }
+        Self { timeout_secs: 120, channel_timeout_secs: 0, notify: true, yolo: false, ask_after_untrusted: true }
     }
 }
 
@@ -275,6 +280,10 @@ pub struct BrowserConfig {
     /// The `https://` address of the user's own proxy in front of `live_bind`, instead of
     /// Tailscale. Setting it turns the live view on. Empty by default.
     pub live_public_url: String,
+    /// Tailscale logins allowed to open the live view. Empty under `tailscale = true` means
+    /// the Tailscale user who owns this machine; a machine with no owner then gets no live view.
+    #[serde(default)]
+    pub live_allowed_users: Vec<String>,
 }
 
 impl Default for BrowserConfig {
@@ -293,6 +302,7 @@ impl Default for BrowserConfig {
             tailscale_port: 8443,
             live_bind: String::new(),
             live_public_url: String::new(),
+            live_allowed_users: Vec::new(),
         }
     }
 }
@@ -400,6 +410,17 @@ mod tests {
         std::fs::write(&p, "[spaces]\nartifact_server = false\n").unwrap();
         let c = Config::load_from(&p).unwrap();
         assert!(!c.spaces.artifact_server);
+    }
+
+    #[test]
+    fn an_approvals_section_from_before_the_channel_limit_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[approvals]\ntimeout_secs = 30\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.approvals.timeout_secs, 30);
+        assert_eq!(c.approvals.channel_timeout_secs, 0, "a channel waits unless told otherwise");
+        assert!(!c.approvals.yolo, "and asking stays on");
     }
 
     #[test]
