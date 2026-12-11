@@ -514,6 +514,20 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             connects = true;
         }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
+        Some(ChannelCmd::Send { name, image, message }) => {
+            let text = message.join(" ");
+            if image.is_none() && text.trim().is_empty() {
+                return Err(Usage("Give a message, --image <path>, or both. Example: omakai channel send whatsapp --image /tmp/chart.png \"Memory at 82%\"".into()).into());
+            }
+            if let Some(path) = image {
+                omakai_channels::send_image_to(&name, &path, &text).await?;
+                say(&format!("Sent image to `{name}`."));
+            } else {
+                omakai_channels::send_to(&name, &text).await?;
+                say(&format!("Sent message to `{name}`."));
+            }
+            return Ok(());
+        }
         Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
             let approvals = approvals_mode(&mode).map_err(Usage)?;
             let mut before = String::new();
@@ -1166,6 +1180,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                     say(&serde_json::json!({
                         "name": t.name, "description": t.description, "every": t.every, "enabled": t.enabled,
                         "command": t.command, "prompt": t.prompt, "allow": t.allow,
+                        "space": t.space, "channel": t.channel, "notify_on": t.notify_on.as_str(),
                         "next_run": t.next_run(&state), "runs": state.runs, "last_ok": state.ok, "last_summary": state.summary,
                     }).to_string());
                     continue;
@@ -1184,13 +1199,44 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 }
             }
         }
-        Some(TriggerCmd::Add { name, every, command, prompt, allow, description, timeout, replace, yes }) => {
-            let trigger = Trigger { name, description, every, command, prompt, allow, enabled: true, timeout_secs: timeout.max(1) };
+        Some(TriggerCmd::Add { name, every, command, prompt, allow, space, channel, notify_on, description, timeout, replace, yes }) => {
+            let trigger = Trigger {
+                name,
+                description,
+                every,
+                command,
+                prompt,
+                allow,
+                space,
+                channel,
+                notify_on: notify_on.into(),
+                enabled: true,
+                timeout_secs: timeout.max(1),
+            };
             trigger.check().map_err(|e| Usage(format!("{e:#}")))?;
+            if let Some(sp) = &trigger.space {
+                let spaces = omakai_spaces::Spaces::default_dir();
+                if spaces.get_space(sp)?.is_none() {
+                    return Err(Usage(format!("There is no Space named `{sp}`. Create it with: omakai space new {sp}")).into());
+                }
+            }
+            if let Some(ch) = &trigger.channel {
+                let path = omakai_channels::store::dir().join(format!("{ch}.toml"));
+                if !path.is_file() {
+                    return Err(Usage(format!("There is no channel named `{ch}`. See: omakai channel")).into());
+                }
+                omakai_channels::store::load(&path).map_err(|e| Usage(format!("{e:#}")))?;
+            }
             if triggers::exists(&trigger.name) && !replace {
                 return Err(Usage(format!("A trigger named `{}` exists. Choose another name, or add --replace.", trigger.name)).into());
             }
             say(&format!("Trigger {}: every {}, {}", trigger.name, trigger.every, trigger.action()));
+            if let Some(sp) = &trigger.space {
+                say(&format!("  space: {sp}"));
+            }
+            if let Some(ch) = &trigger.channel {
+                say(&format!("  delivers to channel: {ch} ({})", trigger.notify_on));
+            }
             if trigger.prompt.is_some() {
                 say(&match trigger.allow.is_empty() {
                     true => "  It runs with nobody to approve, so it may only look, not change anything (no --allow given).".to_string(),
@@ -1225,6 +1271,12 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 say(&format!("  {}", t.description));
             }
             say(&format!("  every {}; {}", t.every, t.action()));
+            if let Some(sp) = &t.space {
+                say(&format!("  space: {sp}"));
+            }
+            if let Some(ch) = &t.channel {
+                say(&format!("  channel: {ch} ({})", t.notify_on));
+            }
             if t.prompt.is_some() {
                 say(&format!("  may run: {}", if t.allow.is_empty() { "nothing that would ask".to_string() } else { t.allow.join(" | ") }));
             }
@@ -1245,10 +1297,10 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             let mut t = triggers::load(&name).map_err(|e| Usage(format!("{e:#}")))?;
             t.enabled = enable;
             triggers::save(&t)?;
-            if enable {
-                if let Err(e) = triggers::ensure_timer().await {
-                    note(&format!("{e:#}"));
-                }
+            if enable
+                && let Err(e) = triggers::ensure_timer().await
+            {
+                note(&format!("{e:#}"));
             }
             say(&format!("{name} is {}.", if enable { "on" } else { "paused" }));
         }
@@ -1295,12 +1347,12 @@ async fn run_trigger(trigger: &Trigger) -> Outcome {
     let timeout = std::time::Duration::from_secs(trigger.timeout_secs);
     let outcome = match (&trigger.command, &trigger.prompt) {
         (Some(command), _) => triggers::run_command(command, timeout).await,
-        (_, Some(prompt)) => match tokio::time::timeout(timeout, ask_unattended(prompt, &trigger.allow)).await {
+        (_, Some(prompt)) => match tokio::time::timeout(timeout, ask_unattended(prompt, &trigger.allow, trigger.space.as_deref())).await {
             Ok(Ok(outcome)) => outcome,
-            Ok(Err(e)) => Outcome { ok: false, summary: triggers::summarise(false, &format!("{e:#}")), output: format!("{e:#}") },
-            Err(_) => Outcome { ok: false, summary: format!("stopped: it ran longer than {} s", timeout.as_secs()), output: String::new() },
+            Ok(Err(e)) => Outcome { ok: false, summary: triggers::summarise(false, &format!("{e:#}")), output: format!("{e:#}"), message: String::new() },
+            Err(_) => Outcome { ok: false, summary: format!("stopped: it ran longer than {} s", timeout.as_secs()), output: String::new(), message: String::new() },
         },
-        _ => Outcome { ok: false, summary: "failed: nothing to do".into(), output: String::new() },
+        _ => Outcome { ok: false, summary: "failed: nothing to do".into(), output: String::new(), message: String::new() },
     };
     if let Err(e) = triggers::record(trigger, &outcome, started).await {
         note(&format!("could not record the run of {}: {e:#}", trigger.name));
@@ -1309,13 +1361,19 @@ async fn run_trigger(trigger: &Trigger) -> Outcome {
 }
 
 /// Ask Omakai with nobody to approve. The log gets every command it ran and its answer.
-async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
+async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>) -> Result<Outcome> {
+    // The daemon would run without the Space's instructions and say nothing about it.
+    if let Some(sp) = space
+        && omakai_spaces::Spaces::default_dir().get_space(sp)?.is_none()
+    {
+        return Err(anyhow!("Space `{sp}` no longer exists. Create it again with: omakai space new {sp}"));
+    }
     let mut client = Client::connect().await?;
     let params = omakai_proto::PromptParams {
         session: None,
         text: prompt.to_string(),
         cwd: std::env::var("HOME").ok(),
-        space: None,
+        space: space.map(str::to_string),
         unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
         asking: None,
     };
@@ -1341,7 +1399,7 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
     } else {
         triggers::summarise(true, text.trim())
     };
-    Ok(Outcome { ok: !refused && finished, summary, output: log })
+    Ok(Outcome { ok: !refused && finished, summary, output: log, message: text.trim().to_string() })
 }
 
 // ---- spaces & artifacts ----
