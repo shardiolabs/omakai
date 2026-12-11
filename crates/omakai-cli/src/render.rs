@@ -15,6 +15,30 @@ pub fn tokens(n: u32) -> String {
     }
 }
 
+/// How much of a model's context a conversation holds: `6k/32k (19%)`.
+pub fn context_used(used: u32, window: u32) -> String {
+    let percent = if window == 0 { 0 } else { (u64::from(used) * 100 / u64::from(window)).min(999) };
+    format!("{}/{} ({percent}%)", tokens(used), tokens(window))
+}
+
+/// The doctor's line about the context, and whether it is enough: the instructions and
+/// the tool list are there before any message, so a small window leaves little to talk in.
+pub fn context_room(window: u32, fixed: u32) -> (bool, String) {
+    let left = window.saturating_sub(fixed);
+    if fixed.saturating_mul(2) > window {
+        return (
+            false,
+            format!(
+                "{} in all; instructions and tools take about {}, which leaves {} for a conversation. Choose a model with more context: omakai model",
+                tokens(window),
+                tokens(fixed),
+                tokens(left)
+            ),
+        );
+    }
+    (true, format!("{} in all; instructions and tools take about {}, {} left for a conversation", tokens(window), tokens(fixed), tokens(left)))
+}
+
 pub fn size(mib: u32) -> String {
     if mib < 1024 {
         return format!("{mib} MB");
