@@ -335,6 +335,11 @@ impl Channel for WhatsApp {
         }
     }
 
+    fn working_interval(&self) -> Option<Duration> {
+        // WhatsApp's typing indicator expires after ~25 seconds.
+        Some(Duration::from_secs(20))
+    }
+
     fn max_len(&self) -> usize {
         MAX_LEN
     }

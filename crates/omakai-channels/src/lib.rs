@@ -93,6 +93,11 @@ pub trait Channel: Send + Sync {
     fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
+    /// How often to refresh [`Self::working`] while a turn is actively running (not waiting
+    /// on user approval or credential entry). `None` sends it only once at turn start.
+    fn working_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Longest message the service takes, in characters.
     fn max_len(&self) -> usize {
         4000

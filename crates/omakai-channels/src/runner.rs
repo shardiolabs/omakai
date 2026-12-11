@@ -56,6 +56,12 @@ struct Turn {
     preview_due: bool,
     /// True once this turn has used any browser tool.
     used_browser: bool,
+    /// True while waiting for the person to enter a requested secret.
+    waiting_secret: bool,
+    /// When the next typing-indicator refresh is due, if the transport uses one.
+    next_typing: Option<Instant>,
+    /// Prevents stacking concurrent `working()` calls if the service is slow.
+    typing_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -76,6 +82,10 @@ const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
 const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
 
 impl Turn {
+    fn actively_working(&self) -> bool {
+        !self.cancel.is_cancelled() && self.asking.is_none() && !self.waiting_secret
+    }
+
     /// Give up on the picture on its way. True when there was one.
     fn drop_picture(&mut self) -> bool {
         match self.picture.take() {
@@ -111,10 +121,21 @@ impl Runner {
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
         loop {
+            let typing_wait = async {
+                match turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing) {
+                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
                 Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                _ = typing_wait => {
+                    if let Some(running) = turn.as_mut() {
+                        self.ping_working(running);
+                    }
+                }
             }
         }
         reader.abort();
@@ -122,6 +143,28 @@ impl Runner {
             turn.stop();
             self.host.browser_turn_ended(&self.name);
         }
+    }
+
+    /// Fire one non-blocking typing-indicator refresh and schedule the next tick.
+    fn ping_working(&self, turn: &mut Turn) {
+        if let Some(interval) = self.channel.working_interval() {
+            turn.next_typing = Some(Instant::now() + interval);
+        } else {
+            turn.next_typing = None;
+        }
+        if turn
+            .typing_busy
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let channel = self.channel.clone();
+        let busy = turn.typing_busy.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), channel.working()).await;
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
     }
 
     async fn say(&self, text: &str) -> Result<(), ChannelError> {
@@ -152,6 +195,7 @@ impl Runner {
                     let _ = self.say("That question was already answered or timed out.").await;
                 }
                 running.asking = None;
+                self.ping_working(running);
             }
             return;
         }
@@ -176,6 +220,7 @@ impl Runner {
                             let _ = self.say("That question was already answered or timed out.").await;
                         }
                         running.asking = None;
+                        self.ping_working(running);
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
@@ -249,13 +294,28 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false, used_browser: false });
+        let next_typing = self.channel.working_interval().map(|d| Instant::now() + d);
+        *turn = Some(Turn {
+            cancel,
+            asking: None,
+            browsing: HashSet::new(),
+            last_preview: None,
+            picture: None,
+            preview_due: false,
+            used_browser: false,
+            waiting_secret: false,
+            next_typing,
+            typing_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
+                if let Some(running) = turn {
+                    running.waiting_secret = true;
+                }
                 let _ = self
                     .say(&format!(
                         "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
@@ -324,21 +384,25 @@ impl Runner {
             }
             Note::Event(Event::ApprovalResolved { approval_id, .. }) => {
                 // Answered here, on the desktop, or timed out: clear only if it matches.
-                if let Some(turn) = turn
-                    && turn.asking.as_ref().is_some_and(|a| a.id == approval_id)
+                if let Some(running) = turn
+                    && running.asking.as_ref().is_some_and(|a| a.id == approval_id)
                 {
-                    turn.asking = None;
+                    running.asking = None;
+                    self.ping_working(running);
                 }
             }
             Note::Event(Event::ToolStarted { call_id, tool, summary }) => {
-                if self.previews
-                    && tool.starts_with("browser__")
-                    && let Some(turn) = turn
-                {
-                    self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
-                    turn.used_browser = true;
-                    if PAGE_CHANGING.contains(&tool.as_str()) {
-                        turn.browsing.insert(call_id);
+                if let Some(running) = turn {
+                    if running.waiting_secret {
+                        running.waiting_secret = false;
+                        self.ping_working(running);
+                    }
+                    if self.previews && tool.starts_with("browser__") {
+                        self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
+                        running.used_browser = true;
+                        if PAGE_CHANGING.contains(&tool.as_str()) {
+                            running.browsing.insert(call_id);
+                        }
                     }
                 }
             }

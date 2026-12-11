@@ -1153,3 +1153,79 @@ async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_h
     assert!(contains(&seen[1].1, b"Open browser"));
     assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
 }
+
+#[tokio::test]
+async fn typing_indicator_refreshes_while_working_and_pauses_while_waiting_for_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TypingChat {
+        inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+        sent: mpsc::UnboundedSender<String>,
+        pings: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Channel for TypingChat {
+        async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+            match self.inbox.lock().await.recv().await {
+                Some(message) => Ok(vec![message?]),
+                None => std::future::pending().await,
+            }
+        }
+        async fn send(&self, text: &str) -> Result<(), ChannelError> {
+            let _ = self.sent.send(text.to_string());
+            Ok(())
+        }
+        async fn working(&self) {
+            self.pings.fetch_add(1, Ordering::SeqCst);
+        }
+        fn working_interval(&self) -> Option<Duration> {
+            Some(Duration::from_millis(40))
+        }
+    }
+
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let pings = Arc::new(AtomicUsize::new(0));
+    let chat = Arc::new(TypingChat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, pings: pings.clone() });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "test".into(),
+        channel: chat,
+        host: daemon.clone(),
+        yolo: false,
+        read_only: false,
+        previews: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    // Long turn without approval: typing indicator refreshes repeatedly.
+    write.send(Ok(Inbound::text("wait"))).unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(pings.load(Ordering::SeqCst) >= 3, "expected periodic typing refreshes, got {}", pings.load(Ordering::SeqCst));
+    write.send(Ok(Inbound::text("stop"))).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await; // "Stopping."
+    let _ = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await; // "Stopped."
+
+    // Turn waiting on approval: typing indicator pauses while waiting, then fires once answered.
+    write.send(Ok(Inbound::text("change it"))).unwrap();
+    let q = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(q.contains("Allow this?"), "{q}");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let paused_count = pings.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    assert_eq!(pings.load(Ordering::SeqCst), paused_count, "typing indicator must pause while awaiting approval");
+
+    write.send(Ok(Inbound::text("yes"))).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(pings.load(Ordering::SeqCst) > paused_count, "answering approval should re-light typing indicator");
+    stop.cancel();
+}
