@@ -45,7 +45,7 @@ These work for every kind of channel:
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
 
-A conversation left alone for four hours starts fresh by itself. Only text messages are read for now.
+A conversation left alone for four hours starts fresh by itself. Only text messages are read for now. While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
 Answers are shown in the chat app's own formatting: bold, code and links as the app writes them, and a table as one short block per row, since a phone has no room for columns. A table whose rows do not match its header is sent as it was written, so nothing is left out.
 
