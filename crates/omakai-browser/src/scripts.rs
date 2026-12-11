@@ -289,25 +289,20 @@ pub(crate) fn type_js(
 }
 
 /// Atomically verify page URL, exact canonical origin, form action origin, and element
-/// fingerprints in the isolated world, then fill a vault login (optional username + required
-/// password) and optionally click a submit button or submit the form. Never returns field values.
+/// fingerprints in the isolated world, then fill a vault login (username, password, or both —
+/// supporting single-page and two-step logins) and optionally click a submit button or submit
+/// the form. Never returns field values.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_login_js(
     expected_url: &str,
     expected_origin: &str,
-    password_ref: u64,
-    password_expected: ExpectedRef<'_>,
-    password: &str,
+    password_target: Option<(u64, ExpectedRef<'_>, &str)>,
     username_target: Option<(u64, ExpectedRef<'_>, &str)>,
     submit_target: Option<(u64, ExpectedRef<'_>)>,
     submit: bool,
 ) -> String {
     let url_json = serde_json::to_string(expected_url).unwrap_or_else(|_| "\"\"".into());
     let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
-    let pw_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
-    let pw_tag = serde_json::to_string(password_expected.tag).unwrap_or_else(|_| "\"\"".into());
-    let pw_label = serde_json::to_string(password_expected.label).unwrap_or_else(|_| "\"\"".into());
-    let pw_href = serde_json::to_string(password_expected.href).unwrap_or_else(|_| "\"\"".into());
 
     let user_block = match username_target {
         Some((u_ref, u_exp, u_val)) => {
@@ -325,8 +320,45 @@ pub(crate) fn fill_login_js(
   if (userEl.tagName.toLowerCase() !== "input" || String(userEl.type || "text").toLowerCase() === "password") {{
     return {{ ok: false, error: "Username target must be a non-password input element." }};
   }}
+  const userForm = userEl.form || (typeof userEl.closest === "function" ? userEl.closest("form") : null);
+  const userAction = attr(userEl, "formaction") || (userForm ? attr(userForm, "action") : "");
+  if (userAction && !sameOriginUrl(userAction)) {{
+    return {{ ok: false, error: "Refused: login form action points to another origin." }};
+  }}
   setNativeValue(userEl, {u_val_json});
-  filledUsername = true;"#
+  filledUsername = true;
+  anchorEl = userEl;
+  anchorForm = userForm;"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let pw_block = match password_target {
+        Some((pw_ref, pw_exp, password)) => {
+            let pw_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+            let pw_tag = serde_json::to_string(pw_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let pw_label = serde_json::to_string(pw_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let pw_href = serde_json::to_string(pw_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  const pwEl = document.querySelector('[data-omakai-ref="{pw_ref}"]');
+  if (!pwEl) return {{ ok: false, error: "Password input not found. Run browser__snapshot again." }};
+  if (!matchesRef(pwEl, {pw_tag}, {pw_label}, {pw_href})) {{
+    return {{ ok: false, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (pwEl.tagName.toLowerCase() !== "input" || String(pwEl.type || "").toLowerCase() !== "password") {{
+    return {{ ok: false, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
+  }}
+  const pwForm = pwEl.form || (typeof pwEl.closest === "function" ? pwEl.closest("form") : null);
+  const pwAction = attr(pwEl, "formaction") || (pwForm ? attr(pwForm, "action") : "");
+  if (pwAction && !sameOriginUrl(pwAction)) {{
+    return {{ ok: false, error: "Refused: login form action points to another origin." }};
+  }}
+  setNativeValue(pwEl, {pw_json});
+  filledPassword = true;
+  anchorEl = pwEl;
+  anchorForm = pwForm;"#
             )
         }
         None => String::new(),
@@ -355,13 +387,13 @@ pub(crate) fn fill_login_js(
             )
         }
         None if submit => r#"
-  if (pwForm && typeof pwForm.requestSubmit === "function") {
-    pwForm.requestSubmit();
-  } else if (pwForm && typeof pwForm.submit === "function") {
-    pwForm.submit();
-  } else {
-    pwEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-    pwEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+  if (anchorForm && typeof anchorForm.requestSubmit === "function") {
+    anchorForm.requestSubmit();
+  } else if (anchorForm && typeof anchorForm.submit === "function") {
+    anchorForm.submit();
+  } else if (anchorEl) {
+    anchorEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    anchorEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
   }
   submitted = true;"#
             .to_string(),
@@ -434,24 +466,12 @@ pub(crate) fn fill_login_js(
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }};
 
-  const pwEl = document.querySelector('[data-omakai-ref="{password_ref}"]');
-  if (!pwEl) return {{ ok: false, error: "Password input not found. Run browser__snapshot again." }};
-  if (!matchesRef(pwEl, {pw_tag}, {pw_label}, {pw_href})) {{
-    return {{ ok: false, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
-  }}
-  if (pwEl.tagName.toLowerCase() !== "input" || String(pwEl.type || "").toLowerCase() !== "password") {{
-    return {{ ok: false, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
-  }}
-  const pwForm = pwEl.form || (typeof pwEl.closest === "function" ? pwEl.closest("form") : null);
-  const pwAction = attr(pwEl, "formaction") || (pwForm ? attr(pwForm, "action") : "");
-  if (pwAction && !sameOriginUrl(pwAction)) {{
-    return {{ ok: false, error: "Refused: login form action points to another origin." }};
-  }}
-
   let filledUsername = false;
-  let submitted = false;{user_block}
-  setNativeValue(pwEl, {pw_json});{submit_block}
-  return {{ ok: true, filledUsername, submitted }};
+  let filledPassword = false;
+  let submitted = false;
+  let anchorEl = null;
+  let anchorForm = null;{user_block}{pw_block}{submit_block}
+  return {{ ok: true, filledUsername, filledPassword, submitted }};
 }})()"##
     )
 }

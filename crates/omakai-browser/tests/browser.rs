@@ -266,6 +266,7 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                     "value": {
                                         "ok": true,
                                         "filledUsername": expr.contains("filledUsername = true"),
+                                        "filledPassword": expr.contains("filledPassword = true"),
                                         "submitted": expr.contains("submitted = true")
                                     }
                                 }
@@ -1524,6 +1525,22 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
             && p.get("contextId").and_then(Value::as_i64) == Some(42)
             && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("SUPER_SECRET_PASSWORD_999"))),
         "password must be injected inside the isolated world"
+    );
+
+    // Two-step login step 1 (username_ref only, no password_ref): succeeds without injecting password.
+    let snap2 = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap2.is_error, "{}", snap2.content);
+    let step1_args = json!({ "entry": "otto", "username_ref": 1, "submit_ref": 3 });
+    let step1_risk = fill_login.risk_in_session(&step1_args, "s1");
+    assert_eq!(step1_risk.risk, Risk::Ask);
+    assert!(step1_risk.always_ask && step1_risk.site.is_none());
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let step1_out = fill_login.call(step1_args, &ctx()).await;
+    assert!(!step1_out.is_error && step1_out.content.contains("username"), "{}", step1_out.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("SUPER_SECRET_PASSWORD_999"))),
+        "step 1 username-only fill must not load or inject the password"
     );
 
     mock.stop().await;

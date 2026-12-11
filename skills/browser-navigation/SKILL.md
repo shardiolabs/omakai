@@ -58,7 +58,8 @@ When a page asks you to sign in and vault tools are available (`find_tools: vaul
 2. Check `vault__list` for a `login` entry matching that exact origin (`https://<host>`).
 3. If none exists, call `vault__request` with `kind: "login"`, the exact `origin` (`https://<host>`), a short lowercase `name`, and a one-line `prompt` (e.g. `"Sign in to example.com"`). Wait for the user to submit it in the Secure Store card.
 4. Fill and submit using `browser__fill_login` (never `browser__type` for passwords):
-   `call_tool: browser__fill_login {"entry": "example", "username_ref": 2, "password_ref": 3, "submit_ref": 4}`
+   - Single-page login: `call_tool: browser__fill_login {"entry": "example", "username_ref": 2, "password_ref": 3, "submit_ref": 4}`
+   - Two-step login (email page first, password page second): step 1 `call_tool: browser__fill_login {"entry": "example", "username_ref": 1, "submit_ref": 3}`, run `browser__snapshot`, then step 2 `call_tool: browser__fill_login {"entry": "example", "password_ref": 2, "submit_ref": 4}`
 5. Run `browser__snapshot` again to read the signed-in page.
 
 ## Rules

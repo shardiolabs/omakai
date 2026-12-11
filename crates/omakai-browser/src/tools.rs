@@ -703,41 +703,49 @@ impl FillLoginTool {
                 "Missing required `entry` (vault login entry name). Check `vault__list` or call `vault__request` first.",
             );
         }
-        let Some(pw_ref) = args.get("password_ref").and_then(Value::as_u64) else {
+        let pw_ref = args.get("password_ref").and_then(Value::as_u64);
+        let u_ref = args.get("username_ref").and_then(Value::as_u64);
+        if pw_ref.is_none() && u_ref.is_none() {
             return RiskDecision::deny(
                 format!("browser fill_login [{shown_entry}]"),
-                "Missing required `password_ref` (element number of the password input from `browser__snapshot`).",
-            );
-        };
-        let Some((page_url, pw_item)) = self.cdp.cached_ref_for_active(pw_ref) else {
-            return RiskDecision::deny(
-                format!("browser fill_login [{shown_entry}] #{pw_ref}"),
-                "Password input ref is not cached for the active tab. Call `browser__snapshot` first.",
-            );
-        };
-        if pw_item.tag != "input" || !pw_item.kind.eq_ignore_ascii_case("input[password]") {
-            return RiskDecision::deny(
-                format!("browser fill_login [{shown_entry}] #{pw_ref}"),
-                format!(
-                    "Ref #{pw_ref} is `{}` rather than `input[password]`. `browser__fill_login` only fills password inputs.",
-                    sanitize_inline(&pw_item.kind, 40)
-                ),
+                "Provide `password_ref`, `username_ref` (for step 1 of a two-step login), or both from `browser__snapshot`.",
             );
         }
-        if leaves_origin(&page_url, &pw_item.action) {
+        if let (Some(u), Some(p)) = (u_ref, pw_ref)
+            && u == p
+        {
             return RiskDecision::deny(
-                format!("browser fill_login [{shown_entry}] #{pw_ref}"),
-                "Refused: the login form's action sends credentials to a different origin than the current page.",
+                format!("browser fill_login [{shown_entry}]"),
+                "`username_ref` and `password_ref` must refer to different input elements.",
             );
         }
-        if let Some(u_ref) = args.get("username_ref").and_then(Value::as_u64) {
-            if u_ref == pw_ref {
+        let mut page_url: Option<String> = None;
+        if let Some(p_ref) = pw_ref {
+            let Some((url, pw_item)) = self.cdp.cached_ref_for_active(p_ref) else {
                 return RiskDecision::deny(
-                    format!("browser fill_login [{shown_entry}]"),
-                    "`username_ref` and `password_ref` must refer to different input elements.",
+                    format!("browser fill_login [{shown_entry}] #{p_ref}"),
+                    "Password input ref is not cached for the active tab. Call `browser__snapshot` first.",
+                );
+            };
+            if pw_item.tag != "input" || !pw_item.kind.eq_ignore_ascii_case("input[password]") {
+                return RiskDecision::deny(
+                    format!("browser fill_login [{shown_entry}] #{p_ref}"),
+                    format!(
+                        "Ref #{p_ref} is `{}` rather than `input[password]`. `browser__fill_login` only fills password inputs for `password_ref`.",
+                        sanitize_inline(&pw_item.kind, 40)
+                    ),
                 );
             }
-            let Some((_, u_item)) = self.cdp.cached_ref_for_active(u_ref) else {
+            if leaves_origin(&url, &pw_item.action) {
+                return RiskDecision::deny(
+                    format!("browser fill_login [{shown_entry}] #{p_ref}"),
+                    "Refused: the login form's action sends credentials to a different origin than the current page.",
+                );
+            }
+            page_url = Some(url);
+        }
+        if let Some(u_ref) = u_ref {
+            let Some((url, u_item)) = self.cdp.cached_ref_for_active(u_ref) else {
                 return RiskDecision::deny(
                     format!("browser fill_login [{shown_entry}] #{u_ref}"),
                     "Username input ref is not cached for the active tab. Call `browser__snapshot` first.",
@@ -752,13 +760,26 @@ impl FillLoginTool {
                     ),
                 );
             }
+            if leaves_origin(&url, &u_item.action) {
+                return RiskDecision::deny(
+                    format!("browser fill_login [{shown_entry}] #{u_ref}"),
+                    "Refused: the login form's action sends credentials to a different origin than the current page.",
+                );
+            }
+            page_url.get_or_insert(url);
         }
+        let Some(page_url) = page_url else {
+            return RiskDecision::deny(
+                format!("browser fill_login [{shown_entry}]"),
+                "No cached snapshot for the active tab. Call `browser__snapshot` first.",
+            );
+        };
         let submit_ref = args.get("submit_ref").and_then(Value::as_u64);
         if let Some(s_ref) = submit_ref {
-            if s_ref == pw_ref {
+            if Some(s_ref) == pw_ref || Some(s_ref) == u_ref {
                 return RiskDecision::deny(
                     format!("browser fill_login [{shown_entry}]"),
-                    "`submit_ref` must point to a submit button, not the password input.",
+                    "`submit_ref` must point to a submit button, not an input field.",
                 );
             }
             let Some((_, s_item)) = self.cdp.cached_ref_for_active(s_ref) else {
@@ -778,6 +799,12 @@ impl FillLoginTool {
             Ok(meta) => meta,
             Err(why) => return RiskDecision::deny(format!("browser fill_login [{shown_entry}]"), why),
         };
+        if pw_ref.is_none() && meta.username.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            return RiskDecision::deny(
+                format!("browser fill_login [{shown_entry}]"),
+                format!("Vault login `{shown_entry}` has no username stored; re-add it with a username or pass `password_ref`."),
+            );
+        }
         let submit = submit_ref.is_some() || args.get("submit").and_then(Value::as_bool).unwrap_or(true);
         let user_tag = meta
             .username
@@ -786,10 +813,15 @@ impl FillLoginTool {
             .map(|u| format!(" ({})", sanitize_inline(u, 64)))
             .unwrap_or_default();
         let submit_tag = if submit { " [submit]" } else { "" };
-        // Never attach a site grant: every vault password fill asks explicitly.
+        let reason = if pw_ref.is_some() {
+            "it fills your vault login password into this page (verified against the entry's bound origin; the model never sees the password)"
+        } else {
+            "it fills your vault login username into this page (verified against the entry's bound origin)"
+        };
+        // Never attach a site grant: every vault login fill asks explicitly.
         RiskDecision::ask_always(
             format!("browser fill_login [{shown_entry}]{user_tag} into {}{submit_tag}", sanitize_inline_unbounded(&meta.origin)),
-            "it fills your vault login password into this page (verified against the entry's bound origin; the model never sees the password)",
+            reason,
         )
     }
 }
@@ -799,17 +831,17 @@ impl Tool for FillLoginTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser__fill_login".into(),
-            description: "Fill a saved vault `login` entry (username/email and password) into the active page's login form and optionally submit. Verifies exact origin match; the model never sees the password. Always asks for approval.".into(),
+            description: "Fill a saved vault `login` entry (username/email, password, or both — supports single-page and two-step logins) into the active page's login form and optionally submit. Verifies exact origin match; the model never sees the password. Always asks for approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "entry": { "type": "string", "description": "Vault login entry name from vault__list or vault__request." },
+                    "username_ref": { "type": "integer", "description": "Element ref number of the email/username input from browser__snapshot." },
                     "password_ref": { "type": "integer", "description": "Element ref number of the password input from browser__snapshot." },
-                    "username_ref": { "type": "integer", "description": "Optional element ref number of the email/username input from browser__snapshot." },
-                    "submit_ref": { "type": "integer", "description": "Optional element ref number of the Sign In / Submit button from browser__snapshot." },
+                    "submit_ref": { "type": "integer", "description": "Optional element ref number of the Next / Sign In button from browser__snapshot." },
                     "submit": { "type": "boolean", "description": "Submit the form after filling (default true)." }
                 },
-                "required": ["entry", "password_ref"]
+                "required": ["entry"]
             }),
         }
     }
@@ -836,46 +868,61 @@ impl Tool for FillLoginTool {
         let Some(entry) = args.get("entry").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return ToolOutput::error("Missing required `entry` argument.");
         };
-        let Some(pw_ref) = args.get("password_ref").and_then(Value::as_u64) else {
-            return ToolOutput::error("Missing required `password_ref` argument.");
-        };
+        let pw_ref = args.get("password_ref").and_then(Value::as_u64);
         let u_ref = args.get("username_ref").and_then(Value::as_u64);
+        if pw_ref.is_none() && u_ref.is_none() {
+            return ToolOutput::error("Provide `password_ref`, `username_ref`, or both from `browser__snapshot`.");
+        }
         let submit_ref = args.get("submit_ref").and_then(Value::as_u64);
         let submit = submit_ref.is_some() || args.get("submit").and_then(Value::as_bool).unwrap_or(true);
-        if u_ref == Some(pw_ref) {
+        if u_ref.is_some() && u_ref == pw_ref {
             return ToolOutput::error("`username_ref` and `password_ref` must refer to different inputs.");
         }
-        if submit_ref == Some(pw_ref) {
-            return ToolOutput::error("`submit_ref` must refer to a submit button, not the password input.");
+        if submit_ref.is_some() && (submit_ref == pw_ref || submit_ref == u_ref) {
+            return ToolOutput::error("`submit_ref` must refer to a submit button, not an input field.");
         }
 
         let active_id = match require_active_id(&self.cdp) {
             Ok(id) => id,
             Err(err) => return err,
         };
-        let Some((expected_url, pw_item)) = self.cdp.cached_ref_for_tab(&active_id, pw_ref) else {
-            return ToolOutput::error(format!(
-                "Password input ref #{pw_ref} is not in the latest snapshot for the active tab. Run browser__snapshot first."
-            ));
+        let mut expected_url: Option<String> = None;
+        let pw_item = match pw_ref {
+            Some(n) => match self.cdp.cached_ref_for_tab(&active_id, n) {
+                Some((url, item)) => {
+                    if item.tag != "input" || !item.kind.eq_ignore_ascii_case("input[password]") {
+                        return ToolOutput::error(format!(
+                            "Ref #{n} is `{}` rather than `input[password]`. Call browser__snapshot and pass the password field ref.",
+                            sanitize_inline(&item.kind, 40)
+                        ));
+                    }
+                    if leaves_origin(&url, &item.action) {
+                        return ToolOutput::error("Refused: the login form's action points to another origin.");
+                    }
+                    expected_url = Some(url);
+                    Some((n, item))
+                }
+                None => {
+                    return ToolOutput::error(format!(
+                        "Password input ref #{n} is not in the latest snapshot for the active tab. Run browser__snapshot first."
+                    ));
+                }
+            },
+            None => None,
         };
-        if pw_item.tag != "input" || !pw_item.kind.eq_ignore_ascii_case("input[password]") {
-            return ToolOutput::error(format!(
-                "Ref #{pw_ref} is `{}` rather than `input[password]`. Call browser__snapshot and pass the password field ref.",
-                sanitize_inline(&pw_item.kind, 40)
-            ));
-        }
-        if leaves_origin(&expected_url, &pw_item.action) {
-            return ToolOutput::error("Refused: the login form's action points to another origin.");
-        }
         let user_item = match u_ref {
             Some(n) => match self.cdp.cached_ref_for_tab(&active_id, n) {
-                Some((_, item)) => {
+                Some((url, item)) => {
                     if item.tag != "input" || item.kind.eq_ignore_ascii_case("input[password]") {
                         return ToolOutput::error(format!(
                             "`username_ref` #{n} must point to a non-password input (got `{}`).",
                             sanitize_inline(&item.kind, 40)
                         ));
                     }
+                    if leaves_origin(&url, &item.action) {
+                        return ToolOutput::error("Refused: the login form's action points to another origin.");
+                    }
+                    expected_url.get_or_insert(url);
                     Some((n, item))
                 }
                 None => {
@@ -885,6 +932,9 @@ impl Tool for FillLoginTool {
                 }
             },
             None => None,
+        };
+        let Some(expected_url) = expected_url else {
+            return ToolOutput::error("No active page snapshot is cached. Run browser__snapshot first.");
         };
         let submit_item = match submit_ref {
             Some(n) => match self.cdp.cached_ref_for_tab(&active_id, n) {
@@ -910,18 +960,42 @@ impl Tool for FillLoginTool {
         if let Err(err) = verify_live_url(&self.cdp, &page, &expected_url, &ctx.cancel).await {
             return ToolOutput::error(err);
         }
-        let login = match self.logins.resolve_login(&ctx.session, entry, &expected_url).await {
-            Ok(login) => login,
-            Err(why) => return ToolOutput::error(why),
+
+        // Only load the secret password when `password_ref` is actually being filled.
+        let (bound_origin, username_val, password_val) = if pw_item.is_some() {
+            match self.logins.resolve_login(&ctx.session, entry, &expected_url).await {
+                Ok(login) => (login.origin, login.username, Some(login.password)),
+                Err(why) => return ToolOutput::error(why),
+            }
+        } else {
+            match self.logins.check_login(Some(&ctx.session), entry, &expected_url) {
+                Ok(meta) => {
+                    if meta.username.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                        return ToolOutput::error(format!(
+                            "Vault login `{}` has no username stored; re-add it with a username or pass `password_ref`.",
+                            sanitize_inline(entry, 64)
+                        ));
+                    }
+                    (meta.origin, meta.username, None)
+                }
+                Err(why) => return ToolOutput::error(why),
+            }
         };
 
-        let pw_expected = ExpectedRef {
-            url: &expected_url,
-            tag: &pw_item.tag,
-            label: &pw_item.label,
-            href: &pw_item.href,
+        let password_target = match (&pw_item, password_val.as_deref()) {
+            (Some((n, item)), Some(pw)) => Some((
+                *n,
+                ExpectedRef {
+                    url: &expected_url,
+                    tag: &item.tag,
+                    label: &item.label,
+                    href: &item.href,
+                },
+                pw,
+            )),
+            _ => None,
         };
-        let username_target = match (&user_item, login.username.as_deref().filter(|u| !u.is_empty())) {
+        let username_target = match (&user_item, username_val.as_deref().filter(|u| !u.is_empty())) {
             (Some((n, item)), Some(u)) => Some((
                 *n,
                 ExpectedRef {
@@ -948,10 +1022,8 @@ impl Tool for FillLoginTool {
 
         let js = scripts::fill_login_js(
             &expected_url,
-            &login.origin,
-            pw_ref,
-            pw_expected,
-            &login.password,
+            &bound_origin,
+            password_target,
             username_target,
             submit_target,
             submit,
@@ -960,6 +1032,7 @@ impl Tool for FillLoginTool {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                 let did_submit = v.get("submitted").and_then(Value::as_bool).unwrap_or(false);
                 let filled_user = v.get("filledUsername").and_then(Value::as_bool).unwrap_or(false);
+                let filled_pw = v.get("filledPassword").and_then(Value::as_bool).unwrap_or(false);
                 if did_submit {
                     self.cdp.remove_tab_snapshot(&page.id);
                     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -969,15 +1042,20 @@ impl Tool for FillLoginTool {
                     }
                 }
                 let shown_entry = sanitize_inline(entry, 64);
-                let what = if filled_user { "username and password" } else { "password" };
+                let what = match (filled_user, filled_pw) {
+                    (true, true) => "username and password",
+                    (false, true) => "password",
+                    (true, false) => "username",
+                    (false, false) => "login",
+                };
                 let suffix = if did_submit {
-                    " and submitted. Call browser__snapshot to see the signed-in page."
+                    " and submitted. Call browser__snapshot to see the next page."
                 } else {
                     ". Click the sign-in button or submit the form next."
                 };
                 ToolOutput::ok(format!(
                     "Filled vault login `{shown_entry}` ({what}) into {} (password never shown to the model){suffix}",
-                    sanitize_inline_unbounded(&login.origin)
+                    sanitize_inline_unbounded(&bound_origin)
                 ))
             }
             Ok(v) => ToolOutput::error(v.get("error").and_then(Value::as_str).unwrap_or("login fill failed")),
