@@ -143,8 +143,16 @@ async fn a_link_belongs_to_one_running_turn() {
     assert_eq!(live.get(&format!("{url}/control")).await, 404);
     assert!(!cancel.is_cancelled());
 
-    // The turn ends: the link is dead, and the next turn gets another.
+    // When a turn finishes normally, the link stays open across follow-up turns in the same
+    // conversation so the person can inspect or guide the browser between turns.
     live.server.turn_ended("phone");
+    assert_eq!(live.get(&url).await, 200);
+    let (_cancel2, same) = live.turn("phone", true);
+    assert_eq!(same, url, "follow-up turns in the same conversation reuse the live link");
+
+    // Ending the conversation (e.g. /new or channel shutdown) revokes the link at once,
+    // and the next conversation gets a fresh link.
+    live.server.session_ended("phone");
     assert_eq!(live.get(&url).await, 403);
     assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 403);
     let (cancel, next) = live.turn("phone", true);
@@ -795,4 +803,339 @@ async fn the_vault_alone_gets_the_secret_form_but_never_the_live_view() {
     assert!(plain.live_url("phone").is_some());
     assert!(plain.secret_entry_url("phone", &request).is_none());
     plain.shutdown().await;
+}
+
+struct FakeArtifacts;
+
+impl ArtifactProvider for FakeArtifacts {
+    fn space_json(&self, space: &str) -> Option<Value> {
+        if space != "research" {
+            return None;
+        }
+        Some(json!({
+            "space": { "name": "research", "description": "Notes" },
+            "artifacts": [
+                { "space": "research", "name": "dashboard", "format": "html", "version": 2, "updated_at": 100, "bytes": 42 },
+                { "space": "research", "name": "data", "format": "json", "version": 1, "updated_at": 90, "bytes": 12 }
+            ]
+        }))
+    }
+
+    fn read_file(&self, space: &str, file: &str) -> Option<ArtifactFile> {
+        if space != "research" {
+            return None;
+        }
+        match file {
+            "dashboard.html" => Some(ArtifactFile { content_type: "text/html; charset=utf-8", bytes: b"<h1>Dashboard</h1>".to_vec() }),
+            "data.json" => Some(ArtifactFile { content_type: "application/json; charset=utf-8", bytes: b"{\"ok\":true}".to_vec() }),
+            _ => None,
+        }
+    }
+
+    fn diff_file(&self, space: &str, file: &str) -> Option<String> {
+        (space == "research" && file == "dashboard.html").then(|| "--- v1\n+++ v2\n+ <h1>Dashboard</h1>\n".into())
+    }
+}
+
+#[tokio::test]
+async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() {
+    let live = start_with(|cfg| {
+        cfg.live_allowed_users = vec!["alice@example.com".into()];
+    });
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+
+    let url = live
+        .server
+        .artifact_view_url_over("phone", "research", Some("dashboard.html"), true)
+        .expect("artifact viewer url");
+    let url_data = live
+        .server
+        .artifact_view_url_over("phone", "research", Some("data.json"), true)
+        .expect("artifact viewer url for second file");
+    let (base_url, query) = url.split_once('?').expect("url carries ?file= query");
+    assert_eq!(query, "file=dashboard.html");
+    // One token per channel and Space: sibling artifacts share it and differ only by `?file=`.
+    assert_eq!(url_data, format!("{base_url}?file=data.json"));
+
+    // Missing or wrong Tailscale login is refused.
+    assert_eq!(live.get(&url).await, 403);
+    assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "bob@example.com").send().await.unwrap().status(), 403);
+
+    // Allowed login gets the viewer shell (with nonce CSP, opaque iframe sandbox, no token embedded).
+    let page = live.http.get(&url).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let csp = page.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("frame-ancestors https://web.telegram.org") && csp.contains("nonce-"));
+    let token = base_url.rsplit('/').next().unwrap();
+    let html = page.text().await.unwrap();
+    assert!(!html.contains(token), "token must not appear in viewer HTML");
+    assert!(html.contains(r#"sandbox="allow-scripts""#) && !html.contains("allow-same-origin"), "iframe must be opaque-origin isolated");
+
+    // Space JSON lists artifacts.
+    let meta: Value = live
+        .http
+        .get(format!("{base_url}/api/space"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["artifacts"].as_array().unwrap().len(), 2);
+
+    // A raw file isolates itself: `sandbox` without `allow-same-origin` in its own policy, so
+    // model-written script has an opaque origin top-level or framed, and only the viewer on
+    // this server may frame it. The token is in no header. ACAO: null lets the opaque frame
+    // fetch its sibling files.
+    let raw = live
+        .http
+        .get(format!("{base_url}/raw/data.json"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 200);
+    let raw_csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(raw_csp.starts_with("sandbox allow-scripts;"), "{raw_csp}");
+    assert!(!raw_csp.contains("allow-same-origin"), "{raw_csp}");
+    assert!(raw_csp.ends_with("frame-ancestors 'self'"), "{raw_csp}");
+    assert!(!raw_csp.contains("telegram"), "{raw_csp}");
+    assert!(raw_csp.contains(&format!("connect-src http://{}/a/;", live.addr)), "{raw_csp}");
+    for (name, value) in raw.headers() {
+        assert!(!value.to_str().unwrap_or("").contains(token), "the token is in the {name} header");
+    }
+    assert_eq!(raw.headers().get("access-control-allow-origin").unwrap(), "null");
+    assert_eq!(raw.text().await.unwrap(), "{\"ok\":true}");
+
+    let diff = live
+        .http
+        .get(format!("{base_url}/api/diff/dashboard.html"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff.status(), 200);
+    assert!(diff.text().await.unwrap().contains("+ <h1>Dashboard</h1>"));
+
+    assert_eq!(
+        live.http.get(format!("{base_url}/raw/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        live.http.get(format!("{base_url}/raw/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        live.http.post(format!("{base_url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        405
+    );
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn has_active_viewer_tracks_open_live_page_per_channel() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    assert!(!live.server.has_active_viewer("phone"), "no viewer before the link is opened");
+
+    assert_eq!(live.get(&url).await, 200);
+    assert!(live.server.has_active_viewer("phone"), "opening the viewer marks it active");
+    assert!(!live.server.has_active_viewer("tablet"), "viewer state is scoped to the channel");
+
+    // Ending the turn keeps the live session active between turns.
+    live.server.turn_ended("phone");
+    assert!(live.server.has_active_viewer("phone"));
+
+    // Ending the session clears the active viewer immediately.
+    live.server.session_ended("phone");
+    assert!(!live.server.has_active_viewer("phone"));
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn another_conversation_using_the_browser_closes_previous_idle_live_link() {
+    let live = start();
+    let (_cancel_a, url_a) = live.turn("whatsapp", true);
+    assert_eq!(live.get(&url_a).await, 200);
+    // WhatsApp's turn finishes, leaving its persistent live link open while idle.
+    live.server.turn_ended("whatsapp");
+    assert_eq!(live.get(&url_a).await, 200);
+
+    // A second channel starting a turn revokes WhatsApp's idle persistent link immediately.
+    let (_cancel_b, url_b) = live.turn("telegram", true);
+    assert_eq!(live.get(&url_a).await, 403, "idle channel A link must close when channel B starts");
+    assert_eq!(live.get(&url_b).await, 200);
+
+    // Telegram finishes its turn; then a desktop/trigger turn drives the browser (`None`),
+    // which revokes Telegram's idle link as well.
+    live.server.turn_ended("telegram");
+    assert_eq!(live.get(&url_b).await, 200);
+    live.server.close_other_sessions(None);
+    assert_eq!(live.get(&url_b).await, 403, "desktop browser activity must close idle channel links");
+
+    // A channel in the middle of a turn keeps its link whoever else uses the browser.
+    let (_cancel_c, url_c) = live.turn("whatsapp", true);
+    live.server.close_other_sessions(None);
+    live.server.close_other_sessions(Some("telegram"));
+    assert_eq!(live.get(&url_c).await, 200, "a running turn's link is not closed by another conversation");
+
+    live.server.shutdown().await;
+}
+
+#[test]
+fn a_new_turn_gives_a_link_more_time_but_never_past_its_maximum_age() {
+    let made = Instant::now();
+    assert_eq!(extended_expiry(made, made), made + TOKEN_TTL);
+    let an_hour_in = made + Duration::from_secs(60 * 60);
+    assert_eq!(extended_expiry(made, an_hour_in), an_hour_in + TOKEN_TTL);
+    let near_the_end = made + LINK_MAX_AGE - Duration::from_secs(60);
+    assert_eq!(extended_expiry(made, near_the_end), made + LINK_MAX_AGE);
+    assert_eq!(extended_expiry(made, made + LINK_MAX_AGE * 2), made + LINK_MAX_AGE);
+}
+
+#[tokio::test]
+async fn a_link_kept_open_by_chatting_still_ends_at_its_maximum_age() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    let made = lock(&live.server.shared.turns)[0].link.as_ref().unwrap().created_at;
+    let expiry = |live: &Live| lock(&live.server.shared.turns)[0].link.as_ref().map(|l| l.expires_at);
+
+    // The owner writes every ten minutes, all day: each turn finds the link still open.
+    let every = Duration::from_secs(10 * 60);
+    let mut at = made + every;
+    while at < made + LINK_MAX_AGE {
+        live.server.turn_ended("phone");
+        live.server.turn_started_at("phone", CancellationToken::new(), true, at);
+        assert_eq!(live.server.viewer_url("phone").as_deref(), Some(url.as_str()));
+        assert!(expiry(&live).unwrap() <= made + LINK_MAX_AGE, "no turn moves the link past its maximum age");
+        at += every;
+    }
+    assert_eq!(expiry(&live), Some(made + LINK_MAX_AGE));
+
+    // The first turn after that ends the session; the next picture carries a new link.
+    live.server.turn_ended("phone");
+    live.server.turn_started_at("phone", CancellationToken::new(), true, made + LINK_MAX_AGE);
+    assert_eq!(live.get(&url).await, 403, "the old link is dead");
+    let fresh = live.server.viewer_url("phone").unwrap();
+    assert_ne!(fresh, url);
+    assert_eq!(live.get(&fresh).await, 200);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_an_idle_view_from_the_page_clears_the_last_frame() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    live.server.turn_ended("phone");
+    let shot = Preview { title: "Example Domain".into(), host: "example.org".into(), jpeg: vec![0xff, 0xd8, 0xff] };
+    live.server.shared.frames_tx.send_modify(|f| f.preview = Some(shot));
+
+    assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 200);
+    assert!(live.server.shared.frames_rx.borrow().preview.is_none(), "the next conversation must not open on this page");
+    assert_eq!(live.get(&url).await, 403);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_html_artifact_is_sandboxed_by_its_own_response() {
+    let live = start();
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+    let url = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
+    let raw = live.http.get(format!("{url}/raw/dashboard.html")).send().await.unwrap();
+    assert_eq!(raw.status(), 200);
+    let csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+    assert!(directives.contains(&"sandbox allow-scripts"), "{csp}");
+    assert!(directives.contains(&"frame-ancestors 'self'"), "{csp}");
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_artifact_link_belongs_to_one_channel_and_ends_with_it() {
+    let live = start();
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+    let phone = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
+    let tablet = live.server.artifact_view_url_over("tablet", "research", None, true).unwrap();
+    assert_ne!(phone, tablet, "two channels never share a link");
+    assert_eq!(live.server.artifact_view_url_over("phone", "research", None, true).unwrap(), phone);
+    assert_eq!(live.get(&format!("{phone}/api/space")).await, 200);
+
+    // `/new` in one chat, or that channel going away, ends its links and leaves the other's.
+    live.server.revoke_artifact_links("phone");
+    let gone = live.http.get(format!("{phone}/api/space")).send().await.unwrap();
+    assert_eq!(gone.status(), 403);
+    assert!(gone.text().await.unwrap().contains("Send /spaces"), "an expired link says what to do next");
+    assert_eq!(live.get(&format!("{tablet}/api/space")).await, 200);
+    assert_ne!(live.server.artifact_view_url_over("phone", "research", None, true).unwrap(), phone);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn artifacts_are_not_served_to_channels_unless_remote_view_is_on() {
+    let host = |remote_view: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut all = omakai_core::Config::default();
+        assert!(!all.spaces.remote_view, "off by default");
+        assert!(all.spaces.artifact_server, "the loopback preview is a different switch");
+        all.browser = config(false, "127.0.0.1:0", "https://box.example");
+        all.browser.enabled = false;
+        all.browser.cdp_url = format!("http://{}", free_port());
+        all.spaces.remote_view = remote_view;
+        let host = crate::BrowserHost::with_profile(&all, dir.path().to_path_buf());
+        host.set_artifact_provider(Arc::new(FakeArtifacts));
+        (host, dir)
+    };
+
+    // Browser and vault off, an address set, the default config: nothing listens, no link.
+    let (off, _dir) = host(false);
+    assert!(off.live.is_none(), "no listener exists for artifacts alone");
+    assert!(off.artifact_view_url("phone", "research", None).is_none());
+
+    let (on, _dir) = host(true);
+    assert!(on.artifact_view_url("phone", "research", None).is_some_and(|url| url.starts_with("https://box.example/a/")));
+    assert!(on.live_url("phone").is_none(), "the remote view does not turn the live view on");
+    on.shutdown().await;
+
+    // The browser on and the remote view off: the server runs, and `/a/` is not one of its routes.
+    let live = start();
+    assert!(live.server.artifact_view_url_over("phone", "research", None, true).is_none());
+    let answer = live.http.get(format!("http://{}/a/anything/api/space", live.addr)).send().await.unwrap();
+    assert_eq!(answer.status(), 404);
+    assert_eq!(answer.text().await.unwrap(), "not found");
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn turns_and_the_control_watchdog_never_wait_on_each_other() {
+    let live = start();
+    let shared = live.server.shared.clone();
+    let server = live.server.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let watchdog = {
+        let (shared, done) = (shared.clone(), done_tx.clone());
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                *lock(&shared.control) = Some(Control { owner: "phone".into(), seen: Instant::now(), acted: false });
+                shared.expire_control(CONTROL_IDLE);
+            }
+            let _ = done.send(());
+        })
+    };
+    let turns = std::thread::spawn(move || {
+        for n in 0..20_000 {
+            let owner = if n % 2 == 0 { "phone" } else { "tablet" };
+            server.turn_started(owner, CancellationToken::new(), true);
+            server.turn_ended(owner);
+            server.close_other_sessions(None);
+        }
+        let _ = done_tx.send(());
+    });
+    for _ in 0..2 {
+        done_rx.recv_timeout(Duration::from_secs(30)).expect("both loops finish: no path holds one lock while waiting for the other");
+    }
+    watchdog.join().unwrap();
+    turns.join().unwrap();
+    live.server.shutdown().await;
 }

@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="referrer" content="no-referrer" />
+<title>Omakai · Space Artifact</title>
+<style nonce="__NONCE__">
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #181825; color: #cdd6f4;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    overflow: hidden;
+  }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .topbar {
+    min-height: 44px; flex-shrink: 0;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px;
+    background: #1e1e2e; border-bottom: 1px solid #313244;
+    font-size: 12px;
+  }
+  .left { display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; min-width: 0; flex: 1; }
+  .left::-webkit-scrollbar { display: none; }
+  .right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .space-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; color: #89dceb;
+    background: rgba(137,220,235,0.1); border: 1px solid rgba(137,220,235,0.35);
+    padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  }
+  .tabs { display: flex; align-items: center; gap: 5px; }
+  .tab {
+    appearance: none; border: 1px solid #313244; background: #181825; color: #a6adc8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    padding: 4px 9px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+  }
+  .tab:hover { color: #cdd6f4; border-color: #585b70; }
+  .tab.active {
+    color: #cdd6f4; border-color: #89dceb; background: #24273a; font-weight: 600;
+  }
+  .tab .ver { color: #89b4fa; margin-left: 4px; font-size: 10.5px; }
+  .seg {
+    display: inline-flex; border: 1px solid #313244; border-radius: 7px; overflow: hidden; background: #181825;
+  }
+  .seg button {
+    appearance: none; border: 0; background: transparent; color: #a6adc8;
+    font-family: inherit; font-size: 11px; padding: 4px 8px; cursor: pointer;
+  }
+  .seg button:hover { color: #cdd6f4; }
+  .seg button.active { background: #313244; color: #cdd6f4; font-weight: 600; }
+  .stage { flex: 1; position: relative; width: 100%; overflow: hidden; background: #181825; }
+  iframe { width: 100%; height: 100%; border: 0; display: none; background: #181825; }
+  .pane {
+    width: 100%; height: 100%; overflow: auto; padding: 18px 20px; display: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .empty { color: #a6adc8; font-size: 14px; padding: 24px; }
+  .code-view {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  }
+  .md { max-width: 780px; margin: 0 auto; }
+  .md h1 { font-size: 20px; color: #89dceb; margin: 0 0 12px; border-bottom: 1px solid #313244; padding-bottom: 6px; }
+  .md h2 { font-size: 16px; color: #89b4fa; margin: 18px 0 8px; }
+  .md h3 { font-size: 14px; color: #cba6f7; margin: 14px 0 6px; }
+  .md p { margin: 0 0 10px; line-height: 1.6; }
+  .md ul { margin: 0 0 12px; padding-left: 20px; }
+  .md li { margin: 4px 0; line-height: 1.5; }
+  .md code { background: #1e1e2e; border: 1px solid #313244; padding: 1px 5px; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px; }
+  .md pre { background: #1e1e2e; border: 1px solid #313244; padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+  .md .chk-done { color: #a6e3a1; }
+  .csv-wrap { overflow: auto; border: 1px solid #313244; border-radius: 8px; }
+  table.csv { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.csv th { position: sticky; top: 0; background: #1e1e2e; color: #89dceb; text-align: left; padding: 8px 10px; border-bottom: 1px solid #313244; }
+  table.csv td { padding: 7px 10px; border-bottom: 1px solid #24273a; }
+  table.csv tr:nth-child(even) td { background: rgba(49,50,68,0.25); }
+  .jk { color: #89b4fa; } .js { color: #a6e3a1; } .jn { color: #fab387; } .jb { color: #cba6f7; }
+  .d-add { color: #a6e3a1; display: block; } .d-del { color: #f38ba8; display: block; } .d-hdr { color: #7f849c; display: block; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="left">
+      <span class="space-pill" id="space-pill">Space</span>
+      <div class="tabs" id="tabs"></div>
+    </div>
+    <div class="right">
+      <div class="seg" id="mode-seg">
+        <button data-mode="preview" class="active">Preview</button>
+        <button data-mode="code">Code</button>
+        <button data-mode="diff">Diff</button>
+      </div>
+    </div>
+  </div>
+  <div class="stage">
+    <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+    <div class="pane" id="rich"></div>
+    <div class="pane" id="codepane"><pre class="code-view" id="codeview"></pre></div>
+  </div>
+</div>
+<script nonce="__NONCE__">
+  const BASE = location.pathname.replace(/\/$/, '');
+  const INITIAL_FILE = new URLSearchParams(location.search).get('file') || '';
+  let spaceName = '';
+  let activeFile = '';
+  let viewMode = 'preview';
+  let artifacts = [];
+  let loadedSig = '';
+
+  function fileOf(a) { return `${a.name}.${a.format}`; }
+  function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+  function renderMarkdown(md) {
+    const lines = md.replace(/\r/g,'').split('\n');
+    let html = '', inList = false, inCode = false, codeBuf = [];
+    const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+    const inline = s => esc(s).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+    for (const line of lines) {
+      if (line.startsWith('```')) {
+        closeList();
+        if (inCode) { html += `<pre>${esc(codeBuf.join('\n'))}</pre>`; codeBuf = []; inCode = false; }
+        else { inCode = true; }
+        continue;
+      }
+      if (inCode) { codeBuf.push(line); continue; }
+      if (line.startsWith('### ')) { closeList(); html += `<h3>${inline(line.slice(4))}</h3>`; }
+      else if (line.startsWith('## ')) { closeList(); html += `<h2>${inline(line.slice(3))}</h2>`; }
+      else if (line.startsWith('# ')) { closeList(); html += `<h1>${inline(line.slice(2))}</h1>`; }
+      else if (/^\s*[-*]\s+\[[xX ]\]\s+/.test(line)) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        const done = /^\s*[-*]\s+\[[xX]\]/.test(line);
+        const body = line.replace(/^\s*[-*]\s+\[[xX ]\]\s+/, '');
+        html += `<li class="${done ? 'chk-done' : ''}">${done ? '[x] ' : '[ ] '}${inline(body)}</li>`;
+      } else if (/^\s*[-*]\s+/.test(line)) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        html += `<li>${inline(line.replace(/^\s*[-*]\s+/, ''))}</li>`;
+      } else if (line.trim() === '') { closeList(); }
+      else { closeList(); html += `<p>${inline(line)}</p>`; }
+    }
+    closeList();
+    return `<div class="md">${html}</div>`;
+  }
+
+  function renderCsv(text) {
+    const rows = text.trim().split(/\r?\n/).map(r => r.split(','));
+    if (!rows.length) return '<p class="empty">Empty CSV</p>';
+    const head = rows[0].map(c => `<th>${esc(c.trim())}</th>`).join('');
+    const body = rows.slice(1).map(r => `<tr>${r.map(c => `<td>${esc(c.trim())}</td>`).join('')}</tr>`).join('');
+    return `<div class="csv-wrap"><table class="csv"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+  }
+
+  function highlightJson(text) {
+    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+    return esc(text).replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g, m => {
+      if (/^"/.test(m)) return /:$/.test(m) ? `<span class="jk">${m}</span>` : `<span class="js">${m}</span>`;
+      if (/true|false|null/.test(m)) return `<span class="jb">${m}</span>`;
+      return `<span class="jn">${m}</span>`;
+    });
+  }
+
+  function renderDiff(text) {
+    return text.split('\n').map(l => {
+      if (l.startsWith('+ ')) return `<span class="d-add">${esc(l)}</span>`;
+      if (l.startsWith('- ')) return `<span class="d-del">${esc(l)}</span>`;
+      if (l.startsWith('---') || l.startsWith('+++')) return `<span class="d-hdr">${esc(l)}</span>`;
+      return `<span>${esc(l)}\n</span>`;
+    }).join('');
+  }
+
+  function showOnly(which) {
+    document.getElementById('frame').style.display = which === 'frame' ? 'block' : 'none';
+    document.getElementById('rich').style.display = which === 'rich' ? 'block' : 'none';
+    document.getElementById('codepane').style.display = which === 'code' ? 'block' : 'none';
+  }
+
+  function renderTabs() {
+    const el = document.getElementById('tabs');
+    el.textContent = '';
+    for (const a of artifacts) {
+      const f = fileOf(a);
+      const btn = document.createElement('button');
+      btn.className = f === activeFile ? 'tab active' : 'tab';
+      btn.textContent = f;
+      const ver = document.createElement('span');
+      ver.className = 'ver';
+      ver.textContent = `v${a.version}`;
+      btn.appendChild(ver);
+      btn.addEventListener('click', () => selectFile(f, true));
+      el.appendChild(btn);
+    }
+  }
+
+  function selectFile(fname, force) {
+    activeFile = fname;
+    renderTabs();
+    document.querySelectorAll('#mode-seg button').forEach(b => b.classList.toggle('active', b.dataset.mode === viewMode));
+    const art = artifacts.find(a => fileOf(a) === fname);
+    const sig = `${viewMode}:${fname}@${art ? `${art.version}:${art.updated_at}:${art.bytes}` : ''}`;
+    if (!force && sig === loadedSig) return;
+    loadedSig = sig;
+    const rawUrl = `${BASE}/raw/${encodeURIComponent(fname)}`;
+    if (viewMode === 'diff') {
+      showOnly('code');
+      fetch(`${BASE}/api/diff/${encodeURIComponent(fname)}`, { cache: 'no-store' })
+        .then(r => r.ok ? r.text() : 'No previous version to compare.')
+        .then(txt => { document.getElementById('codeview').innerHTML = renderDiff(txt); })
+        .catch(() => { document.getElementById('codeview').textContent = 'Could not load diff.'; });
+      return;
+    }
+    if (viewMode === 'code') {
+      showOnly('code');
+      fetch(rawUrl, { cache: 'no-store' })
+        .then(r => r.text())
+        .then(txt => {
+          const el = document.getElementById('codeview');
+          if (fname.endsWith('.json')) el.innerHTML = highlightJson(txt);
+          else el.textContent = txt;
+        })
+        .catch(() => { document.getElementById('codeview').textContent = 'Could not load artifact.'; });
+      return;
+    }
+    if (fname.endsWith('.html') || fname.endsWith('.svg')) {
+      showOnly('frame');
+      document.getElementById('frame').src = rawUrl;
+    } else if (fname.endsWith('.md')) {
+      showOnly('rich');
+      fetch(rawUrl, { cache: 'no-store' }).then(r => r.text()).then(txt => {
+        document.getElementById('rich').innerHTML = renderMarkdown(txt);
+      }).catch(() => { document.getElementById('rich').textContent = 'Could not load artifact.'; });
+    } else if (fname.endsWith('.csv')) {
+      showOnly('rich');
+      fetch(rawUrl, { cache: 'no-store' }).then(r => r.text()).then(txt => {
+        document.getElementById('rich').innerHTML = renderCsv(txt);
+      }).catch(() => { document.getElementById('rich').textContent = 'Could not load artifact.'; });
+    } else {
+      showOnly('code');
+      fetch(rawUrl, { cache: 'no-store' }).then(r => r.text()).then(txt => {
+        const el = document.getElementById('codeview');
+        if (fname.endsWith('.json')) el.innerHTML = highlightJson(txt);
+        else el.textContent = txt;
+      }).catch(() => { document.getElementById('codeview').textContent = 'Could not load artifact.'; });
+    }
+  }
+
+  document.querySelectorAll('#mode-seg button').forEach(btn => {
+    btn.addEventListener('click', () => { viewMode = btn.dataset.mode; if (activeFile) selectFile(activeFile, true); });
+  });
+
+  async function loadSpace() {
+    try {
+      const res = await fetch(`${BASE}/api/space`, { cache: 'no-store' });
+      if (!res.ok) {
+        showOnly('rich');
+        document.getElementById('rich').innerHTML = '<p class="empty">This artifact link has expired or the Space was removed. Send /spaces in the chat for a new link.</p>';
+        return;
+      }
+      const data = await res.json();
+      spaceName = (data.space && data.space.name) || '';
+      if (spaceName) {
+        document.getElementById('space-pill').textContent = spaceName;
+        document.title = `Omakai · ${spaceName}`;
+      }
+      artifacts = data.artifacts || [];
+      if (!activeFile) {
+        if (INITIAL_FILE && artifacts.some(a => fileOf(a) === INITIAL_FILE)) {
+          activeFile = INITIAL_FILE;
+        } else if (artifacts.length > 0) {
+          const html = artifacts.find(a => a.format === 'html');
+          activeFile = fileOf(html || artifacts[0]);
+        }
+      }
+      renderTabs();
+      if (activeFile) {
+        selectFile(activeFile, false);
+      } else {
+        showOnly('rich');
+        document.getElementById('rich').innerHTML = '<p class="empty">This Space has no artifacts yet.</p>';
+      }
+    } catch (_) {
+      showOnly('rich');
+      document.getElementById('rich').innerHTML = '<p class="empty">Could not load this Space.</p>';
+    }
+  }
+  loadSpace();
+</script>
+</body>
+</html>

@@ -346,11 +346,15 @@ pub struct SpacesConfig {
     /// Host the token-authenticated loopback HTTP server for Space artifact previews in `omakaid`.
     /// On by default; set `false` to disable the daemon HTTP listener.
     pub artifact_server: bool,
+    /// Let a channel open a Space's artifacts over the live view's HTTPS address (`/spaces`
+    /// in a chat). Off by default: it lets every channel read every Space from outside this
+    /// machine. Separate from `artifact_server`, which never leaves loopback.
+    pub remote_view: bool,
 }
 
 impl Default for SpacesConfig {
     fn default() -> Self {
-        Self { tools: false, artifact_server: true }
+        Self { tools: false, artifact_server: true, remote_view: false }
     }
 }
 
@@ -423,6 +427,18 @@ mod tests {
         assert_eq!(c.model.provider, "capyctl");
         assert!(!c.cloud.enabled);
         assert!(c.spaces.artifact_server);
+        assert!(!c.spaces.remote_view, "artifacts are not served to channels unless asked for");
+    }
+
+    #[test]
+    fn spaces_remote_view_is_off_until_set_and_independent_of_the_loopback_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[spaces]\nartifact_server = true\n").unwrap();
+        assert!(!Config::load_from(&p).unwrap().spaces.remote_view);
+        std::fs::write(&p, "[spaces]\nremote_view = true\nartifact_server = false\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.spaces.remote_view && !c.spaces.artifact_server);
     }
 
     #[test]
