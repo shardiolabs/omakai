@@ -205,6 +205,10 @@ impl Daemon {
         self.shutdown_token.clone()
     }
 
+    pub(crate) fn channels(&self) -> Option<Arc<omakai_channels::Manager>> {
+        self.channels.get().cloned()
+    }
+
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
     pub fn start_channels(&self) {
         if let Some(channels) = self.channels.get() {

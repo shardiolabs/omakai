@@ -3,6 +3,7 @@
 
 mod hub;
 pub mod keeper;
+mod self_tools;
 mod server;
 
 pub use hub::Hub;
@@ -29,6 +30,19 @@ pub(crate) struct Hidden {
     pub(crate) name: &'static str,
     /// Whether loading it says it is disabled, rather than that it does not exist.
     says_disabled: bool,
+}
+
+impl Hidden {
+    /// What anything that is asked for this skill by name answers, so `load_skill` and
+    /// the skill tools cannot disagree about whether it exists.
+    pub(crate) fn refusal(&self) -> String {
+        let name = self.name;
+        if self.says_disabled {
+            format!("Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid.")
+        } else {
+            format!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.")
+        }
+    }
 }
 
 /// The skills that belong to a feature this configuration has turned off. The model's
@@ -72,12 +86,7 @@ impl SkillSource for FilteredSkills {
 
     fn load(&self, name: &str) -> Result<String> {
         if let Some(hidden) = self.hidden(name) {
-            if hidden.says_disabled {
-                anyhow::bail!(
-                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
-                );
-            }
-            anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            anyhow::bail!(hidden.refusal());
         }
         self.inner.load(name)
     }
@@ -291,9 +300,31 @@ pub async fn build(config: Config) -> Result<Built> {
     let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
     hub.set_artifacts_url(artifacts_url.clone());
     let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
+    let keeper = {
+        let model_config = config.model.clone();
+        let config = config.clone();
+        let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
+        keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
+    };
+    let self_tools = self_tools::SelfTools::new(
+        config.clone(),
+        hub.clone(),
+        models.clone(),
+        mcp.clone(),
+        skills.clone(),
+        store.clone(),
+        keeper.clone(),
+    );
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
-    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![mcp.clone(), browser.clone(), vault];
+    // An MCP server's tools pass through `Shadowed`, so none of them can take the name of
+    // one of Omakai's own management tools.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![
+        Arc::new(self_tools::Shadowed::new(mcp.clone(), self_tools.clone())),
+        browser.clone(),
+        vault,
+        Arc::new(self_tools.clone()),
+    ];
     if config.spaces.tools {
         deferred.push(spaces_host);
     }
@@ -313,12 +344,6 @@ pub async fn build(config: Config) -> Result<Built> {
         })),
     }));
 
-    let keeper = {
-        let model_config = config.model.clone();
-        let config = config.clone();
-        let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
-        keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
-    };
     let daemon = Daemon::new(Parts {
         config: config.clone(),
         hub: hub.clone(),
@@ -330,6 +355,9 @@ pub async fn build(config: Config) -> Result<Built> {
         skills,
         keeper: keeper.clone(),
     });
+    if let Some(channels) = daemon.channels() {
+        self_tools.set_channels(channels);
+    }
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 

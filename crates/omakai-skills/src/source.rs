@@ -3,7 +3,7 @@
 use crate::frontmatter::{self, NAME_RULE, valid_name};
 use crate::manage;
 use crate::{MAX_DESCRIPTION_CHARS, MAX_SKILL_BYTES};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::{Config, SkillMeta, SkillSource, paths};
 use omakai_proto::{SkillDetail, SkillInfo, SkillInstallParams};
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +367,81 @@ impl Skills {
         let disabled = self.read_disabled_for_reload();
         let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
         let detail = detail_from(&state, &skill_name)?;
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
+        Ok(detail)
+    }
+
+    /// Write or update a user skill directly in `~/.config/omakai/skills/<name>/SKILL.md`,
+    /// validating its name, description and body limits, and reload immediately.
+    pub fn write_user(&self, name: &str, description: &str, body: &str, force: bool) -> Result<SkillDetail> {
+        let name = name.trim();
+        if !valid_name(name) {
+            bail!("'{name}' cannot be a skill name: {NAME_RULE}.");
+        }
+        let desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        if desc.is_empty() {
+            bail!("Skill '{name}' needs a non-empty one-line `description`.");
+        }
+        let desc_chars = desc.chars().count();
+        if desc_chars > MAX_DESCRIPTION_CHARS {
+            bail!("Skill '{name}' description is {desc_chars} characters; the limit is {MAX_DESCRIPTION_CHARS}.");
+        }
+        let body = body.trim();
+        if body.is_empty() {
+            bail!("Skill '{name}' needs a non-empty markdown `body`.");
+        }
+        if body.len() > MAX_SKILL_BYTES {
+            bail!("Skill '{name}' body is {} bytes; the limit is {MAX_SKILL_BYTES} bytes.", body.len());
+        }
+        // JSON-quote the description when it has characters YAML would interpret as syntax.
+        let yaml_desc = if desc.contains([':', '#', '"', '\'', '\n', '\r'])
+            || desc.starts_with(['-', '?', '[', '{', '>', '|', '!', '&', '*', '%', '@', '`'])
+        {
+            serde_json::to_string(&desc).context("cannot encode skill description")?
+        } else {
+            desc
+        };
+        let skill_md = format!("---\nname: {name}\ndescription: {yaml_desc}\n---\n\n{body}\n");
+        frontmatter::parse(&skill_md).map_err(|reason| anyhow!("Invalid SKILL.md: {reason}."))?;
+
+        let _guard = self.mutate.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.refresh_if_changed();
+
+        let loaded = {
+            let st = self.read();
+            st.skills.get(name).map(|s| (s.origin, s.meta.path.parent().map(Path::to_path_buf)))
+        };
+        let loaded_user_dir = match &loaded {
+            Some((SkillOrigin::User, Some(dir))) if dir.parent() == Some(self.user_dir.as_path()) => Some(dir.clone()),
+            _ => None,
+        };
+        let dest_dir = loaded_user_dir.clone().unwrap_or_else(|| self.user_dir.join(name));
+        if loaded_user_dir.is_none()
+            && let Some(other) = manage::skill_name_in_dir(&dest_dir)
+            && other != name
+        {
+            bail!(
+                "Cannot write '{name}': {} holds a different skill, '{other}'. Remove '{other}' first or pick another name.",
+                dest_dir.display()
+            );
+        }
+        if !force && loaded_user_dir.is_none() {
+            if std::fs::symlink_metadata(&dest_dir).is_ok() {
+                bail!("A skill directory already exists at {}. Pass `force: true` to replace it.", dest_dir.display());
+            }
+            if let Some((origin, _)) = &loaded {
+                bail!("A {} skill named '{name}' already exists. Pass `force: true` to override it.", origin.as_str());
+            }
+        }
+        let Some(dir_name) = dest_dir.file_name().and_then(|n| n.to_str()) else {
+            bail!("Cannot write '{name}' into {}: invalid directory name.", dest_dir.display());
+        };
+        let overwrite = force || loaded_user_dir.is_some();
+        manage::write_skill_dir_atomic(&self.user_dir, dir_name, name, &skill_md, &[], overwrite)?;
+
+        let disabled = self.read_disabled_for_reload();
+        let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
+        let detail = detail_from(&state, name)?;
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         Ok(detail)
     }
