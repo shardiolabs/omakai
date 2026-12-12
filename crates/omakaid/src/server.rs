@@ -94,8 +94,18 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
+    fn browser_session_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_session_ended(channel);
+        }
+    }
+
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
+    }
+
+    fn browser_has_live_viewer(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.has_live_viewer(channel))
     }
 
     fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
@@ -502,6 +512,10 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
+        let browser_owner = match &origin {
+            Origin::Channel(ch) => Some(ch.clone()),
+            Origin::Desktop | Origin::Trigger => None,
+        };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
             && !p.hub.begin_origin(session, is_channel)
@@ -528,6 +542,11 @@ impl Daemon {
                 p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
+            }
+            if let Event::ToolStarted { ref tool, .. } = event
+                && tool.starts_with("browser__")
+            {
+                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
             let _ = out.send(Frame::Event { id, event }).await;
