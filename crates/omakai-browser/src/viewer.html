@@ -50,7 +50,7 @@
     <div id="ripple"></div>
   </div>
 </main>
-<div class="hint" id="hint">You are in control: tap the page to click, swipe to scroll, or type below.</div>
+<div class="hint" id="hint">You are in control: click or tap the page, scroll with mouse wheel or swipe, or type below.</div>
 <div class="controls" id="controls">
   <button class="cbtn" id="btnBack" title="Back">&#8592;</button>
   <button class="cbtn" id="btnReload" title="Reload">&#8635;</button>
@@ -81,17 +81,18 @@ const typeInput = document.getElementById("typeInput");
 const btnStop = document.getElementById("btnStop");
 const btnControl = document.getElementById("btnControl");
 
-let seq = 0, frames = 0, prevUrl = null, inControl = false, isRunning = true;
+let seq = 0, frames = 0, prevUrl = null, inControl = false, isRunning = true, ended = false;
 let touchStartY = null, touchMoved = false;
 
 function updateUi(act, host) {
-  btnControl.style.display = mayControl ? "" : "none";
+  btnControl.style.display = (mayControl && !ended) ? "" : "none";
   btnControl.textContent = inControl ? "Resume agent" : "Take control";
   btnControl.className = inControl ? "pill resume" : "pill take";
   controlsEl.classList.toggle("open", inControl);
   hintEl.classList.toggle("open", inControl);
   img.classList.toggle("interactive", inControl);
-  btnStop.disabled = !isRunning && !inControl;
+  btnStop.textContent = isRunning ? "Stop task" : "Close";
+  btnStop.disabled = ended;
   if (act !== undefined) {
     const status = inControl ? "In control" : (act || (isRunning ? "Live" : "Completed"));
     subEl.textContent = host ? (status + " · " + host) : status;
@@ -134,32 +135,97 @@ btnControl.addEventListener("click", async () => {
 btnStop.addEventListener("click", async () => {
   btnStop.disabled = true;
   try {
-    await post("/stop", {});
+    const res = await post("/stop", {});
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      subEl.textContent = data.error || "Could not close live view. Try again.";
+      btnStop.disabled = false;
+      return;
+    }
     inControl = false;
     isRunning = false;
-    updateUi("Stopped", "");
-  } catch (_) {}
+    ended = true;
+    updateUi("Closed", "");
+    try { window.close(); } catch (_) {}
+  } catch (_) {
+    subEl.textContent = "Could not reach Omakai. Try again.";
+    btnStop.disabled = false;
+  }
 });
 
-function sendTapAt(clientX, clientY) {
-  if (!inControl) return;
+function renderedRect() {
   const rect = img.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
-  const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-  ripple.style.left = (clientX - rect.left) + "px";
-  ripple.style.top = (clientY - rect.top) + "px";
+  if (!rect.width || !rect.height) return null;
+  const nw = img.naturalWidth, nh = img.naturalHeight;
+  if (!nw || !nh) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  const scale = Math.min(rect.width / nw, rect.height / nh);
+  const w = nw * scale, h = nh * scale;
+  return {
+    left: rect.left + (rect.width - w) / 2,
+    top: rect.top + (rect.height - h) / 2,
+    width: w,
+    height: h,
+  };
+}
+
+function normalizedPoint(clientX, clientY) {
+  const box = renderedRect();
+  if (!box) return null;
+  if (clientX < box.left || clientX > box.left + box.width || clientY < box.top || clientY > box.top + box.height) return null;
+  return {
+    nx: Math.max(0, Math.min(1, (clientX - box.left) / box.width)),
+    ny: Math.max(0, Math.min(1, (clientY - box.top) / box.height)),
+    box,
+  };
+}
+
+function sendTapAt(clientX, clientY) {
+  if (!inControl) {
+    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    return;
+  }
+  const pt = normalizedPoint(clientX, clientY);
+  if (!pt) return;
+  const stageRect = img.parentElement.getBoundingClientRect();
+  ripple.style.left = (clientX - stageRect.left) + "px";
+  ripple.style.top = (clientY - stageRect.top) + "px";
   ripple.classList.remove("show");
   void ripple.offsetWidth;
   ripple.classList.add("show");
   setTimeout(() => ripple.classList.remove("show"), 260);
-  sendInput({ kind: "click", nx, ny });
+  sendInput({ kind: "click", nx: pt.nx, ny: pt.ny });
 }
 
 img.addEventListener("click", (e) => {
   if (touchMoved) { touchMoved = false; return; }
   sendTapAt(e.clientX, e.clientY);
 });
+
+let wheelAccum = 0, wheelNx = 0.5, wheelNy = 0.5, wheelTimer = null;
+img.addEventListener("wheel", (e) => {
+  if (!inControl) {
+    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    return;
+  }
+  e.preventDefault();
+  const pt = normalizedPoint(e.clientX, e.clientY);
+  const pageH = pt ? pt.box.height : (img.clientHeight || 800);
+  if (pt) {
+    wheelNx = pt.nx;
+    wheelNy = pt.ny;
+  }
+  const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? pageH : 1;
+  wheelAccum += e.deltaY * scale;
+  if (!wheelTimer) {
+    wheelTimer = setTimeout(() => {
+      const dy = wheelAccum;
+      const nx = wheelNx, ny = wheelNy;
+      wheelAccum = 0;
+      wheelTimer = null;
+      if (dy !== 0) sendInput({ kind: "scroll", dy, nx, ny });
+    }, 50);
+  }
+}, { passive: false });
 
 img.addEventListener("touchstart", (e) => {
   if (!inControl || e.touches.length !== 1) return;
@@ -169,12 +235,14 @@ img.addEventListener("touchstart", (e) => {
 
 img.addEventListener("touchmove", (e) => {
   if (!inControl || touchStartY === null || e.touches.length !== 1) return;
-  const y = e.touches[0].clientY;
+  const t = e.touches[0];
+  const y = t.clientY;
   const dy = touchStartY - y;
   if (Math.abs(dy) > 28) {
     touchMoved = true;
     touchStartY = y;
-    sendInput({ kind: "scroll", dy: dy * 2.5 });
+    const pt = normalizedPoint(t.clientX, y);
+    sendInput({ kind: "scroll", dy: dy * 2.5, nx: pt ? pt.nx : 0.5, ny: pt ? pt.ny : 0.5 });
   }
 }, { passive: true });
 
@@ -214,14 +282,18 @@ async function poll() {
         subEl.textContent = "Live view ended";
         inControl = false;
         isRunning = false;
+        ended = true;
         updateUi(undefined, "");
-        empty.textContent = "This live view has ended. A link works for one request and for a short time; the next picture in the chat carries a new one.";
+        empty.textContent = "This live view has ended. You can close this window.";
         empty.style.display = "block";
         img.style.display = "none";
+        try { window.close(); } catch (_) {}
         return;
       }
       const ctrlHdr = res.headers.get("X-Control");
       if (ctrlHdr !== null) inControl = ctrlHdr === "1";
+      const runHdr = res.headers.get("X-Running");
+      if (runHdr !== null) isRunning = runHdr === "1";
       if (res.status === 200) {
         const nextSeq = Number(res.headers.get("X-Seq") || "0");
         const host = res.headers.get("X-Host") || "";

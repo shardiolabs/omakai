@@ -16,6 +16,9 @@ import qs.Ui
 //                                          final "turn" or "error" line; --space
 //                                          when a Space is picked in Settings
 //   approve   omakai approve <id> [--deny]
+//   mode      omakai mode ask|auto|yolo    how changes are approved; the current one
+//                                          is `approval_mode` in the state (`yolo`
+//                                          alone from an older daemon)
 //   models    omakai model list --json     one RecipeInfo object per line, from
 //                                          every provider (capyctl, omarchy, endpoint)
 //   switch    omakai model use <name>      the listed name, whichever provider runs it
@@ -68,6 +71,16 @@ BarWidget {
   // The model that is asleep to free its memory; it loads when the popup opens.
   readonly property string asleepName: status && typeof status.asleep === "string" ? status.asleep : ""
   readonly property bool yolo: status && status.yolo === true
+  readonly property string approvalMode: status && typeof status.approval_mode === "string"
+    ? status.approval_mode
+    : (yolo ? "yolo" : "ask")
+  // The three ways to be asked, strictest first. Each row sets its own mode, so going
+  // back to asking never passes through yolo.
+  readonly property var approvalModes: [
+    { mode: "ask", title: "Ask", detail: "You approve each change" },
+    { mode: "auto", title: "Auto", detail: "A decision model approves plain steps; the rest ask you" },
+    { mode: "yolo", title: "Yolo", detail: "Changes run without asking" }
+  ]
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
   property var lastArtifact: null
@@ -283,6 +296,7 @@ BarWidget {
     "/model                choose a model (or /model use <name>)",
     "/new                  start a new conversation",
     "/status               what is running",
+    "/mode ask|auto|yolo   choose approval mode (ask, auto decision model, or yolo)",
     "/yolo on|off          stop or resume asking for approval",
     "/keep always|smart    keep the model loaded, or let it sleep",
     "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
@@ -296,7 +310,7 @@ BarWidget {
     "/doctor               check the setup"
   ]
   readonly property var spaceWords: ["list", "new", "show", "instructions", "remove"]
-  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
+  readonly property var cliCommands: ["status", "mode", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -1372,11 +1386,30 @@ BarWidget {
           foreground: root.textColor
         }
 
-        SwitchRow {
-          title: "Ask before changing things"
-          detail: root.yolo ? "Off (yolo): commands run without asking" : "On: you approve each change"
-          checked: !root.yolo
-          onToggled: root.run(["yolo", root.yolo ? "off" : "on"])
+        Label {
+          width: parent.width
+          text: "Before a change"
+          color: root.dimColor
+          font.pixelSize: Style.font.caption
+        }
+        Repeater {
+          model: root.approvalModes
+
+          MenuRow {
+            required property var modelData
+            title: modelData.title
+            detail: modelData.detail
+            checked: root.approvalMode === modelData.mode
+            onTriggered: if (!checked) root.run(["mode", modelData.mode])
+          }
+        }
+        Label {
+          width: parent.width
+          // A mode from a newer daemon: say what it is called instead of marking none.
+          visible: root.approvalModes.every(function(m) { return m.mode !== root.approvalMode })
+          text: "Mode is " + root.approvalMode + ". Pick one above to change it."
+          color: root.dimColor
+          font.pixelSize: Style.font.caption
         }
         SwitchRow {
           title: "Keep the model loaded"

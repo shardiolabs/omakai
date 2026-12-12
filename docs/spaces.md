@@ -9,8 +9,8 @@ Omakai includes local-first **Spaces** (persistent project workspaces) and **Art
   - **Markdown** in rendered `Preview` or `Code` + `Diff` mode,
   - **CSV** as a formatted table + `Code` + `Diff`,
   - **JSON / code / text** syntax-highlighted + `Diff`, with a one-click **`Edit`** button to open the file in your external editor (`omarchy-launch-editor`, `$VISUAL`, or system default).
-- **Prompt-cache & safety friendly:** Space tools (`space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`) stay deferred behind `find_tools` / `call_tool`, leaving the fixed 6-tool prompt untouched. Active Space context goes into the new turn's `<context>` block, and `artifact__write` / `artifact__open` ask for approval (`Ask`).
-- **Stored text is read as untrusted:** what `artifact__read`, `artifact__list` and `space__read` return (file contents, titles, instructions) may have been saved by an earlier session from a web page or an MCP tool. Once one of them has returned output in a session, changes are asked about for the rest of that session even with yolo or session-allow on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)). Finding the tools, `space__list` and writing an artifact do not have this effect.
+- **Prompt-cache & safety friendly:** Space tools (`space__list`, `space__read`, `space__create`, `space__remove`, `artifact__list`, `artifact__read`, `artifact__diff`, `artifact__write`, `artifact__remove`, `artifact__open`) stay deferred behind `find_tools` / `call_tool`, leaving the fixed 6-tool prompt untouched. Active Space context goes into the new turn's `<context>` block, and `space__create` / `space__remove` / `artifact__write` / `artifact__remove` / `artifact__open` ask for approval (`Ask`).
+- **Stored text is read as untrusted:** what `artifact__read`, `artifact__diff`, `artifact__list` and `space__read` return (file contents, titles, instructions) may have been saved by an earlier session from a web page or an MCP tool. Once one of them has returned output in a session, changes are asked about for the rest of that session even with yolo or session-allow on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)). Finding the tools, `space__list`, `space__create` and writing an artifact do not have this effect.
 
 ## Letting Omakai write artifacts
 
@@ -64,3 +64,18 @@ To turn off the daemon's loopback HTTP server, set `artifact_server = false` und
 ## Bar widget
 
 The Quickshell bar widget lists your Spaces in Settings (`SPACES`). Selecting a Space attaches quick-ask turns (`omakai ask --space <name>`) to that Space and lists its artifacts for one-click opening. In the ask box, `/space <name>` picks the Space and `/space off` drops it, `/spaces` lists them and `/artifacts` lists their artifacts; the other `/space` and `/artifact` words run the commands above. When an answer saved an artifact, an `Open` button beside it shows it in the preview panel.
+
+## In channels (Telegram and WhatsApp)
+
+Send `/spaces` in a connected [channel](channels.md#browsing-spaces-and-artifacts-spaces) to list Spaces and the artifacts in them. That much is text in the chat and needs no setup.
+
+Opening an artifact from the chat is off by default, and it is a different switch from the loopback server above. To turn it on:
+
+```toml
+[spaces]
+remote_view = true
+```
+
+and start the daemon with `omakaid --tailscale` (or set `[browser] live_public_url` to your own HTTPS proxy), then run `omakai daemon restart`. An artifact then opens in a `Preview` / `Code` / `Diff` viewer: a Mini App on Telegram, a link on WhatsApp.
+
+With `remote_view` on, every channel can read every Space from outside this machine, a read-only channel and one with `previews` off included. With it off nothing about Spaces is served beyond loopback: no address is published for it and no link is sent. See [the channels page](channels.md#browsing-spaces-and-artifacts-spaces) for who can use a link and how long it lasts.

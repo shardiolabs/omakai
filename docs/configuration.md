@@ -50,8 +50,17 @@ stop_timeout_secs = 60
 timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
 channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
-yolo = false                   # allow everything that would ask
-ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
+mode = "ask"                   # "ask" (default), "auto" (decision model via CapyCTL), or "yolo"
+yolo = false                   # legacy alias for mode = "yolo"
+ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on (auto mode always asks you after such output, whatever this says)
+
+[approvals.decision]
+model = "clef-flash-q4km-8gib" # CapyCTL deployment name queried at POST /v1/systemone in auto mode
+base_url = ""                  # optional inference URL override; empty uses [capyctl] base_url
+# api_key_file = "~/.local/state/capyctl/identity/credentials"  # empty uses [capyctl] api_key_file
+min_allow_probability = 0.85   # minimum calibrated P(allow) to run without asking (always fails closed)
+timeout_secs = 15              # timeout per decision call; timeouts fall back to asking
+policy_skill = ""              # a skill of yours whose rules guide auto mode; no other skill is used. Over 800 bytes, every step asks instead
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
@@ -60,6 +69,7 @@ disabled = []                  # skill names to leave out of new chats (updated 
 [spaces]
 tools = false                  # let the model read and write artifacts (the spaces skill and the space__ and artifact__ tools)
 artifact_server = true         # host the token-authenticated loopback preview server in omakaid
+remote_view = false            # let channels open artifacts over the live view's HTTPS address (`/spaces` in a chat); see channels.md
 
 [mcp]
 call_timeout_secs = 60
@@ -93,7 +103,7 @@ headless = false
 allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000           # max bytes returned by one browser tool call
-tailscale = false              # offer channels a live view of the browser on your tailnet, and with the vault on a form to enter a secret (or `omakaid --tailscale`)
+tailscale = false              # offer channels a live view of the browser on your tailnet, with the vault on a form to enter a secret, and with `[spaces] remote_view` on the artifact viewer (or `omakaid --tailscale`)
 tailscale_port = 8443          # HTTPS port `tailscale serve` uses for it
 live_bind = ""                 # where the live view listens: a loopback address, 127.0.0.1:18443 when empty
 live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on

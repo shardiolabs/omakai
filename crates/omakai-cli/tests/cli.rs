@@ -134,6 +134,7 @@ fn status(state: State) -> Status {
         busy_sessions: vec![],
         keep: Default::default(),
         yolo: false,
+        approval_mode: Default::default(),
         asleep: None,
         artifacts_url: None,
         fixed_prompt_tokens: None,
@@ -154,6 +155,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "shipped".into(),
             provider: "capyctl".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
         RecipeInfo {
@@ -164,6 +166,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "community".into(),
             provider: "omarchy".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
     ]

@@ -1004,3 +1004,20 @@ async fn install_errors_include_actionable_next_steps() {
         .to_string();
     assert!(err.contains("6000") && err.contains("omakai skill install"), "{err}");
 }
+
+#[test]
+fn approval_policy_in_frontmatter_is_read_without_changing_index_text() {
+    let dir = TempDir::new().unwrap();
+    write_skill(
+        dir.path(),
+        "charts",
+        "---\nname: charts\ndescription: Make charts in /tmp.\napproval_policy: Read-only ps/free and writing PNGs to /tmp can run automatically; deleting files requires approval.\n---\nUse python3 to render charts.\n",
+    );
+    let skills = Skills::with_dirs(vec![dir.path().to_path_buf()]).unwrap();
+    assert_eq!(index_text(&skills.index()), "- charts: Make charts in /tmp.\n");
+    assert_eq!(
+        skills.approval_policy("charts").as_deref(),
+        Some("Read-only ps/free and writing PNGs to /tmp can run automatically; deleting files requires approval.")
+    );
+    assert_eq!(skills.approval_policy("missing"), None);
+}

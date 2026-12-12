@@ -39,6 +39,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("sessions", "open an earlier session", Runs::Native),
     ("quit", "leave the chat", Runs::Native),
     ("status", "what is running", Runs::Cli),
+    ("mode", "/mode ask, /mode auto, or /mode yolo: choose how approvals work", Runs::Cli),
     ("yolo", "/yolo on or /yolo off: stop or resume asking for approval", Runs::Cli),
     ("keep", "/keep always or /keep smart: keep the model loaded, or let it sleep", Runs::Alias(&["model", "keep"])),
     ("skill", "/skill list, show, enable, disable, install, remove, new, reload", Runs::Cli),
@@ -52,7 +53,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("spaces", "browse and switch Spaces", Runs::Native),
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
-    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|yolo|read-only", Runs::Cli),
+    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|yolo|read-only", Runs::Cli),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("schedule", "see active schedules, reminders and file watches; pause, run or cancel them", Runs::Native),
     ("schedules", "the same as /schedule", Runs::Native),
@@ -122,6 +123,14 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("remove", "remove <space> <name> and its history"),
         ],
     ),
+    (
+        "mode",
+        &[
+            ("ask", "ask before every state-changing action"),
+            ("auto", "let the CapyCTL decision model decide when to ask"),
+            ("yolo", "stop asking for approval"),
+        ],
+    ),
     ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
     ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
     ("skill", SKILL_WORDS),
@@ -142,7 +151,7 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("enable", "enable <name>"),
             ("disable", "disable <name>"),
             ("remove", "remove <name>: disconnect and delete its key"),
-            ("approvals", "approvals <name> ask, yolo or read-only"),
+            ("approvals", "approvals <name> ask, auto, yolo or read-only"),
         ],
     ),
     ("daemon", &[("status", "is the service running"), ("restart", "restart the service")]),
@@ -150,6 +159,8 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
 /// Most rows the command menu takes above the input.
 pub const MENU_ROWS: usize = 8;
 const SCROLL_STEP: usize = 8;
+/// How many commands and messages wait behind a running turn at most.
+const MAX_QUEUED: usize = 16;
 /// How long a new approval ignores the keyboard. None in tests, which press at once.
 const APPROVAL_GRACE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 0 } else { 800 });
 
@@ -248,6 +259,12 @@ pub struct PanelRequest {
     pub toggle: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingSteer {
+    session: Option<String>,
+    text: String,
+}
+
 #[derive(Debug, Default)]
 pub struct App {
     pub session: Option<String>,
@@ -267,6 +284,7 @@ pub struct App {
     pub context_used: Option<u32>,
     /// The rest of the daemon's status, for the header.
     pub yolo: bool,
+    pub approval_mode: omakai_proto::ApprovalMode,
     pub keep: omakai_proto::KeepMode,
     pub asleep: Option<String>,
     pub skills: Option<usize>,
@@ -320,6 +338,19 @@ pub struct App {
     pub approval_hidden: bool,
     /// The menu row chosen with the arrows. Any edit of the input forgets it.
     menu_pick: Option<usize>,
+    /// Follow-up plain messages submitted before `Event::Session` arrived for the running turn.
+    pending_steers: Vec<String>,
+    /// True once `Event::Session` confirmed the daemon accepted this client's active turn.
+    turn_confirmed: bool,
+    /// `Call::Steer` requests not yet answered, with the session each was for. One the
+    /// daemon does not take runs as the next prompt of that session, and never in another.
+    steer_reqs: std::collections::HashMap<u64, PendingSteer>,
+    /// Plain messages whose live steer raced turn completion and should run next.
+    fallback_prompts: Vec<String>,
+    /// Slash commands (and any prompts submitted after them) queued while a turn is running.
+    queued_commands: VecDeque<String>,
+    /// True while a queued CLI slash command is running, so later queued commands/prompts wait for it.
+    waiting_cli: bool,
 }
 
 impl App {
@@ -834,6 +865,11 @@ impl App {
     }
 
     fn cancel_turn(&mut self) -> Vec<Request> {
+        self.pending_steers.clear();
+        self.steer_reqs.clear();
+        self.fallback_prompts.clear();
+        self.queued_commands.clear();
+        self.waiting_cli = false;
         match (&self.turn, &self.session) {
             (Some(_), Some(session)) => {
                 let session = session.clone();
@@ -841,6 +877,92 @@ impl App {
             }
             _ => vec![],
         }
+    }
+
+    fn start_prompt(&mut self, text: String, append_user: bool) -> Vec<Request> {
+        self.scroll = 0;
+        self.streamed = false;
+        self.turn_confirmed = false;
+        if append_user {
+            self.entries.push(Entry::User(text.clone()));
+        }
+        let request = self.request(Call::Prompt(PromptParams {
+            session: self.session.clone(),
+            text,
+            cwd: self.cwd.clone(),
+            space: self.space.clone(),
+            unattended: None,
+            asking: None,
+        }));
+        self.turn = Some(request.id);
+        vec![request]
+    }
+
+    fn drain_queued(&mut self) -> Vec<Request> {
+        if self.waiting_cli {
+            return vec![];
+        }
+        if !self.fallback_prompts.is_empty() {
+            let follow_up = std::mem::take(&mut self.fallback_prompts).join("\n");
+            return self.start_prompt(follow_up, false);
+        }
+        let mut out = Vec::new();
+        while !self.busy() && !self.waiting_cli {
+            let Some(next) = self.queued_commands.pop_front() else {
+                break;
+            };
+            if let Some(cmd) = next.strip_prefix('/') {
+                let cli_before = self.to_run.len();
+                out.extend(self.slash(cmd.trim()));
+                if self.to_run.len() > cli_before {
+                    // Wait for this CLI command to finish before running queued commands/prompts behind it.
+                    self.waiting_cli = true;
+                    break;
+                }
+            } else {
+                let mut combined = next;
+                while let Some(front) = self.queued_commands.front() {
+                    if front.starts_with('/') {
+                        break;
+                    }
+                    if let Some(more) = self.queued_commands.pop_front() {
+                        combined.push('\n');
+                        combined.push_str(&more);
+                    }
+                }
+                out.extend(self.start_prompt(combined, true));
+            }
+        }
+        out
+    }
+
+    /// Keep `text` to run after what is waiting, and say so with `note`. When too many
+    /// are waiting it stays in the input, so nothing typed is lost without a word.
+    fn queue(&mut self, text: String, note: String) {
+        self.scroll = 0;
+        if self.queued_commands.len() < MAX_QUEUED {
+            self.input.clear();
+            self.queued_commands.push_back(text);
+            self.notice(note);
+        } else {
+            self.input = text;
+            self.notice("Not queued: too many are waiting. Send it again when this turn finishes.");
+        }
+    }
+
+    /// The daemon did not take a message meant for the running turn: that turn had ended,
+    /// or holds as many as it takes. It runs as the next prompt of the same conversation,
+    /// behind whatever is running by now.
+    fn steer_not_taken(&mut self, pending: PendingSteer) -> Vec<Request> {
+        if self.session != pending.session {
+            self.notice(format!("Not sent, because the conversation changed first: {}", pending.text));
+            return vec![];
+        }
+        if self.busy() || self.waiting_cli {
+            self.fallback_prompts.push(pending.text);
+            return vec![];
+        }
+        self.start_prompt(pending.text, false)
     }
 
     fn submit(&mut self) -> Vec<Request> {
@@ -853,6 +975,14 @@ impl App {
             let known = COMMANDS.iter().any(|(n, _, _)| *n == name) || matches!(name, "models" | "q" | "exit");
             if known {
                 self.input.clear();
+                let has_args = command.trim().contains(char::is_whitespace);
+                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "help" | "status" | "doctor" | "artifacts")
+                    || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
+                if (self.busy() || self.waiting_cli) && !immediate {
+                    let note = format!("Queued {text} for when this turn finishes.");
+                    self.queue(text, note);
+                    return vec![];
+                }
                 return self.slash(command.trim());
             }
             // "/etc/hosts, what is this?" is a question, not a command.
@@ -861,24 +991,33 @@ impl App {
                 return vec![];
             }
         }
+        if self.waiting_cli {
+            self.queue(text, "Queued message for after the pending command.".into());
+            return vec![];
+        }
         if self.busy() {
-            // Keep what was typed; it can be sent when the turn ends.
+            self.input.clear();
+            self.scroll = 0;
+            // If a slash command (like `/new`) is already queued ahead, keep ordering by
+            // queueing this follow-up behind it instead of steering the old turn.
+            if !self.queued_commands.is_empty() {
+                self.queue(text, "Queued message for after the pending command.".into());
+                return vec![];
+            }
+            self.entries.push(Entry::User(text.clone()));
+            if self.turn_confirmed
+                && let Some(session) = self.session.clone()
+            {
+                let req = self.request(Call::Steer { session: session.clone(), text: text.clone() });
+                self.steer_reqs.insert(req.id, PendingSteer { session: Some(session), text });
+                return vec![req];
+            }
+            // Held only until the daemon names the session, which is a moment: no limit.
+            self.pending_steers.push(text);
             return vec![];
         }
         self.input.clear();
-        self.scroll = 0;
-        self.streamed = false;
-        self.entries.push(Entry::User(text.clone()));
-        let request = self.request(Call::Prompt(PromptParams {
-            session: self.session.clone(),
-            text,
-            cwd: self.cwd.clone(),
-            space: self.space.clone(),
-            unattended: None,
-            asking: None,
-        }));
-        self.turn = Some(request.id);
-        vec![request]
+        self.start_prompt(text, true)
     }
 
     /// The commands, or the words after one, that start with what is typed so far.
@@ -949,8 +1088,9 @@ impl App {
         self.submit()
     }
 
-    /// The loop ran an `omakai` command for a slash command: show what it printed.
-    pub fn on_command_output(&mut self, output: String) {
+    /// The loop ran an `omakai` command for a slash command: show what it printed,
+    /// and resume draining any queued commands/prompts waiting behind it.
+    pub fn on_command_output(&mut self, output: String) -> Vec<Request> {
         let output = output.trim_end();
         // A command the schedule window started has answered: show its triggers as they are now.
         if let Overlay::Schedule(overlay) = &mut self.overlay {
@@ -958,6 +1098,11 @@ impl App {
         }
         self.entries.push(Entry::Output(if output.is_empty() { "Done.".to_string() } else { output.to_string() }));
         self.scroll = 0;
+        if self.waiting_cli {
+            self.waiting_cli = false;
+            return self.drain_queued();
+        }
+        vec![]
     }
 
     fn slash(&mut self, command: &str) -> Vec<Request> {
@@ -1011,6 +1156,9 @@ impl App {
             ("mcp" | "connectors", _) if !args.is_empty() => {
                 self.run_cli(command, cli(&["mcp"]));
                 return vec![];
+            }
+            ("cancel", _) if self.busy() => {
+                return self.cancel_turn();
             }
             (_, Some(Runs::Cli)) => {
                 self.run_cli(command, cli(&[name]));
@@ -1087,6 +1235,7 @@ impl App {
             }
             "new" => {
                 self.session = None;
+                self.steer_reqs.clear();
                 self.entries.clear();
                 self.approvals.clear();
                 self.cache = None;
@@ -1172,9 +1321,17 @@ impl App {
 
     pub fn on_frame(&mut self, frame: Frame) -> Vec<Request> {
         match frame {
-            Frame::Event { event, .. } => self.on_event(event),
+            Frame::Event { event, .. } => return self.on_event(event),
             Frame::Result { id, result } => return self.on_reply(id, result),
             Frame::Error { id, error } => {
+                if let Some(pending) = self.steer_reqs.remove(&id) {
+                    // No running turn, a full one, or a daemon from before steering.
+                    if matches!(error.code.as_str(), "not_found" | "busy" | "bad_request") {
+                        return self.steer_not_taken(pending);
+                    }
+                    self.entries.push(Entry::Error(error.message));
+                    return vec![];
+                }
                 if self.switch == Some(id) {
                     self.switch = None;
                     if let Overlay::Models(picker) = &mut self.overlay {
@@ -1201,10 +1358,23 @@ impl App {
                         return vec![];
                     }
                 }
+                let mut waiting = false;
                 if self.turn == Some(id) {
                     self.end_turn();
+                    // Whatever failed would most likely fail again, so nothing more is run.
+                    waiting = !(self.pending_steers.is_empty()
+                        && self.fallback_prompts.is_empty()
+                        && self.queued_commands.is_empty()
+                        && self.steer_reqs.is_empty());
+                    self.pending_steers.clear();
+                    self.fallback_prompts.clear();
+                    self.queued_commands.clear();
+                    self.steer_reqs.clear();
                 }
                 self.entries.push(Entry::Error(error.message));
+                if waiting {
+                    self.notice("What you sent while that was running was not taken up. Send it again.");
+                }
             }
         }
         vec![]
@@ -1213,6 +1383,11 @@ impl App {
     /// The daemon closed the connection.
     pub fn on_disconnect(&mut self) {
         self.end_turn();
+        self.pending_steers.clear();
+        self.steer_reqs.clear();
+        self.fallback_prompts.clear();
+        self.queued_commands.clear();
+        self.waiting_cli = false;
         self.state = None;
         if self.mcp_req.take().is_some()
             && let Overlay::Mcp(modal) = &mut self.overlay
@@ -1235,6 +1410,7 @@ impl App {
 
     fn end_turn(&mut self) {
         self.turn = None;
+        self.turn_confirmed = false;
         self.approvals.clear();
         self.secret_requests.clear();
         if matches!(self.overlay, Overlay::SecretPrompt(_)) {
@@ -1251,6 +1427,11 @@ impl App {
         self.state = Some(status.state);
         self.model = status.model;
         self.yolo = status.yolo;
+        self.approval_mode = if status.approval_mode == omakai_proto::ApprovalMode::Ask && status.yolo {
+            omakai_proto::ApprovalMode::Yolo
+        } else {
+            status.approval_mode
+        };
         self.keep = status.keep;
         self.asleep = status.asleep;
         if status.artifacts_url.is_some() {
@@ -1271,9 +1452,29 @@ impl App {
         }
     }
 
-    fn on_event(&mut self, event: Event) {
+    fn on_event(&mut self, event: Event) -> Vec<Request> {
         match event {
-            Event::Session { session } => self.session = Some(session),
+            Event::Session { session } => {
+                self.session = Some(session.clone());
+                if self.turn.is_some() {
+                    self.turn_confirmed = true;
+                    let pending = std::mem::take(&mut self.pending_steers);
+                    if !pending.is_empty() {
+                        let mut out = Vec::with_capacity(pending.len());
+                        for text in pending {
+                            let req = self.request(Call::Steer { session: session.clone(), text: text.clone() });
+                            self.steer_reqs.insert(req.id, PendingSteer { session: Some(session.clone()), text });
+                            out.push(req);
+                        }
+                        return out;
+                    }
+                }
+            }
+            Event::Steered { .. } => {
+                self.streamed = false;
+            }
+            // The turn accepted it and never read it: it runs when the turn ends.
+            Event::SteerReturned { text } => self.fallback_prompts.push(text),
             Event::TextDelta { text } => {
                 self.streamed = true;
                 match self.entries.last_mut() {
@@ -1342,6 +1543,7 @@ impl App {
             }
             Event::Status { status } => self.on_status(status),
         }
+        vec![]
     }
 
     fn on_reply(&mut self, id: u64, reply: Reply) -> Vec<Request> {
@@ -1357,9 +1559,22 @@ impl App {
                 self.end_turn();
                 self.session = Some(session);
                 match stopped {
-                    StopReason::Done => {}
-                    StopReason::Cancelled => self.notice("Stopped."),
-                    StopReason::StepLimit => self.notice("Stopped at the step limit. Send a message to continue."),
+                    StopReason::Done => {
+                        let leftover = std::mem::take(&mut self.pending_steers);
+                        self.fallback_prompts.extend(leftover);
+                        return self.drain_queued();
+                    }
+                    StopReason::Cancelled => {
+                        self.steer_reqs.clear();
+                        self.pending_steers.clear();
+                        self.fallback_prompts.clear();
+                        self.queued_commands.clear();
+                        self.notice("Stopped.");
+                    }
+                    StopReason::StepLimit => {
+                        self.notice("Stopped at the step limit. Send a message to continue.");
+                        return self.drain_queued();
+                    }
                 }
             }
             Reply::Models { models } => match &mut self.overlay {
@@ -1445,6 +1660,7 @@ impl App {
             }
             Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
             Reply::Ok => {
+                self.steer_reqs.remove(&id);
                 if self.skills_reload == Some(id) {
                     self.skills_reload = None;
                 }
@@ -1539,7 +1755,11 @@ impl App {
             (None, None, _) => "no model · choose one with /model".into(),
         };
         let mut second = vec![
-            if self.yolo { "approvals: yolo, nothing is asked".to_string() } else { "approvals: asks first".to_string() },
+            match self.approval_mode {
+                omakai_proto::ApprovalMode::Yolo => "approvals: yolo, nothing is asked".to_string(),
+                omakai_proto::ApprovalMode::Auto => "approvals: auto (decision model)".to_string(),
+                omakai_proto::ApprovalMode::Ask => "approvals: asks first".to_string(),
+            },
             match self.keep {
                 omakai_proto::KeepMode::Smart => "model: sleeps while unused".to_string(),
                 omakai_proto::KeepMode::AlwaysOn => "model: always on".to_string(),
@@ -1714,6 +1934,7 @@ mod tests {
             busy_sessions: vec![],
             keep: Default::default(),
             yolo: false,
+            approval_mode: Default::default(),
             asleep: None,
             artifacts_url: None,
             fixed_prompt_tokens: None,
@@ -1803,10 +2024,30 @@ mod tests {
     }
 
     #[test]
-    fn enter_while_busy_keeps_the_text() {
-        let (mut app, _) = running();
-        assert!(type_text(&mut app, "next thing").is_empty());
-        assert_eq!(app.input, "next thing");
+    fn enter_while_busy_steers_the_running_turn_and_falls_back_on_race() {
+        let (mut app, id) = running();
+        let sent = type_text(&mut app, "next thing");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Steer { session: "s1".into(), text: "next thing".into() });
+        assert_eq!(app.input, "");
+        assert_eq!(app.entries.last(), Some(&Entry::User("next thing".into())));
+
+        // If the turn finished just before the steer arrived (`not_found`), it falls back to
+        // starting a new prompt as soon as the turn finishes without duplicating the user row.
+        let steer_id = sent[0].id;
+        let retry = app.on_frame(Frame::Error {
+            id: steer_id,
+            error: ErrorBody { code: "not_found".into(), message: "Session s1 has no running turn.".into() },
+        });
+        assert!(retry.is_empty(), "waits for the active turn result");
+        let after = app.on_frame(Frame::Result {
+            id,
+            result: Reply::Turn { session: "s1".into(), text: "first done".into(), stopped: StopReason::Done },
+        });
+        assert_eq!(after.len(), 1);
+        let Call::Prompt(p) = &after[0].call else { panic!("expected fallback Prompt, got {:?}", after[0].call) };
+        assert_eq!(p.text, "next thing");
+        assert_eq!(p.session.as_deref(), Some("s1"));
     }
 
     #[test]
@@ -1930,17 +2171,19 @@ mod tests {
     }
 
     #[test]
-    fn slash_new_starts_over_but_not_during_a_turn() {
+    fn slash_new_queues_during_a_turn_and_runs_after() {
         let (mut app, id) = running();
-        type_text(&mut app, "/new");
+        // `/new` while busy is queued; a prompt typed after it waits behind `/new`.
+        assert!(type_text(&mut app, "/new").is_empty());
         assert_eq!(app.session.as_deref(), Some("s1"));
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
-        type_text(&mut app, "/new");
-        assert_eq!(app.session, None);
-        assert_eq!(app.entries, [Entry::Notice("New session.".into())]);
-        let sent = type_text(&mut app, "hi");
-        let Call::Prompt(p) = &sent[0].call else { panic!() };
-        assert_eq!(p.session, None);
+        assert!(type_text(&mut app, "fresh question").is_empty());
+
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        assert_eq!(app.session, None, "/new ran after the turn finished");
+        assert_eq!(after.len(), 1);
+        let Call::Prompt(p) = &after[0].call else { panic!("expected Prompt after /new, got {:?}", after[0].call) };
+        assert_eq!(p.session, None, "follow-up after queued /new starts a fresh session");
+        assert_eq!(p.text, "fresh question");
     }
 
     fn sessions() -> Vec<SessionInfo> {
@@ -2814,5 +3057,133 @@ mod tests {
         // `/schedule log <name>` forwards to `omakai trigger log <name>`.
         assert!(type_text(&mut app, "/schedule log my-tasks-9am").is_empty());
         assert_eq!(app.to_run.pop(), Some(vec!["trigger".into(), "log".into(), "my-tasks-9am".into()]));
+    }
+
+    #[test]
+    fn tui_steering_respects_turn_confirmation_cancel_cli_order_and_old_daemon() {
+        let mut app = App::new(false, None);
+        app.session = Some("resumed-s1".into());
+
+        // Start a turn on a resumed session: before Event::Session confirms our turn,
+        // typing buffers in pending_steers instead of firing Call::Steer prematurely.
+        let reqs = type_text(&mut app, "first question");
+        assert_eq!(reqs.len(), 1);
+        let turn_id = reqs[0].id;
+        assert!(type_text(&mut app, "before confirm").is_empty());
+
+        // Once Event::Session arrives, buffered steers flush with Call::Steer.
+        let flushed = app.on_frame(Frame::Event {
+            id: turn_id,
+            event: Event::Session { session: "resumed-s1".into() },
+        });
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].call, Call::Steer { ref text, .. } if text == "before confirm"));
+
+        // Older daemon returning `bad_request` falls back to running after the turn ends.
+        assert!(app
+            .on_frame(Frame::Error {
+                id: flushed[0].id,
+                error: ErrorBody { code: "bad_request".into(), message: "unknown call".into() },
+            })
+            .is_empty());
+
+        // `/cancel` while busy sends Call::Cancel immediately and drops pending work.
+        let cancel_reqs = type_text(&mut app, "/cancel");
+        assert_eq!(cancel_reqs.len(), 1);
+        assert!(matches!(cancel_reqs[0].call, Call::Cancel { ref session } if session == "resumed-s1"));
+        assert!(app.on_frame(Frame::Result {
+            id: turn_id,
+            result: Reply::Turn { session: "resumed-s1".into(), text: String::new(), stopped: StopReason::Cancelled },
+        }).is_empty());
+
+        // Queued CLI command (`/yolo off`) waits for on_command_output before starting a prompt queued behind it.
+        let reqs2 = type_text(&mut app, "second question");
+        let turn2_id = reqs2[0].id;
+        assert!(type_text(&mut app, "/yolo off").is_empty());
+        assert!(type_text(&mut app, "after yolo").is_empty());
+        let after_turn = app.on_frame(Frame::Result {
+            id: turn2_id,
+            result: Reply::Turn { session: "resumed-s1".into(), text: "ok".into(), stopped: StopReason::Done },
+        });
+        assert!(after_turn.is_empty(), "must wait for queued CLI command before starting prompt");
+        assert_eq!(app.to_run.pop(), Some(vec!["yolo".into(), "off".into()]));
+
+        // Once CLI command finishes, the follow-up prompt starts.
+        let resumed = app.on_command_output("Yolo is off.".into());
+        assert_eq!(resumed.len(), 1);
+        assert!(matches!(resumed[0].call, Call::Prompt(ref p) if p.text == "after yolo"));
+    }
+
+    #[test]
+    fn a_steer_refused_after_the_next_turn_began_runs_after_that_turn() {
+        let (mut app, id) = running();
+        let steer = type_text(&mut app, "one more thing");
+        assert!(matches!(steer[0].call, Call::Steer { .. }));
+        // A command and a message behind it are queued, so the next turn starts by itself.
+        assert!(type_text(&mut app, "/yolo off").is_empty());
+        assert!(type_text(&mut app, "after the command").is_empty());
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let next = app.on_command_output("Yolo is off.".into());
+        let Call::Prompt(p) = &next[0].call else { panic!("{:?}", next[0].call) };
+        assert_eq!(p.text, "after the command");
+
+        // Only now the daemon says the steer found no running turn. It is not dropped: it
+        // waits for the turn that is running by now, and never goes into it.
+        let refused = app.on_frame(Frame::Error {
+            id: steer[0].id,
+            error: ErrorBody { code: "not_found".into(), message: "Session s1 has no running turn to add this to.".into() },
+        });
+        assert!(refused.is_empty());
+        let after = app.on_frame(Frame::Result {
+            id: next[0].id,
+            result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done },
+        });
+        let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
+        assert_eq!((p.text.as_str(), p.session.as_deref()), ("one more thing", Some("s1")));
+    }
+
+    #[test]
+    fn a_steer_refused_because_the_turn_is_full_runs_next() {
+        let (mut app, id) = running();
+        let steer = type_text(&mut app, "one more thing");
+        let refused = app.on_frame(Frame::Error {
+            id: steer[0].id,
+            error: ErrorBody { code: "busy".into(), message: "Session s1 has too many messages waiting.".into() },
+        });
+        assert!(refused.is_empty());
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Error(_))), "it will run, so it is not an error");
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        assert!(matches!(&after[0].call, Call::Prompt(p) if p.text == "one more thing"));
+    }
+
+    #[test]
+    fn a_message_the_turn_hands_back_runs_next_and_a_failed_turn_says_what_was_lost() {
+        let (mut app, id) = running();
+        app.on_frame(Frame::Event { id, event: Event::SteerReturned { text: "too late".into() } });
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
+        assert_eq!(p.text, "too late");
+
+        // The turn that failed runs nothing more, and says so.
+        let id = after[0].id;
+        app.on_frame(Frame::Event { id, event: Event::SteerReturned { text: "again too late".into() } });
+        let failed = app.on_frame(Frame::Error { id, error: ErrorBody { code: "internal".into(), message: "The model call failed.".into() } });
+        assert!(failed.is_empty());
+        let shown: Vec<&Entry> = app.entries.iter().rev().take(2).collect();
+        assert!(matches!(shown[1], Entry::Error(m) if m.contains("model call failed")), "{shown:?}");
+        assert!(matches!(shown[0], Entry::Notice(m) if m.contains("was not taken up") && m.contains("Send it again")), "{shown:?}");
+    }
+
+    #[test]
+    fn a_command_past_the_queue_limit_stays_in_the_input() {
+        let (mut app, _) = running();
+        for _ in 0..MAX_QUEUED {
+            assert!(type_text(&mut app, "/yolo off").is_empty());
+            assert_eq!(app.input, "");
+        }
+        assert!(type_text(&mut app, "/yolo on").is_empty());
+        assert_eq!(app.input, "/yolo on", "what did not fit is still there to send");
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(m)) if m.contains("too many are waiting")));
+        assert_eq!(app.queued_commands.len(), MAX_QUEUED);
     }
 }

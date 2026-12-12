@@ -17,6 +17,8 @@ struct Chat {
     inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
     sent: mpsc::UnboundedSender<String>,
     polls: Mutex<u32>,
+    /// The service shows a menu as buttons to tap.
+    buttons: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -47,6 +49,10 @@ impl Channel for Chat {
     fn max_len(&self) -> usize {
         120
     }
+
+    fn menu_buttons(&self) -> bool {
+        self.buttons.load(Ordering::SeqCst)
+    }
 }
 
 /// A daemon that answers "echo: <text>", after asking for approval when the text says "change".
@@ -65,12 +71,36 @@ struct Daemon {
     slow_picture: Mutex<Option<Duration>>,
     /// The daemon has a live view of the browser to offer.
     offer_live: Mutex<bool>,
+    /// A browser window is actively streaming the live view for this channel.
+    live_viewer_active: Mutex<bool>,
     /// The channel turns the live view was told about, as they began and ended.
     live_turns: Mutex<Vec<String>>,
+    /// A live view is open for the channel: a turn began and its session was not ended.
+    live_open: Mutex<bool>,
+    /// Channel names whose live-view conversation sessions were explicitly ended.
+    ended_sessions: Mutex<Vec<String>>,
     /// Secret entry URL offered for `vault__request` during tests.
     secret_url: Mutex<Option<String>>,
     /// Secret request ids revoked by the runner.
     revoked_secrets: Mutex<Vec<String>>,
+    /// When true, `Host::steer` accepts mid-turn steers and records them in `steers`.
+    accept_steers: Mutex<bool>,
+    /// `(session, text)` pairs received via `Host::steer`.
+    steers: Mutex<Vec<(String, String)>>,
+    /// The channel each steer was sent for.
+    steer_channels: Mutex<Vec<String>>,
+    /// A steer was accepted: a turn that waits for one goes on.
+    steered: Notify,
+    /// What the runner took back with `Host::unsteer`.
+    withdrawn: Mutex<Vec<String>>,
+    /// Spaces returned by `Host::list_spaces` during tests.
+    spaces: Mutex<Vec<omakai_channels::SpaceSummary>>,
+    /// Artifacts per space returned by `Host::list_space_artifacts`.
+    space_artifacts: Mutex<std::collections::HashMap<String, Vec<omakai_channels::ArtifactSummary>>>,
+    /// Optional base URL returned by `Host::artifact_view_url`.
+    artifact_base_url: Mutex<Option<String>>,
+    /// The channels whose artifact links the runner ended.
+    revoked_artifact_links: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -106,6 +136,18 @@ impl Host for Daemon {
                     })
                     .await;
             }
+            if params.text == "browse-done" {
+                let _ = events
+                    .send(Event::ToolStarted {
+                        call_id: "c5".into(),
+                        tool: "browser__close_live".into(),
+                        summary: String::new(),
+                    })
+                    .await;
+                let _ = events
+                    .send(Event::ToolFinished { call_id: "c5".into(), ok: true, preview: String::new() })
+                    .await;
+            }
         }
         // Something follows the browsing: by then the first picture is being taken.
         if params.text.starts_with("browse ") {
@@ -130,6 +172,26 @@ impl Host for Daemon {
             let _ = events.send(Event::SecretRequested { request: req }).await;
             let _ = events.send(Event::SecretResolved { request_id: "sec-1".into(), submitted: true, saved: true }).await;
             return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done });
+        }
+        // The model had finished an answer when a message steered the turn, so it went on.
+        if params.text == "two answers" {
+            let _ = events.send(Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() }).await;
+            return Ok(Reply::Turn { session, text: "Tomorrow it is still nord.".into(), stopped: StopReason::Done });
+        }
+        // The turn accepted a message and handed it back unread, then ended well or failed.
+        if params.text.starts_with("hand back") {
+            let _ = events.send(Event::SteerReturned { text: "the late one".into() }).await;
+            if params.text.ends_with("and fail") {
+                return Err("The model call failed.".into());
+            }
+        }
+        // A tool asks for a secret just after a message was handed to the turn.
+        if params.text == "secret after a message" {
+            self.steered.notified().await;
+            let request = SecretRequest { id: "s2".into(), session: session.clone(), name: "shop".into(), kind: "login".into(), origin: None, username: None, env_var: None, prompt: "Sign in to shop.example".into() };
+            let _ = events.send(Event::SecretRequested { request }).await;
+            let _ = events.send(Event::SecretResolved { request_id: "s2".into(), submitted: false, saved: false }).await;
+            return Ok(Reply::Turn { session, text: "No credential.".into(), stopped: StopReason::Done });
         }
         let mut text = format!("echo: {}", params.text);
         // "secret": a tool asks for one and waits for it, then the work takes a while.
@@ -161,6 +223,24 @@ impl Host for Daemon {
         true
     }
 
+    fn steer(&self, channel: &str, session: &str, text: &str) -> bool {
+        if !*self.accept_steers.lock().unwrap() {
+            return false;
+        }
+        self.steer_channels.lock().unwrap().push(channel.to_string());
+        self.steers.lock().unwrap().push((session.to_string(), text.to_string()));
+        self.steered.notify_one();
+        true
+    }
+
+    fn unsteer(&self, _channel: &str, session: &str) -> Vec<String> {
+        let mut steers = self.steers.lock().unwrap();
+        let taken: Vec<String> = steers.iter().filter(|(s, _)| s == session).map(|(_, text)| text.clone()).collect();
+        steers.retain(|(s, _)| s != session);
+        self.withdrawn.lock().unwrap().extend(taken.clone());
+        taken
+    }
+
     async fn browser_preview(&self) -> Option<Preview> {
         *self.pictures.lock().unwrap() += 1;
         let slow = self.slow_picture.lock().unwrap().take();
@@ -177,17 +257,28 @@ impl Host for Daemon {
 
     fn browser_turn_started(&self, channel: &str, _cancel: CancellationToken, may_control: bool) {
         self.live_turns.lock().unwrap().push(format!("started {channel} control={may_control}"));
+        *self.live_open.lock().unwrap() = true;
     }
 
     fn browser_turn_ended(&self, channel: &str) {
         self.live_turns.lock().unwrap().push(format!("ended {channel}"));
     }
 
-    fn browser_live_url(&self, channel: &str) -> Option<String> {
-        // As the daemon does: a link only while a turn of that channel runs.
-        let turns = self.live_turns.lock().unwrap();
-        let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
-        (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
+    fn browser_session_ended(&self, channel: &str) {
+        self.ended_sessions.lock().unwrap().push(channel.to_string());
+        *self.live_open.lock().unwrap() = false;
+    }
+
+    fn browser_live_url(&self, _channel: &str) -> Option<String> {
+        // As the daemon does: one link from the conversation's first turn until its live
+        // view is ended, between turns too.
+        let open = *self.live_open.lock().unwrap();
+        let ended = self.ended_sessions.lock().unwrap().len();
+        (*self.offer_live.lock().unwrap() && open).then(|| format!("https://box.example/s/view{ended}"))
+    }
+
+    fn browser_has_live_viewer(&self, _channel: &str) -> bool {
+        *self.live_viewer_active.lock().unwrap()
     }
 
     fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
@@ -196,6 +287,24 @@ impl Host for Daemon {
 
     fn revoke_secret_url(&self, request_id: &str) {
         self.revoked_secrets.lock().unwrap().push(request_id.to_string());
+    }
+
+    fn list_spaces(&self) -> Vec<omakai_channels::SpaceSummary> {
+        self.spaces.lock().unwrap().clone()
+    }
+
+    fn list_space_artifacts(&self, space: &str) -> Option<Vec<omakai_channels::ArtifactSummary>> {
+        self.space_artifacts.lock().unwrap().get(space).cloned()
+    }
+
+    fn artifact_view_url(&self, _channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        let base = self.artifact_base_url.lock().unwrap().clone()?;
+        let suffix = file.unwrap_or("index");
+        Some(format!("{base}/a/{space}-{suffix}"))
+    }
+
+    fn revoke_artifact_links(&self, channel: &str) {
+        self.revoked_artifact_links.lock().unwrap().push(channel.to_string());
     }
 }
 
@@ -234,7 +343,7 @@ fn start_with(yolo: bool, previews: bool) -> Setup {
 fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let live = Arc::new(Mutex::new(Live::default()));
     let dir = tempfile::tempdir().unwrap();
@@ -244,12 +353,14 @@ fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo,
+        auto: false,
         read_only,
         previews,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
     Setup { write, sent, daemon, chat, live, stop, _dir: dir }
@@ -288,21 +399,54 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
 }
 
 #[tokio::test]
-async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
+async fn the_live_link_rides_on_every_picture_until_the_page_is_opened() {
     let mut s = start(false);
     *s.daemon.offer_live.lock().unwrap() = true;
     s.say("browse on");
-    // While the turn runs its picture carries the link. The last picture is sent when the
-    // turn is over, and so is the live view: no link that would lead nowhere.
-    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
-    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    // Nobody opened the link, so the chat keeps getting pictures, each carrying it: the
+    // page the agent opened, and the page its click led to just before the answer.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/view1>");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/view1>");
     assert_eq!(s.next().await, "echo: browse on");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
     assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
-    // A turn that never opens a page still ends its live view.
+    // A turn that never opens a page still ends its live view turn.
     s.say("hello");
     assert_eq!(s.next().await, "echo: hello");
     assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    // A later turn of the same conversation is shown too.
+    s.say("browse");
+    assert!(s.next().await.starts_with("[picture, 3 bytes]"));
+    assert!(s.next().await.starts_with("[picture, 3 bytes]"));
+    assert_eq!(s.next().await, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 4);
+    // Sending /new ends the conversation's live browser session immediately.
+    s.say("/new");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    assert!(s.daemon.ended_sessions.lock().unwrap().iter().any(|c| c == "test"));
     s.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_idle_stop_or_cancel_goes_to_the_model_when_no_live_link_was_sent() {
+    // Live view on, but this conversation never browsed: no link reached the chat.
+    let mut s = start(false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    let ended = s.daemon.ended_sessions.lock().unwrap().len();
+    s.say("cancel");
+    assert_eq!(s.next().await, "echo: cancel", "an answer to the model's question is passed on");
+    s.say("stop");
+    assert_eq!(s.next().await, "echo: stop");
+    assert_eq!(s.daemon.ended_sessions.lock().unwrap().len(), ended, "no live view was closed");
+
+    // The same on a channel that shows no pictures at all.
+    let mut plain = start_with(false, false);
+    plain.say("cancel");
+    assert_eq!(plain.next().await, "echo: cancel");
+    s.stop.cancel();
+    plain.stop.cancel();
 }
 
 #[tokio::test]
@@ -421,16 +565,179 @@ async fn no_denies_the_approval() {
 }
 
 #[tokio::test]
-async fn a_second_message_waits_and_stop_cancels() {
+async fn a_second_message_is_queued_and_stop_cancels_both() {
     let mut s = start(false);
     s.say("wait");
+    // Let the first turn start before sending a follow-up and then `stop`.
+    tokio::time::sleep(Duration::from_millis(40)).await;
     s.say("are you there?");
-    assert!(s.next().await.contains("Still working"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
     s.say("stop");
     assert_eq!(s.next().await, "Stopping.");
     assert_eq!(s.next().await, "Stopped.");
     assert!(*s.daemon.cancelled.lock().unwrap());
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn multiple_messages_during_a_turn_are_appended_and_processed_next() {
+    let mut s = start(false);
+    // "browse first" sleeps briefly while the turn runs so follow-up messages arrive mid-turn.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("That is not the event");
+    s.say("Do you see Nike holiday challenge?");
+
+    // Wait for the first turn's preview/answer, then the combined follow-up answer.
+    let mut replies = Vec::new();
+    for _ in 0..8 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") {
+            replies.push(msg);
+            if replies.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            "echo: browse first".to_string(),
+            "echo: That is not the event\nDo you see Nike holiday challenge?".to_string(),
+        ]
+    );
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "That is not the event\nDo you see Nike holiday challenge?");
+    assert_eq!(prompts[1].session.as_deref(), Some("s1"));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn plain_messages_steer_live_while_commands_queue_behind_the_turn() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    // "browse first" stays active briefly while follow-ups arrive.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Plain messages steer the active turn immediately.
+    s.say("Look for 13 Fernando Nona");
+    s.say("Schedule only");
+    // Slash commands queue until the turn finishes, and anything sent after `/new` waits behind it.
+    s.say("/new");
+    s.say("fresh topic");
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") || msg == "Started a new conversation." {
+            seen.push(msg);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "echo: browse first".to_string(),
+            "Started a new conversation.".to_string(),
+            "echo: fresh topic".to_string(),
+        ]
+    );
+    assert_eq!(
+        *s.daemon.steers.lock().unwrap(),
+        [
+            ("s1".to_string(), "Look for 13 Fernando Nona".to_string()),
+            ("s1".to_string(), "Schedule only".to_string()),
+        ]
+    );
+    assert_eq!(*s.daemon.steer_channels.lock().unwrap(), ["test", "test"], "a steer names the channel it is from");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "fresh topic");
+    assert_eq!(prompts[1].session, None, "/new cleared the session before running fresh topic");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn every_answer_of_a_steered_turn_reaches_the_chat() {
+    let mut s = start(false);
+    s.say("two answers");
+    // The second answer refers to the first, so the first must not stay behind.
+    assert_eq!(s.next().await, "It is nord.");
+    assert_eq!(s.next().await, "Tomorrow it is still nord.");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_the_turn_hands_back_runs_next_or_is_reported() {
+    let mut s = start(false);
+    s.say("hand back");
+    assert_eq!(s.next().await, "echo: hand back");
+    assert_eq!(s.next().await, "echo: the late one", "it ran as the next prompt");
+
+    // After a failure nothing more is run, and the person is told what was not taken up.
+    s.say("hand back and fail");
+    assert!(s.next().await.starts_with("That did not work"));
+    let told = s.next().await;
+    assert!(told.contains("was not taken up") && told.contains("Send it again"), "{told}");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_past_the_queue_limit_is_reported_not_dropped() {
+    let mut s = start(false);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // The turn takes no steers here, so each message waits to run next: sixteen fit.
+    for n in 0..17 {
+        s.say(&format!("message {n}"));
+    }
+    let told = s.next().await;
+    assert!(told.contains("not taken up: too many are waiting") && told.contains("Send it again"), "{told}");
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_bare_yes_with_no_question_waiting_stays_out_of_the_turn() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for word in ["yes", "No.", "always"] {
+        s.say(word);
+        assert!(s.next().await.contains("Still working"), "{word}");
+    }
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "a bare answer means nothing to the model");
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "nor does it run as the next prompt");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_that_crossed_a_secret_request_is_taken_back() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("secret after a message");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Sent before the request was known here: it may be the secret itself.
+    s.say("hunter2");
+    assert!(s.next().await.contains("needs a secret"));
+    let told = s.next().await;
+    assert!(told.contains("was not passed on") && !told.contains("hunter2"), "{told}");
+    assert_eq!(s.next().await, "No credential.");
+    assert_eq!(*s.daemon.withdrawn.lock().unwrap(), ["hunter2"]);
+    assert!(s.daemon.steers.lock().unwrap().is_empty());
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "and it does not run as a prompt either");
+    s.stop.cancel();
 }
 
 #[tokio::test]
@@ -595,12 +902,14 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -661,12 +970,14 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -710,7 +1021,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
 async fn read_only_channel_denies_all_approvals_automatically() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -719,12 +1030,14 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: true,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -811,7 +1124,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
         msgs,
         [
             Inbound::text("check disk"),
-            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) },
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
         ]
     );
     assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
@@ -833,7 +1146,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
 async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -842,18 +1155,20 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
     // Orphan button tap when no turn is running must NOT start a turn.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     // Start a real turn that asks for approval `a1`.
     write.send(Ok(Inbound::text("please change it"))).unwrap();
@@ -862,14 +1177,14 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
 
     // Tap with matching `a1` answers `a1` cleanly.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
@@ -881,7 +1196,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 async fn a_question_about_a_site_says_what_each_answer_covers() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -890,12 +1205,14 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo: false,
+        auto: false,
         read_only: false,
         previews: false,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_ask: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1389,12 +1706,14 @@ impl Typing {
             channel: chat.clone(),
             host: daemon.clone(),
             yolo: false,
+            auto: false,
             read_only: false,
             previews: false,
             session_file: dir.path().join("s"),
             new_session_after: Duration::from_secs(3600),
             live: Arc::new(Mutex::new(Live::default())),
             max_backoff: Duration::from_millis(20),
+            on_ask: None,
         };
         tokio::spawn(runner.run(stop.clone()));
         Self { write, sent, chat, daemon, stop, _dir: dir }
@@ -1480,6 +1799,10 @@ async fn the_typing_mark_rests_while_a_secret_is_waited_for() {
     t.say("secret");
     assert!(t.next().await.contains("needs a secret"));
     let resting = t.pings();
+    // Typing in chat while waiting for a secret must never steer the turn or forward text to the model.
+    t.say("my-super-secret-password");
+    assert!(t.next().await.contains("Secure Store"));
+    assert!(t.daemon.steers.lock().unwrap().is_empty(), "must never steer while waiting for a secret");
     tokio::time::sleep(HOURS).await;
     assert_eq!(t.pings(), resting);
 
@@ -1745,4 +2068,597 @@ async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_na
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
     assert!(err.to_string().contains("not a supported media type"), "{err}");
     assert_eq!(seen.lock().unwrap().len(), before + 1);
+}
+
+/// The test chat with room for a whole answer in one message, so a reply can be read at once.
+struct Wide(Arc<Chat>);
+
+#[async_trait]
+impl Channel for Wide {
+    async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+        self.0.receive().await
+    }
+    async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        self.0.send(text).await
+    }
+}
+
+/// A runner in the given mode whose `/mode ask` is recorded instead of written to a file.
+fn start_in_mode(yolo: bool, auto: bool, read_only: bool) -> (Setup, Arc<AtomicUsize>) {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
+    let daemon = Arc::new(Daemon::default());
+    let live = Arc::new(Mutex::new(Live::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let saved = Arc::new(AtomicUsize::new(0));
+    let count = saved.clone();
+    let runner = Runner {
+        name: "test".into(),
+        channel: Arc::new(Wide(chat.clone())),
+        host: daemon.clone(),
+        yolo,
+        auto,
+        read_only,
+        previews: false,
+        session_file: dir.path().join("state/test.session"),
+        new_session_after: Duration::from_secs(3600),
+        live: live.clone(),
+        max_backoff: Duration::from_millis(20),
+        on_ask: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+    (Setup { write, sent, daemon, chat, live, stop, _dir: dir }, saved)
+}
+
+/// Send a message that starts a turn and return how that turn was told to ask.
+async fn asking_of_next_turn(s: &mut Setup, text: &str) -> Option<Asking> {
+    s.say(text);
+    assert_eq!(s.next().await, format!("echo: {text}"));
+    s.daemon.prompts.lock().unwrap().last().unwrap().asking
+}
+
+#[tokio::test]
+async fn a_chat_message_never_makes_its_channel_ask_less() {
+    // Every spelling someone might try, in every mode a channel can be in.
+    let loosening = ["/mode yolo", "/mode auto", "/MODE YOLO", "/mode  Yolo", "/mode auto please", "/mode yolo\n/mode yolo"];
+
+    // From ask: neither auto nor yolo.
+    let (mut s, saved) = start_in_mode(false, false, false);
+    s.say("/mode");
+    let shown = s.next().await;
+    assert!(shown.contains("Mode: ask") && shown.contains("omakai channel approvals test"), "{shown}");
+    for text in loosening {
+        s.say(text);
+        let reply = s.next().await;
+        assert!(reply.contains("Not changed") && reply.contains("omakai channel approvals test"), "{text}: {reply}");
+        assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask), "{text}");
+    }
+    assert_eq!(saved.load(Ordering::SeqCst), 0, "nothing was written to the channel file");
+    s.stop.cancel();
+
+    // From auto: not to yolo. To ask is allowed, written down, and there is no way back.
+    let (mut s, saved) = start_in_mode(false, true, false);
+    s.say("/mode");
+    assert!(s.next().await.contains("Mode: auto"));
+    s.say("/mode yolo");
+    let reply = s.next().await;
+    assert!(reply.contains("Not changed") && reply.contains("omakai channel approvals test yolo"), "{reply}");
+    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Auto));
+    assert_eq!(saved.load(Ordering::SeqCst), 0);
+    s.say("/mode ask");
+    assert!(s.next().await.contains("Mode set to ask"));
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask));
+    s.say("/mode auto");
+    assert!(s.next().await.contains("Not changed"));
+    assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Ask));
+    s.stop.cancel();
+
+    // From yolo: stricter only as far as ask; auto is still the owner's to set.
+    let (mut s, saved) = start_in_mode(true, false, false);
+    s.say("/mode auto");
+    assert!(s.next().await.contains("Not changed"));
+    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Never));
+    s.say("/mode ask");
+    assert!(s.next().await.contains("Mode set to ask"));
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask));
+    s.say("/mode yolo");
+    assert!(s.next().await.contains("Not changed"));
+    assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Ask));
+    s.stop.cancel();
+
+    // Read-only: nothing moves it, not even `ask`, which would let changes be approved.
+    let (mut s, saved) = start_in_mode(false, false, true);
+    s.say("/mode");
+    assert!(s.next().await.contains("Mode: read-only"));
+    for text in ["/mode ask", "/mode auto", "/mode yolo"] {
+        s.say(text);
+        let reply = s.next().await;
+        assert!(reply.contains("read-only") && reply.contains("omakai channel approvals test"), "{text}: {reply}");
+        assert_eq!(asking_of_next_turn(&mut s, "still").await, Some(Asking::ReadOnly), "{text}");
+    }
+    assert_eq!(saved.load(Ordering::SeqCst), 0);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_way() {
+    // A yolo channel whose daemon would take any message into the running turn.
+    let (mut s, saved) = start_in_mode(true, false, false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/mode ask");
+    s.say("/mode yolo");
+    s.say("after");
+
+    let mut replies = Vec::new();
+    while replies.len() < 4 {
+        replies.push(s.next().await);
+    }
+    assert_eq!(replies[0], "echo: browse first");
+    assert!(replies[1].contains("Mode set to ask"), "{replies:?}");
+    assert!(replies[2].contains("Not changed"), "{replies:?}");
+    assert_eq!(replies[3], "echo: after");
+
+    // Neither command, nor the message behind them, was handed to the model as text.
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "{:?}", s.daemon.steers.lock().unwrap());
+    let prompts = s.daemon.prompts.lock().unwrap();
+    let asked: Vec<(String, Option<Asking>)> = prompts.iter().map(|p| (p.text.clone(), p.asking)).collect();
+    // The turn that was running kept the mode it began with; the one from the queue asks.
+    assert_eq!(asked, [("browse first".to_string(), Some(Asking::Never)), ("after".to_string(), Some(Asking::Ask))]);
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn mode_ask_from_the_chat_is_written_to_the_channel_file_and_nothing_looser_is() {
+    use omakai_channels::Manager;
+    use omakai_channels::store::ChannelFile;
+
+    // One channel per starting mode; each receives the same three messages.
+    for (start, end) in [("ask", "ask"), ("auto", "ask"), ("yolo", "ask"), ("read_only", "read_only")] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let poll_c = polls.clone();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let send_c = sends.clone();
+        let (base, _seen) = fake_service_with(move |path, _body| {
+            if path.starts_with("/updates") {
+                if poll_c.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return (200, r#"{"next_offset":1,"entry":[]}"#.into());
+                }
+                let messages: Vec<String> = ["/mode yolo", "/mode auto", "/mode ask", "/mode yolo", "/mode auto"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| {
+                        format!(r#"{{"from":"user:1","id":"m{i}","timestamp":"{i}","type":"text","text":{{"body":"{text}"}}}}"#)
+                    })
+                    .collect();
+                (200, format!(r#"{{"next_offset":1,"entry":[{{"changes":[{{"value":{{"messages":[{}]}}}}]}}]}}"#, messages.join(",")))
+            } else {
+                send_c.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"messages":[{"id":"out"}]}"#.into())
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("channels");
+        let state = dir.path().join("state");
+        let file = ChannelFile { kind: "whatsapp".into(), approvals: start.into(), base_url: base, ..ChannelFile::default() };
+        store::save(&config, "wa", &file).unwrap();
+        store::save_key(&config, "wa", "the-key").unwrap();
+
+        let manager = Manager::in_dirs(Arc::new(Daemon::default()), config.clone(), state);
+        manager.reload();
+        // All five messages were answered before the file is looked at.
+        for _ in 0..500 {
+            if sends.load(Ordering::SeqCst) >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sends.load(Ordering::SeqCst) >= 5, "{start}: the channel answered {} of 5", sends.load(Ordering::SeqCst));
+        assert_eq!(store::load(&config.join("wa.toml")).unwrap().approvals, end, "started as {start}");
+        manager.stop();
+    }
+}
+
+#[tokio::test]
+async fn spaces_command_lists_spaces_resolves_numeric_pick_and_links_artifacts() {
+    use omakai_channels::{ArtifactSummary, SpaceSummary};
+
+    let mut s = start(false);
+    *s.daemon.spaces.lock().unwrap() = vec![
+        SpaceSummary { name: "research".into(), description: "Project notes".into(), artifacts: 2 },
+        SpaceSummary { name: "finance".into(), description: String::new(), artifacts: 1 },
+    ];
+    s.daemon.space_artifacts.lock().unwrap().insert(
+        "research".into(),
+        vec![
+            ArtifactSummary { space: "research".into(), name: "dashboard".into(), format: "html".into(), version: 2 },
+            ArtifactSummary { space: "research".into(), name: "summary".into(), format: "md".into(), version: 1 },
+        ],
+    );
+    *s.daemon.artifact_base_url.lock().unwrap() = Some("https://box.tail.ts.net:8443".into());
+
+    s.say("/spaces");
+    let spaces_reply = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(spaces_reply.contains("1. research (2 artifacts)"), "{spaces_reply}");
+    assert!(spaces_reply.contains("2. finance (1 artifact)"), "{spaces_reply}");
+
+    // Replying `1` opens the first space's artifacts with HTTPS viewer links (no LLM turn started).
+    s.say("1");
+    let artifacts_reply = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(artifacts_reply.contains("dashboard.html (v2) — https://box.tail.ts.net:8443/a/research-dashboard.html"), "{artifacts_reply}");
+    assert!(artifacts_reply.contains("summary.md (v1) — https://box.tail.ts.net:8443/a/research-summary.md"), "{artifacts_reply}");
+    assert!(s.daemon.prompts.lock().unwrap().is_empty(), "/spaces does not invoke the model");
+
+    // Without Tailscale / HTTPS viewer URL, falls back cleanly to listing artifacts + CLI hint.
+    *s.daemon.artifact_base_url.lock().unwrap() = None;
+    s.say("/spaces research");
+    let fallback = format!("{}\n{}", s.next().await, s.next().await);
+    assert!(fallback.contains("dashboard.html (v2)") && fallback.contains("omakaid --tailscale"), "{fallback}");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn skips_chat_snapshots_while_live_viewer_is_active() {
+    let mut s = start_with(false, true);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    *s.daemon.live_viewer_active.lock().unwrap() = true;
+
+    s.say("browse");
+    let reply = s.next().await;
+    assert_eq!(reply, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 0, "no chat snapshot while live viewer is open");
+    // Starting a brand-new conversation clears any prior live session once; ending turn 1 does not.
+    assert_eq!(
+        s.daemon.ended_sessions.lock().unwrap().len(),
+        1,
+        "live session stays open across turns until the task finishes"
+    );
+
+    s.say("browse-done");
+    let reply2 = s.next().await;
+    assert_eq!(reply2, "echo: browse-done");
+    assert_eq!(
+        s.daemon.ended_sessions.lock().unwrap().len(),
+        2,
+        "browser__close_live closes the live view once the completed reply is sent"
+    );
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_callbacks() {
+    use omakai_channels::telegram::Telegram;
+    use omakai_channels::{MenuAction, MenuItem};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_clone = seen.clone();
+    let poll_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_clone = poll_num.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push((path.clone(), body));
+            let resp_body = if path.ends_with("/getUpdates") {
+                let idx = poll_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    r#"{"ok":true,"result":[]}"#.to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            {
+                                "update_id": 50,
+                                "callback_query": {
+                                    "id": "cb-space",
+                                    "from": { "id": 4242 },
+                                    "message": { "chat": { "id": 4242 }, "message_id": 88 },
+                                    "data": "cmd:/spaces research"
+                                }
+                            }
+                        ]
+                    })
+                    .to_string()
+                }
+            } else {
+                r#"{"ok":true,"result":{"message_id":99}}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = Telegram::new("TEST_TOKEN".into(), 4242, &format!("http://{addr}"), dir.path().join("tg.cursor"));
+
+    tg.send_menu(
+        "Spaces",
+        &[
+            MenuItem { label: "research (2 artifacts)".into(), action: MenuAction::Command("/spaces research".into()) },
+            MenuItem { label: "dashboard.html (v2)".into(), action: MenuAction::OpenUrl("https://box.tail.ts.net:8443/a/tok1".into()) },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let msgs = tg.receive().await.unwrap();
+    assert_eq!(
+        msgs,
+        [Inbound { text: String::new(), approval_reply: None, menu_command: Some("/spaces research".into()) }]
+    );
+    server.abort();
+
+    let log = seen.lock().unwrap();
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_TOKEN/sendMessage"
+        && b.contains("\"callback_data\":\"cmd:/spaces research\"")
+        && b.contains("\"web_app\":{\"url\":\"https://box.tail.ts.net:8443/a/tok1\"}")));
+    assert!(log.iter().any(|(p, b)| p == "/botTEST_TOKEN/answerCallbackQuery" && b.contains("cb-space")));
+    assert!(!log.iter().any(|(p, _)| p == "/botTEST_TOKEN/editMessageReplyMarkup"), "menu buttons stay tappable");
+}
+
+#[tokio::test]
+async fn idle_stop_closes_open_live_browser_view_without_starting_a_turn() {
+    let mut s = start_with(false, true);
+    *s.daemon.offer_live.lock().unwrap() = true;
+
+    // The chat is sent the link on a picture, and the person opens it.
+    s.say("browse");
+    assert!(s.next().await.ends_with("<https://box.example/s/view1>"));
+    assert!(s.next().await.ends_with("<https://box.example/s/view1>"));
+    assert_eq!(s.next().await, "echo: browse");
+    *s.daemon.live_viewer_active.lock().unwrap() = true;
+    let before = s.daemon.ended_sessions.lock().unwrap().len();
+    let turns_before = s.daemon.prompts.lock().unwrap().len();
+
+    // Sending `stop` while idle closes the persistent live link without starting a model turn.
+    s.say("stop");
+    assert_eq!(s.next().await, "Closed the live browser view.");
+    assert_eq!(s.daemon.ended_sessions.lock().unwrap().len(), before + 1);
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), turns_before);
+    // The link is gone, so the next `stop` is a message like any other.
+    s.say("stop");
+    assert_eq!(s.next().await, "echo: stop");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let poll_n = Arc::new(AtomicUsize::new(0));
+    let send_n = Arc::new(AtomicUsize::new(0));
+    let poll_c = poll_n.clone();
+    let send_c = send_n.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.starts_with("/updates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    r#"{"next_offset":1,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.IN1","timestamp":"1","type":"text","text":{"body":"hi"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"next_offset":2,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.R1","timestamp":"2","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"👍"}},
+                        {"from":"user:1","id":"wamid.R2","timestamp":"3","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"❤️"}},
+                        {"from":"user:1","id":"wamid.R3","timestamp":"4","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"👎🏻"}},
+                        {"from":"user:1","id":"wamid.R4","timestamp":"5","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"😂"}},
+                        {"from":"user:1","id":"wamid.R5","timestamp":"6","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":""}},
+                        {"from":"user:1","id":"wamid.R6","timestamp":"7","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":"👍"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            }
+        } else {
+            let n = send_c.fetch_add(1, Ordering::SeqCst);
+            let id = match n {
+                0 => "wamid.APPR1",
+                1 => "wamid.APPR2",
+                _ => "wamid.MSG3",
+            };
+            (200, format!(r#"{{"messages":[{{"id":"{id}"}}]}}"#))
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    chat.send_approval("a1", "Allow command 1?").await.unwrap();
+    chat.send_approval("a2", "Allow command 2?").await.unwrap();
+    chat.send("Want me to open it?").await.unwrap();
+
+    let before_poll = seen.lock().unwrap().len();
+    let got = chat.receive().await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
+            Inbound::text("[Reacted 👍]"),
+        ]
+    );
+
+    // No "I can only read text messages for now." fallback was sent for any reaction.
+    let after = seen.lock().unwrap();
+    let extra_posts: Vec<_> = after[before_poll..]
+        .iter()
+        .filter(|(head, _)| head.starts_with("POST /messages "))
+        .collect();
+    assert!(extra_posts.is_empty(), "reactions must not trigger unreadable-message reply: {extra_posts:?}");
+}
+
+fn one_space(s: &Setup) {
+    use omakai_channels::{ArtifactSummary, SpaceSummary};
+    *s.daemon.spaces.lock().unwrap() = vec![SpaceSummary { name: "research".into(), description: String::new(), artifacts: 1 }];
+    s.daemon.space_artifacts.lock().unwrap().insert(
+        "research".into(),
+        vec![ArtifactSummary { space: "research".into(), name: "note".into(), format: "md".into(), version: 1 }],
+    );
+    *s.daemon.artifact_base_url.lock().unwrap() = Some("https://b.example".into());
+}
+
+#[tokio::test]
+async fn a_number_is_a_menu_choice_only_for_the_message_right_after_a_text_menu() {
+    let mut s = start(false);
+    one_space(&s);
+
+    // No menu was shown: a number is a message like any other.
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+
+    // Any other message ends the menu, and the number after it goes to the model.
+    s.say("/spaces");
+    assert!(s.next().await.contains("1. research (1 artifact)"));
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+
+    // A number outside the menu gets another try; the right one opens the Space.
+    s.say("/spaces");
+    s.next().await;
+    s.say("7");
+    assert_eq!(s.next().await, "Choose a number from 1 to 1, or send /spaces.");
+    s.say("1");
+    let artifacts = s.next().await;
+    assert!(artifacts.contains("note.md (v1)") && artifacts.contains("1. All spaces"), "{artifacts}");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3, "a menu choice starts no turn");
+
+    // A menu left alone runs out: the number is a message again.
+    s.say("/spaces");
+    s.next().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_number_is_never_a_menu_choice_where_the_menu_has_buttons() {
+    let mut s = start(false);
+    one_space(&s);
+    s.chat.buttons.store(true, Ordering::SeqCst);
+    s.say("/spaces");
+    s.next().await;
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    // The singular is not a command here: it is the bar widget's word for picking a Space.
+    s.say("/space");
+    assert_eq!(s.next().await, "echo: /space");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn artifact_links_end_with_a_fresh_conversation_and_with_the_channel() {
+    let mut s = start(false);
+    s.say("/new");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    assert_eq!(*s.daemon.revoked_artifact_links.lock().unwrap(), ["test"]);
+
+    // The loop stopping is what removing or disabling a channel does.
+    s.stop.cancel();
+    for _ in 0..200 {
+        if s.daemon.revoked_artifact_links.lock().unwrap().len() == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the links were not ended when the channel stopped");
+}
+
+#[tokio::test]
+async fn spaces_and_a_menu_number_sent_while_a_turn_runs_wait_and_are_never_steered() {
+    let mut s = start(false);
+    one_space(&s);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    // The turn stays busy for a while, so what follows arrives while it runs.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/spaces");
+    s.say("1");
+    s.say("what is in there?");
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if !msg.starts_with("[picture") {
+            seen.push(msg);
+            if seen.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen[0], "echo: browse first");
+    assert!(seen[1].contains("1. research (1 artifact)"), "the menu came after the turn: {}", seen[1]);
+    assert!(seen[2].contains("note.md (v1)"), "the number chose from that menu: {}", seen[2]);
+    assert_eq!(seen[3], "echo: what is in there?");
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "neither the command nor the number went into the turn");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["browse first", "what is in there?"]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_turn_started_from_the_queue_forgets_the_menu_before_it() {
+    let mut s = start(false);
+    one_space(&s);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+
+    // `/spaces` and a message behind it wait for the turn; the message then starts a turn
+    // by itself, and a number sent after that is a message, not a choice from the old menu.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/spaces");
+    s.say("tell me more");
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if !msg.starts_with("[picture") {
+            seen.push(msg);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert!(seen[1].contains("1. research (1 artifact)"), "{seen:?}");
+    assert_eq!(seen[2], "echo: tell me more");
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    s.stop.cancel();
 }

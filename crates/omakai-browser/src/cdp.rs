@@ -206,6 +206,19 @@ impl CdpClient {
         self.takeover.load(Ordering::Acquire)
     }
 
+    /// True when the configured CDP endpoint is on loopback (`127.0.0.1`, `[::1]`, or `localhost`).
+    /// `browser__fill_login` refuses non-loopback CDP endpoints because `ws://` is unencrypted.
+    pub(crate) fn is_loopback_cdp(&self) -> bool {
+        reqwest::Url::parse(self.config.cdp_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn active_tab_id(&self) -> Option<String> {
+        self.active_target.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// Hand the browser to the person in the live viewer. Returns once no tool call is in
     /// the middle of acting on the page, so the agent and the person never drive it at the
     /// same time; false (and nothing changed) when a call does not finish within `wait`.
@@ -324,14 +337,22 @@ impl CdpClient {
     }
 
     /// Forward a vertical scroll delta from the live viewer to the managed browser.
-    pub(crate) async fn dispatch_scroll(&self, delta_y: f64, cancel: &CancellationToken) -> Result<()> {
+    pub(crate) async fn dispatch_scroll(
+        &self,
+        nx: f64,
+        ny: f64,
+        delta_y: f64,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let page = self.managed_active_page(cancel).await?;
         let (w, h) = self.viewport_size(&page, cancel).await;
+        let x = (nx.clamp(0.0, 1.0) * w).round();
+        let y = (ny.clamp(0.0, 1.0) * h).round();
         let dy = delta_y.clamp(-1200.0, 1200.0);
         self.send_cdp(
             &page,
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": (w / 2.0).round(), "y": (h / 2.0).round(), "deltaX": 0, "deltaY": dy }),
+            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy }),
             cancel,
         )
         .await?;

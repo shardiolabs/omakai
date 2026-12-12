@@ -291,6 +291,26 @@ async fn wrapped_commands_are_classified_by_what_they_run() {
 }
 
 #[tokio::test]
+async fn a_window_or_a_keyword_is_no_way_around_what_auto_mode_may_not_answer() {
+    let machine = Machine::new();
+    let tools = machine.tools().await;
+    for command in [
+        "launch tui omakai mode yolo",
+        "launch terminal crontab -e",
+        "launch floating terminal with presentation 'echo true >> ~/.bashrc'",
+    ] {
+        let decision = tools[0].risk(&json!({ "command": command }));
+        assert_eq!(decision.risk, Risk::Ask, "{command}");
+        assert!(!decision.auto_judgeable, "{command}");
+    }
+    assert!(tools[0].risk(&json!({ "command": "launch tui btop" })).auto_judgeable);
+
+    let decision = tools[1].risk(&json!({ "args": "keyword source ~/.config/omakai/x.conf" }));
+    assert!(decision.risk != Risk::ReadOnly);
+    assert!(!decision.auto_judgeable);
+}
+
+#[tokio::test]
 async fn launch_routes_run_detached() {
     let machine = Machine::new();
     let log = machine.dir.path().join("launched");

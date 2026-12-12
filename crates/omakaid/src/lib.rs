@@ -3,6 +3,7 @@
 
 mod hub;
 pub mod keeper;
+mod self_tools;
 mod server;
 
 pub use hub::Hub;
@@ -29,6 +30,19 @@ pub(crate) struct Hidden {
     pub(crate) name: &'static str,
     /// Whether loading it says it is disabled, rather than that it does not exist.
     says_disabled: bool,
+}
+
+impl Hidden {
+    /// What anything that is asked for this skill by name answers, so `load_skill` and
+    /// the skill tools cannot disagree about whether it exists.
+    pub(crate) fn refusal(&self) -> String {
+        let name = self.name;
+        if self.says_disabled {
+            format!("Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid.")
+        } else {
+            format!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.")
+        }
+    }
 }
 
 /// The skills that belong to a feature this configuration has turned off. The model's
@@ -72,12 +86,7 @@ impl SkillSource for FilteredSkills {
 
     fn load(&self, name: &str) -> Result<String> {
         if let Some(hidden) = self.hidden(name) {
-            if hidden.says_disabled {
-                anyhow::bail!(
-                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
-                );
-            }
-            anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            anyhow::bail!(hidden.refusal());
         }
         self.inner.load(name)
     }
@@ -93,6 +102,13 @@ impl SkillSource for FilteredSkills {
 
     fn refresh_if_changed(&self) -> Result<bool> {
         self.inner.refresh_if_changed()
+    }
+
+    fn approval_policy(&self, name: &str) -> Option<String> {
+        if self.hidden(name).is_some() {
+            return None;
+        }
+        self.inner.approval_policy(name)
     }
 }
 
@@ -111,6 +127,43 @@ fn adopt_channel_sessions(store: &omakai_agent::Store) {
         if let Err(e) = store.adopt_channel_session(id.trim(), name) {
             tracing::warn!("cannot label the session of channel {name}: {e:#}");
         }
+    }
+}
+
+/// Adapter connecting `omakai-browser`'s origin-checked `browser__fill_login` tool
+/// to the daemon's local credential vault without adding a crate dependency between them.
+struct VaultLoginProvider(Arc<omakai_vault::Vault>);
+
+#[async_trait::async_trait]
+impl omakai_browser::LoginProvider for VaultLoginProvider {
+    fn check_login(
+        &self,
+        session: Option<&str>,
+        entry: &str,
+        target_url: &str,
+    ) -> std::result::Result<omakai_browser::LoginMeta, String> {
+        let (origin, username, revision) = self
+            .0
+            .check_login_for_origin(session, entry, target_url)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(omakai_browser::LoginMeta { origin, username, revision })
+    }
+
+    async fn resolve_login(
+        &self,
+        session: &str,
+        entry: &str,
+        target_url: &str,
+    ) -> std::result::Result<omakai_browser::ResolvedLogin, String> {
+        let (meta, password, revision) = self
+            .0
+            .login_for_origin_in_session(session, entry, target_url)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let origin = meta
+            .origin
+            .ok_or_else(|| format!("vault login `{entry}` has no bound origin"))?;
+        Ok(omakai_browser::ResolvedLogin { origin, username: meta.username, password, revision })
     }
 }
 
@@ -135,7 +188,12 @@ pub async fn build(config: Config) -> Result<Built> {
     let hub = Hub::new(&config);
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
-    let browser = omakai_browser::BrowserHost::new(&config);
+    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
+    let login_provider = config
+        .vault
+        .enabled
+        .then(|| Arc::new(VaultLoginProvider(vault_store.clone())) as Arc<dyn omakai_browser::LoginProvider>);
+    let browser = omakai_browser::BrowserHost::new_with_logins(&config, login_provider);
     browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config(&config)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
@@ -150,7 +208,6 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
-    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
     let vault = omakai_vault::VaultHost::with_vault_and_requester(&config, vault_store.clone(), Some(hub.clone()));
     if config.vault.enabled {
         let hub_for_secret = hub.clone();
@@ -229,6 +286,10 @@ pub async fn build(config: Config) -> Result<Built> {
         }));
     }
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
+    // Only with `[spaces] remote_view`: without a provider the live server has no `/a/` route.
+    if config.spaces.remote_view {
+        browser.set_artifact_provider(Arc::new(SpacesArtifactProvider(spaces.clone())));
+    }
     let artifact_server = if config.spaces.artifact_server {
         match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
             Ok(srv) => {
@@ -246,36 +307,68 @@ pub async fn build(config: Config) -> Result<Built> {
     let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
     hub.set_artifacts_url(artifacts_url.clone());
     let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
-    // With the Space tools off, the model is offered nothing about Spaces: the answers of
-    // `find_tools` stay what they were.
-    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![mcp.clone(), browser.clone(), vault];
-    if config.spaces.tools {
-        deferred.push(spaces_host);
-    }
-    let spaces_for_ctx = spaces.clone();
-    let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
-        config: config.clone(),
-        store,
-        models: models.clone(),
-        core_tools,
-        deferred,
-        skills: model_skills,
-        approver: hub.clone(),
-        hints: Some(hints),
-        context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
-        space_context: Some(Arc::new(move |name: &str| {
-            spaces_for_ctx.context_block(name).unwrap_or_default()
-        })),
-    }));
-
     let keeper = {
         let model_config = config.model.clone();
         let config = config.clone();
         let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
         keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
     };
-    let daemon =
-        Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
+    let self_tools = self_tools::SelfTools::new(
+        config.clone(),
+        hub.clone(),
+        models.clone(),
+        mcp.clone(),
+        skills.clone(),
+        store.clone(),
+        keeper.clone(),
+    );
+    // With the Space tools off, the model is offered nothing about Spaces: the answers of
+    // `find_tools` stay what they were.
+    // An MCP server's tools pass through `Shadowed`, so none of them can take the name of
+    // one of Omakai's own management tools.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![
+        Arc::new(self_tools::Shadowed::new(mcp.clone(), self_tools.clone())),
+        browser.clone(),
+        vault,
+        Arc::new(self_tools.clone()),
+    ];
+    if config.spaces.tools {
+        deferred.push(spaces_host);
+    }
+    let spaces_for_ctx = spaces.clone();
+    let judge = Arc::new(omakai_model::CapyctlDecisionJudge::from_config(&config.approvals.decision, &config.capyctl));
+    let agent = Arc::new(
+        omakai_agent::Agent::new(omakai_agent::AgentDeps {
+            config: config.clone(),
+            store,
+            models: models.clone(),
+            core_tools,
+            deferred,
+            skills: model_skills,
+            approver: hub.clone(),
+            hints: Some(hints),
+            context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+            space_context: Some(Arc::new(move |name: &str| {
+                spaces_for_ctx.context_block(name).unwrap_or_default()
+            })),
+        })
+        .with_judge(judge),
+    );
+
+    let daemon = Daemon::new(Parts {
+        config: config.clone(),
+        hub: hub.clone(),
+        agent: agent.clone(),
+        models: models.clone(),
+        mcp: mcp.clone(),
+        browser: browser.clone(),
+        spaces: spaces.clone(),
+        skills,
+        keeper: keeper.clone(),
+    });
+    if let Some(channels) = daemon.channels() {
+        self_tools.set_channels(channels);
+    }
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
@@ -331,6 +424,111 @@ pub(crate) async fn prime(
     }
 }
 
+/// Read-only adapter exposing Space artifacts to `omakai-browser`'s authenticated `/a/<token>`
+/// remote viewer without coupling `omakai-browser` to `omakai-spaces`.
+struct SpacesArtifactProvider(Arc<omakai_spaces::Spaces>);
+
+impl SpacesArtifactProvider {
+    /// Resolve `space`'s `artifacts/` directory and verify neither the Space folder nor its
+    /// `artifacts/` folder is a symlink pointing outside `spaces_root/<space>/artifacts`.
+    fn contained_artifacts_dir(&self, space: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        omakai_spaces::check_slug(space).ok()?;
+        let canonical_root = std::fs::canonicalize(self.0.root()).ok()?;
+        let expected_space = canonical_root.join(space);
+        let canonical_space = std::fs::canonicalize(self.0.root().join(space)).ok()?;
+        if canonical_space != expected_space {
+            return None;
+        }
+        let expected_artifacts = canonical_space.join("artifacts");
+        let canonical_artifacts = std::fs::canonicalize(&expected_artifacts).ok()?;
+        if canonical_artifacts != expected_artifacts {
+            return None;
+        }
+        Some((canonical_space, canonical_artifacts))
+    }
+
+    fn contained_file(&self, space: &str, file: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') || file.contains('\0') {
+            return None;
+        }
+        let (canonical_space, canonical_dir) = self.contained_artifacts_dir(space)?;
+        let canonical_file = std::fs::canonicalize(canonical_dir.join(file)).ok()?;
+        if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+            return None;
+        }
+        Some((canonical_space, canonical_file))
+    }
+}
+
+impl omakai_browser::ArtifactProvider for SpacesArtifactProvider {
+    fn space_json(&self, space: &str) -> Option<serde_json::Value> {
+        omakai_spaces::check_slug(space).ok()?;
+        let detail = self.0.get_space(space).ok()??;
+        // The viewer is outside this machine. It gets what it shows and nothing else: the
+        // stored records also hold absolute paths (the home directory, the user name) and
+        // the Space's working directory.
+        let artifacts: Vec<serde_json::Value> = detail
+            .artifacts
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "name": a.name,
+                    "format": a.format,
+                    "version": a.version,
+                    "updated_at": a.updated_at,
+                    "bytes": a.bytes,
+                })
+            })
+            .collect();
+        Some(serde_json::json!({
+            "space": { "name": detail.info.name },
+            "artifacts": artifacts,
+        }))
+    }
+
+    fn read_file(&self, space: &str, file: &str) -> Option<omakai_browser::ArtifactFile> {
+        let (_space_dir, canonical_file) = self.contained_file(space, file)?;
+        let bytes = std::fs::read(&canonical_file).ok()?;
+        let content_type = match canonical_file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "html" | "htm" => "text/html; charset=utf-8",
+            "json" => "application/json; charset=utf-8",
+            "js" | "mjs" => "application/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "svg" => "image/svg+xml",
+            "csv" => "text/csv; charset=utf-8",
+            "md" | "markdown" => "text/markdown; charset=utf-8",
+            "yaml" | "yml" => "text/yaml; charset=utf-8",
+            _ => "text/plain; charset=utf-8",
+        };
+        Some(omakai_browser::ArtifactFile { content_type, bytes })
+    }
+
+    fn diff_file(&self, space: &str, file: &str) -> Option<String> {
+        let (_canonical_space, canonical_file) = self.contained_file(space, file)?;
+        let canonical_artifacts = canonical_file.parent()?;
+        // Also ensure `artifacts/.history/` and every revision file for this artifact stay strictly inside this Space.
+        let history_dir = canonical_artifacts.join(".history");
+        if history_dir.exists() {
+            let canonical_history = std::fs::canonicalize(&history_dir).ok()?;
+            if canonical_history != history_dir {
+                return None;
+            }
+            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+            let prefix = format!("{stem}.v");
+            let rd = std::fs::read_dir(&canonical_history).ok()?;
+            for entry in rd.flatten() {
+                if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                    let target = std::fs::canonicalize(entry.path()).ok()?;
+                    if !target.starts_with(&canonical_history) || !target.is_file() {
+                        return None;
+                    }
+                }
+            }
+        }
+        self.0.diff_artifact(space, file, None, None).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +547,9 @@ mod tests {
         }
         fn reload(&self) -> Result<()> {
             Ok(())
+        }
+        fn approval_policy(&self, name: &str) -> Option<String> {
+            Some(format!("policy for {name}"))
         }
     }
 
@@ -370,6 +571,9 @@ mod tests {
         let browser = filtered.load(BROWSER_SKILL).unwrap_err().to_string();
         assert!(browser.contains("No skill named"), "{browser}");
         assert_eq!(filtered.load("other").unwrap(), "body of other");
+        assert_eq!(filtered.approval_policy("other").as_deref(), Some("policy for other"));
+        assert_eq!(filtered.approval_policy(BROWSER_SKILL), None);
+        assert_eq!(filtered.approval_policy(VAULT_SKILL), None);
 
         config.vault.enabled = true;
         assert_eq!(names(&config), [VAULT_SKILL, "other"]);
@@ -386,5 +590,72 @@ mod tests {
         assert!(filtered.load(ROOT_SKILL).unwrap_err().to_string().contains("No skill named"));
         config.sudo.enabled = true;
         assert!(hidden_skills(&config).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spaces_artifact_provider_blocks_symlink_escapes_across_files_spaces_and_history() {
+        use omakai_browser::ArtifactProvider;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spaces_root = dir.path().join("spaces");
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "top-secret").unwrap();
+
+        let spaces = Arc::new(omakai_spaces::Spaces::new(spaces_root.clone()));
+        spaces.create_space("alpha", "Alpha", None, None).unwrap();
+        spaces.create_space("beta", "Beta", None, None).unwrap();
+        spaces.write_artifact("alpha", "note", "md", None, "v1\n", None).unwrap();
+        spaces.write_artifact("alpha", "note", "md", None, "v2\n", None).unwrap();
+        spaces.write_artifact("beta", "secret", "txt", None, "beta-only", None).unwrap();
+
+        let provider = SpacesArtifactProvider(spaces.clone());
+        assert_eq!(provider.read_file("alpha", "note.md").unwrap().bytes, b"v2\n");
+        assert!(provider.diff_file("alpha", "note.md").unwrap().contains("+ v2"));
+
+        // 1. Symlinked file inside alpha/artifacts pointing outside spaces root.
+        let escape_file = spaces_root.join("alpha/artifacts/leak.txt");
+        symlink(&outside, &escape_file).unwrap();
+        assert!(provider.read_file("alpha", "leak.txt").is_none());
+        assert!(provider.diff_file("alpha", "leak.txt").is_none());
+
+        // 2. Symlinked artifacts/.history revision file pointing outside alpha/artifacts/.history.
+        let hist_v1 = spaces_root.join("alpha/artifacts/.history/note.v1.md");
+        std::fs::remove_file(&hist_v1).unwrap();
+        symlink(&outside, &hist_v1).unwrap();
+        assert!(provider.diff_file("alpha", "note.md").is_none());
+
+        // 3. Symlinked artifacts/ directory pointing to another Space's artifacts/.
+        spaces.create_space("gamma", "Gamma", None, None).unwrap();
+        let gamma_art = spaces_root.join("gamma/artifacts");
+        std::fs::remove_dir_all(&gamma_art).unwrap();
+        symlink(spaces_root.join("beta/artifacts"), &gamma_art).unwrap();
+        assert!(provider.read_file("gamma", "secret.txt").is_none());
+    }
+
+    #[test]
+    fn the_remote_viewer_is_told_no_path_on_this_machine() {
+        use omakai_browser::ArtifactProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spaces");
+        let spaces = Arc::new(omakai_spaces::Spaces::new(root.clone()));
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        spaces.create_space("alpha", "Alpha", Some(cwd.to_string_lossy().into_owned()), None).unwrap();
+        spaces.write_artifact("alpha", "note", "md", Some("A title"), "hello\n", Some("a summary")).unwrap();
+
+        let json = SpacesArtifactProvider(spaces).space_json("alpha").unwrap();
+        let text = json.to_string();
+        let tmp = dir.path().to_string_lossy().into_owned();
+        assert!(!text.contains(&tmp), "an absolute path reached the viewer: {text}");
+        assert!(!text.contains("path") && !text.contains("cwd"), "{text}");
+        assert_eq!(json["space"], serde_json::json!({ "name": "alpha" }));
+        let art = &json["artifacts"][0];
+        let mut keys: Vec<&str> = art.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bytes", "format", "name", "updated_at", "version"]);
+        assert_eq!((art["name"].as_str(), art["format"].as_str(), art["version"].as_u64(), art["bytes"].as_u64()), (Some("note"), Some("md"), Some(1), Some(6)));
     }
 }

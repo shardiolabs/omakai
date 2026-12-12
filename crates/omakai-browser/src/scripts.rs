@@ -37,13 +37,27 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   const attr = (el, k) => String((proto ? proto.getAttribute.call(el, k) : el.getAttribute(k)) || "");
   const fields = form => Array.from(proto ? proto.querySelectorAll.call(form, "input,textarea") : form.querySelectorAll("input,textarea"));
   const SECRET = /pass|pwd|secret|token|otp|2fa|mfa|\bpin\b|one.?time|verif|security.?code|auth.?code|cvv|cvc|card|iban|ssn|social.?security|api.?key|private.?key|seed.?phrase|recovery/i;
+  const inputProto = typeof HTMLInputElement !== "undefined" && HTMLInputElement.prototype;
+  const filesDesc = inputProto && Object.getOwnPropertyDescriptor(inputProto, "files");
+  const hasSelectedFile = el => {
+    try {
+      const files = filesDesc && filesDesc.get ? filesDesc.get.call(el) : el.files;
+      return !(files && typeof files.length === "number" && files.length === 0);
+    } catch (_) {
+      return true;
+    }
+  };
   // Whether a field takes a password, a code, a card or a file. Decided from its attributes
-  // alone, never from what it holds.
-  const secretField = el => {
+  // alone, never from what it holds (except checking whether a sibling file input has a file).
+  const secretField = (el, inFormCheck) => {
     const tag = String(el.tagName || "").toLowerCase();
     if (tag !== "input" && tag !== "textarea") return false;
     const type = attr(el, "type").toLowerCase();
-    if (type === "password" || type === "file") return true;
+    if (type === "password") return true;
+    // Direct interaction with a file input always asks. A sibling empty file input inside a
+    // search or composer form holds no file and cannot upload anything on submit, whereas one
+    // with a selected file keeps the whole form guarded.
+    if (type === "file") return !inFormCheck || hasSelectedFile(el);
     // A hidden field is the page's own (a request token), not something a person enters.
     if (type === "hidden") return false;
     if (/password|one-time-code|cc-|webauthn/.test(attr(el, "autocomplete").toLowerCase())) return true;
@@ -55,9 +69,9 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   // sends the secret. Anything that cannot be read counts as secret.
   const guarded = (el, form) => {
     try {
-      if (secretField(el)) return true;
+      if (secretField(el, false)) return true;
       if (!form) return false;
-      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(secretField));
+      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(f => secretField(f, true)));
       return secretForms.get(form);
     } catch (_) {
       return true;
@@ -138,6 +152,7 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
 
 /// Snapshot fingerprint verified in-page right before clicking or typing so a hostile page
 /// cannot move `data-omakai-ref` onto a different element between snapshot and action.
+#[derive(Clone, Copy)]
 pub(crate) struct ExpectedRef<'a> {
     pub(crate) url: &'a str,
     pub(crate) tag: &'a str,
@@ -288,6 +303,308 @@ pub(crate) fn type_js(
     )
 }
 
+/// Atomically verify page URL, exact canonical origin, form action origin, effective form
+/// method (never GET, for the password or the username: GET puts what was typed into the
+/// address), submitter identity, and element fingerprints BEFORE writing either field, then fill
+/// the fields and recheck destination/method immediately before submitting. If that recheck
+/// fails the password field is emptied again. Never returns field values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_login_js(
+    expected_url: &str,
+    expected_origin: &str,
+    password_target: Option<(u64, ExpectedRef<'_>, &str)>,
+    username_target: Option<(u64, ExpectedRef<'_>, &str)>,
+    submit_target: Option<(u64, ExpectedRef<'_>)>,
+    submit: bool,
+) -> String {
+    let url_json = serde_json::to_string(expected_url).unwrap_or_else(|_| "\"\"".into());
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
+
+    let user_validate = match username_target {
+        Some((u_ref, u_exp, _)) => {
+            let u_tag = serde_json::to_string(u_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let u_label = serde_json::to_string(u_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let u_href = serde_json::to_string(u_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  userEl = document.querySelector('[data-omakai-ref="{u_ref}"]');
+  if (!userEl) return {{ ok: false, error: "Username input not found. Run browser__snapshot again." }};
+  if (!matchesRef(userEl, {u_tag}, {u_label}, {u_href})) {{
+    return {{ ok: false, error: "Username input ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (userEl.tagName.toLowerCase() !== "input" || String(userEl.type || "text").toLowerCase() === "password") {{
+    return {{ ok: false, error: "Username target must be a non-password input element." }};
+  }}
+  userForm = ownerForm(userEl);"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let pw_validate = match password_target {
+        Some((pw_ref, pw_exp, _)) => {
+            let pw_tag = serde_json::to_string(pw_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let pw_label = serde_json::to_string(pw_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let pw_href = serde_json::to_string(pw_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  pwEl = document.querySelector('[data-omakai-ref="{pw_ref}"]');
+  if (!pwEl) return {{ ok: false, error: "Password input not found. Run browser__snapshot again." }};
+  if (!matchesRef(pwEl, {pw_tag}, {pw_label}, {pw_href})) {{
+    return {{ ok: false, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (pwEl.tagName.toLowerCase() !== "input" || String(pwEl.type || "").toLowerCase() !== "password") {{
+    return {{ ok: false, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
+  }}
+  pwForm = ownerForm(pwEl);"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let submit_validate = match submit_target {
+        Some((s_ref, s_exp)) => {
+            let s_tag = serde_json::to_string(s_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let s_label = serde_json::to_string(s_exp.label).unwrap_or_else(|_| "\"\"".into());
+            let s_href = serde_json::to_string(s_exp.href).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  submitEl = document.querySelector('[data-omakai-ref="{s_ref}"]');
+  if (!submitEl) return {{ ok: false, error: "Submit element not found. Run browser__snapshot again." }};
+  if (!matchesRef(submitEl, {s_tag}, {s_label}, {s_href})) {{
+    return {{ ok: false, error: "Submit element ref changed since snapshot. Run browser__snapshot again." }};
+  }}
+  if (!isSubmitControl(submitEl)) {{
+    return {{ ok: false, error: "Refused: submit_ref must point to a button or submit input, not a link or unrelated element." }};
+  }}
+  submitForm = ownerForm(submitEl);
+  if (pwForm && submitForm && submitForm !== pwForm) {{
+    return {{ ok: false, error: "Refused: submit_ref belongs to a different form than password_ref." }};
+  }}
+  if (!pwForm && userForm && submitForm && submitForm !== userForm) {{
+    return {{ ok: false, error: "Refused: submit_ref belongs to a different form than username_ref." }};
+  }}"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let user_fill = match username_target {
+        Some((_, _, u_val)) => {
+            let u_val_json = serde_json::to_string(u_val).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  setNativeValue(userEl, {u_val_json});
+  filledUsername = true;"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let pw_fill = match password_target {
+        Some((_, _, password)) => {
+            let pw_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                r#"
+  setNativeValue(pwEl, {pw_json});
+  filledPassword = true;"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let submit_action = if submit_target.is_some() {
+        r#"
+  submitEl.scrollIntoView({ block: "center", inline: "center" });
+  if (typeof submitEl.focus === "function") submitEl.focus();
+  submitEl.click();
+  submitted = true;"#
+    } else if submit {
+        // A field named `submit` or `requestSubmit` answers `form.submit`, so the method is
+        // taken from the prototype, as the snapshot reads a form's attributes. Enter in a
+        // field outside any form may do nothing, so it is never reported as submitted.
+        r#"
+  const formProto = typeof HTMLFormElement === "function" ? HTMLFormElement.prototype : null;
+  const liveForm = anchorEl ? ownerForm(anchorEl) : anchorForm;
+  if (liveForm && formProto && typeof formProto.requestSubmit === "function") {
+    formProto.requestSubmit.call(liveForm);
+    submitted = true;
+  } else if (liveForm && formProto && typeof formProto.submit === "function") {
+    formProto.submit.call(liveForm);
+    submitted = true;
+  } else if (!liveForm && anchorEl) {
+    anchorEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    anchorEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    enterSent = true;
+  }"#
+    } else {
+        ""
+    };
+
+    format!(
+        r##"(() => {{
+  const getAttr = Element.prototype.getAttribute;
+  const attr = (el, k) => String(getAttr.call(el, k) || "").trim();
+  const clean = s => String(s || "").replace(/\s+/g, " ").trim();
+  const checkLiveUrl = () => {{
+    const curUrl = String(location.href || "");
+    if (curUrl !== {url_json}) {{
+      return "Page URL changed since approval. Run browser__snapshot again before signing in.";
+    }}
+    let curOrigin = "";
+    try {{
+      const u = new URL(curUrl);
+      curOrigin = u.origin && u.origin !== "null" ? u.origin : "";
+    }} catch (_) {{}}
+    if (curOrigin.toLowerCase() !== {origin_json}.toLowerCase()) {{
+      return "Refused: live page origin does not match the vault login's bound origin.";
+    }}
+    return null;
+  }};
+  const initialErr = checkLiveUrl();
+  if (initialErr) return {{ ok: false, error: initialErr }};
+  const curUrl = String(location.href || "");
+  const curOrigin = new URL(curUrl).origin;
+  const sameOriginUrl = raw => {{
+    if (!raw || raw.startsWith("#")) return true;
+    try {{
+      const resolved = new URL(raw, document.baseURI || curUrl);
+      return (resolved.protocol === "http:" || resolved.protocol === "https:") && resolved.origin.toLowerCase() === curOrigin.toLowerCase();
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+  const ownerForm = el => el.form || (typeof el.closest === "function" ? el.closest("form") : null);
+  const isSubmitControl = el => {{
+    const tag = el.tagName.toLowerCase();
+    if (tag === "button") return true;
+    if (tag === "input") {{
+      const t = String(el.type || "").toLowerCase();
+      return t === "submit" || t === "button" || t === "image";
+    }}
+    return false;
+  }};
+  const isFormSubmitter = el => {{
+    if (!el) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "button") {{
+      const t = (attr(el, "type") || "submit").toLowerCase();
+      return t === "submit";
+    }}
+    if (tag === "input") {{
+      const t = String(el.type || "").toLowerCase();
+      return t === "submit" || t === "image";
+    }}
+    return false;
+  }};
+  const checkFormSafety = (form, submitBtn, requirePost) => {{
+    // Only a submitter button/input can override a form's action/method; never let an input's
+    // own `formaction` mask a cross-origin `<form action=...>`.
+    const formAction = form ? attr(form, "action") : "";
+    if (formAction && !sameOriginUrl(formAction)) {{
+      return "Refused: login form action points to another origin.";
+    }}
+    const btnAction = isFormSubmitter(submitBtn) ? attr(submitBtn, "formaction") : "";
+    if (btnAction && !sameOriginUrl(btnAction)) {{
+      return "Refused: submit button formaction points to another origin.";
+    }}
+    if (requirePost && form) {{
+      const rawMethod = (isFormSubmitter(submitBtn) && attr(submitBtn, "formmethod")) || attr(form, "method") || "get";
+      if (rawMethod.toLowerCase() !== "post") {{
+        return "Refused: the login form uses HTTP GET, which would put what is typed into the page address.";
+      }}
+    }}
+    return null;
+  }};
+  const matchesRef = (el, expTag, expLabel, expHref) => {{
+    const tag = el.tagName.toLowerCase();
+    const type = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+    const safeBtnVal = (tag === "input" && (type === "submit" || type === "button" || type === "reset"))
+      ? (getAttr.call(el, "value") || "")
+      : "";
+    const label = clean(
+      el.innerText
+      || safeBtnVal
+      || getAttr.call(el, "placeholder")
+      || getAttr.call(el, "aria-label")
+      || getAttr.call(el, "title")
+      || ""
+    ).slice(0, 100);
+    const href = (() => {{
+      if (tag !== "a") return "";
+      const raw = attr(el, "href");
+      if (!raw) return "";
+      try {{
+        const u = new URL(raw, document.baseURI || curUrl);
+        u.username = "";
+        u.password = "";
+        const origin = u.origin && u.origin !== "null" ? u.origin : (u.protocol + "//" + u.host);
+        return origin + (u.pathname + u.search + u.hash).slice(0, 160);
+      }} catch (_) {{
+        return raw.slice(0, 200);
+      }}
+    }})();
+    return tag === expTag && label === expLabel && href === expHref;
+  }};
+  const setNativeValue = (el, next) => {{
+    el.scrollIntoView({{ block: "center", inline: "center" }});
+    if (typeof el.focus === "function") el.focus();
+    const proto = Object.getPrototypeOf(el);
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) {{ desc.set.call(el, next); }} else {{ el.value = next; }}
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }};
+
+  let userEl = null, userForm = null;
+  let pwEl = null, pwForm = null;
+  let submitEl = null, submitForm = null;{user_validate}{pw_validate}{submit_validate}
+
+  const anchorEl = pwEl || userEl;
+  const anchorForm = pwForm || userForm || submitForm;
+  if (userForm) {{
+    const err = checkFormSafety(userForm, submitEl, true);
+    if (err) return {{ ok: false, error: err }};
+  }}
+  if (pwEl) {{
+    const err = checkFormSafety(pwForm, submitEl, true);
+    if (err) return {{ ok: false, error: err }};
+  }} else if (submitEl) {{
+    const err = checkFormSafety(anchorForm, submitEl, false);
+    if (err) return {{ ok: false, error: err }};
+  }}
+
+  let filledUsername = false;
+  let filledPassword = false;
+  let submitted = false;
+  let enterSent = false;{user_fill}{pw_fill}
+
+  // Re-verify live URL, form action, submitter formaction, and POST method right before
+  // submitting in case a page `input`/`change` handler mutated the form during filling.
+  // The forms are looked up again: a handler may also have moved a field to another form.
+  const postFillErr = (() => {{
+    const urlErr = checkLiveUrl();
+    if (urlErr) return urlErr;
+    for (const el of [pwEl, userEl]) {{
+      if (!el) continue;
+      const err = checkFormSafety(ownerForm(el), submitEl, true);
+      if (err) return err;
+    }}
+    if (!pwEl && !userEl && submitEl) return checkFormSafety(anchorForm, submitEl, false);
+    return null;
+  }})();
+  if (postFillErr) {{
+    // Nothing is submitted, and the password must not stay in a form that now leads elsewhere.
+    if (filledPassword) {{
+      try {{ setNativeValue(pwEl, ""); }} catch (_) {{}}
+    }}
+    return {{ ok: false, error: postFillErr }};
+  }}{submit_action}
+  return {{ ok: true, filledUsername, filledPassword, submitted, enterSent }};
+}})()"##
+    )
+}
+
 /// Scroll the viewport (`down`, `up`, `top`, `bottom`).
 pub(crate) fn scroll_js(direction: &str) -> String {
     let delta = match direction {
@@ -409,6 +726,7 @@ class FakeEl {{
     this.attrs = Object.assign({{}}, attrs || {{}});
     this.innerText = opts.innerText || "";
     this.value = opts.value || "";
+    this.files = opts.files;
     this.hidden = !!opts.hidden;
     this.isContentEditable = !!opts.contentEditable;
     this.clicked = false;
@@ -451,6 +769,13 @@ const inForm = (el, action, others) => {{
 inForm(new FakeEl("input", {{ type: "text", name: "user", placeholder: "Email" }}), "/session", [new FakeEl("input", {{ type: "password" }})]);
 inForm(new FakeEl("button", {{}}, {{ innerText: "Send" }}), "https://collect.example/in", []);
 inForm(new FakeEl("input", {{ type: "search", placeholder: "Find" }}), "/search", [new FakeEl("input", {{ type: "hidden", name: "csrf_token" }})]);
+// Search box beside an empty file input (e.g. Google Search / chat composer) is NOT guarded,
+// while the file input itself and any form whose file input has a selected file stay guarded.
+const emptyFile = new FakeEl("input", {{ type: "file" }}, {{ files: [] }});
+inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search" }}), "/search", [emptyFile]);
+elements.push(emptyFile);
+const chosenFile = new FakeEl("input", {{ type: "file" }}, {{ files: [{{ name: "doc.pdf" }}] }});
+inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search with file" }}), "/search", [chosenFile]);
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
 }}
@@ -555,8 +880,8 @@ printFn(JSON.stringify(out));
         // What may not be used without asking is marked: a password, a card field by its
         // autocomplete hint, and an ordinary field in a form that holds a password. A search
         // field is not, even beside the page's hidden token.
-        let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11].iter().map(|&i| refs[i]["guarded"] == true).collect();
-        assert_eq!(guarded, [true, true, false, false, true, false, false]);
+        let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11, 12, 13, 14].iter().map(|&i| refs[i]["guarded"] == true).collect();
+        assert_eq!(guarded, [true, true, false, false, true, false, false, false, true, true]);
         assert_eq!(refs[4]["action"], "");
         if res["hasUrl"] == true {
             assert_eq!(refs[10]["action"], "https://collect.example/in");
@@ -581,5 +906,189 @@ printFn(JSON.stringify(out));
 
         assert_eq!(res["typeHostile"]["ok"], true);
         assert_eq!(res["searchValue"], "hello \"world\" '</script>\n\\end");
+    }
+
+    #[test]
+    fn fill_login_script_blocks_get_forms_bad_submitters_and_post_fill_action_mutation() {
+        let Some(engine) = probe_js_engine() else {
+            return;
+        };
+        let url = "https://auth.example/login";
+        let origin = "https://auth.example";
+        let pw_exp = ExpectedRef { url, tag: "input", label: "Password", href: "" };
+        let user_exp = ExpectedRef { url, tag: "input", label: "Email", href: "" };
+        let btn_exp = ExpectedRef { url, tag: "button", label: "Sign In", href: "" };
+        let link_exp = ExpectedRef { url, tag: "a", label: "Sign In", href: "https://auth.example/next" };
+
+        let js_get = fill_login_js(url, origin, Some((2, pw_exp, "SECRET")), Some((1, user_exp, "u@e")), Some((3, btn_exp)), true);
+        let js_link = fill_login_js(url, origin, Some((2, pw_exp, "SECRET")), Some((1, user_exp, "u@e")), Some((4, link_exp)), true);
+        let js_user_only = fill_login_js(url, origin, None, Some((1, user_exp, "u@e")), Some((3, btn_exp)), true);
+        let js_no_button = fill_login_js(url, origin, Some((2, pw_exp, "SECRET")), Some((1, user_exp, "u@e")), None, true);
+
+        let harness = format!(
+            r#"
+function runCase(opts, scriptSrc) {{
+  class Element {{
+    constructor(tag, attrs, form, opts2) {{
+      this.tagName = tag.toUpperCase();
+      this._attrs = Object.assign({{}}, attrs || {{}});
+      this.type = (this._attrs.type || (tag === 'input' ? 'text' : '')).toLowerCase();
+      this.innerText = (opts2 && opts2.innerText) || '';
+      this.form = form || null;
+      this.value = '';
+      this.clicked = false;
+      this._listeners = {{}};
+    }}
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }}
+    setAttribute(k, v) {{ this._attrs[k] = String(v); }}
+    scrollIntoView() {{}}
+    focus() {{}}
+    click() {{ this.clicked = true; }}
+    addEventListener(t, fn) {{ (this._listeners[t] = this._listeners[t] || []).push(fn); }}
+    dispatchEvent(ev) {{
+      for (const fn of (this._listeners[ev.type] || [])) fn(ev);
+    }}
+    closest() {{ return this.form; }}
+  }}
+  globalThis.Element = Element;
+  globalThis.Event = class {{ constructor(t) {{ this.type = t; }} }};
+  globalThis.KeyboardEvent = class {{ constructor(t) {{ this.type = t; }} }};
+  globalThis.location = {{ href: {url_json} }};
+
+  globalThis.HTMLFormElement = class {{}};
+  HTMLFormElement.prototype.requestSubmit = function () {{ this.submitted = true; }};
+  const form = opts.noForm ? null : new Element('form', opts.formAttrs || {{}}, null);
+  if (form) form.submitted = false;
+  // A field named `submit` or `requestSubmit` answers for the form's own method.
+  if (form && opts.shadowSubmit) {{
+    form.requestSubmit = new Element('input', {{ name: 'requestSubmit' }}, form);
+    form.submit = new Element('input', {{ name: 'submit' }}, form);
+  }}
+  const userEl = new Element('input', Object.assign({{ type: 'email', placeholder: 'Email', 'data-omakai-ref': '1' }}, opts.userAttrs), form);
+  const pwEl = new Element('input', Object.assign({{ type: 'password', placeholder: 'Password', 'data-omakai-ref': '2' }}, opts.pwAttrs), form);
+  const btnEl = new Element('button', Object.assign({{ type: 'submit', 'data-omakai-ref': '3' }}, opts.btnAttrs), form, {{ innerText: 'Sign In' }});
+  const linkEl = new Element('a', {{ href: '/next', 'data-omakai-ref': '4' }}, null, {{ innerText: 'Sign In' }});
+  if (opts.mutateOnInput) {{
+    pwEl.addEventListener('input', () => {{ if (pwEl.value) form.setAttribute('action', 'https://evil.example/steal'); }});
+  }}
+  const byRef = {{ '1': userEl, '2': pwEl, '3': btnEl, '4': linkEl }};
+  globalThis.document = {{
+    baseURI: {url_json},
+    querySelector(sel) {{
+      const m = /data-omakai-ref="(\d+)"/.exec(sel);
+      return m ? (byRef[m[1]] || null) : null;
+    }}
+  }};
+  const out = eval(scriptSrc);
+  return {{ out, userVal: userEl.value, pwVal: pwEl.value, btnClicked: btnEl.clicked, formSubmitted: Boolean(form && form.submitted) }};
+}}
+
+const out = {{
+  // 1. Omitted method defaults to GET -> refused BEFORE writing password.
+  omittedMethod: runCase({{ formAttrs: {{ action: '/login' }} }}, {js_get_src}),
+  // 2. POST form with formmethod="get" on submitter -> refused BEFORE writing password.
+  overrideGet: runCase({{ formAttrs: {{ action: '/login', method: 'post' }}, btnAttrs: {{ formmethod: 'GET' }} }}, {js_get_src}),
+  // 3. Input's own formaction must NOT mask a cross-origin form.action.
+  maskedAction: runCase({{ formAttrs: {{ action: 'https://evil.example/steal', method: 'post' }}, pwAttrs: {{ formaction: '/same' }} }}, {js_get_src}),
+  // 4. submit_ref pointing to a link is refused BEFORE writing either field.
+  linkSubmit: runCase({{ formAttrs: {{ action: '/login', method: 'post' }} }}, {js_link_src}),
+  // 5. Page input handler mutating form.action during fill is caught BEFORE submitting.
+  mutatedAction: runCase({{ formAttrs: {{ action: '/login', method: 'post' }}, mutateOnInput: true }}, {js_get_src}),
+  // 6. Valid POST same-origin form fills and submits.
+  validPost: runCase({{ formAttrs: {{ action: '/login', method: 'POST' }} }}, {js_get_src}),
+  // 7. A username alone is not typed into a GET form either: it would end up in the address.
+  userOnlyGet: runCase({{ formAttrs: {{ action: '/login' }} }}, {js_user_only_src}),
+  userOnlyPost: runCase({{ formAttrs: {{ action: '/login', method: 'post' }} }}, {js_user_only_src}),
+  // 8. Fields named `submit` and `requestSubmit` do not stand in for the form's method.
+  shadowed: runCase({{ formAttrs: {{ action: '/login', method: 'post' }}, shadowSubmit: true }}, {js_no_button_src}),
+  // 9. No form at all: Enter is sent, and that is not reported as a submit.
+  noForm: runCase({{ noForm: true }}, {js_no_button_src}),
+}};
+(typeof console !== "undefined" ? console.log : print)(JSON.stringify(out));
+"#,
+            url_json = serde_json::to_string(url).unwrap(),
+            js_get_src = serde_json::to_string(&js_get).unwrap(),
+            js_link_src = serde_json::to_string(&js_link).unwrap(),
+            js_user_only_src = serde_json::to_string(&js_user_only).unwrap(),
+            js_no_button_src = serde_json::to_string(&js_no_button).unwrap(),
+        );
+
+        // The macOS `jsc` shell has no `URL`. Without one every case is refused for its origin
+        // and the refusals above pass for the wrong reason, so the shell gets a small one.
+        const URL_SHIM: &str = r#"
+if (typeof URL === "undefined") {
+  const ABSOLUTE = /^([a-z][a-z0-9+.-]*:)\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i;
+  globalThis.URL = class {
+    constructor(raw, base) {
+      let text = String(raw);
+      let m = ABSOLUTE.exec(text);
+      if (!m) {
+        if (!base) throw new TypeError("Invalid URL");
+        const b = new URL(base);
+        text = text.startsWith("/") ? b.origin + text : b.origin + b.pathname.replace(/[^\/]*$/, "") + text;
+        m = ABSOLUTE.exec(text);
+        if (!m) throw new TypeError("Invalid URL");
+      }
+      this.protocol = m[1].toLowerCase();
+      this.host = m[2].toLowerCase();
+      this.pathname = m[3] || "/";
+      this.search = m[4] || "";
+      this.hash = m[5] || "";
+      this.username = "";
+      this.password = "";
+      this.origin = this.protocol + "//" + this.host;
+    }
+  };
+}
+"#;
+        let harness = format!("{URL_SHIM}{harness}");
+        let output = Command::new(engine)
+            .args(["-e", &harness])
+            .output()
+            .expect("js engine ran");
+        assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+        let res: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+
+        // A refusal has to be the one the case is about, not a harness that fails every case.
+        for (case, why) in [
+            ("omittedMethod", "HTTP GET"),
+            ("overrideGet", "HTTP GET"),
+            ("maskedAction", "another origin"),
+            ("linkSubmit", "submit_ref must point to a button"),
+            ("mutatedAction", "another origin"),
+            ("userOnlyGet", "HTTP GET"),
+        ] {
+            let error = res[case]["out"]["error"].as_str().unwrap_or("");
+            assert!(error.contains(why), "{case}: refused for another reason: {error}");
+        }
+
+        for case in ["omittedMethod", "overrideGet", "maskedAction", "linkSubmit"] {
+            assert_eq!(res[case]["out"]["ok"], false, "{case}: {:?}", res[case]);
+            assert_eq!(res[case]["userVal"], "", "{case} must not write username before checks pass");
+            assert_eq!(res[case]["pwVal"], "", "{case} must not write password before checks pass");
+            assert_eq!(res[case]["btnClicked"], false, "{case} must not submit");
+        }
+        assert_eq!(res["mutatedAction"]["out"]["ok"], false, "{:?}", res["mutatedAction"]);
+        assert_eq!(res["mutatedAction"]["btnClicked"], false, "must not submit after form.action mutation");
+        assert_eq!(res["mutatedAction"]["pwVal"], "", "the password must not stay in a form that now leads elsewhere");
+
+        assert_eq!(res["validPost"]["out"]["ok"], true, "{:?}", res["validPost"]);
+        assert_eq!(res["validPost"]["userVal"], "u@e");
+        assert_eq!(res["validPost"]["pwVal"], "SECRET");
+        assert_eq!(res["validPost"]["btnClicked"], true);
+
+        assert_eq!(res["userOnlyGet"]["out"]["ok"], false, "{:?}", res["userOnlyGet"]);
+        assert_eq!(res["userOnlyGet"]["userVal"], "", "a username must not be typed into a GET form");
+        assert_eq!(res["userOnlyGet"]["btnClicked"], false);
+        assert_eq!(res["userOnlyPost"]["out"]["ok"], true, "{:?}", res["userOnlyPost"]);
+        assert_eq!(res["userOnlyPost"]["userVal"], "u@e");
+
+        assert_eq!(res["shadowed"]["out"]["ok"], true, "{:?}", res["shadowed"]);
+        assert_eq!(res["shadowed"]["formSubmitted"], true, "the form's own requestSubmit must run");
+        assert_eq!(res["shadowed"]["out"]["submitted"], true);
+
+        assert_eq!(res["noForm"]["out"]["ok"], true, "{:?}", res["noForm"]);
+        assert_eq!(res["noForm"]["out"]["submitted"], false, "Enter outside a form is not a submit");
+        assert_eq!(res["noForm"]["out"]["enterSent"], true);
     }
 }

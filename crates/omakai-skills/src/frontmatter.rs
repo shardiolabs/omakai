@@ -7,15 +7,17 @@
 pub(crate) struct Parsed {
     pub name: String,
     pub description: String,
+    /// Optional auto-approval policy hint (`approval_policy:`) used in `auto` mode.
+    pub approval_policy: Option<String>,
     /// Everything after the front matter, without leading blank lines.
     pub body: String,
 }
 
-pub(crate) const NAME_RULE: &str =
+pub const NAME_RULE: &str =
     "a skill name is lowercase letters, digits and single hyphens, at most 64 characters (example: my-skill)";
 
 /// The Agent Skills naming rule. The name is also a directory name and what the model types.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -50,6 +52,7 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
 
     let mut name = None;
     let mut description = None;
+    let mut approval_policy = None;
     let mut i = 0;
     while i < front.len() {
         let line = front[i];
@@ -62,6 +65,7 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
         let slot = match key.trim() {
             "name" => &mut name,
             "description" => &mut description,
+            "approval_policy" => &mut approval_policy,
             _ => continue,
         };
         let value = read_value(rest, &front, &mut i);
@@ -86,7 +90,8 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
         body = &body[line.len()..];
     }
 
-    Ok(Parsed { name, description, body: body.to_string() })
+    let approval_policy = approval_policy.filter(|p| !p.is_empty());
+    Ok(Parsed { name, description, approval_policy, body: body.to_string() })
 }
 
 /// The value that starts after `key:` on line `i - 1`, including any lines it continues on.

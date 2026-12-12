@@ -35,6 +35,8 @@ pub enum Call {
     /// Turn asking for approval off (`on: true`: everything that would ask is allowed) or
     /// back on. -> `Reply::Status`
     Yolo { on: bool },
+    /// Set the approval mode (`ask`, `auto`, or `yolo`). -> `Reply::Status`
+    Mode { mode: ApprovalMode },
     /// Answer a pending approval. -> `Reply::Ok`
     Approve { approval_id: String, decision: Decision },
     /// Answer a pending `Event::SecretRequested` prompt. When `saved` is true, the client
@@ -54,6 +56,11 @@ pub enum Call {
     },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
+    /// Hand a follow-up message to the running turn of a session, which reads it before its
+    /// next step. -> `Reply::Ok`; `not_found` when no desktop turn is running there and
+    /// `busy` when that turn already holds as many messages as it takes. Either way the
+    /// message was not taken and is still the client's to send.
+    Steer { session: String, text: String },
     /// Sessions started at the desktop, newest first; with `all`, also the ones channels
     /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
     SessionsList {
@@ -137,12 +144,48 @@ pub struct PromptParams {
 /// Whether a turn asks before changing the system, when that is not left to the yolo setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask in the chat the turn came from, unless yolo is on.
+    /// Ask in the chat the turn came from, unless yolo or auto is on.
     Ask,
+    /// Use the configured decision model (CapyCTL `/v1/systemone`) to decide whether an
+    /// `Ask` action can run automatically or requires explicit approval.
+    Auto,
     /// Ask nothing, as yolo does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
     ReadOnly,
+}
+
+/// How Omakai decides whether state-changing tool calls ask the user first.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Ask before every state-changing action (the default).
+    #[default]
+    Ask,
+    /// Consult the configured decision model (e.g. Clef-Flash via CapyCTL) to decide
+    /// whether a state-changing action can run automatically or needs user approval.
+    Auto,
+    /// Allow every `Ask` action without prompting (hard-denied and `always_ask` actions stay protected).
+    Yolo,
+}
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
 }
 
 /// The rules of a turn that runs with nobody watching.
@@ -296,6 +339,19 @@ pub struct ErrorBody {
 pub enum Event {
     /// First event of a `prompt`: the session the turn runs in.
     Session { session: String },
+    /// A follow-up message sent while the turn was running was appended to the conversation.
+    /// When the model had just finished an answer, `answer` is that answer: the turn goes
+    /// on and its reply holds only the last one. Empty when the message was read between
+    /// two steps.
+    Steered {
+        text: String,
+        #[serde(default)]
+        answer: String,
+    },
+    /// A follow-up message the turn had accepted was not read after all (the turn failed,
+    /// or reached its last step). It is the client's again: send it as the next prompt or
+    /// tell the person.
+    SteerReturned { text: String },
     TextDelta { text: String },
     ReasoningDelta { text: String },
     ToolStarted { call_id: String, tool: String, summary: String },
@@ -416,6 +472,9 @@ pub struct Status {
     /// Approvals are off: everything that would ask is allowed.
     #[serde(default)]
     pub yolo: bool,
+    /// Active approval mode (`ask`, `auto`, or `yolo`). Older daemons omit this and only set `yolo`.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     #[serde(default)]
     pub keep: KeepMode,
     /// The model that is asleep and loads on demand, when one is.
@@ -518,6 +577,9 @@ pub struct RecipeInfo {
     /// The model Omakai suggests for this machine when none was chosen: at most one row.
     #[serde(default)]
     pub recommended: bool,
+    /// A recipe its author marked as never to be suggested or started unasked.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -705,6 +767,32 @@ mod tests {
     }
 
     #[test]
+    fn the_approval_mode_works_across_versions() {
+        for (mode, word) in [(ApprovalMode::Ask, "ask"), (ApprovalMode::Auto, "auto"), (ApprovalMode::Yolo, "yolo")] {
+            let request = Request { id: 9, call: Call::Mode { mode } };
+            let wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(wire, serde_json::json!({"id": 9, "method": "mode", "params": {"mode": word}}));
+            assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), request);
+            assert_eq!(ApprovalMode::parse(word), Some(mode));
+            assert_eq!(mode.as_str(), word);
+        }
+        // A mode this version does not know is an error, never a guess at a looser one.
+        assert!(serde_json::from_str::<Request>(r#"{"id":9,"method":"mode","params":{"mode":"anything"}}"#).is_err());
+        assert_eq!(ApprovalMode::parse("anything"), None);
+
+        // An older daemon's status has no `approval_mode`: it reads as `ask`, and `yolo`
+        // still says whether asking is off, so a client looks at both.
+        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[],"yolo":true}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert_eq!((status.approval_mode, status.yolo), (ApprovalMode::Ask, true));
+        // A new daemon's status keeps `yolo` for an older client and round-trips.
+        let new = Status { approval_mode: ApprovalMode::Auto, yolo: false, ..status };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!((&wire["approval_mode"], &wire["yolo"]), (&serde_json::json!("auto"), &serde_json::json!(false)));
+        assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), new);
+    }
+
+    #[test]
     fn a_client_cannot_name_where_its_turn_came_from() {
         // Whatever a client adds to a prompt, nothing about its origin or asking is read.
         let r: Request = serde_json::from_str(
@@ -865,5 +953,34 @@ mod tests {
         assert!(!glob("echo *(id)", "echo $(id)"));
         // Multi-wildcard mismatch must not backtrack exponentially.
         assert!(!glob("a*a*a*a*a*a*a*a*a*z", &"a".repeat(80)));
+    }
+
+    #[test]
+    fn steering_works_across_versions() {
+        let steer = Request { id: 9, call: Call::Steer { session: "s1".into(), text: "and tomorrow?".into() } };
+        let v: serde_json::Value = serde_json::from_str(&encode(&steer)).unwrap();
+        assert_eq!(v["method"], "steer");
+        assert_eq!(v["params"], serde_json::json!({"session": "s1", "text": "and tomorrow?"}));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), steer);
+
+        for event in [
+            Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() },
+            Event::Steered { text: "and tomorrow?".into(), answer: String::new() },
+            Event::SteerReturned { text: "too late".into() },
+        ] {
+            let frame = Frame::Event { id: 9, event };
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&frame)).unwrap(), frame);
+        }
+        let v: serde_json::Value = serde_json::to_value(Event::SteerReturned { text: "too late".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "steer_returned", "text": "too late"}));
+
+        // A daemon from before `answer` sends the event without it: no answer to show.
+        let old: Event = serde_json::from_str(r#"{"type":"steered","text":"and tomorrow?"}"#).unwrap();
+        assert_eq!(old, Event::Steered { text: "and tomorrow?".into(), answer: String::new() });
+        // And a peer that knows more than this one may add a field to either.
+        let newer: Event = serde_json::from_str(r#"{"type":"steered","text":"t","answer":"a","later":1}"#).unwrap();
+        assert_eq!(newer, Event::Steered { text: "t".into(), answer: "a".into() });
+        let newer: Request = serde_json::from_str(r#"{"id":1,"method":"steer","params":{"session":"s1","text":"t","later":1}}"#).unwrap();
+        assert_eq!(newer.call, Call::Steer { session: "s1".into(), text: "t".into() });
     }
 }

@@ -84,6 +84,88 @@ pub struct VaultEntry {
 #[serde(default, deny_unknown_fields)]
 struct VaultFile {
     entries: BTreeMap<String, VaultEntry>,
+    /// Monotonic revision per entry, matched against the envelope stored with the secret so
+    /// concurrent metadata/secret updates can never pair an old origin with a new password.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revisions: BTreeMap<String, u64>,
+}
+
+/// Marks a stored value as an envelope. What follows is lowercase hex of a JSON object, so the
+/// whole value is printable ASCII: macOS `security find-generic-password -w` prints a value
+/// with any other byte as hex instead of the value, and a keyring may end it with a newline.
+const SECRET_ENVELOPE_PREFIX: &str = "omakai-vault-v1:";
+
+/// What is stored in place of the bare secret: the secret with the revision and origin of the
+/// `vault.toml` entry it was saved for.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretEnvelope {
+    rev: u64,
+    #[serde(default)]
+    origin: String,
+    secret: String,
+}
+
+fn wrap_secret(rev: u64, origin: Option<&str>, secret: &str) -> Result<String> {
+    let envelope = SecretEnvelope { rev, origin: origin.unwrap_or("").to_string(), secret: secret.to_string() };
+    let json = serde_json::to_vec(&envelope).context("cannot encode the vault secret for storage")?;
+    let mut out = String::with_capacity(SECRET_ENVELOPE_PREFIX.len() + json.len() * 2);
+    out.push_str(SECRET_ENVELOPE_PREFIX);
+    for byte in json {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+/// The envelope in `raw`, or `None` when `raw` is not one (a bare secret).
+fn parse_envelope(raw: &str) -> Option<SecretEnvelope> {
+    let hex = raw.strip_prefix(SECRET_ENVELOPE_PREFIX)?.trim_end();
+    if hex.len() % 2 != 0 || !hex.is_ascii() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> =
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect();
+    serde_json::from_slice(&bytes?).ok()
+}
+
+/// The secret in a stored value. An entry with no revision in `vault.toml` was written before
+/// envelopes existed and its value is the bare secret, so a vault from an older version keeps
+/// working; it gets an envelope the next time the entry is saved.
+fn unwrap_secret(name: &str, expected_rev: u64, expected_origin: Option<&str>, raw: String) -> Result<String> {
+    match parse_envelope(&raw) {
+        Some(envelope) => {
+            if envelope.rev != expected_rev || envelope.origin != expected_origin.unwrap_or("") {
+                bail!("vault entry `{name}` was updated concurrently; retry once the update completes");
+            }
+            Ok(envelope.secret)
+        }
+        None if expected_rev == 0 => Ok(raw),
+        None => {
+            bail!("the stored secret for vault entry `{name}` does not match its metadata; re-add it with: omakai vault add {name}")
+        }
+    }
+}
+
+/// The origin `meta` is bound to, when it is a `login` entry bound to the exact origin of
+/// `target_url`. `target_url` is the address of a web page and the refusal reaches the model,
+/// so no message here repeats any part of it: a page could name itself to read as an instruction.
+fn login_bound_to(name: &str, meta: &VaultEntry, target_url: &str) -> Result<String> {
+    if meta.kind != VaultKind::Login {
+        bail!(
+            "vault entry `{name}` has kind `{}` — `browser__fill_login` only accepts `login` entries",
+            meta.kind.as_str()
+        );
+    }
+    let bound = meta.origin.as_deref().ok_or_else(|| {
+        anyhow!("vault entry `{name}` has no bound origin; re-add it with `--origin https://<host>`")
+    })?;
+    let on_page = canonicalize_origin(target_url, false).ok();
+    if on_page.as_deref() != Some(bound) {
+        bail!(
+            "refused: vault login `{name}` is bound to `{bound}`, and the current page is on another origin. Do not sign in on this page; tell the user."
+        );
+    }
+    Ok(bound.to_string())
 }
 
 /// Validate a vault entry name (`[a-z0-9][a-z0-9_-]{0,47}`).
@@ -490,6 +572,9 @@ pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
     file
 }
 
+/// A session-only entry: its metadata, its secret and its revision.
+type SessionSecret = (VaultEntry, String, u64);
+
 /// Resolved metadata, environment variable, secret value, and redaction list for `vault__exec`.
 #[derive(Clone)]
 pub struct ResolvedExecEnv {
@@ -504,7 +589,8 @@ pub struct ResolvedExecEnv {
 pub struct Vault {
     meta_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
-    ephemeral: Mutex<HashMap<(String, String), (VaultEntry, String)>>,
+    ephemeral: Mutex<HashMap<(String, String), SessionSecret>>,
+    next_ephemeral_rev: std::sync::atomic::AtomicU64,
 }
 
 impl Vault {
@@ -515,7 +601,13 @@ impl Vault {
     }
 
     pub fn new(meta_path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
-        Self { meta_path, secrets, ephemeral: Mutex::new(HashMap::new()) }
+        Self {
+            meta_path,
+            secrets,
+            ephemeral: Mutex::new(HashMap::new()),
+            // High bit distinguishes in-memory session revisions from persistent revisions.
+            next_ephemeral_rev: std::sync::atomic::AtomicU64::new(1 << 63),
+        }
     }
 
     fn read_file(&self) -> Result<VaultFile> {
@@ -557,8 +649,11 @@ impl Vault {
             check_env_var(var)?;
         }
         let mut file = self.read_file()?;
-        self.secrets.save(name, secret).await?;
+        let next_rev = file.revisions.get(name).copied().unwrap_or(0).saturating_add(1);
+        let wrapped = wrap_secret(next_rev, entry.origin.as_deref(), secret)?;
+        self.secrets.save(name, &wrapped).await?;
         file.entries.insert(name.to_string(), entry);
+        file.revisions.insert(name.to_string(), next_rev);
         self.write_file(&file)
     }
 
@@ -579,6 +674,7 @@ impl Vault {
         check_name(name)?;
         let mut file = self.read_file()?;
         let existed = file.entries.remove(name).is_some();
+        file.revisions.remove(name);
         self.secrets.clear(name).await?;
         if existed {
             self.write_file(&file)?;
@@ -598,12 +694,21 @@ impl Vault {
         Ok(bound == target_origin)
     }
 
+    fn get_meta_with_rev(&self, name: &str) -> Result<Option<(VaultEntry, u64)>> {
+        check_name(name)?;
+        let file = self.read_file()?;
+        Ok(file.entries.get(name).cloned().map(|entry| {
+            let rev = file.revisions.get(name).copied().unwrap_or(0);
+            (entry, rev)
+        }))
+    }
+
     /// Retrieve a secret ONLY when the entry's bound origin matches `target_url`'s exact origin
     /// (`scheme://host[:port]`). Intended for out-of-band autofill (e.g., browser CDP) where
     /// the model never sees the returned value.
     pub async fn secret_for_origin(&self, name: &str, target_url: &str) -> Result<(VaultEntry, String)> {
-        let entry = self
-            .get_meta(name)?
+        let (entry, rev) = self
+            .get_meta_with_rev(name)?
             .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
         let bound = entry.origin.as_deref().ok_or_else(|| {
             anyhow!("vault entry `{name}` has no bound origin; re-add it with `--origin https://<host>`")
@@ -614,12 +719,85 @@ impl Vault {
                 "refused: vault entry `{name}` is bound to `{bound}`, not `{target_origin}`"
             );
         }
-        let secret = self
+        let raw = self
             .secrets
             .load(name)
             .await?
             .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+        let secret = unwrap_secret(name, rev, Some(bound), raw)?;
         Ok((entry, secret))
+    }
+
+    /// Verify a `login` entry exists and is bound to `target_url`'s exact canonical origin
+    /// without loading the secret (used during approval classification).
+    /// Returns `(bound_origin, username, revision)`.
+    pub fn check_login_for_origin(
+        &self,
+        session: Option<&str>,
+        name: &str,
+        target_url: &str,
+    ) -> Result<(String, Option<String>, u64)> {
+        check_name(name)?;
+        let (meta, rev) = match session {
+            Some(s) => {
+                if let Some((meta, _, rev)) = self
+                    .ephemeral
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(s.to_string(), name.to_string()))
+                {
+                    Some((meta.clone(), *rev))
+                } else {
+                    self.get_meta_with_rev(name)?
+                }
+            }
+            None => {
+                let meta = self.get_meta_unambiguous(name)?;
+                match meta {
+                    Some(m) => {
+                        let rev = self.get_meta_with_rev(name)?.map(|(_, r)| r).unwrap_or(0);
+                        Some((m, rev))
+                    }
+                    None => None,
+                }
+            }
+        }
+        .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: vault__list or omakai vault list"))?;
+        let bound = login_bound_to(name, &meta, target_url)?;
+        Ok((bound, meta.username, rev))
+    }
+
+    /// Load a `login` entry's metadata, password, and revision for `session` ONLY when it is
+    /// `VaultKind::Login` and its bound origin exactly matches `target_url`'s canonical origin.
+    pub async fn login_for_origin_in_session(
+        &self,
+        session: &str,
+        name: &str,
+        target_url: &str,
+    ) -> Result<(VaultEntry, String, u64)> {
+        check_name(name)?;
+        if let Some((meta, secret, rev)) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_string(), name.to_string()))
+            .cloned()
+        {
+            login_bound_to(name, &meta, target_url)?;
+            return Ok((meta, secret, rev));
+        }
+        let (meta, rev) = self
+            .get_meta_with_rev(name)?
+            .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: vault__list or omakai vault list"))?;
+        // Kind and origin are settled before the keyring is read, so a refusal never loads the password.
+        let bound = login_bound_to(name, &meta, target_url)?;
+        let raw = self
+            .secrets
+            .load(name)
+            .await?
+            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+        let secret = unwrap_secret(name, rev, Some(&bound), raw)?;
+        Ok((meta, secret, rev))
     }
 
     /// Store a session-only secret in memory (never written to disk).
@@ -640,10 +818,11 @@ impl Vault {
         if let Some(ref var) = entry.env_var {
             check_env_var(var)?;
         }
+        let rev = self.next_ephemeral_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.ephemeral
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert((session.to_string(), name.to_string()), (entry, secret));
+            .insert((session.to_string(), name.to_string()), (entry, secret, rev));
         Ok(())
     }
 
@@ -655,7 +834,7 @@ impl Vault {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|((s, _), _)| s == session)
-            .map(|((_, name), (meta, _))| (name.clone(), meta.clone()))
+            .map(|((_, name), (meta, _, _))| (name.clone(), meta.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -665,7 +844,7 @@ impl Vault {
     /// then falls back to persistent `vault.toml`. Never reads another session's entry.
     pub fn get_meta_in_session(&self, session: &str, name: &str) -> Result<Option<VaultEntry>> {
         check_name(name)?;
-        if let Some((meta, _)) = self
+        if let Some((meta, _, _)) = self
             .ephemeral
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -686,7 +865,7 @@ impl Vault {
         }
         {
             let guard = self.ephemeral.lock().unwrap_or_else(|p| p.into_inner());
-            for ((_, entry_name), (meta, _)) in guard.iter() {
+            for ((_, entry_name), (meta, _, _)) in guard.iter() {
                 if entry_name == name {
                     candidates.push(meta.clone());
                 }
@@ -717,7 +896,7 @@ impl Vault {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .find(|((_, n), _)| n == name)
-            .map(|(_, (meta, _))| meta.clone()))
+            .map(|(_, (meta, _, _))| meta.clone()))
     }
 
     /// True when `name` already has a stored or session-only secret available.
@@ -733,8 +912,9 @@ impl Vault {
         {
             return true;
         }
-        if let Ok(Some(_)) = self.get_meta(name)
-            && let Ok(Some(val)) = self.secrets.load(name).await
+        if let Ok(Some((meta, rev))) = self.get_meta_with_rev(name)
+            && let Ok(Some(raw)) = self.secrets.load(name).await
+            && let Ok(val) = unwrap_secret(name, rev, meta.origin.as_deref(), raw)
         {
             return !val.is_empty();
         }
@@ -744,7 +924,7 @@ impl Vault {
     /// Retrieve `(env_var, secret)` for `session`, checking persistent storage then session-only memory.
     pub async fn secret_for_env_in_session(&self, session: &str, name: &str) -> Result<(String, String)> {
         check_name(name)?;
-        if let Some((meta, secret)) = self
+        if let Some((meta, secret, _)) = self
             .ephemeral
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -762,26 +942,27 @@ impl Vault {
 
     /// Retrieve `(env_var, secret)` for an entry that has an `env_var` configured.
     pub async fn secret_for_env(&self, name: &str) -> Result<(String, String)> {
-        let entry = self
-            .get_meta(name)?
+        let (entry, rev) = self
+            .get_meta_with_rev(name)?
             .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
         let env_var = entry.env_var.ok_or_else(|| {
             anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
         })?;
         check_env_var(&env_var)?;
-        let secret = self
+        let raw = self
             .secrets
             .load(name)
             .await?
             .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+        let secret = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
         Ok((env_var, secret))
     }
 
     /// Generate the current 6-digit RFC 6238 TOTP code (and seconds remaining) for a `totp` entry.
     /// Never exposes the raw base32 seed.
     pub async fn totp_code(&self, name: &str) -> Result<(String, u64)> {
-        let entry = self
-            .get_meta(name)?
+        let (entry, rev) = self
+            .get_meta_with_rev(name)?
             .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
         if entry.kind != VaultKind::Totp {
             bail!(
@@ -789,11 +970,12 @@ impl Vault {
                 entry.kind.as_str()
             );
         }
-        let seed = self
+        let raw = self
             .secrets
             .load(name)
             .await?
             .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name} --kind totp"))?;
+        let seed = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
         crate::totp::totp_now(&seed)
     }
 
@@ -815,23 +997,24 @@ impl Vault {
     /// list for `vault__exec` in `session`. Always refuses `VaultKind::Login` entries.
     pub async fn resolve_exec_env_in_session(&self, session: &str, name: &str) -> Result<ResolvedExecEnv> {
         check_name(name)?;
-        let (meta, raw_secret) = if let Some(pair) = self
+        let (meta, raw_secret) = if let Some((meta, secret, _)) = self
             .ephemeral
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_string(), name.to_string()))
             .cloned()
         {
-            pair
+            (meta, secret)
         } else {
-            let entry = self
-                .get_meta(name)?
+            let (entry, rev) = self
+                .get_meta_with_rev(name)?
                 .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
-            let secret = self
+            let raw = self
                 .secrets
                 .load(name)
                 .await?
                 .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
+            let secret = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
             (entry, secret)
         };
         if meta.kind == VaultKind::Login {
