@@ -71,15 +71,16 @@ Keys and files
 - `shell: fd -HI -t f '^\.' <folder>` (hidden files, subfolders too)
 - `shell: df -h ~`
 
-Omakai itself
-- `shell: omakai status`
-- `shell: omakai yolo on` (stop asking for approval; `off` asks again)
-- `shell: omakai model keep always` (keep the model loaded; `smart` lets it sleep)
-- `shell: omakai trigger list` (one in full: `shell: omakai trigger show <name>`)
-- `shell: omakai skill list` (after a skill file changed: `shell: omakai skill reload`)
-- `shell: omakai sessions` (recent conversations)
+Omakai itself (reads need no approval; use `call_tool`, never `shell: omakai ...`)
+- `call_tool: {"name": "omakai__status", "arguments": {}}`
+- `call_tool: {"name": "omakai__sessions", "arguments": {"limit": 20}}`
+- `call_tool: {"name": "model__list", "arguments": {}}` (keep loaded: `model__keep` with `{"mode": "always"}` or `{"mode": "smart"}`)
+- `call_tool: {"name": "trigger__list", "arguments": {}}` (one in full: `trigger__show`; add/edit: load `manage-triggers`)
+- `call_tool: {"name": "skill__list", "arguments": {}}` (reload: `skill__reload`; create/edit: load `create-skill`)
+- `call_tool: {"name": "mcp__list", "arguments": {}}` (presets: `mcp__catalog`)
+- `call_tool: {"name": "channel__list", "arguments": {}}`, `call_tool: {"name": "site__list", "arguments": {}}`
 - `shell: omakai doctor` (check that Omakai's whole setup is healthy)
-- Unload the model: you cannot, it is writing this answer. Tell the user to type `omakai model stop`.
+- User-only (tell the user to type in a terminal): `omakai model use <name>`, `omakai model stop`, `omakai yolo on|off`, `omakai daemon restart`.
 
 Coding agents
 - `omarchy: agent prompt <prompt>` (start the coding agent with a prompt)
