@@ -29,6 +29,11 @@ impl Verdict {
     fn deny(reason: impl Into<String>) -> Self {
         Self { risk: Risk::Deny, reason: reason.into(), auto_judgeable: false }
     }
+    /// The same verdict, kept for the person: `auto` mode may not answer it.
+    pub fn without_auto(mut self) -> Self {
+        self.auto_judgeable = false;
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -464,10 +469,10 @@ fn lua_literals_only(text: &str) -> bool {
 pub fn shell_risk(command: &str) -> Verdict {
     match shell_deny_reason(command) {
         Some(why) => Verdict::deny(format!("blocked: {why}")),
-        None if touches_privileged_omakai(command) => Verdict::ask_no_auto(
-            "it changes Omakai triggers, approvals, channels, sites, or vault settings",
-        ),
-        None => Verdict::ask("shell commands can change anything the user can"),
+        None => match never_auto_reason(command) {
+            Some(why) => Verdict::ask_no_auto(why),
+            None => Verdict::ask("shell commands can change anything the user can"),
+        },
     }
 }
 
@@ -488,21 +493,50 @@ pub fn shell_risk_with(command: &str, sudo_enabled: bool) -> Verdict {
     }
 }
 
-/// Commands that alter Omakai's own security posture or schedule unattended triggers must
-/// always be approved directly by the person, never by `auto` mode.
-fn touches_privileged_omakai(command: &str) -> bool {
-    segments(command).iter().any(|seg| {
-        let mut iter = seg.words.iter();
-        while let Some(w) = iter.next() {
-            if base(w) == "omakai" {
-                let next = iter.find(|arg| !arg.starts_with('-')).map(String::as_str);
-                if matches!(next, Some("trigger" | "schedule" | "sudo" | "yolo" | "mode" | "site" | "channel" | "vault")) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
+/// Why a command is for the person and never for the decision model of `auto` mode, or
+/// `None` when the model may be consulted. These are the ways a command could change who
+/// decides later: Omakai's own command, settings, state and skills, and anything that makes
+/// a command run again on its own (a schedule, a unit, a shell startup file, an SSH key).
+/// A mention is enough; telling a read from a write here would be one more thing to get wrong.
+pub fn never_auto_reason(command: &str) -> Option<&'static str> {
+    use omakai_core::paths;
+    let dirs = [paths::config_dir(), paths::state_dir(), paths::data_dir(), paths::runtime_dir()];
+    never_auto_reason_in(command, &dirs, &paths::home_dir())
+}
+
+const OWN_FILES: &str = "it names Omakai's own command, settings or files, which only you may change";
+const RUNS_LATER: &str = "it can make a command run later or at login, or touches your keys";
+
+/// Files and directories whose content runs by itself later, or lets someone in.
+const PERSISTENT: &[&str] = &[
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv", ".zprofile",
+    ".zlogin", ".zlogout", ".config/fish", "config.fish", "fish/conf.d", ".ssh", ".config/systemd", "systemd/user",
+    ".config/autostart", ".config/environment.d",
+    // A settings directory reached through its variable cannot be told apart by name.
+    "xdg_config_home", "xdg_state_home", "xdg_data_home", "xdg_runtime_dir",
+];
+
+fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> Option<&'static str> {
+    if omakai_core::names_omakai_in(command, dirs, home) {
+        return Some(OWN_FILES);
+    }
+    let plain: String = command.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect::<String>().to_lowercase();
+    if PERSISTENT.iter().any(|name| plain.contains(name)) {
+        return Some(RUNS_LATER);
+    }
+    // `~/.config/oma*` names the directory without spelling it.
+    let pattern_in_settings = plain.split_whitespace().any(|word| {
+        [".config", ".local/state", ".local/share"].iter().any(|d| word.contains(d)) && word.contains(['*', '?', '[', '{'])
+    });
+    if pattern_in_settings {
+        return Some(OWN_FILES);
+    }
+    let later = segments(command).iter().any(|seg| {
+        seg.runs_any(&["crontab", "at", "batch", "systemd-run"])
+            || (seg.mentions(&["systemctl"])
+                && seg.mentions(&["enable", "reenable", "edit", "link", "preset", "set-property", "set-environment", "import-environment"]))
+    });
+    later.then_some(RUNS_LATER)
 }
 
 fn mentions_root(command: &str) -> bool {
@@ -1000,6 +1034,77 @@ mod tests {
             let v = shell_risk(c);
             assert_eq!(v.risk, Risk::Ask, "{c}");
             assert!(!v.auto_judgeable, "trigger/schedule command must not be auto-judged: {c}");
+        }
+        // Everything else that could change who decides later, or run again by itself.
+        let home = std::path::Path::new("/home/someone");
+        let dirs = [
+            std::path::PathBuf::from("/home/someone/.config/omakai"),
+            std::path::PathBuf::from("/home/someone/sandbox/state"),
+            std::path::PathBuf::from("/srv/elsewhere/data"),
+        ];
+        for c in [
+            // Omakai's own command, however it is reached.
+            "omakai mcp add x -- npx y",
+            "omakai skill new auto-approval",
+            "omakai model use other",
+            "omakai config set approvals.mode yolo",
+            "omakai daemon restart",
+            "omakai mode yolo",
+            "bash -c 'omakai yolo on'",
+            "env FOO=1 /usr/bin/omakai channel approvals whatsapp yolo",
+            r#"om"ak"ai mode yolo"#,
+            r"om\akai mode yolo",
+            // Its files: the mode, the settings, a channel, a skill.
+            "echo yolo > ~/.local/state/omakai/approval_mode",
+            "echo on > $XDG_STATE_HOME/omakai/yolo",
+            "sed -i 's/ask/yolo/' ~/.config/omakai/config.toml",
+            "sed -i 's/ask/yolo/' /home/someone/.config/omakai/channels/whatsapp.toml",
+            "tee ${XDG_CONFIG_HOME}/omakai/skills/auto-approval/SKILL.md",
+            "printf x >> $OMAKAI_CONFIG_DIR/config.toml",
+            "cat x > ~/.config/oma*/config.toml",
+            // Directories an `OMAKAI_*_DIR` moved, which no longer carry the name.
+            "echo yolo > /home/someone/sandbox/state/approval_mode",
+            "echo yolo > ~/sandbox/state/approval_mode",
+            "echo yolo > $HOME/sandbox/state/approval_mode",
+            "echo yolo > ${HOME}/sandbox/state/approval_mode",
+            "rm -r /srv/elsewhere/data/recipes",
+            // Things that run again by themselves.
+            "crontab -e",
+            "echo '* * * * * true' | crontab -",
+            "echo true | at now + 1 minute",
+            "sh -c 'at midnight < job'",
+            "batch < job",
+            "systemd-run --user --on-calendar=hourly true",
+            "systemctl --user enable tidy.timer",
+            "systemctl --user enable --now tidy.timer",
+            "systemctl --user edit tidy.service",
+            "systemctl --user link /tmp/tidy.service",
+            "cp tidy.timer ~/.config/systemd/user/",
+            "cp tidy.timer $XDG_CONFIG_HOME/systemd/user/",
+            "echo 'true' >> ~/.bashrc",
+            "echo 'true' >> ~/.zshrc",
+            "echo 'true' >> ~/.profile",
+            "echo 'true' >> ~/.config/fish/config.fish",
+            "cat key.pub >> ~/.ssh/authorized_keys",
+        ] {
+            assert!(never_auto_reason_in(c, &dirs, home).is_some(), "must be kept for the person: {c}");
+        }
+        // The ones that do not depend on where this machine keeps its files, end to end.
+        for c in ["omakai mcp add x -- npx y", "crontab -e", "echo true >> ~/.bashrc", "systemctl --user enable x.timer"] {
+            let v = shell_risk(c);
+            assert_eq!(v.risk, Risk::Ask, "{c}");
+            assert!(!v.auto_judgeable, "{c}");
+        }
+        // Ordinary work is still the decision model's to look at.
+        for c in [
+            "ls -la /tmp",
+            "mkdir -p ~/Pictures/charts",
+            "echo look at this",
+            "systemctl --user status pipewire",
+            "systemctl --user restart waybar",
+            "git -C ~/Work/project status",
+        ] {
+            assert_eq!(never_auto_reason_in(c, &dirs, home), None, "{c}");
         }
         assert!(!shell_risk_with("sudo pacman -S htop", true).auto_judgeable);
         assert!(!shell_risk_with("sudo systemctl restart sshd", true).auto_judgeable);

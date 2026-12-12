@@ -86,7 +86,7 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
     if verdict.risk == Risk::Deny {
         return verdict;
     }
-    match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
+    let verdict = match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
         Some(wrapper) => stricter(verdict, inner_verdict(catalog, wrapper, args, depth)),
         // Other commands may still run what an argument says (`notification send --exec
         // <program>`, `restart app <name>`), so every argument list gets the shell screening.
@@ -94,7 +94,14 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
             Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
             None => verdict,
         },
-    }
+    };
+    kept_for_the_person(verdict, &args.join(" "))
+}
+
+/// What the shell tool keeps from `auto` mode is kept from it here too: a command line in
+/// an argument (a launch, an `--exec`) must not be a way around it.
+fn kept_for_the_person(verdict: Verdict, text: &str) -> Verdict {
+    if verdict.risk == Risk::Ask && policy::never_auto_reason(text).is_some() { verdict.without_auto() } else { verdict }
 }
 
 /// Classify the command a wrapper route would run. Never below `Ask`.
@@ -363,7 +370,7 @@ impl Tool for HyprctlTool {
                 if tokens.first().is_some_and(|t| t == "hyprctl") {
                     tokens.remove(0);
                 }
-                decision(policy::hyprctl_risk(&tokens), summary)
+                decision(kept_for_the_person(policy::hyprctl_risk(&tokens), text), summary)
             }
             // Nothing will run: `call` reports the quoting problem.
             Err(_) => RiskDecision::read_only(summary),

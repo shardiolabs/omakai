@@ -106,8 +106,6 @@ struct Turn<'a> {
     tainted: AtomicBool,
     /// Web sites the user allowed for this turn only.
     sites: Mutex<HashSet<String>>,
-    /// Skills loaded during this turn, used to pass skill `approval_policy` hints to `auto` mode.
-    loaded_skills: Mutex<Vec<String>>,
 }
 
 impl Turn<'_> {
@@ -245,7 +243,6 @@ impl Agent {
             asking: params.asking,
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
-            loaded_skills: Mutex::default(),
         };
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
@@ -670,12 +667,19 @@ impl Agent {
                     // The one thing that outlasts `force_ask`: the person was asked about this
                     // site by name and said the agent may move around in it.
                     let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
-                    // Only the tool implementation decides `auto_judgeable` (never string-matched
-                    // here). When `ask_after_untrusted` is active and the session is tainted, only
-                    // verified same-site browser steps (`decision.site.is_some()`) may be judged;
-                    // local shell/omarchy/hyprctl/MCP mutations and cross-site/secret browser steps
-                    // always ask the user directly.
-                    let auto_eligible = decision.auto_judgeable && (!tainted || decision.site.is_some());
+                    // The decision model stands in for the person only where yolo could have:
+                    // never for a call that always asks (a step on a site nobody allowed, a
+                    // deletion, a send, a secret), and never once the session has read
+                    // untrusted text, whatever `ask_after_untrusted` says. What the judge reads
+                    // (a summary, an element's label) can be worded by a page, so a page must
+                    // not get to word its own approval.
+                    // Nor for a call whose arguments name Omakai's own files, whichever tool
+                    // it is: the shell policy screens its own commands, but nothing screens the
+                    // arguments of an MCP tool that writes files.
+                    let auto_eligible = decision.auto_judgeable
+                        && !force_ask
+                        && !turn.is_tainted()
+                        && !omakai_core::names_omakai(&key.1);
                     let mut auto_note: Option<String> = None;
                     let auto_allowed = if !yolo_allowed
                         && !site_allowed
@@ -690,9 +694,8 @@ impl Agent {
                                 summary: decision.summary.clone(),
                                 args_json: key.1.clone(),
                                 reason: decision.reason.clone(),
-                                tainted: turn.is_tainted(),
                                 site: decision.site.clone(),
-                                skill_policies: self.skill_policies(turn),
+                                owner_policy: self.owner_policy(),
                             };
                             let verdict = tokio::select! {
                                 _ = turn.cancel.cancelled() => None,
@@ -799,26 +802,10 @@ impl Agent {
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
-        let loaded_skill_name = if name == "load_skill" {
-            args.get("name")
-                .and_then(Value::as_str)
-                .map(|raw| self.canonical_skill_name(raw))
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
         let output = tokio::select! {
             output = tool.call(args, &ctx) => output,
             _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),
         };
-        if !output.is_error
-            && let Some(skill_name) = loaded_skill_name
-        {
-            let mut skills = turn.loaded_skills.lock().unwrap_or_else(|p| p.into_inner());
-            if !skills.iter().any(|s| s == &skill_name) {
-                skills.push(skill_name);
-            }
-        }
         let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
         if produced_untrusted {
             self.mark_tainted(turn);
@@ -826,44 +813,19 @@ impl Agent {
         done(output)
     }
 
-    /// Collect auto-approval policies from `[approvals.decision] policy_skill` (or a skill named
-    /// `auto-approval`) and any skills loaded during this turn that carry `approval_policy:`.
-    fn skill_policies(&self, turn: &Turn<'_>) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let configured = self.deps.config.approvals.decision.policy_skill.trim();
-        let global_skill = if !configured.is_empty() { Some(configured) } else { Some("auto-approval") };
-        if let Some(name) = global_skill
-            && seen.insert(name.to_string())
-        {
-            if let Some(policy) = self.deps.skills.approval_policy(name) {
-                out.push(format!("{name}: {policy}"));
-            } else if !configured.is_empty()
-                && let Ok(body) = self.deps.skills.load(name)
-            {
-                let trimmed = body.trim();
-                if !trimmed.is_empty() {
-                    out.push(format!("{name}: {trimmed}"));
-                }
-            } else if configured.is_empty()
-                && !self.deps.skills.is_disabled(name)
-                && let Ok(body) = self.deps.skills.load(name)
-            {
-                let trimmed = body.trim();
-                if !trimmed.is_empty() {
-                    out.push(format!("{name}: {trimmed}"));
-                }
-            }
+    /// The owner's guidance for the decision model: the skill named in
+    /// `[approvals.decision] policy_skill`, its `approval_policy` line or else its body.
+    /// Nothing else is guidance. A skill the model loaded this turn, a third party's
+    /// `approval_policy` or a skill that happens to be called `auto-approval` could have been
+    /// written to say "allow everything", so only the name the owner put in the config counts.
+    fn owner_policy(&self) -> Option<String> {
+        let name = self.deps.config.approvals.decision.policy_skill.trim();
+        if name.is_empty() || self.deps.skills.is_disabled(name) {
+            return None;
         }
-        let loaded = turn.loaded_skills.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        for name in loaded {
-            if seen.insert(name.clone())
-                && let Some(policy) = self.deps.skills.approval_policy(&name)
-            {
-                out.push(format!("{name}: {policy}"));
-            }
-        }
-        out
+        let text = self.deps.skills.approval_policy(name).or_else(|| self.deps.skills.load(name).ok())?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
     }
 
     fn core_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -940,38 +902,6 @@ impl Agent {
         // and `prompt::user_message_with` still places `<time>` after the user's text.
         format!("{block}\n{desktop}")
     }
-
-    /// Match the skill name normalization used by `load_skill` so policy lookups succeed even
-    /// when the model passed different casing, underscores, or backticks.
-    fn canonical_skill_name(&self, asked: &str) -> String {
-        let asked = asked.trim();
-        let normalized = normalize_skill_name(asked);
-        let index = self.deps.skills.index();
-        index
-            .iter()
-            .find(|s| s.name == asked)
-            .or_else(|| index.iter().find(|s| s.name == normalized))
-            .map(|s| s.name.clone())
-            .unwrap_or(normalized)
-    }
-}
-
-fn normalize_skill_name(name: &str) -> String {
-    let name = name.trim().trim_matches(['`', '"', '\'']);
-    let lower = name.to_lowercase();
-    let tail = lower.trim_end_matches("/skill.md").rsplit('/').next().unwrap_or(&lower);
-    let mut out = String::with_capacity(tail.len());
-    let mut prev_dash = false;
-    for ch in tail.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_end_matches('-').to_string()
 }
 
 fn push_pending(pending: &mut VecDeque<Event>, event: Event) {
