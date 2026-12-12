@@ -13,7 +13,7 @@ Browser tools (`browser__*`) are deferred behind `find_tools` and `call_tool`, s
 | `browser__navigate` | Ask (unsafe schemes, userinfo, and CDP port denied) | Open an `http://`, `https://`, or `about:blank` URL |
 | `browser__click` | Always ask | Click an element by snapshot `ref` number or CSS selector |
 | `browser__type` | Always ask | Enter text into an input/textarea, optionally submitting |
-| `browser__fill_login` | Always ask (when `[vault]` is enabled) | Fill a vault `login` entry (username and password) into a login form after exact origin verification; the model never sees the password |
+| `browser__fill_login` | Always ask (when `[vault]` is enabled) | Fill a vault `login` entry (username and password) into a login form after exact origin verification; the model never sees the password. Refused when the form uses GET or leads to another origin |
 | `browser__press` | Always ask | Scroll (`down`, `up`, `top`, `bottom`) or press a key (`Enter`, `Tab`, `Escape`, ...) |
 | `browser__history` | Always ask | Go `back`, `forward`, `reload`, or `switch` / `close` a tab |
 

@@ -42,6 +42,9 @@ pub struct ResolvedLogin {
 }
 
 /// Bridge from `omakai-browser` to an origin-bound credential vault without adding a crate cycle.
+///
+/// `target_url` is the address of a web page. An error from either method is shown to the
+/// model, so it names the entry and the origin it is bound to and never repeats `target_url`.
 #[async_trait]
 pub trait LoginProvider: Send + Sync {
     /// Verify `entry` exists, is a `login` entry, and its bound origin exactly matches
