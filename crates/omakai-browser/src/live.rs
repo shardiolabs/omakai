@@ -161,6 +161,8 @@ pub trait ArtifactProvider: Send + Sync {
 
 struct PendingArtifactLink {
     token: String,
+    /// The channel the link was sent to, so starting fresh there or removing it ends the link.
+    owner: String,
     space: String,
     expires_at: Instant,
 }
@@ -572,13 +574,20 @@ impl LiveServer {
         *lock(&self.shared.artifact_provider) = Some(provider);
     }
 
-    /// Mint (or reuse) a scoped HTTPS link (`/a/<token>`) to view a Space's artifacts.
-    pub(crate) fn artifact_view_url(&self, space: &str, initial_file: Option<&str>) -> Option<String> {
-        self.artifact_view_url_over(space, initial_file, false)
+    /// Mint (or reuse) a scoped HTTPS link (`/a/<token>`) for `channel` to view one Space's
+    /// artifacts. A link belongs to the channel it was made for and is never shared with another.
+    pub(crate) fn artifact_view_url(&self, channel: &str, space: &str, initial_file: Option<&str>) -> Option<String> {
+        self.artifact_view_url_over(channel, space, initial_file, false)
+    }
+
+    /// End every artifact link made for `channel`: its conversation started fresh, or the
+    /// channel was removed or disabled.
+    pub(crate) fn revoke_artifact_links(&self, channel: &str) {
+        lock(&self.shared.artifacts).retain(|l| l.owner != channel);
     }
 
     /// `plain_http` is for the tests, which have no HTTPS proxy in front of the server.
-    fn artifact_view_url_over(&self, space: &str, initial_file: Option<&str>, plain_http: bool) -> Option<String> {
+    fn artifact_view_url_over(&self, channel: &str, space: &str, initial_file: Option<&str>, plain_http: bool) -> Option<String> {
         if lock(&self.shared.artifact_provider).is_none() {
             return None;
         }
@@ -592,7 +601,8 @@ impl LiveServer {
         let mut links = lock(&self.shared.artifacts);
         links.retain(|l| l.expires_at > now);
         if let Some(existing) = links.iter().find(|l| {
-            l.space == space
+            l.owner == channel
+                && l.space == space
                 && l.expires_at.saturating_duration_since(now) > Duration::from_secs(10 * 60)
         }) {
             return Some(format!("{base}/a/{}{query}", existing.token));
@@ -603,6 +613,7 @@ impl LiveServer {
         }
         links.push(PendingArtifactLink {
             token: token.clone(),
+            owner: channel.to_string(),
             space: space.to_string(),
             expires_at: now + ARTIFACT_TOKEN_TTL,
         });
@@ -799,7 +810,11 @@ where
         handle_secret(&mut stream, &request, rest, &shared).await;
         return;
     }
-    if let Some(rest) = path.strip_prefix("/a/") {
+    // Without a provider the remote viewer is off (`[spaces] remote_view`), and `/a/` is then
+    // not a route at all: it gets the same answer as any unknown path.
+    if let Some(rest) = path.strip_prefix("/a/")
+        && lock(&shared.artifact_provider).is_some()
+    {
         handle_artifact(&mut stream, &request, rest, &shared).await;
         return;
     }
@@ -1290,6 +1305,13 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
     }
 }
 
+/// The policy sent with a raw artifact file. `src` is where its sibling files may come from.
+fn raw_artifact_csp(src: &str) -> String {
+    format!(
+        "sandbox allow-scripts; default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
+}
+
 fn expire_artifacts(shared: &Shared, now: Instant) {
     lock(&shared.artifacts).retain(|entry| entry.expires_at > now);
 }
@@ -1363,7 +1385,7 @@ fn safe_artifact_file(raw: &str) -> Option<String> {
 async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
     let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
     let Some(space) = find_artifact_link(shared, token) else {
-        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"this artifact link has expired").await;
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"This artifact link has expired. Send /spaces in the chat for a new one.").await;
         return;
     };
     if !shared.user_allowed(request.tailscale_user.as_deref()) {
@@ -1428,19 +1450,19 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
         };
         match provider.read_file(&space, &file) {
             Some(art) => {
-                // Rendered inside an opaque-origin `sandbox="allow-scripts"` iframe so artifact JS
-                // cannot touch the parent viewer or `/s/`/`/v/`. Scope CSP sources strictly to this
-                // Space's `/a/<token>/raw/` prefix and allow `Origin: null` reads for sibling files.
-                let mut raw_sources = vec![format!("{}/a/{token}/raw/", shared.local_origin)];
+                // An artifact is written by the model and may hold script. `sandbox` in the
+                // response's own policy gives it an opaque origin however it is loaded (in the
+                // viewer's frame, top-level, or framed by another page), so it never runs in the
+                // origin of `/s/` and `/v/`. The sources stop at `/a/`: it can load its sibling
+                // files and reach nothing else here. The token is left out of the header on
+                // purpose; `Origin: null` reads are allowed for those sibling files.
+                let mut raw_sources = vec![format!("{}/a/", shared.local_origin)];
                 if let Some(pub_origin) = lock(&shared.public).as_ref().map(|p| p.origin.clone())
                     && pub_origin != shared.local_origin
                 {
-                    raw_sources.push(format!("{pub_origin}/a/{token}/raw/"));
+                    raw_sources.push(format!("{pub_origin}/a/"));
                 }
-                let src = raw_sources.join(" ");
-                let raw_csp = format!(
-                    "default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org"
-                );
+                let raw_csp = raw_artifact_csp(&raw_sources.join(" "));
                 let _ = write_response_csp(
                     stream,
                     "200 OK",

@@ -838,15 +838,15 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
 
     let url = live
         .server
-        .artifact_view_url_over("research", Some("dashboard.html"), true)
+        .artifact_view_url_over("phone", "research", Some("dashboard.html"), true)
         .expect("artifact viewer url");
     let url_data = live
         .server
-        .artifact_view_url_over("research", Some("data.json"), true)
+        .artifact_view_url_over("phone", "research", Some("data.json"), true)
         .expect("artifact viewer url for second file");
     let (base_url, query) = url.split_once('?').expect("url carries ?file= query");
     assert_eq!(query, "file=dashboard.html");
-    // One token per Space: sibling artifacts share the same token and differ only by `?file=`.
+    // One token per channel and Space: sibling artifacts share it and differ only by `?file=`.
     assert_eq!(url_data, format!("{base_url}?file=data.json"));
 
     // Missing or wrong Tailscale login is refused.
@@ -876,7 +876,10 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         .unwrap();
     assert_eq!(meta["artifacts"].as_array().unwrap().len(), 2);
 
-    // Sibling raw files carry scoped CSP, Telegram Web frame-ancestors, and ACAO: null for opaque iframe fetches.
+    // A raw file isolates itself: `sandbox` without `allow-same-origin` in its own policy, so
+    // model-written script has an opaque origin top-level or framed, and only the viewer on
+    // this server may frame it. The token is in no header. ACAO: null lets the opaque frame
+    // fetch its sibling files.
     let raw = live
         .http
         .get(format!("{base_url}/raw/data.json"))
@@ -886,8 +889,14 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         .unwrap();
     assert_eq!(raw.status(), 200);
     let raw_csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
-    assert!(raw_csp.contains("frame-ancestors 'self' https://web.telegram.org"), "{raw_csp}");
-    assert!(raw_csp.contains(&format!("/a/{token}/raw/")), "{raw_csp}");
+    assert!(raw_csp.starts_with("sandbox allow-scripts;"), "{raw_csp}");
+    assert!(!raw_csp.contains("allow-same-origin"), "{raw_csp}");
+    assert!(raw_csp.ends_with("frame-ancestors 'self'"), "{raw_csp}");
+    assert!(!raw_csp.contains("telegram"), "{raw_csp}");
+    assert!(raw_csp.contains(&format!("connect-src http://{}/a/;", live.addr)), "{raw_csp}");
+    for (name, value) in raw.headers() {
+        assert!(!value.to_str().unwrap_or("").contains(token), "the token is in the {name} header");
+    }
     assert_eq!(raw.headers().get("access-control-allow-origin").unwrap(), "null");
     assert_eq!(raw.text().await.unwrap(), "{\"ok\":true}");
 
@@ -913,5 +922,74 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         live.http.post(format!("{base_url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         405
     );
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_html_artifact_is_sandboxed_by_its_own_response() {
+    let live = start();
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+    let url = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
+    let raw = live.http.get(format!("{url}/raw/dashboard.html")).send().await.unwrap();
+    assert_eq!(raw.status(), 200);
+    let csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+    assert!(directives.contains(&"sandbox allow-scripts"), "{csp}");
+    assert!(directives.contains(&"frame-ancestors 'self'"), "{csp}");
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_artifact_link_belongs_to_one_channel_and_ends_with_it() {
+    let live = start();
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+    let phone = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
+    let tablet = live.server.artifact_view_url_over("tablet", "research", None, true).unwrap();
+    assert_ne!(phone, tablet, "two channels never share a link");
+    assert_eq!(live.server.artifact_view_url_over("phone", "research", None, true).unwrap(), phone);
+    assert_eq!(live.get(&format!("{phone}/api/space")).await, 200);
+
+    // `/new` in one chat, or that channel going away, ends its links and leaves the other's.
+    live.server.revoke_artifact_links("phone");
+    let gone = live.http.get(format!("{phone}/api/space")).send().await.unwrap();
+    assert_eq!(gone.status(), 403);
+    assert!(gone.text().await.unwrap().contains("Send /spaces"), "an expired link says what to do next");
+    assert_eq!(live.get(&format!("{tablet}/api/space")).await, 200);
+    assert_ne!(live.server.artifact_view_url_over("phone", "research", None, true).unwrap(), phone);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn artifacts_are_not_served_to_channels_unless_remote_view_is_on() {
+    let host = |remote_view: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut all = omakai_core::Config::default();
+        assert!(!all.spaces.remote_view, "off by default");
+        assert!(all.spaces.artifact_server, "the loopback preview is a different switch");
+        all.browser = config(false, "127.0.0.1:0", "https://box.example");
+        all.browser.enabled = false;
+        all.browser.cdp_url = format!("http://{}", free_port());
+        all.spaces.remote_view = remote_view;
+        let host = crate::BrowserHost::with_profile(&all, dir.path().to_path_buf());
+        host.set_artifact_provider(Arc::new(FakeArtifacts));
+        (host, dir)
+    };
+
+    // Browser and vault off, an address set, the default config: nothing listens, no link.
+    let (off, _dir) = host(false);
+    assert!(off.live.is_none(), "no listener exists for artifacts alone");
+    assert!(off.artifact_view_url("phone", "research", None).is_none());
+
+    let (on, _dir) = host(true);
+    assert!(on.artifact_view_url("phone", "research", None).is_some_and(|url| url.starts_with("https://box.example/a/")));
+    assert!(on.live_url("phone").is_none(), "the remote view does not turn the live view on");
+    on.shutdown().await;
+
+    // The browser on and the remote view off: the server runs, and `/a/` is not one of its routes.
+    let live = start();
+    assert!(live.server.artifact_view_url_over("phone", "research", None, true).is_none());
+    let answer = live.http.get(format!("http://{}/a/anything/api/space", live.addr)).send().await.unwrap();
+    assert_eq!(answer.status(), 404);
+    assert_eq!(answer.text().await.unwrap(), "not found");
     live.server.shutdown().await;
 }

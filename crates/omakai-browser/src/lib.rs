@@ -25,7 +25,8 @@ use std::sync::Arc;
 pub struct BrowserHost {
     enabled: bool,
     vault_enabled: bool,
-    spaces_enabled: bool,
+    /// `[spaces] remote_view`: the owner turned on serving artifacts to channels.
+    remote_view: bool,
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
     live: Option<Arc<LiveServer>>,
@@ -42,7 +43,7 @@ impl BrowserHost {
         let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        let live = if config.browser.enabled || config.vault.enabled || config.spaces.artifact_server {
+        let live = if config.browser.enabled || config.vault.enabled || config.spaces.remote_view {
             LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone())
         } else {
             None
@@ -50,7 +51,7 @@ impl BrowserHost {
         Arc::new(Self {
             enabled: config.browser.enabled,
             vault_enabled: config.vault.enabled,
-            spaces_enabled: config.spaces.artifact_server,
+            remote_view: config.spaces.remote_view,
             cdp,
             tools,
             live,
@@ -135,13 +136,21 @@ impl BrowserHost {
         }
     }
 
-    /// Mint (or reuse) a scoped HTTPS viewer link (`/a/<token>`) for a Space and optional
-    /// initial artifact filename (e.g. `dashboard.html`).
-    pub fn artifact_view_url(&self, space: &str, file: Option<&str>) -> Option<String> {
-        if !self.spaces_enabled {
+    /// Mint (or reuse) a scoped HTTPS viewer link (`/a/<token>`) for `channel` to one Space,
+    /// with an optional artifact file to open first (e.g. `dashboard.html`). Nothing unless
+    /// `[spaces] remote_view` is on.
+    pub fn artifact_view_url(&self, channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        if !self.remote_view {
             return None;
         }
-        self.live.as_ref()?.artifact_view_url(space, file)
+        self.live.as_ref()?.artifact_view_url(channel, space, file)
+    }
+
+    /// End every artifact viewer link made for `channel`.
+    pub fn revoke_artifact_links(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.revoke_artifact_links(channel);
+        }
     }
 
     /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").

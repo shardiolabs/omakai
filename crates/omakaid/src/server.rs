@@ -145,12 +145,18 @@ impl omakai_channels::Host for ChannelHost {
         )
     }
 
-    fn artifact_view_url(&self, _channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+    fn artifact_view_url(&self, channel: &str, space: &str, file: Option<&str>) -> Option<String> {
         let daemon = self.0.upgrade()?;
         if omakai_spaces::check_slug(space).is_err() {
             return None;
         }
-        daemon.parts.browser.artifact_view_url(space, file)
+        daemon.parts.browser.artifact_view_url(channel, space, file)
+    }
+
+    fn revoke_artifact_links(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_artifact_links(channel);
+        }
     }
 }
 

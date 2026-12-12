@@ -572,6 +572,10 @@ impl Channel for Telegram {
         Err(Self::classify_http(status, &body))
     }
 
+    fn menu_buttons(&self) -> bool {
+        true
+    }
+
     async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
         self.send_upload("sendPhoto", "photo", mime, filename, bytes, caption).await
     }

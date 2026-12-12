@@ -17,6 +17,8 @@ struct Chat {
     inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
     sent: mpsc::UnboundedSender<String>,
     polls: Mutex<u32>,
+    /// The service shows a menu as buttons to tap.
+    buttons: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -46,6 +48,10 @@ impl Channel for Chat {
 
     fn max_len(&self) -> usize {
         120
+    }
+
+    fn menu_buttons(&self) -> bool {
+        self.buttons.load(Ordering::SeqCst)
     }
 }
 
@@ -77,6 +83,8 @@ struct Daemon {
     space_artifacts: Mutex<std::collections::HashMap<String, Vec<omakai_channels::ArtifactSummary>>>,
     /// Optional base URL returned by `Host::artifact_view_url`.
     artifact_base_url: Mutex<Option<String>>,
+    /// The channels whose artifact links the runner ended.
+    revoked_artifact_links: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -217,6 +225,10 @@ impl Host for Daemon {
         let suffix = file.unwrap_or("index");
         Some(format!("{base}/a/{space}-{suffix}"))
     }
+
+    fn revoke_artifact_links(&self, channel: &str) {
+        self.revoked_artifact_links.lock().unwrap().push(channel.to_string());
+    }
 }
 
 struct Setup {
@@ -254,7 +266,7 @@ fn start_with(yolo: bool, previews: bool) -> Setup {
 fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let live = Arc::new(Mutex::new(Live::default()));
     let dir = tempfile::tempdir().unwrap();
@@ -730,7 +742,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
 async fn read_only_channel_denies_all_approvals_automatically() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -853,7 +865,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
 async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -901,7 +913,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 async fn a_question_about_a_site_says_what_each_answer_covers() {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
     let daemon = Arc::new(Daemon::default());
     let dir = tempfile::tempdir().unwrap();
     let stop = CancellationToken::new();
@@ -1959,4 +1971,85 @@ async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions
         .filter(|(head, _)| head.starts_with("POST /messages "))
         .collect();
     assert!(extra_posts.is_empty(), "reactions must not trigger unreadable-message reply: {extra_posts:?}");
+}
+
+fn one_space(s: &Setup) {
+    use omakai_channels::{ArtifactSummary, SpaceSummary};
+    *s.daemon.spaces.lock().unwrap() = vec![SpaceSummary { name: "research".into(), description: String::new(), artifacts: 1 }];
+    s.daemon.space_artifacts.lock().unwrap().insert(
+        "research".into(),
+        vec![ArtifactSummary { space: "research".into(), name: "note".into(), format: "md".into(), version: 1 }],
+    );
+    *s.daemon.artifact_base_url.lock().unwrap() = Some("https://b.example".into());
+}
+
+#[tokio::test]
+async fn a_number_is_a_menu_choice_only_for_the_message_right_after_a_text_menu() {
+    let mut s = start(false);
+    one_space(&s);
+
+    // No menu was shown: a number is a message like any other.
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+
+    // Any other message ends the menu, and the number after it goes to the model.
+    s.say("/spaces");
+    assert!(s.next().await.contains("1. research (1 artifact)"));
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+
+    // A number outside the menu gets another try; the right one opens the Space.
+    s.say("/spaces");
+    s.next().await;
+    s.say("7");
+    assert_eq!(s.next().await, "Choose a number from 1 to 1, or send /spaces.");
+    s.say("1");
+    let artifacts = s.next().await;
+    assert!(artifacts.contains("note.md (v1)") && artifacts.contains("1. All spaces"), "{artifacts}");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3, "a menu choice starts no turn");
+
+    // A menu left alone runs out: the number is a message again.
+    s.say("/spaces");
+    s.next().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_number_is_never_a_menu_choice_where_the_menu_has_buttons() {
+    let mut s = start(false);
+    one_space(&s);
+    s.chat.buttons.store(true, Ordering::SeqCst);
+    s.say("/spaces");
+    s.next().await;
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    // The singular is not a command here: it is the bar widget's word for picking a Space.
+    s.say("/space");
+    assert_eq!(s.next().await, "echo: /space");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn artifact_links_end_with_a_fresh_conversation_and_with_the_channel() {
+    let mut s = start(false);
+    s.say("/new");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    assert_eq!(*s.daemon.revoked_artifact_links.lock().unwrap(), ["test"]);
+
+    // The loop stopping is what removing or disabling a channel does.
+    s.stop.cancel();
+    for _ in 0..200 {
+        if s.daemon.revoked_artifact_links.lock().unwrap().len() == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the links were not ended when the channel stopped");
 }

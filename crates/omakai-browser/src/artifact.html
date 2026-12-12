@@ -253,7 +253,7 @@
       const res = await fetch(`${BASE}/api/space`, { cache: 'no-store' });
       if (!res.ok) {
         showOnly('rich');
-        document.getElementById('rich').innerHTML = '<p class="empty">This artifact link has expired or the Space was removed.</p>';
+        document.getElementById('rich').innerHTML = '<p class="empty">This artifact link has expired or the Space was removed. Send /spaces in the chat for a new link.</p>';
         return;
       }
       const data = await res.json();

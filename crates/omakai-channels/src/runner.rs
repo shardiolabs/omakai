@@ -136,7 +136,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
-        let mut pending_menu: Vec<String> = Vec::new();
+        let mut pending_menu: Option<TextMenu> = None;
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -157,6 +157,9 @@ impl Runner {
             }
         }
         reader.abort();
+        // The loop ends when the channel is removed or disabled, or the daemon stops: a link
+        // to a Space must not outlive the chat it was sent to.
+        self.host.revoke_artifact_links(&self.name);
         if let Some(mut turn) = turn {
             turn.stop();
             for id in &turn.pending_secrets {
@@ -198,7 +201,7 @@ impl Runner {
         &self,
         message: Inbound,
         turn: &mut Option<Turn>,
-        pending_menu: &mut Vec<String>,
+        pending_menu: &mut Option<TextMenu>,
         notes: &mpsc::Sender<Note>,
     ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
@@ -270,26 +273,30 @@ impl Runner {
             return;
         }
 
+        // A numbered menu is answered by the very next message, soon after it was shown, or
+        // not at all: a number sent later is an ordinary message again.
+        let menu = pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
+
         if matches!(word, "/new" | "new") {
-            pending_menu.clear();
+            self.host.revoke_artifact_links(&self.name);
             let _ = std::fs::remove_file(&self.session_file);
             let _ = self.say("Started a new conversation.").await;
             return;
         }
 
-        // Resolve a numeric reply (`1`, `2`, ...) against the last text menu shown (e.g. WhatsApp `/spaces`).
-        if !pending_menu.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = text.parse::<usize>()
-                && idx >= 1
-                && idx <= pending_menu.len()
-            {
-                let chosen = pending_menu[idx - 1].clone();
-                pending_menu.clear();
-                Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, notes)).await;
-            } else {
-                let _ = self
-                    .say(&format!("Choose a number from 1 to {}, or send /spaces.", pending_menu.len()))
-                    .await;
+        if let Some(menu) = menu
+            && text.bytes().all(|b| b.is_ascii_digit())
+        {
+            match text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| menu.choices.get(i)) {
+                Some(chosen) => {
+                    let chosen = chosen.clone();
+                    Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, notes)).await;
+                }
+                None => {
+                    let _ = self.say(&format!("Choose a number from 1 to {}, or send /spaces.", menu.choices.len())).await;
+                    // Still the same menu and the same deadline: a mistyped number gets another try.
+                    *pending_menu = Some(menu);
+                }
             }
             return;
         }
@@ -298,7 +305,6 @@ impl Runner {
             self.handle_spaces_command(arg, pending_menu).await;
             return;
         }
-        pending_menu.clear();
 
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
@@ -585,8 +591,13 @@ impl Runner {
         })
     }
 
-    async fn handle_spaces_command(&self, space: Option<&str>, pending_menu: &mut Vec<String>) {
-        pending_menu.clear();
+    /// Remember the numbered choices just sent, on a channel that has no buttons to tap.
+    fn text_menu(&self, choices: Vec<String>) -> Option<TextMenu> {
+        (!self.channel.menu_buttons()).then(|| TextMenu { choices, shown: tokio::time::Instant::now() })
+    }
+
+    async fn handle_spaces_command(&self, space: Option<&str>, pending_menu: &mut Option<TextMenu>) {
+        *pending_menu = None;
         match space {
             None => {
                 let spaces = self.host.list_spaces();
@@ -614,7 +625,7 @@ impl Runner {
                 }
                 let header = "Spaces — choose one to view its artifacts (or send /spaces <name>):";
                 match self.channel.send_menu(header, &items).await {
-                    Ok(()) => *pending_menu = next_menu,
+                    Ok(()) => *pending_menu = self.text_menu(next_menu),
                     Err(e) => tracing::warn!(channel = %self.name, "could not send spaces menu: {e}"),
                 }
             }
@@ -634,7 +645,7 @@ impl Runner {
                         .await
                         .is_ok()
                     {
-                        pending_menu.push("/spaces".into());
+                        *pending_menu = self.text_menu(vec!["/spaces".into()]);
                     }
                     return;
                 }
@@ -659,7 +670,7 @@ impl Runner {
                     // Do not log transport error details here: an upstream rejection can repeat
                     // the HTTPS bearer URL sent in the menu payload.
                     if self.channel.send_menu(&header, &items).await.is_ok() {
-                        pending_menu.push("/spaces".into());
+                        *pending_menu = self.text_menu(vec!["/spaces".into()]);
                     } else {
                         tracing::warn!(channel = %self.name, "could not send artifacts menu");
                     }
@@ -669,7 +680,7 @@ impl Runner {
                         lines.push(format!("- {}.{} (v{})", art.name, art.format, art.version));
                     }
                     lines.push(format!(
-                        "Start `omakaid --tailscale` to open artifacts from chat, or run: omakai artifact open {slug} <name>"
+                        "To open them from this chat, set `remote_view = true` under [spaces] in config.toml and start `omakaid --tailscale`. On the computer, run: omakai artifact open {slug} <name>"
                     ));
                     let _ = self.say(&lines.join("\n")).await;
                 }
@@ -781,11 +792,20 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// How long after a numbered menu a bare number is still read as a choice from it.
+const MENU_REPLY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// The choices of the last numbered menu sent, on a channel without buttons.
+struct TextMenu {
+    choices: Vec<String>,
+    shown: tokio::time::Instant,
+}
+
 fn parse_spaces_command(text: &str) -> Option<Option<&str>> {
     let trimmed = text.trim();
     let mut parts = trimmed.split_whitespace();
     let head = parts.next()?.to_ascii_lowercase();
-    if head != "/spaces" && head != "/space" {
+    if head != "/spaces" {
         return None;
     }
     let arg = parts.next();

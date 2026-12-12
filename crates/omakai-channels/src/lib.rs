@@ -141,6 +141,12 @@ pub trait Channel: Send + Sync {
         Ok(())
     }
 
+    /// Whether `send_menu` shows choices as buttons to tap. Where it does not, the runner
+    /// reads a number sent right after a menu as a choice from it.
+    fn menu_buttons(&self) -> bool {
+        false
+    }
+
     /// Send a standalone image (e.g. a generated chart) with an optional caption.
     /// Defaults to sending the caption text for transports that do not accept image uploads.
     async fn send_image(&self, _mime: &str, _filename: &str, _bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
@@ -216,6 +222,9 @@ pub trait Host: Send + Sync {
     fn artifact_view_url(&self, _channel: &str, _space: &str, _file: Option<&str>) -> Option<String> {
         None
     }
+    /// End every artifact viewer link made for `channel`: its conversation started fresh, or
+    /// its loop is stopping (the channel was removed or disabled, or the daemon is stopping).
+    fn revoke_artifact_links(&self, _channel: &str) {}
 }
 
 /// Format a menu for text-only channels such as WhatsApp.

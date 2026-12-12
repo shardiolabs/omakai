@@ -229,7 +229,8 @@ pub async fn build(config: Config) -> Result<Built> {
         }));
     }
     let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
-    if config.spaces.artifact_server {
+    // Only with `[spaces] remote_view`: without a provider the live server has no `/a/` route.
+    if config.spaces.remote_view {
         browser.set_artifact_provider(Arc::new(SpacesArtifactProvider(spaces.clone())));
     }
     let artifact_server = if config.spaces.artifact_server {
@@ -383,9 +384,25 @@ impl omakai_browser::ArtifactProvider for SpacesArtifactProvider {
     fn space_json(&self, space: &str) -> Option<serde_json::Value> {
         omakai_spaces::check_slug(space).ok()?;
         let detail = self.0.get_space(space).ok()??;
+        // The viewer is outside this machine. It gets what it shows and nothing else: the
+        // stored records also hold absolute paths (the home directory, the user name) and
+        // the Space's working directory.
+        let artifacts: Vec<serde_json::Value> = detail
+            .artifacts
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "name": a.name,
+                    "format": a.format,
+                    "version": a.version,
+                    "updated_at": a.updated_at,
+                    "bytes": a.bytes,
+                })
+            })
+            .collect();
         Some(serde_json::json!({
-            "space": detail.info,
-            "artifacts": detail.artifacts,
+            "space": { "name": detail.info.name },
+            "artifacts": artifacts,
         }))
     }
 
@@ -529,5 +546,30 @@ mod tests {
         std::fs::remove_dir_all(&gamma_art).unwrap();
         symlink(spaces_root.join("beta/artifacts"), &gamma_art).unwrap();
         assert!(provider.read_file("gamma", "secret.txt").is_none());
+    }
+
+    #[test]
+    fn the_remote_viewer_is_told_no_path_on_this_machine() {
+        use omakai_browser::ArtifactProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spaces");
+        let spaces = Arc::new(omakai_spaces::Spaces::new(root.clone()));
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        spaces.create_space("alpha", "Alpha", Some(cwd.to_string_lossy().into_owned()), None).unwrap();
+        spaces.write_artifact("alpha", "note", "md", Some("A title"), "hello\n", Some("a summary")).unwrap();
+
+        let json = SpacesArtifactProvider(spaces).space_json("alpha").unwrap();
+        let text = json.to_string();
+        let tmp = dir.path().to_string_lossy().into_owned();
+        assert!(!text.contains(&tmp), "an absolute path reached the viewer: {text}");
+        assert!(!text.contains("path") && !text.contains("cwd"), "{text}");
+        assert_eq!(json["space"], serde_json::json!({ "name": "alpha" }));
+        let art = &json["artifacts"][0];
+        let mut keys: Vec<&str> = art.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bytes", "format", "name", "updated_at", "version"]);
+        assert_eq!((art["name"].as_str(), art["format"].as_str(), art["version"].as_u64(), art["bytes"].as_u64()), (Some("note"), Some("md"), Some(1), Some(6)));
     }
 }

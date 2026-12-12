@@ -28,8 +28,8 @@ async fn main() -> Result<()> {
     let mut config = Config::load()?;
     if tailscale {
         config.browser.tailscale = true;
-        if !config.browser.enabled && !config.vault.enabled && !config.spaces.artifact_server {
-            tracing::warn!("--tailscale does nothing while browser navigation, vault, and spaces artifact serving are all off.");
+        if !config.browser.enabled && !config.vault.enabled && !config.spaces.remote_view {
+            tracing::warn!("--tailscale does nothing while browser navigation, the vault and the remote artifact view are all off. Set `enabled = true` under [browser] or [vault], or `remote_view = true` under [spaces], in config.toml.");
         }
     }
 

@@ -67,4 +67,15 @@ The Quickshell bar widget lists your Spaces in Settings (`SPACES`). Selecting a 
 
 ## In channels (Telegram and WhatsApp)
 
-Send `/spaces` in a connected [channel](channels.md#browsing-spaces-and-artifacts-spaces) to list Spaces and browse their artifacts. With `omakaid --tailscale` (or `live_public_url`), selecting an artifact opens the same `Preview` / `Code` / `Diff` viewer as a Telegram Mini App or an external browser link on WhatsApp.
+Send `/spaces` in a connected [channel](channels.md#browsing-spaces-and-artifacts-spaces) to list Spaces and the artifacts in them. That much is text in the chat and needs no setup.
+
+Opening an artifact from the chat is off by default, and it is a different switch from the loopback server above. To turn it on:
+
+```toml
+[spaces]
+remote_view = true
+```
+
+and start the daemon with `omakaid --tailscale` (or set `[browser] live_public_url` to your own HTTPS proxy), then run `omakai daemon restart`. An artifact then opens in a `Preview` / `Code` / `Diff` viewer: a Mini App on Telegram, a link on WhatsApp.
+
+With `remote_view` on, every channel can read every Space from outside this machine, a read-only channel and one with `previews` off included. With it off nothing about Spaces is served beyond loopback: no address is published for it and no link is sent. See [the channels page](channels.md#browsing-spaces-and-artifacts-spaces) for who can use a link and how long it lasts.
