@@ -912,6 +912,9 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
     assert_eq!(site_of("https://shop.com/"), Some("shop.com".into()));
     assert_eq!(site_of("https://news.bbc.co.uk/"), Some("bbc.co.uk".into()));
     assert_eq!(site_of("https://a.b.shop.co.jp/"), Some("shop.co.jp".into()));
+    assert_eq!(site_of("https://docs.example.ai/"), Some("example.ai".into()));
+    assert_eq!(site_of("https://my.example.ai/"), Some("example.ai".into()));
+    assert_eq!(site_of("https://a.shop.com.ai/"), Some("shop.com.ai".into()));
     assert_eq!(site_of("https://docs.shop.com:8443/"), Some("docs.shop.com:8443".into()), "a port keeps the exact host");
     // An ending that is not known is never widened: `com.vn` and `k12.ca.us` are not sites.
     for host_name in ["a.shop.com.vn", "shop.com.vn", "a.school.k12.ca.us", "a.shop.co.ke", "a.metro.tokyo.jp", "a.shop.io", "a.b.c.shop.fr"] {
@@ -932,6 +935,10 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         "x.blob.core.windows.net",
         "x.cloudfront.net",
         "x.service.gov.uk",
+        "a.framer.ai",
+        "b.framer.ai",
+        "x.lovable.ai",
+        "x.replit.ai",
     ] {
         assert_eq!(site_of(&format!("https://{host_name}/")), Some(host_name.to_string()), "{host_name}");
     }

@@ -1,5 +1,7 @@
 //! Deferred tools exposed by [`crate::SpacesHost`]:
-//! `space__list`, `space__read`, `artifact__list`, `artifact__read`, `artifact__write`, `artifact__open`.
+//! `space__list`, `space__read`, `space__create`, `space__remove`,
+//! `artifact__list`, `artifact__read`, `artifact__diff`, `artifact__write`,
+//! `artifact__remove`, `artifact__open`.
 
 use crate::open::{open_default, open_webapp};
 use crate::serve::{PanelAction, PanelMode, request_launch_ticket, request_panel_action};
@@ -26,9 +28,13 @@ pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn T
     vec![
         Arc::new(SpaceListTool { spaces: spaces.clone() }),
         Arc::new(SpaceReadTool { spaces: spaces.clone() }),
+        Arc::new(SpaceCreateTool { spaces: spaces.clone() }),
+        Arc::new(SpaceRemoveTool { spaces: spaces.clone() }),
         Arc::new(ArtifactListTool { spaces: spaces.clone() }),
         Arc::new(ArtifactReadTool { spaces: spaces.clone() }),
+        Arc::new(ArtifactDiffTool { spaces: spaces.clone() }),
         Arc::new(ArtifactWriteTool { spaces: spaces.clone() }),
+        Arc::new(ArtifactRemoveTool { spaces: spaces.clone() }),
         Arc::new(ArtifactOpenTool { spaces, base_url }),
     ]
 }
@@ -75,7 +81,7 @@ impl Tool for SpaceListTool {
             Err(e) => return ToolOutput::error(format!("cannot list spaces: {e:#}")),
         };
         if list.is_empty() {
-            return ToolOutput::ok("No spaces exist yet. Writing an artifact creates its space automatically, or run: omakai space new <name>");
+            return ToolOutput::ok("No spaces exist yet. Create one with `space__create` or write an artifact with `artifact__write` (which creates its space automatically).");
         }
         let lines: Vec<String> = list
             .into_iter()
@@ -155,6 +161,135 @@ impl Tool for SpaceReadTool {
         }
         // Instructions and artifact titles are stored text.
         stored_text(cap_text(&out, READ_CAP_BYTES))
+    }
+}
+
+struct SpaceCreateTool {
+    spaces: Arc<Spaces>,
+}
+
+#[async_trait]
+impl Tool for SpaceCreateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "space__create".into(),
+            description: "Create a persistent local Space (or update its INSTRUCTIONS.md). Use this instead of running `omakai space new` in the shell.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short lowercase slug (e.g. `volleyball`, `japan-trip`)"
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "Optional pinned instructions or summary saved to INSTRUCTIONS.md"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("space create", "missing `name`: choose a short lowercase slug (e.g. `volleyball`)");
+        }
+        if let Err(e) = check_slug(name) {
+            return RiskDecision::deny(format!("space create {name}"), format!("{e:#}"));
+        }
+        RiskDecision::ask(
+            format!("space create {name}"),
+            "it creates or updates an Omakai Space and its INSTRUCTIONS.md",
+        )
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return ToolOutput::error("missing `name`: choose a short lowercase slug");
+        }
+        if let Err(e) = check_slug(name) {
+            return ToolOutput::error(format!("{e:#}"));
+        }
+        let instructions = args.get("instructions").and_then(Value::as_str);
+        // Preserve any user-set description and cwd; only create the Space and optionally write
+        // `INSTRUCTIONS.md` (which `space__read` already marks untrusted), so `space__list`
+        // stays free of model-written free text.
+        let existed = self.spaces.space_info(name).ok().flatten().is_some();
+        let info = match instructions {
+            Some(inst) => self.spaces.set_instructions(name, inst),
+            None => self.spaces.ensure_space(name),
+        };
+        match info {
+            Ok(info) => {
+                let verb = if existed { "Updated" } else { "Created" };
+                let note = if instructions.is_some() { " (saved INSTRUCTIONS.md)" } else { "" };
+                ToolOutput::ok(format!("{verb} space `{}`{note}\nPath: {}", info.name, info.path))
+            }
+            Err(e) => ToolOutput::error(format!("{e:#}")),
+        }
+    }
+}
+
+struct SpaceRemoveTool {
+    spaces: Arc<Spaces>,
+}
+
+#[async_trait]
+impl Tool for SpaceRemoveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "space__remove".into(),
+            description: "Delete a Space and all of its artifacts permanently.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Space slug to delete"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("space remove", "missing `name`: pass the Space slug to delete");
+        }
+        if let Err(e) = check_slug(name) {
+            return RiskDecision::deny(format!("space remove {name}"), format!("{e:#}"));
+        }
+        RiskDecision::ask_always(
+            format!("space remove {name}"),
+            "it permanently deletes the Space and all of its artifacts",
+        )
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return ToolOutput::error("missing `name`");
+        }
+        match self.spaces.remove_space(name) {
+            Ok(true) => ToolOutput::ok(format!("Removed space `{name}`.")),
+            Ok(false) => ToolOutput::error(format!("Space `{name}` was not found. List spaces with `space__list`.")),
+            Err(e) => ToolOutput::error(format!("{e:#}")),
+        }
     }
 }
 
@@ -272,6 +407,66 @@ impl Tool for ArtifactReadTool {
             art.info.path
         );
         stored_text(cap_text(&format!("{header}{}", art.content), READ_CAP_BYTES))
+    }
+}
+
+struct ArtifactDiffTool {
+    spaces: Arc<Spaces>,
+}
+
+#[async_trait]
+impl Tool for ArtifactDiffTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "artifact__diff".into(),
+            description: "Show a unified diff between two saved versions of an artifact (defaults to previous version vs latest).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "space": {
+                        "type": "string",
+                        "description": "Space name (defaults to the active session Space or `inbox`)"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Artifact slug or filename (e.g. `itinerary` or `budget.json`)"
+                    },
+                    "from": {
+                        "type": "integer",
+                        "description": "Optional earlier version number"
+                    },
+                    "to": {
+                        "type": "integer",
+                        "description": "Optional later version number (defaults to latest)"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+        RiskDecision::read_only(format!("artifact diff {name}"))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let space = resolve_space(&args, ctx);
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return ToolOutput::error("missing `name`: pass the artifact name from `artifact__list`");
+        }
+        let from = args.get("from").and_then(Value::as_u64).map(|v| v as u32);
+        let to = args.get("to").and_then(Value::as_u64).map(|v| v as u32);
+        match self.spaces.diff_artifact(&space, name, from, to) {
+            Ok(diff) => stored_text(cap_text(&diff, READ_CAP_BYTES)),
+            Err(e) => ToolOutput::error(format!("{e:#}")),
+        }
     }
 }
 
@@ -438,6 +633,76 @@ impl Tool for ArtifactWriteTool {
             "{verb}: {}/{}.{} ({} bytes)\nPath: {}",
             res.info.space, res.info.name, res.info.format, res.info.bytes, res.info.path
         ))
+    }
+}
+
+struct ArtifactRemoveTool {
+    spaces: Arc<Spaces>,
+}
+
+#[async_trait]
+impl Tool for ArtifactRemoveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "artifact__remove".into(),
+            description: "Delete an artifact and its saved revision history from a Space permanently.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "space": {
+                        "type": "string",
+                        "description": "Space name (defaults to the active session Space or `inbox`)"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Artifact slug or filename to delete"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("artifact remove", "missing `name`: pass the artifact name to delete");
+        }
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        if let Err(e) = check_slug(stem) {
+            return RiskDecision::deny(format!("artifact remove {name}"), format!("{e:#}"));
+        }
+        if let Some(sp) = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(e) = check_slug(sp) {
+                return RiskDecision::deny(format!("artifact remove {sp}/{name}"), format!("{e:#}"));
+            }
+            return RiskDecision::ask_always(
+                format!("artifact remove {sp}/{name}"),
+                "it permanently deletes the artifact and its revision history",
+            );
+        }
+        RiskDecision::ask_always(
+            format!("artifact remove {name}"),
+            "it permanently deletes the artifact and its revision history",
+        )
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let space = resolve_space(&args, ctx);
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return ToolOutput::error("missing `name`");
+        }
+        match self.spaces.remove_artifact(&space, name) {
+            Ok(true) => ToolOutput::ok(format!("Removed `{name}` from space `{space}`.")),
+            Ok(false) => ToolOutput::error(format!("No artifact `{name}` in space `{space}`.")),
+            Err(e) => ToolOutput::error(format!("{e:#}")),
+        }
     }
 }
 
