@@ -267,6 +267,18 @@ impl Runner {
                         let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
+            } else if running.waiting_secret {
+                if matches!(word, "stop" | "cancel" | "/stop") {
+                    running.stop();
+                    running.pending_steers.clear();
+                    queued_commands.clear();
+                    fallback_prompts.clear();
+                    let _ = self.say("Stopping.").await;
+                } else {
+                    let _ = self
+                        .say("Waiting for a credential in the Secure Store (do not paste passwords or keys into chat). Use the link or desktop prompt, or reply stop to cancel.")
+                        .await;
+                }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
                 running.stop();
                 running.pending_steers.clear();
@@ -500,9 +512,15 @@ impl Runner {
                     let mut cancelled = false;
                     let mut dropped = 0usize;
                     while let Ok(stale) = inbox.try_recv() {
-                        let w = stale.text.trim().to_ascii_lowercase();
-                        if matches!(w.as_str(), "stop" | "cancel" | "/stop") {
+                        let trimmed = stale.text.trim();
+                        let w = trimmed.to_ascii_lowercase();
+                        let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+                        if matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
+                        } else if is_queued_command(trimmed, w_clean) {
+                            if queued_commands.len() < MAX_QUEUED_MESSAGES {
+                                queued_commands.push_back(trimmed.to_string());
+                            }
                         } else if !w.is_empty() {
                             dropped += 1;
                         }
@@ -601,6 +619,10 @@ impl Runner {
                     }
                 }
                 let ok_turn = result.is_ok();
+                let stopped_cancelled = matches!(
+                    &result,
+                    Ok(Reply::Turn { stopped: omakai_proto::StopReason::Cancelled, .. })
+                );
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -612,7 +634,7 @@ impl Runner {
                         let _ = self.say(&format!("That did not work: {why}")).await;
                     }
                 }
-                if was_cancelled || !ok_turn {
+                if was_cancelled || stopped_cancelled || !ok_turn {
                     queued_commands.clear();
                     fallback_prompts.clear();
                 } else {

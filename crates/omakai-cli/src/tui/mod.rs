@@ -69,10 +69,7 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                     vec![]
                 }
             },
-            Some(output) = outputs.recv() => {
-                app.on_command_output(output);
-                vec![]
-            }
+            Some(output) = outputs.recv() => app.on_command_output(output),
             Some(event) = vault_rx.recv() => app.on_vault_event(event),
             event = keys.next() => match event {
                 Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.on_key(key),

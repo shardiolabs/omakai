@@ -1574,6 +1574,10 @@ async fn the_typing_mark_rests_while_a_secret_is_waited_for() {
     t.say("secret");
     assert!(t.next().await.contains("needs a secret"));
     let resting = t.pings();
+    // Typing in chat while waiting for a secret must never steer the turn or forward text to the model.
+    t.say("my-super-secret-password");
+    assert!(t.next().await.contains("Secure Store"));
+    assert!(t.daemon.steers.lock().unwrap().is_empty(), "must never steer while waiting for a secret");
     tokio::time::sleep(HOURS).await;
     assert_eq!(t.pings(), resting);
 

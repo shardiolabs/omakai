@@ -156,9 +156,10 @@ impl Agent {
         let Some(queue) = map.get_mut(session) else {
             return false;
         };
-        if queue.len() < 16 {
-            queue.push(text.to_string());
+        if queue.len() >= 16 {
+            return false;
         }
+        queue.push(text.to_string());
         true
     }
 
@@ -246,7 +247,7 @@ impl Agent {
             _ => String::new(),
         };
         let user = Message::user(prompt::user_message_with(&full_context, text, &commands));
-        store.append(&session.id, &user)?;
+        let turn_start_seq = store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
 
@@ -271,14 +272,21 @@ impl Agent {
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
 
-        for step in 0..self.deps.config.agent.max_steps.max(1) {
+        let max_steps = self.deps.config.agent.max_steps.max(1);
+        for step in 0..max_steps {
             if cancel.is_cancelled() {
                 self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
                 return reply(last_text, StopReason::Cancelled);
             }
+            let is_last_step = step + 1 == max_steps;
+            if is_last_step {
+                // Close live steering before the final step so any message arriving during it
+                // gets `not_found` and runs as the next turn instead of being stranded on StepLimit.
+                self.steers.lock().unwrap_or_else(|p| p.into_inner()).remove(&session.id);
+            }
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
-            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens) {
+            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens, turn_start_seq) {
                 store.set_cut(&session.id, cut)?;
                 let before = history.len();
                 history.retain(|(seq, _)| *seq >= cut);
@@ -434,7 +442,7 @@ impl Agent {
                 }
                 history.push((seq, result));
             }
-            if !cancel.is_cancelled() {
+            if !is_last_step && !cancel.is_cancelled() {
                 let steered = {
                     let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
                     map.get_mut(&session.id)
@@ -931,8 +939,9 @@ fn message_bytes(message: &Message) -> usize {
 
 /// Decide whether to compact. Tokens are estimated as bytes / 4. Returns the sequence
 /// number of the user message the history should now start at, or `None` to leave it.
-/// Only whole turns are dropped, oldest first; the current turn is always kept.
-fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32) -> Option<i64> {
+/// Only whole turns are dropped, oldest first; nothing from `turn_start_seq` onward
+/// (including mid-turn steers and tool results) is ever dropped.
+fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
     let context_bytes = context_tokens as f64 * 4.0;
     let sizes: Vec<usize> = history.iter().map(|(_, m)| message_bytes(m)).collect();
     let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
@@ -943,6 +952,9 @@ fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u3
     let mut remaining = total;
     let mut best = None;
     for (i, (seq, message)) in history.iter().enumerate() {
+        if *seq > turn_start_seq {
+            break;
+        }
         if i > 0 && message.role == Role::User {
             best = Some(*seq);
             if remaining <= target {
@@ -1010,25 +1022,30 @@ mod tests {
     fn no_cut_below_the_threshold() {
         let history = [turn(1, 1000), turn(3, 1000)].concat();
         // context 1000 tokens = 4000 bytes; 2.6k bytes is under the 75% line.
-        assert_eq!(choose_cut(&history, 500, 1000), None);
-        assert_eq!(choose_cut(&history, 0, 1000), None);
+        assert_eq!(choose_cut(&history, 500, 1000, 3), None);
+        assert_eq!(choose_cut(&history, 0, 1000, 3), None);
     }
 
     #[test]
     fn cut_lands_on_a_user_message_and_reaches_the_target() {
         // context 1000 tokens = 4000 bytes; compact above 3000, down to 2000.
         let history = [turn(1, 900), turn(3, 900), turn(5, 900), turn(7, 300)].concat();
-        let cut = choose_cut(&history, 400, 1000).unwrap();
+        let cut = choose_cut(&history, 400, 1000, 7).unwrap();
         assert_eq!(cut, 5, "drops the two oldest turns");
         assert_eq!(history.iter().find(|(s, _)| *s == cut).unwrap().1.role, Role::User);
     }
 
     #[test]
-    fn the_current_turn_is_never_dropped() {
+    fn the_current_turn_and_its_steers_are_never_dropped() {
         let history = [turn(1, 100), turn(3, 9000)].concat();
-        assert_eq!(choose_cut(&history, 0, 1000), Some(3));
+        assert_eq!(choose_cut(&history, 0, 1000, 3), Some(3));
         let only = turn(1, 9000);
-        assert_eq!(choose_cut(&only, 0, 1000), None);
+        assert_eq!(choose_cut(&only, 0, 1000, 1), None);
+        // Even if a short steer user message is appended at seq 5 during the turn that started at seq 3,
+        // compaction must stop at seq 3 and never cut past turn_start_seq to drop the original prompt.
+        let mut with_steer = [turn(1, 100), turn(3, 9000)].concat();
+        with_steer.push((5, Message::user("actually check tomorrow")));
+        assert_eq!(choose_cut(&with_steer, 0, 1000, 3), Some(3));
     }
 
     #[test]
