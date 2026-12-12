@@ -17,7 +17,9 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
+    pub spaces: SpacesConfig,
     pub vault: VaultConfig,
+    pub sudo: SudoConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,8 +208,13 @@ impl Default for CloudConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalConfig {
-    /// Seconds an approval waits before it counts as denied.
+    /// Seconds an approval asked at the desktop waits before it counts as denied.
+    /// `0` waits until it is answered or the turn is stopped.
     pub timeout_secs: u64,
+    /// The same for an approval asked in a channel (WhatsApp, Telegram), where the person
+    /// may read the question hours later. `0`, the default, waits until it is answered or
+    /// the turn is stopped; waiting allows nothing.
+    pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
     /// Allow everything that would ask, without asking. What Omakai refuses outright is
@@ -220,7 +227,7 @@ pub struct ApprovalConfig {
 
 impl Default for ApprovalConfig {
     fn default() -> Self {
-        Self { timeout_secs: 120, notify: true, yolo: false, ask_after_untrusted: true }
+        Self { timeout_secs: 120, channel_timeout_secs: 0, notify: true, yolo: false, ask_after_untrusted: true }
     }
 }
 
@@ -263,6 +270,21 @@ pub struct BrowserConfig {
     pub timeout_secs: u64,
     /// Largest page snapshot / tool result returned to the model, in bytes.
     pub output_bytes: usize,
+    /// Offer a live view of the managed browser to channels, reached over Tailscale Serve
+    /// HTTPS on the tailnet (`omakaid --tailscale`). Off by default.
+    pub tailscale: bool,
+    /// HTTPS port `tailscale serve` listens on when `tailscale = true`.
+    pub tailscale_port: u16,
+    /// Loopback address the live view listens on. Empty means `127.0.0.1:18443`. An
+    /// address another machine could reach is refused.
+    pub live_bind: String,
+    /// The `https://` address of the user's own proxy in front of `live_bind`, instead of
+    /// Tailscale. Setting it turns the live view on. Empty by default.
+    pub live_public_url: String,
+    /// Tailscale logins allowed to open the live view. Empty under `tailscale = true` means
+    /// the Tailscale user who owns this machine; a machine with no owner then gets no live view.
+    #[serde(default)]
+    pub live_allowed_users: Vec<String>,
 }
 
 impl Default for BrowserConfig {
@@ -277,6 +299,11 @@ impl Default for BrowserConfig {
             allow_remote: false,
             timeout_secs: 20,
             output_bytes: 16_000,
+            tailscale: false,
+            tailscale_port: 8443,
+            live_bind: String::new(),
+            live_public_url: String::new(),
+            live_allowed_users: Vec::new(),
         }
     }
 }
@@ -310,6 +337,25 @@ pub struct SandboxConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct SpacesConfig {
+    /// Let the model read and write artifacts: offer the `spaces` skill and the deferred
+    /// `space__*` and `artifact__*` tools. Off by default, so a setup that does not use
+    /// Spaces sends the model nothing it did not send before. The `omakai space` and
+    /// `omakai artifact` commands work either way.
+    pub tools: bool,
+    /// Host the token-authenticated loopback HTTP server for Space artifact previews in `omakaid`.
+    /// On by default; set `false` to disable the daemon HTTP listener.
+    pub artifact_server: bool,
+}
+
+impl Default for SpacesConfig {
+    fn default() -> Self {
+        Self { tools: false, artifact_server: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VaultConfig {
     /// Expose deferred credential vault tools (`vault__list`, `vault__request`, `vault__exec`). Off by default.
     pub enabled: bool,
@@ -324,6 +370,27 @@ impl Default for VaultConfig {
         Self { enabled: false, timeout_secs: 60, output_bytes: 8000 }
     }
 }
+
+/// Running a few named things as root. Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SudoConfig {
+    /// Let the `shell` tool install packages, update the system and restart services as
+    /// root, through the helper `omakai sudo setup` installs. Nothing else runs as root.
+    pub enabled: bool,
+    /// Seconds one root command may run. A system update takes far longer than a shell command.
+    pub timeout_secs: u64,
+}
+
+impl Default for SudoConfig {
+    fn default() -> Self {
+        Self { enabled: false, timeout_secs: 1800 }
+    }
+}
+
+/// The root-owned helper sudo is allowed to run without a password. The path is fixed:
+/// the sudoers rule names it, and a path from a file the user can write would not do.
+pub const ROOT_HELPER: &str = "/usr/local/lib/omakai/omakai-root";
 
 impl Config {
     pub fn path() -> PathBuf {
@@ -355,6 +422,27 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.model.provider, "capyctl");
         assert!(!c.cloud.enabled);
+        assert!(c.spaces.artifact_server);
+    }
+
+    #[test]
+    fn spaces_artifact_server_can_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[spaces]\nartifact_server = false\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(!c.spaces.artifact_server);
+    }
+
+    #[test]
+    fn an_approvals_section_from_before_the_channel_limit_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[approvals]\ntimeout_secs = 30\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.approvals.timeout_secs, 30);
+        assert_eq!(c.approvals.channel_timeout_secs, 0, "a channel waits unless told otherwise");
+        assert!(!c.approvals.yolo, "and asking stays on");
     }
 
     #[test]

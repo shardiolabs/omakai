@@ -6,7 +6,8 @@ use omakai_channels::{
     Channel, ChannelError, Host, Inbound, Preview, Runner, split_message, store,
 };
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, StopReason};
+use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, SecretRequest, StopReason};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -34,8 +35,9 @@ impl Channel for Chat {
     }
 
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
+        let link = preview.live_url.as_ref().map(|url| format!(" <{url}>")).unwrap_or_default();
         let _ = self.sent.send(format!(
-            "[picture, {} bytes] {}",
+            "[picture, {} bytes] {}{link}",
             preview.jpeg.len(),
             preview.caption()
         ));
@@ -61,6 +63,14 @@ struct Daemon {
     pictures: Mutex<u32>,
     /// The next picture takes this long: a page that does not paint.
     slow_picture: Mutex<Option<Duration>>,
+    /// The daemon has a live view of the browser to offer.
+    offer_live: Mutex<bool>,
+    /// The channel turns the live view was told about, as they began and ended.
+    live_turns: Mutex<Vec<String>>,
+    /// Secret entry URL offered for `vault__request` during tests.
+    secret_url: Mutex<Option<String>>,
+    /// Secret request ids revoked by the runner.
+    revoked_secrets: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -106,13 +116,40 @@ impl Host for Daemon {
             *self.cancelled.lock().unwrap() = true;
             return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
         }
+        if params.text == "secret link" {
+            let req = SecretRequest {
+                id: "sec-1".into(),
+                session: session.clone(),
+                name: "acme".into(),
+                kind: "login".into(),
+                origin: Some("https://acme.example".into()),
+                username: None,
+                env_var: None,
+                prompt: "Sign in to acme.example".into(),
+            };
+            let _ = events.send(Event::SecretRequested { request: req }).await;
+            let _ = events.send(Event::SecretResolved { request_id: "sec-1".into(), submitted: true, saved: true }).await;
+            return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done });
+        }
         let mut text = format!("echo: {}", params.text);
+        // "secret": a tool asks for one and waits for it, then the work takes a while.
+        if params.text == "secret" {
+            let request = SecretRequest { id: "s1".into(), session: session.clone(), name: "shop".into(), kind: "login".into(), origin: None, username: None, env_var: None, prompt: "Sign in to shop.example".into() };
+            let _ = events.send(Event::SecretRequested { request }).await;
+            self.answered.notified().await;
+            let _ = events.send(Event::SecretResolved { request_id: "s1".into(), submitted: true, saved: false }).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
         if params.text.contains("change") {
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true };
+            let always_ask = !params.text.contains("session");
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask, site: params.text.contains("site").then(|| "shop.example".to_string()) };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
             let _ = events.send(Event::ApprovalResolved { approval_id: "a1".into(), decision }).await;
+            if params.text.ends_with("slowly") {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             text = if decision == Decision::Deny { "Not done.".into() } else { "Changed.".into() };
         }
         Ok(Reply::Turn { session, text, stopped: StopReason::Done })
@@ -134,7 +171,31 @@ impl Host for Daemon {
             title: "Example Domain".into(),
             host: "example.org".into(),
             jpeg: vec![0xff, 0xd8, 0xff],
+            live_url: None,
         })
+    }
+
+    fn browser_turn_started(&self, channel: &str, _cancel: CancellationToken, may_control: bool) {
+        self.live_turns.lock().unwrap().push(format!("started {channel} control={may_control}"));
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        self.live_turns.lock().unwrap().push(format!("ended {channel}"));
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        // As the daemon does: a link only while a turn of that channel runs.
+        let turns = self.live_turns.lock().unwrap();
+        let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
+        (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
+    }
+
+    fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
+        self.secret_url.lock().unwrap().clone()
+    }
+
+    fn revoke_secret_url(&self, request_id: &str) {
+        self.revoked_secrets.lock().unwrap().push(request_id.to_string());
     }
 }
 
@@ -167,6 +228,10 @@ fn start(yolo: bool) -> Setup {
 }
 
 fn start_with(yolo: bool, previews: bool) -> Setup {
+    start_runner(yolo, previews, false)
+}
+
+fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
@@ -179,7 +244,7 @@ fn start_with(yolo: bool, previews: bool) -> Setup {
         channel: chat.clone(),
         host: daemon.clone(),
         yolo,
-        read_only: false,
+        read_only,
         previews,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
@@ -220,6 +285,34 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
     assert_eq!(s.next().await, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
     s.stop.cancel();
+}
+
+#[tokio::test]
+async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
+    let mut s = start(false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("browse on");
+    // While the turn runs its picture carries the link. The last picture is sent when the
+    // turn is over, and so is the live view: no link that would lead nowhere.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org");
+    assert_eq!(s.next().await, "echo: browse on");
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
+    // A turn that never opens a page still ends its live view.
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_the_channel_stopping_ends_its_live_view() {
+    let s = start(false);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
 }
 
 #[tokio::test]
@@ -275,6 +368,8 @@ async fn a_channel_with_previews_off_gets_text_only() {
     s.say("browse");
     assert_eq!(s.next().await, "echo: browse");
     assert_eq!(*s.daemon.pictures.lock().unwrap(), 0);
+    // No pictures, so no live view either: the daemon is never told of the turn.
+    assert!(s.daemon.live_turns.lock().unwrap().is_empty());
     s.stop.cancel();
 }
 
@@ -305,6 +400,14 @@ async fn an_approval_is_asked_in_the_chat_and_answered_with_yes() {
     assert_eq!(s.next().await, "Changed.");
     assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "the yes was not sent to the model");
+
+    // When session-allow is permitted (`always_ask == false`), tell the user `always` is available.
+    s.say("change session");
+    let q2 = s.next().await;
+    assert!(q2.contains("Reply yes, always (for this chat), or no."), "{q2}");
+    s.say("always");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().last(), Some(&("a1".to_string(), Decision::AllowSession)));
 }
 
 #[tokio::test]
@@ -628,6 +731,8 @@ async fn read_only_channel_denies_all_approvals_automatically() {
     write.send(Ok(Inbound::text("please change it"))).unwrap();
     let blocked = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert!(blocked.contains("Blocked (read-only channel)"), "{blocked}");
+    // Its live view may watch and stop, never take control: that would be a change.
+    assert_eq!(daemon.live_turns.lock().unwrap()[0], "started ro control=false");
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Not done.");
     assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::Deny)]);
@@ -773,6 +878,41 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 }
 
 #[tokio::test]
+async fn a_question_about_a_site_says_what_each_answer_covers() {
+    let (write, inbox) = mpsc::unbounded_channel();
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0) });
+    let daemon = Arc::new(Daemon::default());
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "wa".into(),
+        channel: chat.clone(),
+        host: daemon.clone(),
+        yolo: false,
+        read_only: false,
+        previews: false,
+        session_file: dir.path().join("s"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    write.send(Ok(Inbound::text("change the site"))).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert!(prompt.starts_with("Let Omakai browse shop.example?"), "{prompt}");
+    assert!(prompt.contains("`rm x`") && prompt.contains("yes for this request, always to remember shop.example, or no"), "{prompt}");
+    assert!(prompt.ends_with("omakai site remove shop.example"), "{prompt}");
+
+    write.send(Ok(Inbound::text("Always"))).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(reply, "Changed.");
+    assert_eq!(*daemon.answers.lock().unwrap(), [("a1".to_string(), Decision::AllowSession)]);
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400() {
     use omakai_channels::telegram::Telegram;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -835,6 +975,12 @@ async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400(
 /// A chat service on a local port that answers every request with `answer(path)` and keeps
 /// what it was sent, whole: a picture does not fit in one read.
 async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    fake_service_with(move |path, _| (200, answer(path))).await
+}
+
+/// [`fake_service`] whose answer also sees what was sent and chooses the status.
+async fn fake_service_with(answer: impl Fn(&str, &[u8]) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    let answer = Arc::new(answer);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -843,6 +989,7 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let keep = keep.clone();
+            let answer = answer.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -871,11 +1018,11 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
                 }
                 let head = String::from_utf8_lossy(&request[..head_end]).to_string();
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                let body = answer(&path);
+                let (status, body) = answer(&path, &request[head_end..]);
                 keep.lock()
                     .unwrap()
                     .push((head, request[head_end..].to_vec()));
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             });
         }
     });
@@ -887,6 +1034,7 @@ fn page() -> Preview {
         title: "Example Domain".into(),
         host: "example.org".into(),
         jpeg: vec![0xff, 0xd8, 0x00, 0x0d, 0x0a, 0xff, 0xd9],
+        live_url: None,
     }
 }
 
@@ -1031,4 +1179,570 @@ async fn whatsapp_asks_for_approval_with_the_command_exactly_as_it_is() {
         })
         .collect();
     assert_eq!(texts, [serde_json::json!(approval_question()), serde_json::json!("*Done.*")]);
+}
+
+#[tokio::test]
+async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_https() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":99}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+
+    // Plain http:// live_url is NOT offered on Telegram (requires Tailscale / https://).
+    let mut p_http = page();
+    p_http.live_url = Some("http://127.0.0.1:18443/s/tok".into());
+    chat.send_preview(&p_http).await.unwrap();
+
+    // Second preview in the same turn edits message 99 in place via editMessageMedia.
+    let mut p_https = page();
+    p_https.title = "Second Page".into();
+    p_https.live_url = Some("https://box.tailnet.ts.net:8443/s/tok".into());
+    chat.send_preview(&p_https).await.unwrap();
+
+    // A new turn starts a fresh card.
+    chat.begin_turn();
+    chat.send_preview(&p_https).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].0.starts_with("POST /bot123:abc/sendPhoto "));
+    assert!(!contains(&seen[0].1, b"Open browser"), "non-https live_url must not render on Telegram");
+    assert!(seen[1].0.starts_with("POST /bot123:abc/editMessageMedia "));
+    assert!(contains(&seen[1].1, b"name=\"message_id\"\r\n\r\n99\r\n"));
+    assert!(contains(&seen[1].1, b"Open browser"));
+    assert!(seen[2].0.starts_with("POST /bot123:abc/sendPhoto "), "begin_turn resets card tracking");
+}
+
+fn sample_secret_request() -> SecretRequest {
+    SecretRequest {
+        id: "sec-1".into(),
+        session: "s1".into(),
+        name: "acme".into(),
+        kind: "login".into(),
+        origin: Some("https://acme.example".into()),
+        username: Some("alice@acme.example".into()),
+        env_var: None,
+        prompt: "Sign in to acme.example".into(),
+    }
+}
+
+#[tokio::test]
+async fn telegram_sends_secure_store_mini_app_button_when_https_and_fallback_when_absent() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":77}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+    let req = sample_secret_request();
+
+    chat.send_secret_card(&req, Some("https://box.tailnet.ts.net:8443/v/tok123")).await.unwrap();
+    chat.send_secret_card(&req, None).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+
+    let with_btn: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+    assert!(with_btn["text"].as_str().unwrap().contains("Secure Store"));
+    assert!(with_btn["text"].as_str().unwrap().contains("Sign in to acme.example"));
+    assert_eq!(with_btn["reply_markup"]["inline_keyboard"][0][0]["text"], "Enter credentials");
+    assert_eq!(
+        with_btn["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"],
+        "https://box.tailnet.ts.net:8443/v/tok123"
+    );
+
+    let fallback: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+    assert!(fallback["text"].as_str().unwrap().contains("open <code>omakai</code> on your desktop"));
+    assert!(fallback.get("reply_markup").is_none());
+}
+
+#[tokio::test]
+async fn whatsapp_sends_secure_store_https_link_unconverted() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let (base, seen) = fake_service(|path| {
+        if path.starts_with("/updates") {
+            r#"{"next_offset":5,"entry":[{"changes":[{"value":{"messages":[{"from":"user:1","id":"wamid.A","timestamp":"1","type":"text","text":{"body":"hi"}}]}}]}]}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.B"}]}"#.into()
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    let req = sample_secret_request();
+    chat.send_secret_card(&req, Some("https://box.tailnet.ts.net:8443/v/tok_123")).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+    let body = sent["text"]["body"].as_str().unwrap();
+    assert!(body.contains("Secure Store"));
+    assert!(body.contains("https://box.tailnet.ts.net:8443/v/tok_123"));
+}
+
+#[tokio::test]
+async fn runner_sends_secret_card_with_url_and_notifies_when_credentials_saved() {
+    let mut s = start_with(false, false);
+    *s.daemon.secret_url.lock().unwrap() = Some("https://box.tailnet.ts.net:8443/v/secret-tok".into());
+    s.say("secret link");
+
+    let card = s.next().await;
+    assert!(card.contains("Secure Store") && card.contains("https://box.tailnet.ts.net:8443/v/secret-tok"), "{card}");
+    assert_eq!(s.next().await, "Credentials saved to local secure store. Continuing...");
+    assert_eq!(s.next().await, "Signed in.");
+    assert_eq!(*s.daemon.revoked_secrets.lock().unwrap(), vec!["sec-1".to_string()]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_read_only_channel_is_never_given_a_secret_link() {
+    let mut s = start_runner(false, false, true);
+    *s.daemon.secret_url.lock().unwrap() = Some("https://box.tailnet.ts.net:8443/v/secret-tok".into());
+    s.say("secret link");
+
+    let card = s.next().await;
+    assert!(!card.contains("/v/") && !card.contains("https://"), "{card}");
+    assert!(card.contains("on your desktop"), "{card}");
+    s.stop.cancel();
+}
+
+/// A chat with a typing mark that lasts four seconds, counting how often it is refreshed.
+struct TypingChat {
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Inbound, ChannelError>>>,
+    sent: mpsc::UnboundedSender<String>,
+    pings: AtomicUsize,
+    /// Refreshes on their way now, and the most there ever were at once.
+    open: Arc<AtomicUsize>,
+    most_open: AtomicUsize,
+    /// The service takes this long to answer a refresh.
+    slow: Option<Duration>,
+    /// The approval question cannot be sent.
+    prompt_fails: bool,
+}
+
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Channel for TypingChat {
+    async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+        match self.inbox.lock().await.recv().await {
+            Some(message) => Ok(vec![message?]),
+            None => std::future::pending().await,
+        }
+    }
+    async fn send(&self, text: &str) -> Result<(), ChannelError> {
+        let _ = self.sent.send(text.to_string());
+        Ok(())
+    }
+    async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
+        if self.prompt_fails {
+            return Err(ChannelError::Temporary("the service is down".into()));
+        }
+        self.send(text).await
+    }
+    async fn working(&self) {
+        self.pings.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_open.fetch_max(open, Ordering::SeqCst);
+        let _open = Open(self.open.clone());
+        if let Some(slow) = self.slow {
+            tokio::time::sleep(slow).await;
+        }
+    }
+    fn working_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(4))
+    }
+}
+
+struct Typing {
+    write: mpsc::UnboundedSender<Result<Inbound, ChannelError>>,
+    sent: mpsc::UnboundedReceiver<String>,
+    chat: Arc<TypingChat>,
+    daemon: Arc<Daemon>,
+    stop: CancellationToken,
+    _dir: tempfile::TempDir,
+}
+
+impl Typing {
+    fn start(slow: Option<Duration>, prompt_fails: bool) -> Self {
+        let (write, inbox) = mpsc::unbounded_channel();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let chat = Arc::new(TypingChat {
+            inbox: tokio::sync::Mutex::new(inbox),
+            sent: sent_tx,
+            pings: AtomicUsize::new(0),
+            open: Arc::new(AtomicUsize::new(0)),
+            most_open: AtomicUsize::new(0),
+            slow,
+            prompt_fails,
+        });
+        let daemon = Arc::new(Daemon::default());
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let runner = Runner {
+            name: "test".into(),
+            channel: chat.clone(),
+            host: daemon.clone(),
+            yolo: false,
+            read_only: false,
+            previews: false,
+            session_file: dir.path().join("s"),
+            new_session_after: Duration::from_secs(3600),
+            live: Arc::new(Mutex::new(Live::default())),
+            max_backoff: Duration::from_millis(20),
+        };
+        tokio::spawn(runner.run(stop.clone()));
+        Self { write, sent, chat, daemon, stop, _dir: dir }
+    }
+
+    fn say(&self, text: &str) {
+        self.write.send(Ok(Inbound::text(text))).unwrap();
+    }
+
+    /// The next message in the chat. The clock is paused, so a second is a long time: it
+    /// passes only when nothing is left to do but wait.
+    async fn next(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(1), self.sent.recv()).await.expect("nothing was sent").unwrap()
+    }
+
+    fn pings(&self) -> usize {
+        self.chat.pings.load(Ordering::SeqCst)
+    }
+}
+
+const HOURS: Duration = Duration::from_secs(3 * 3600);
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_is_refreshed_while_a_turn_works_and_never_after_it() {
+    let mut t = Typing::start(None, false);
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(t.pings(), 4, "once at the start, then every four seconds");
+
+    t.say("stop");
+    assert_eq!(t.next().await, "Stopping.");
+    assert_eq!(t.next().await, "Stopped.");
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), 4, "a stopped turn shows nothing more");
+
+    t.say("hello");
+    assert_eq!(t.next().await, "echo: hello");
+    let after = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), after, "nothing after the answer");
+
+    // The channel going away ends it too.
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    t.stop.cancel();
+    let after = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), after);
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_rests_while_an_approval_waits_however_long() {
+    // The question reached the chat, or it did not and is answered on the desktop.
+    for prompt_fails in [false, true] {
+        let mut t = Typing::start(None, prompt_fails);
+        t.say("change it slowly");
+        if !prompt_fails {
+            assert!(t.next().await.contains("Allow this?"));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let resting = t.pings();
+        tokio::time::sleep(HOURS).await;
+        assert_eq!(t.pings(), resting, "nothing is being worked on while the question waits");
+
+        if prompt_fails {
+            assert!(t.daemon.answer("a1", Decision::Allow));
+        } else {
+            t.say("yes");
+        }
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(t.pings(), resting + 3, "at once when answered, then every four seconds");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), t.sent.recv()).await.unwrap().unwrap(), "Changed.");
+        let after = t.pings();
+        tokio::time::sleep(HOURS).await;
+        assert_eq!(t.pings(), after);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_typing_mark_rests_while_a_secret_is_waited_for() {
+    let mut t = Typing::start(None, false);
+    t.say("secret");
+    assert!(t.next().await.contains("needs a secret"));
+    let resting = t.pings();
+    tokio::time::sleep(HOURS).await;
+    assert_eq!(t.pings(), resting);
+
+    assert!(t.daemon.answer("s1", Decision::Allow));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(t.pings(), resting + 3);
+    // The chat is told a credential arrived, nothing about it, and then gets the answer.
+    assert_eq!(t.next().await, "Credentials received for this session. Continuing...");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), t.sent.recv()).await.unwrap().unwrap(), "echo: secret");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_slow_to_show_typing_holds_nothing_up() {
+    let mut t = Typing::start(Some(Duration::from_secs(30)), false);
+    // The answer does not wait for the mark, nor does the mark outlive it.
+    t.say("hello");
+    assert_eq!(t.next().await, "echo: hello");
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+
+    t.say("wait");
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(t.chat.most_open.load(Ordering::SeqCst), 1, "one refresh at a time");
+    assert!(t.pings() <= 4, "{}", t.pings());
+    t.say("stop");
+    assert_eq!(t.next().await, "Stopping.");
+    assert_eq!(t.next().await, "Stopped.");
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0);
+
+    t.say("change it");
+    assert!(t.next().await.contains("Allow this?"));
+    assert_eq!(t.chat.open.load(Ordering::SeqCst), 0, "a mark on its way is dropped when the question goes out");
+}
+
+#[tokio::test]
+async fn send_to_delivers_to_enabled_channel_and_refuses_disabled_or_missing() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":7}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+
+    // Missing channel fails clearly.
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "hi").await.unwrap_err();
+    assert!(err.to_string().contains("no channel named `telegram`"), "{err}");
+
+    let mut file = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(4242), base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &file).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+
+    // Enabled channel delivers formatted Markdown.
+    omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "**morning-brief**\n\nAll green.").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendMessage "));
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+        assert_eq!(body["chat_id"], 4242);
+        assert_eq!(body["text"], "<b>morning-brief</b>\n\nAll green.");
+    }
+
+    // Disabled channel refuses without contacting the service.
+    file.enabled = false;
+    store::save(&cfg, "telegram", &file).unwrap();
+    let err = omakai_channels::send_to_in_dirs(&cfg, &state, "telegram", "should not send").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (wa_base, wa_seen) = fake_service(|path| {
+        if path == "/media" {
+            r#"{"id":"media-42"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.1"}]}"#.into()
+        }
+    })
+    .await;
+    let (tg_base, tg_seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":9}}"#.into()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    // Fake PNG file.
+    let chart = dir.path().join("memory-breakdown.png");
+    std::fs::write(&chart, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+
+    // WhatsApp channel with an existing user cursor.
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &chart, "**Memory at 82%**\nTop: chrome 4.2 GiB")
+        .await
+        .unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /media "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"image/png"));
+        assert!(contains(&seen[0].1, b"memory-breakdown.png"));
+        assert!(contains(&seen[0].1, b"fake-png-bytes"));
+        assert!(seen[1].0.starts_with("POST /messages "), "{}", seen[1].0);
+        let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+        assert_eq!(body["to"], "user:1");
+        assert_eq!(body["type"], "image");
+        assert_eq!(body["image"]["id"], "media-42");
+        assert_eq!(body["image"]["caption"], "*Memory at 82%*\nTop: chrome 4.2 GiB");
+    }
+
+    // Telegram channel delivers via multipart sendPhoto.
+    let tg = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(777), base_url: tg_base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &tg).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+    omakai_channels::send_image_to_in_dirs(&cfg, &state, "telegram", &chart, "**Memory at 82%**").await.unwrap();
+    {
+        let seen = tg_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendPhoto "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"image/png"));
+        assert!(contains(&seen[0].1, b"<b>Memory at 82%</b>"));
+    }
+
+    // Rejects unsupported formats cleanly before hitting the network.
+    let txt = dir.path().join("notes.txt");
+    std::fs::write(&txt, b"hello").unwrap();
+    let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &txt, "hi").await.unwrap_err();
+    assert!(err.to_string().contains("Unsupported image format"), "{err}");
+}
+
+#[tokio::test]
+async fn send_file_to_sends_a_document_under_its_own_name_on_whatsapp_and_telegram() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (wa_base, wa_seen) = fake_service(|path| {
+        if path == "/media" {
+            r#"{"id":"media-7"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.1"}]}"#.into()
+        }
+    })
+    .await;
+    let (tg_base, tg_seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":9}}"#.into()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let report = dir.path().join("march report.pdf");
+    std::fs::write(&report, b"%PDF-1.7 fake-pdf-bytes").unwrap();
+
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "The **March** report").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /media "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"application/pdf"));
+        assert!(contains(&seen[0].1, b"filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+        assert_eq!(body["to"], "user:1");
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-7");
+        assert_eq!(body["document"]["filename"], "march report.pdf");
+        assert_eq!(body["document"]["caption"], "The *March* report");
+        assert!(body.get("image").is_none(), "{body}");
+    }
+
+    // A file of a kind nobody listed still goes, as plain bytes, and with no caption key.
+    let odd = dir.path().join("save.dat");
+    std::fs::write(&odd, b"odd-bytes").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &odd, "  ").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert!(contains(&seen[2].1, b"application/octet-stream"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[3].1).unwrap();
+        assert_eq!(body["document"]["filename"], "save.dat");
+        assert!(body["document"].get("caption").is_none(), "{body}");
+    }
+
+    let tg = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(777), base_url: tg_base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &tg).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "telegram", &report, "The **March** report").await.unwrap();
+    {
+        let seen = tg_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendDocument "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"name=\"document\"; filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        assert!(contains(&seen[0].1, b"The <b>March</b> report"));
+    }
+
+    // What cannot be sent is refused before the service is contacted.
+    let before = wa_seen.lock().unwrap().len();
+    let empty = dir.path().join("empty.pdf");
+    std::fs::write(&empty, b"").unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &empty, "").await.unwrap_err();
+    assert!(err.to_string().contains("is empty"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", dir.path(), "").await.unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &dir.path().join("gone.pdf"), "").await.unwrap_err();
+    assert!(err.to_string().contains("cannot read file"), "{err}");
+    let mut off = store::load(&cfg.join("whatsapp.toml")).unwrap();
+    off.enabled = false;
+    store::save(&cfg, "whatsapp", &off).unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(wa_seen.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_name() {
+    use omakai_channels::store::{self, ChannelFile};
+    const REFUSED: &str = r#"{"error":{"message":"(#131053) The declared media type is not one WhatsApp can render","code":131053,"type":"OAuthException","error_data":{"messaging_product":"whatsapp","details":"text/html is not a supported media type"}}}"#;
+    // Like the service: it goes by the declared type, and takes only a few.
+    let (base, seen) = fake_service_with(|path, body| {
+        if path != "/media" {
+            (200, r#"{"messages":[{"id":"wamid.1"}]}"#.into())
+        } else if contains(body, b"application/octet-stream") || contains(body, b"application/pdf") {
+            (200, r#"{"id":"media-9"}"#.into())
+        } else {
+            (400, REFUSED.into())
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    let page = dir.path().join("snake.html");
+    std::fs::write(&page, b"<!doctype html><h1>snake</h1>").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &page, "The game").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "refused upload, upload as plain bytes, message");
+        assert!(contains(&seen[0].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"application/octet-stream") && !contains(&seen[1].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"filename=\"snake.html\"") && contains(&seen[1].1, b"<h1>snake</h1>"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[2].1).unwrap();
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-9");
+        assert_eq!(body["document"]["filename"], "snake.html");
+    }
+
+    // A picture is not sent as something else: the refusal is reported, once.
+    let before = seen.lock().unwrap().len();
+    let picture = dir.path().join("chart.png");
+    std::fs::write(&picture, b"\x89PNG fake").unwrap();
+    let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
+    assert!(err.to_string().contains("not a supported media type"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
 }

@@ -4,9 +4,9 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, markdown, store};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, store};
 use async_trait::async_trait;
-use omakai_proto::Decision;
+use omakai_proto::{Decision, SecretRequest};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,6 +27,8 @@ pub struct Telegram {
     offset: Mutex<Option<i64>>,
     /// True once we have a saved cursor (or already skipped pre-existing backlog on first connect).
     primed: AtomicBool,
+    /// Message id of the active browser preview card for the current turn, edited in place.
+    preview_msg_id: Mutex<Option<i64>>,
 }
 
 /// Where reading stopped, kept in the channel's `.cursor` file as JSON with the same
@@ -53,7 +55,16 @@ impl Telegram {
             .timeout(Duration::from_secs(LONG_POLL_SECS + 15))
             .build()
             .unwrap_or_default();
-        Self { http, token, chat_id, base, cursor_file, offset: Mutex::new(offset), primed: AtomicBool::new(primed) }
+        Self {
+            http,
+            token,
+            chat_id,
+            base,
+            cursor_file,
+            offset: Mutex::new(offset),
+            primed: AtomicBool::new(primed),
+            preview_msg_id: Mutex::new(None),
+        }
     }
 
     fn url(&self, method: &str) -> String {
@@ -357,14 +368,78 @@ impl Channel for Telegram {
         Err(Self::classify_http(status, &body))
     }
 
+    fn begin_turn(&self) {
+        *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
         // Telegram takes 1024 characters under a picture.
         let caption: String = preview.caption().chars().take(1000).collect();
-        let (content_type, body) = Form::new()
+        // Telegram only offers the live "Open browser" Mini App button when a real HTTPS live URL
+        // (e.g. from `omakaid --tailscale`) is configured; plain HTTP / unconfigured skips it.
+        let markup = preview
+            .live_url
+            .as_deref()
+            .filter(|u| u.starts_with("https://"))
+            .map(|url| {
+                json!({
+                    "inline_keyboard": [[
+                        { "text": "Open browser", "web_app": { "url": url } }
+                    ]]
+                })
+                .to_string()
+            });
+
+        // Update the existing browser preview card in place so each turn keeps one clean card.
+        let existing_id = *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(msg_id) = existing_id {
+            let media = json!({
+                "type": "photo",
+                "media": "attach://photo",
+                "caption": caption,
+            })
+            .to_string();
+            let mut form = Form::new()
+                .text("chat_id", &self.chat_id.to_string())
+                .text("message_id", &msg_id.to_string())
+                .text("media", &media);
+            if let Some(ref m) = markup {
+                form = form.text("reply_markup", m);
+            }
+            let (content_type, body) = form.file("photo", "page.jpg", "image/jpeg", &preview.jpeg).finish();
+            let resp = self
+                .http
+                .post(self.url("editMessageMedia"))
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| {
+                    ChannelError::Temporary(format!(
+                        "cannot reach Telegram: {}",
+                        sanitize_err(&e, &self.token)
+                    ))
+                })?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let err_body = resp.text().await.unwrap_or_default();
+            if err_body.contains("message is not modified") {
+                return Ok(());
+            }
+            // The answer's text is not logged: it could repeat what was sent, link included.
+            tracing::debug!("Telegram editMessageMedia failed ({status}); sending a fresh preview card");
+            *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+
+        let mut form = Form::new()
             .text("chat_id", &self.chat_id.to_string())
-            .text("caption", &caption)
-            .file("photo", "page.jpg", "image/jpeg", &preview.jpeg)
-            .finish();
+            .text("caption", &caption);
+        if let Some(ref m) = markup {
+            form = form.text("reply_markup", m);
+        }
+        let (content_type, body) = form.file("photo", "page.jpg", "image/jpeg", &preview.jpeg).finish();
         let resp = self
             .http
             .post(self.url("sendPhoto"))
@@ -379,11 +454,92 @@ impl Channel for Telegram {
                 ))
             })?;
         let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Self::classify_http(status, &body));
+        let resp_body = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            if let Some(id) = parse_sent_message_id(&resp_body) {
+                *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+            }
+            return Ok(());
         }
-        Ok(())
+        // If Telegram rejects a web_app button (for example an invalid Mini App URL), retry once
+        // as a plain preview photo without the button so the screenshot still arrives.
+        if status == StatusCode::BAD_REQUEST && markup.is_some() {
+            tracing::warn!("Telegram did not take the picture with its Open browser button ({status}); sending it without the button");
+            let (ct, b) = Form::new()
+                .text("chat_id", &self.chat_id.to_string())
+                .text("caption", &caption)
+                .file("photo", "page.jpg", "image/jpeg", &preview.jpeg)
+                .finish();
+            let retry = self
+                .http
+                .post(self.url("sendPhoto"))
+                .header(reqwest::header::CONTENT_TYPE, ct)
+                .body(b)
+                .send()
+                .await
+                .map_err(|e| {
+                    ChannelError::Temporary(format!(
+                        "cannot reach Telegram: {}",
+                        sanitize_err(&e, &self.token)
+                    ))
+                })?;
+            let retry_status = retry.status();
+            let retry_body = retry.text().await.unwrap_or_default();
+            if retry_status.is_success() {
+                if let Some(id) = parse_sent_message_id(&retry_body) {
+                    *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                }
+                return Ok(());
+            }
+            return Err(Self::classify_http(retry_status, &retry_body));
+        }
+        Err(Self::classify_http(status, &resp_body))
+    }
+
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        let Some(https_url) = url.filter(|u| u.starts_with("https://")) else {
+            return self.send(&default_secret_message(request, url)).await;
+        };
+        let text = format!(
+            "Secure Store\n{}\nTap Enter credentials below to submit privately to your local vault. Never type passwords in chat.",
+            request.prompt
+        );
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": {
+                "inline_keyboard": [[
+                    { "text": "Enter credentials", "web_app": { "url": https_url } }
+                ]]
+            }
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::BAD_REQUEST {
+            tracing::warn!("Telegram rejected Secure Store Mini App button ({status}); falling back to plain link");
+            let plain = json!({
+                "chat_id": self.chat_id,
+                "text": default_secret_message(request, Some(https_url)),
+                "link_preview_options": { "is_disabled": true },
+            });
+            let (fallback_status, fallback_body) = self.post_message(&plain).await?;
+            if fallback_status.is_success() {
+                return Ok(());
+            }
+            return Err(Self::classify_http(fallback_status, &fallback_body));
+        }
+        Err(Self::classify_http(status, &body))
+    }
+
+    async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        self.send_upload("sendPhoto", "photo", mime, filename, bytes, caption).await
+    }
+
+    async fn send_file(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        self.send_upload("sendDocument", "document", mime, filename, bytes, caption).await
     }
 
     async fn working(&self) {
@@ -395,9 +551,70 @@ impl Channel for Telegram {
             .await;
     }
 
+    fn working_interval(&self) -> Option<Duration> {
+        // Telegram's typing indicator expires after 5 seconds.
+        Some(Duration::from_secs(4))
+    }
+
     fn max_len(&self) -> usize {
         4096
     }
+}
+
+impl Telegram {
+    /// Upload `bytes` with `method` (`sendPhoto`, `sendDocument`), the file under `field`.
+    /// A caption Telegram cannot read as HTML is sent again as plain text.
+    async fn send_upload(&self, method: &str, field: &str, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        let trimmed = caption.trim();
+        let mut form = Form::new().text("chat_id", &self.chat_id.to_string());
+        if !trimmed.is_empty() {
+            let html: String = to_telegram_html(trimmed).chars().take(1000).collect();
+            form = form.text("caption", &html).text("parse_mode", "HTML");
+        }
+        let (content_type, body) = form.file(field, filename, mime, bytes).finish();
+        let resp = self
+            .http
+            .post(self.url(method))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let err_body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::BAD_REQUEST && !trimmed.is_empty() {
+            let plain: String = trimmed.chars().take(1000).collect();
+            let (ct, fb_body) = Form::new()
+                .text("chat_id", &self.chat_id.to_string())
+                .text("caption", &plain)
+                .file(field, filename, mime, bytes)
+                .finish();
+            let fb = self
+                .http
+                .post(self.url(method))
+                .header(reqwest::header::CONTENT_TYPE, ct)
+                .body(fb_body)
+                .send()
+                .await
+                .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+            let fb_status = fb.status();
+            if fb_status.is_success() {
+                return Ok(());
+            }
+            let fb_text = fb.text().await.unwrap_or_default();
+            return Err(Self::classify_http(fb_status, &fb_text));
+        }
+        Err(Self::classify_http(status, &err_body))
+    }
+}
+
+fn parse_sent_message_id(body: &str) -> Option<i64> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("result")?.get("message_id")?.as_i64())
 }
 
 fn parse_approval_callback(data: &str) -> Option<(String, Decision)> {

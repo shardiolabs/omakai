@@ -18,6 +18,12 @@ pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
 /// The bundled skill that is only offered while `[vault] enabled = true`.
 pub(crate) const VAULT_SKILL: &str = "vault";
 
+/// The bundled skill that is only offered while `[spaces] tools = true`.
+pub(crate) const SPACES_SKILL: &str = "spaces";
+
+/// The bundled skill that is only offered while `[sudo] enabled = true`.
+pub(crate) const ROOT_SKILL: &str = "root-commands";
+
 /// A bundled skill left out because its feature is turned off in the configuration.
 pub(crate) struct Hidden {
     pub(crate) name: &'static str,
@@ -35,11 +41,18 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.vault.enabled {
         hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
     }
+    if !config.spaces.tools {
+        hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
+    }
+    if !config.sudo.enabled {
+        // Reads as a skill that does not exist: the model is not told root could be had.
+        hidden.push(Hidden { name: ROOT_SKILL, says_disabled: false });
+    }
     hidden
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`) so a disabled feature adds nothing to the fixed
+/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
@@ -110,6 +123,7 @@ pub struct Built {
     config: Config,
     agent: Arc<omakai_agent::Agent>,
     keeper: Arc<keeper::Keeper>,
+    _artifact_server: Option<omakai_spaces::ArtifactServer>,
 }
 
 /// Wire every crate together from the directories in `paths`.
@@ -122,6 +136,7 @@ pub async fn build(config: Config) -> Result<Built> {
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
     let browser = omakai_browser::BrowserHost::new(&config);
+    browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config(&config)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
     let hidden = hidden_skills(&config);
@@ -135,17 +150,122 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
-    let vault = omakai_vault::VaultHost::with_requester(&config, hub.clone());
+    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
+    let vault = omakai_vault::VaultHost::with_vault_and_requester(&config, vault_store.clone(), Some(hub.clone()));
+    if config.vault.enabled {
+        let hub_for_secret = hub.clone();
+        let vault_for_secret = vault_store.clone();
+        browser.set_secret_handler(Arc::new(move |sub| {
+            let hub = hub_for_secret.clone();
+            let vault = vault_for_secret.clone();
+            Box::pin(async move {
+                if sub.cancelled {
+                    hub.resolve_secret(&sub.request.id, omakai_core::SecretOutcome::Cancelled);
+                    return Ok(());
+                }
+                if sub.secret.is_empty() {
+                    return Err("Enter a secret before continuing.".into());
+                }
+                if !hub.has_pending_secret(&sub.request.id) {
+                    return Err("This credential request is no longer active.".into());
+                }
+                let username = sub
+                    .username
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| sub.request.username.clone());
+                if sub.save {
+                    omakai_vault::check_name(&sub.request.name).map_err(|e| format!("{e:#}"))?;
+                    let kind = match sub.request.kind.as_str() {
+                        "login" => omakai_vault::VaultKind::Login,
+                        "api_key" | "api-key" => omakai_vault::VaultKind::ApiKey,
+                        "totp" => omakai_vault::VaultKind::Totp,
+                        "token" | "" => omakai_vault::VaultKind::Token,
+                        other => return Err(format!("Unsupported vault kind `{other}`.")),
+                    };
+                    let origin = match sub.request.origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => Some(omakai_vault::canonicalize_origin(raw, true).map_err(|e| format!("{e:#}"))?),
+                        None => None,
+                    };
+                    if kind == omakai_vault::VaultKind::Login && origin.is_none() {
+                        return Err("A login vault entry requires a canonical origin.".into());
+                    }
+                    let env_var = sub.request.env_var.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    if let Some(ref var) = env_var {
+                        omakai_vault::check_env_var(var).map_err(|e| format!("{e:#}"))?;
+                    }
+                    let entry = omakai_vault::VaultEntry {
+                        kind,
+                        origin,
+                        username: username.clone(),
+                        env_var,
+                        description: sub.request.prompt.clone(),
+                    };
+                    vault.add(&sub.request.name, entry, &sub.secret).await.map_err(|e| format!("Could not save secret: {e:#}"))?;
+                    if !hub.resolve_secret(
+                        &sub.request.id,
+                        omakai_core::SecretOutcome::Submitted {
+                            entry_name: sub.request.name,
+                            saved: true,
+                            username,
+                            ephemeral_secret: None,
+                        },
+                    ) {
+                        return Err("This credential request is no longer active.".into());
+                    }
+                } else if !hub.resolve_secret(
+                    &sub.request.id,
+                    omakai_core::SecretOutcome::Submitted {
+                        entry_name: sub.request.name,
+                        saved: false,
+                        username,
+                        ephemeral_secret: Some(sub.secret),
+                    },
+                ) {
+                    return Err("This credential request is no longer active.".into());
+                }
+                Ok(())
+            })
+        }));
+    }
+    let spaces = Arc::new(omakai_spaces::Spaces::default_dir());
+    let artifact_server = if config.spaces.artifact_server {
+        match omakai_spaces::ArtifactServer::start_spaces(spaces.root().to_path_buf(), 0).await {
+            Ok(srv) => {
+                tracing::info!(addr = %srv.addr(), "serving Space artifacts on loopback");
+                Some(srv)
+            }
+            Err(e) => {
+                tracing::warn!("could not start loopback artifact server: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
+    hub.set_artifacts_url(artifacts_url.clone());
+    let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
+    // With the Space tools off, the model is offered nothing about Spaces: the answers of
+    // `find_tools` stay what they were.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![mcp.clone(), browser.clone(), vault];
+    if config.spaces.tools {
+        deferred.push(spaces_host);
+    }
+    let spaces_for_ctx = spaces.clone();
     let agent = Arc::new(omakai_agent::Agent::new(omakai_agent::AgentDeps {
         config: config.clone(),
         store,
         models: models.clone(),
         core_tools,
-        deferred: vec![mcp.clone(), browser.clone(), vault],
+        deferred,
         skills: model_skills,
         approver: hub.clone(),
         hints: Some(hints),
         context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+        space_context: Some(Arc::new(move |name: &str| {
+            spaces_for_ctx.context_block(name).unwrap_or_default()
+        })),
     }));
 
     let keeper = {
@@ -156,7 +276,7 @@ pub async fn build(config: Config) -> Result<Built> {
     };
     let daemon =
         Daemon::new(Parts { config: config.clone(), hub: hub.clone(), agent: agent.clone(), models: models.clone(), mcp: mcp.clone(), browser: browser.clone(), skills, keeper: keeper.clone() });
-    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper })
+    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
 impl Built {
@@ -219,7 +339,7 @@ mod tests {
 
     impl SkillSource for Two {
         fn index(&self) -> Vec<SkillMeta> {
-            [BROWSER_SKILL, VAULT_SKILL, "other"]
+            [BROWSER_SKILL, VAULT_SKILL, ROOT_SKILL, "other"]
                 .into_iter()
                 .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
                 .collect()
@@ -254,6 +374,17 @@ mod tests {
         config.vault.enabled = true;
         assert_eq!(names(&config), [VAULT_SKILL, "other"]);
         config.browser.enabled = true;
+        // The Space tools are off until asked for, and their skill says how to turn them on.
+        assert!(!config.spaces.tools);
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(SPACES_SKILL).unwrap_err().to_string().contains("is disabled"));
+        config.spaces.tools = true;
+        // Root is off until its owner turns it on, and its skill then reads as not there.
+        assert!(!config.sudo.enabled);
+        assert_eq!(names(&config), [BROWSER_SKILL, VAULT_SKILL, "other"]);
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(ROOT_SKILL).unwrap_err().to_string().contains("No skill named"));
+        config.sudo.enabled = true;
         assert!(hidden_skills(&config).is_empty());
     }
 }

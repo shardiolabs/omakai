@@ -4,7 +4,7 @@
 
 **Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval and sleep switches, and your triggers.
 
-**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view.
+**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
 
 ## Slash commands
 
@@ -19,7 +19,9 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
-| `/triggers` | list the triggers (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
+| `/spaces` / `/space <name>` | switch, create, or detach the active Space (`/space off`; `/space list`, `new`, `show`, `instructions`, `remove`) |
+| `/artifacts` | browse artifacts in the active Space and open them in the preview panel (`/artifact list`, `show`, `history`, `diff`, `open`, `remove`) |
+| `/triggers` / `/schedule` | a window with the triggers in the chat, to pause, run or remove one; the list in the widget (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
@@ -27,7 +29,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
 
-**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session.
+**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 
@@ -41,13 +43,20 @@ Omakai sorts every action into one of three kinds:
 | Changes something | Asks you first |
 | Dangerous by design (for example a download piped into a shell) | Refused, always |
 
-When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request counts as a no after two minutes.
+When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request at the desktop counts as a no after two minutes. One asked in a [channel](channels.md) (WhatsApp, Telegram) waits until you answer it or send `stop`. Both waits are set under `[approvals]` in [`config.toml`](configuration.md).
 
 Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
-Commands that need `sudo` open in a terminal window, where you type the password yourself.
+A question about a web page names its site. There, `s` means always: Omakai works on that site without asking, in this and every later conversation, until you take it back. [Allowing a site](browser.md#allowing-a-site) says what that covers and what still asks.
+
+```
+omakai site list            # the sites you allowed with "always"
+omakai site remove <site>   # ask again before each step there
+```
+
+Commands that need `sudo` open in a terminal window, where you type the password yourself. You can let Omakai install packages, update the system and restart services as root by itself: see [Commands as root](sudo.md).
 
 A request that comes in over a channel is asked about in that chat: reply `yes` or `no` there.
 
@@ -95,3 +104,5 @@ omakai status
 omakai doctor
 journalctl --user -u omakai -e
 ```
+
+`omakai doctor` also says how much of the model's context is left for a conversation: the instructions and the tool list are sent before your first message and take part of it. In the chat, the bottom line shows how full the context is after each answer, such as `context 6k/32k (19%)`. When it is nearly full, start again with `/new`.

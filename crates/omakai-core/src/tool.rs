@@ -25,20 +25,32 @@ pub struct RiskDecision {
     /// When true on `Risk::Ask`, this call can never be bypassed by `yolo`, `AllowSession`,
     /// channel yolo, or unattended trigger allow-lists.
     pub always_ask: bool,
+    /// The web site this call stays inside, when a person may allow the site as a whole
+    /// instead of each step. Once they have, an attended turn runs the call without asking,
+    /// `always_ask` or not. Nothing else is loosened: unattended runs, read-only channels and
+    /// yolo treat the call as if this were unset.
+    pub site: Option<String>,
 }
 
 impl RiskDecision {
     pub fn read_only(summary: impl Into<String>) -> Self {
-        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new(), always_ask: false }
+        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new(), always_ask: false, site: None }
     }
     pub fn ask(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: false }
+        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
     }
     pub fn ask_always(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: true }
+        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: true, site: None }
+    }
+    /// Mark an `Ask` call as staying inside `site`; see [`RiskDecision::site`].
+    pub fn within_site(mut self, site: impl Into<String>) -> Self {
+        if self.risk == Risk::Ask {
+            self.site = Some(site.into());
+        }
+        self
     }
     pub fn deny(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into(), always_ask: false }
+        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
     }
 }
 
@@ -48,8 +60,11 @@ pub struct ToolCtx {
     /// Working directory of the client that sent the prompt.
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
+    /// Active Space bound to this turn, if any.
+    pub space: Option<String>,
     /// Turn event channel, allowing interactive tools (such as `vault__request`) to emit
-    /// structured prompts to the active client without breaking the 6-tool prompt.
+    /// structured prompts to the active client, and tools such as `artifact__write` to
+    /// stream UI events, without breaking the 6-tool prompt.
     pub events: Option<tokio::sync::mpsc::Sender<omakai_proto::Event>>,
     /// True when the turn is running unattended (e.g. a scheduled trigger) with nobody to prompt.
     pub unattended: bool,
@@ -60,7 +75,7 @@ pub struct ToolCtx {
 
 impl ToolCtx {
     pub fn new(session: impl Into<String>, cwd: PathBuf, cancel: CancellationToken) -> Self {
-        Self { session: session.into(), cwd, cancel, events: None, unattended: false, read_only: false }
+        Self { session: session.into(), cwd, cancel, space: None, events: None, unattended: false, read_only: false }
     }
 }
 

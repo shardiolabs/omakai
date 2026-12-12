@@ -211,3 +211,89 @@ fn database_and_parent_directory_have_private_permissions() {
     assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn session_space_persists_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let session_id = {
+        let store = Store::open(&db).unwrap();
+        let s = store.create_session("S", &[], &Origin::Desktop).unwrap();
+        assert_eq!(s.space, None);
+        store.set_space(&s.id, Some("japan-trip")).unwrap();
+        s.id
+    };
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(reopened.session(&session_id).unwrap().unwrap().space.as_deref(), Some("japan-trip"));
+    assert_eq!(reopened.list(10, false).unwrap()[0].space.as_deref(), Some("japan-trip"));
+}
+
+/// The `origin` and `space` columns arrived separately, so a database may have either, both
+/// or neither. Each is added on its own, and the rows already there keep what they had.
+#[test]
+fn a_database_with_only_one_of_origin_and_space_gets_the_other() {
+    for (dropped, kept_origin, kept_space) in [("space", "channel:telegram", None), ("origin", "desktop", Some("japan-trip"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("omakai.db");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let s = store.create_session("S", &[], &Origin::Channel("telegram".into())).unwrap();
+            store.set_space(&s.id, Some("japan-trip")).unwrap();
+            s.id
+        };
+        rusqlite::Connection::open(&path).unwrap().execute_batch(&format!("ALTER TABLE sessions DROP COLUMN {dropped};")).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.origin_was_added(), dropped == "origin");
+        let old = store.session(&id).unwrap().expect("the session is still there");
+        assert_eq!((old.origin.as_str(), old.space.as_deref()), (kept_origin, kept_space), "without {dropped}");
+        store.set_space(&id, Some("inbox")).unwrap();
+        // Opening it again changes nothing.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(!store.origin_was_added());
+        assert_eq!(store.session(&id).unwrap().unwrap().space.as_deref(), Some("inbox"));
+    }
+}
+
+#[test]
+fn allowed_sites_persist_across_reopen_and_can_be_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(!store.is_site_allowed("example.org"));
+        store.allow_site("example.org").unwrap();
+        store.allow_site("docs.test").unwrap();
+        assert!(store.is_site_allowed("example.org"));
+        let listed = store.list_allowed_sites().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.allowed_at > 1_600_000_000), "seconds, not milliseconds: {listed:?}");
+        assert!(listed.iter().all(|s| s.allowed_at < 100_000_000_000), "seconds, not milliseconds: {listed:?}");
+    }
+    let reopened = Store::open(&db).unwrap();
+    assert!(reopened.is_site_allowed("example.org"));
+    assert!(reopened.is_site_allowed("docs.test"));
+    assert!(reopened.revoke_site("example.org").unwrap());
+    assert!(!reopened.is_site_allowed("example.org"));
+    assert!(!reopened.revoke_site("example.org").unwrap());
+}
+
+#[test]
+fn a_database_from_before_allowed_sites_gets_the_table_and_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        store.create_session("p", &[], &Origin::Desktop).unwrap().id
+    };
+    // What an earlier version left behind: sessions, and no table of sites.
+    rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE allowed_sites;").unwrap();
+    let store = Store::open(&db).unwrap();
+    assert!(store.session(&id).unwrap().is_some(), "what was there is kept");
+    assert!(store.list_allowed_sites().unwrap().is_empty());
+    store.allow_site("example.org").unwrap();
+    assert!(store.is_site_allowed("example.org"));
+    assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
+}

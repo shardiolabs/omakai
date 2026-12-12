@@ -71,7 +71,41 @@ impl omakai_channels::Host for ChannelHost {
             title: shot.title,
             host: shot.host,
             jpeg: shot.jpeg,
+            // The runner asks for the link of its own turn.
+            live_url: None,
         })
+    }
+
+    fn set_browser_activity(&self, status: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.set_live_activity(status);
+        }
+    }
+
+    fn browser_turn_started(&self, channel: &str, cancel: CancellationToken, may_control: bool) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_started(channel, cancel, may_control);
+        }
+    }
+
+    fn browser_turn_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_turn_ended(channel);
+        }
+    }
+
+    fn browser_live_url(&self, channel: &str) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_url(channel)
+    }
+
+    fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
+        self.0.upgrade()?.parts.browser.secret_entry_url(channel, request)
+    }
+
+    fn revoke_secret_url(&self, request_id: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_secret_url(request_id);
+        }
     }
 }
 
@@ -196,7 +230,12 @@ impl Daemon {
         let id = request.id;
         let p = &self.parts;
         match request.call {
-            Call::Status => Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await }),
+            Call::Status => {
+                let mut status = p.hub.status(p.models.as_ref()).await;
+                // Not in the status events: it would be worked out again on every change.
+                status.fixed_prompt_tokens = Some(p.agent.fixed_prompt_tokens());
+                Ok(Reply::Status { status })
+            }
 
             Call::Subscribe => {
                 let mut changes = p.hub.subscribe();
@@ -247,6 +286,7 @@ impl Daemon {
                     omakai_core::SecretOutcome::Cancelled
                 };
                 if p.hub.resolve_secret(&request_id, outcome) {
+                    p.browser.revoke_secret_url(&request_id);
                     Ok(Reply::Ok)
                 } else {
                     Err(Failure::new(
@@ -397,6 +437,17 @@ impl Daemon {
                 Ok(Reply::Skill { skill })
             }
 
+            Call::SitesList => Ok(Reply::Sites { sites: p.agent.allowed_sites()? }),
+            Call::SiteRemove { site } => {
+                if !p.agent.forget_site(site.trim())? {
+                    return Err(Failure::new(
+                        "not_found",
+                        format!("`{}` is not an allowed site. See the allowed ones with: omakai site list", site.trim()),
+                    ));
+                }
+                Ok(Reply::Sites { sites: p.agent.allowed_sites()? })
+            }
+
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),
 
             Call::Reload => {
@@ -451,10 +502,11 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
-        if let Some(session) = &params.session {
-            if !p.hub.begin(session) {
-                return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
-            }
+        let is_channel = matches!(origin, Origin::Channel(_));
+        if let Some(session) = &params.session
+            && !p.hub.begin_origin(session, is_channel)
+        {
+            return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
         }
 
         let cancel = closed.child_token();
@@ -473,7 +525,7 @@ impl Daemon {
 
         while let Some(event) = events.recv().await {
             if let (Event::Session { session }, None) = (&event, &known) {
-                p.hub.begin(session);
+                p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
             }

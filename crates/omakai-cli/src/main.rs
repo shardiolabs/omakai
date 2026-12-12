@@ -7,6 +7,7 @@ mod client;
 mod commands;
 mod oneshot;
 mod render;
+mod sudo;
 mod triggers;
 mod tui;
 
@@ -46,6 +47,9 @@ struct Cli {
     /// Continue this session (an id from `omakai sessions`)
     #[arg(long, value_name = "SESSION", conflicts_with = "continue_last")]
     resume: Option<String>,
+    /// Attach this chat or prompt to a Space (project workspace with instructions and artifacts)
+    #[arg(long, value_name = "SPACE")]
+    space: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
     /// Ask once and print the answer; without it the chat opens
@@ -92,13 +96,15 @@ enum Cmd {
         id: String,
         #[arg(long, conflicts_with = "session")]
         deny: bool,
-        /// Allow this and identical requests for the rest of the session
+        /// Allow this and identical requests for the rest of the session; for a question
+        /// about a web site, allow the site until `omakai site remove`
         #[arg(long)]
         session: bool,
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
     Yolo { mode: Option<String> },
-    /// Things Omakai does by itself on a schedule: list, add, remove, pause, run, log
+    /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
+    #[command(visible_alias = "schedule")]
     Trigger {
         #[command(subcommand)]
         action: Option<TriggerCmd>,
@@ -108,10 +114,30 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ChannelCmd>,
     },
+    /// Persistent local Spaces (project workspaces with instructions and artifacts)
+    Space {
+        #[command(subcommand)]
+        action: Option<SpaceCmd>,
+    },
+    /// Versioned Artifacts inside Spaces: list, show, diff, history, open, serve, remove
+    Artifact {
+        #[command(subcommand)]
+        action: Option<ArtifactCmd>,
+    },
+    /// Web sites the browser may work in without asking: list, remove
+    Site {
+        #[command(subcommand)]
+        action: Option<SiteCmd>,
+    },
     /// Manage local origin-bound credentials outside the model context: list, add, remove, check
     Vault {
         #[command(subcommand)]
         action: Option<VaultCmd>,
+    },
+    /// Let Omakai install packages, update the system and restart services as root: status, setup, remove
+    Sudo {
+        #[command(subcommand)]
+        action: Option<SudoCmd>,
     },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
@@ -137,6 +163,9 @@ enum Cmd {
         /// Continue the last session
         #[arg(short = 'c', long = "continue")]
         continue_last: bool,
+        /// Attach this turn to a Space
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
         /// Run with nobody to approve: what would ask is refused unless --allow covers it
         #[arg(long, hide = true)]
         unattended: bool,
@@ -275,6 +304,21 @@ pub enum McpSecretCmd {
 }
 
 #[derive(Subcommand)]
+pub enum SiteCmd {
+    /// The sites you allowed with "always", newest first
+    List {
+        /// One JSON SiteInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop allowing a site: Omakai asks again before each step there
+    Remove {
+        /// The site as `omakai site list` shows it
+        site: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum ChannelCmd {
     /// Every channel and whether it is connected
     List {
@@ -310,9 +354,34 @@ pub enum ChannelCmd {
     /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
+    /// Send a message, a picture or a file to an enabled channel (e.g. from a trigger)
+    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"\n  omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"")]
+    Send {
+        /// Configured channel name (e.g. whatsapp or telegram)
+        name: String,
+        /// Optional PNG, JPEG, or WebP image to attach (e.g. a generated chart)
+        #[arg(long, value_name = "PATH")]
+        image: Option<std::path::PathBuf>,
+        /// Any file to send as it is, under its own name (a PDF, a spreadsheet, an archive)
+        #[arg(long, value_name = "PATH", conflicts_with = "image")]
+        file: Option<std::path::PathBuf>,
+        /// Message text (the caption when --image or --file is given)
+        #[arg(value_name = "MESSAGE")]
+        message: Vec<String>,
+    },
     /// The older spelling of `approvals`: `on` is yolo, `off` is ask
     #[command(hide = true)]
     Yolo { name: String, mode: String },
+}
+
+#[derive(Subcommand)]
+pub enum SudoCmd {
+    /// Say whether Omakai may run anything as root
+    Status,
+    /// Install the root helper and its sudoers rule, and turn root on (asks for your password)
+    Setup,
+    /// Remove the root helper and its sudoers rule (asks for your password)
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -416,6 +485,21 @@ pub enum SkillCmd {
     Reload,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum NotifyOnArg {
+    Always,
+    Failure,
+}
+
+impl From<NotifyOnArg> for triggers::NotifyOn {
+    fn from(v: NotifyOnArg) -> Self {
+        match v {
+            NotifyOnArg::Always => Self::Always,
+            NotifyOnArg::Failure => Self::Failure,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum TriggerCmd {
     /// Every trigger with its interval, next run and last result
@@ -425,34 +509,7 @@ pub enum TriggerCmd {
         json: bool,
     },
     /// Schedule something. Shows what it will do and asks before saving
-    Add {
-        /// Lowercase words joined by hyphens, like clean-downloads
-        name: String,
-        /// How often: a number and m, h, d or w (30m, 12h, 3d, 1w)
-        #[arg(long)]
-        every: String,
-        /// A shell command to run as it is, without the model
-        #[arg(long, conflicts_with = "prompt")]
-        command: Option<String>,
-        /// A request for Omakai, run with nobody to approve
-        #[arg(long)]
-        prompt: Option<String>,
-        /// With --prompt: a command that may run, `*` for anything (repeat for more)
-        #[arg(long, value_name = "PATTERN")]
-        allow: Vec<String>,
-        /// What it is for, in a few words
-        #[arg(long, default_value = "")]
-        description: String,
-        /// Stop a run that takes longer than this many seconds
-        #[arg(long, default_value_t = 600)]
-        timeout: u64,
-        /// Replace a trigger of the same name
-        #[arg(long)]
-        replace: bool,
-        /// Do not ask before saving (needed without a terminal)
-        #[arg(long)]
-        yes: bool,
-    },
+    Add(Box<TriggerAddArgs>),
     /// Show one trigger in full
     Show { name: String },
     /// Delete a trigger
@@ -462,7 +519,12 @@ pub enum TriggerCmd {
     /// Pause a trigger without deleting it
     Disable { name: String },
     /// Run a trigger now, whatever its schedule
-    Run { name: String },
+    Run {
+        name: String,
+        /// Skip any --when pre-check and execute immediately
+        #[arg(long)]
+        force: bool,
+    },
     /// What the last runs printed
     Log {
         name: String,
@@ -473,6 +535,159 @@ pub enum TriggerCmd {
     /// Run every trigger that is due (the timer calls this)
     #[command(hide = true)]
     Tick,
+}
+
+#[derive(clap::Args)]
+pub struct TriggerAddArgs {
+    /// Lowercase words joined by hyphens, like clean-downloads
+    pub name: String,
+    /// Repeat on a fixed interval: a number and m, h, d or w (30m, 12h, 3d, 1w)
+    #[arg(long)]
+    pub every: Option<String>,
+    /// Fire at a local wall-clock time (24-hour HH:MM, like 07:00 or 17:00)
+    #[arg(long, value_name = "HH:MM")]
+    pub at: Option<String>,
+    /// With --at: daily (default), weekdays, weekends, or mon,wed,fri
+    #[arg(long)]
+    pub days: Option<String>,
+    /// Fire once and disable automatically (with --at)
+    #[arg(long)]
+    pub once: bool,
+    /// Fire once after this duration from now (e.g. 45m, 2h, 1d)
+    #[arg(long = "in", value_name = "DURATION")]
+    pub in_delay: Option<String>,
+    /// Watch a file or directory and fire only when its contents change
+    #[arg(long, value_name = "PATH")]
+    pub watch: Option<String>,
+    /// Optional shell pre-check run first; non-zero exit skips execution without waking the model or notifying
+    #[arg(long, value_name = "CMD")]
+    pub when: Option<String>,
+    /// With --prompt: condition Omakai checks first; if unmet, skips notification quietly
+    #[arg(long = "if", value_name = "CONDITION")]
+    pub condition: Option<String>,
+    /// Minimum wait between actual (non-skipped) fires, e.g. 15m or 1h (prevents spam on 1m alerts)
+    #[arg(long, value_name = "DURATION")]
+    pub cooldown: Option<String>,
+    /// A shell command to run as it is, without the model
+    #[arg(long, conflicts_with_all = ["prompt", "remind"])]
+    pub command: Option<String>,
+    /// A request for Omakai, run with nobody to approve
+    #[arg(long, conflicts_with = "remind")]
+    pub prompt: Option<String>,
+    /// A plain reminder message (desktop notification, no shell or model)
+    #[arg(long)]
+    pub remind: Option<String>,
+    /// With --prompt: a command that may run, `*` for anything (repeat for more)
+    #[arg(long, value_name = "PATTERN")]
+    pub allow: Vec<String>,
+    /// With --prompt: bind the run to this Space (its instructions and artifacts)
+    #[arg(long, value_name = "SPACE")]
+    pub space: Option<String>,
+    /// Deliver each run's result to a configured channel (e.g. telegram or whatsapp)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
+    /// When to deliver to --channel: always (default) or failure
+    #[arg(long, value_enum, default_value_t = NotifyOnArg::Always)]
+    pub notify_on: NotifyOnArg,
+    /// What it is for, in a few words
+    #[arg(long, default_value = "")]
+    pub description: String,
+    /// Stop a run that takes longer than this many seconds
+    #[arg(long, default_value_t = 600)]
+    pub timeout: u64,
+    /// Replace a trigger of the same name
+    #[arg(long)]
+    pub replace: bool,
+    /// Do not ask before saving (needed without a terminal)
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Subcommand)]
+pub enum SpaceCmd {
+    /// List configured Spaces
+    List {
+        /// One JSON SpaceInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a Space
+    #[command(after_help = "Example:\n  omakai space new japan-trip --description \"October Tokyo + Kyoto\" --instructions \"Price everything in USD and JPY.\"")]
+    New {
+        /// Lowercase slug (e.g. japan-trip, homelab)
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Optional default working directory for this Space
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Optional pinned instructions (saved to INSTRUCTIONS.md)
+        #[arg(long)]
+        instructions: Option<String>,
+    },
+    /// Show a Space's metadata, instructions, and artifacts
+    Show {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print or replace a Space's INSTRUCTIONS.md
+    Instructions {
+        name: String,
+        /// New instruction text (omit to print current, or pipe via stdin)
+        text: Vec<String>,
+    },
+    /// Delete a Space and all its artifacts
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum ArtifactCmd {
+    /// List artifacts in one Space (or across all Spaces when omitted)
+    List {
+        space: Option<String>,
+        /// One JSON ArtifactInfo per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an artifact's text (latest or a specific historical revision)
+    Show {
+        space: String,
+        name: String,
+        #[arg(long, value_name = "N")]
+        version: Option<u32>,
+    },
+    /// List saved revision numbers for an artifact
+    History { space: String, name: String },
+    /// Show a unified diff between two revisions of an artifact
+    Diff {
+        space: String,
+        name: String,
+        #[arg(long, value_name = "N")]
+        from: Option<u32>,
+        #[arg(long, value_name = "N")]
+        to: Option<u32>,
+    },
+    /// Open an artifact on the desktop (serves HTML artifacts with sibling files over 127.0.0.1)
+    Open {
+        space: String,
+        name: String,
+        /// Always serve this Space's artifacts over a local loopback HTTP server
+        #[arg(long)]
+        serve: bool,
+    },
+    /// Serve a Space's artifacts over 127.0.0.1 so HTML artifacts can load sibling JSON/CSS/JS/SVG files
+    Serve {
+        space: String,
+        /// Artifact filename or slug to open in the browser right away
+        #[arg(long)]
+        open: Option<String>,
+        /// Loopback port (0 picks an available ephemeral port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Delete an artifact and its revision history
+    Remove { space: String, name: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -512,7 +727,7 @@ fn main() {
 
 async fn run(cli: Cli) -> Result<i32> {
     let Some(command) = cli.command else {
-        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, false).await;
+        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, cli.space, false).await;
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
@@ -531,17 +746,21 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Yolo { mode } => commands::yolo(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,
+        Cmd::Space { action } => commands::space(action)?,
+        Cmd::Artifact { action } => commands::artifact(action).await?,
+        Cmd::Site { action } => commands::site(action).await?,
         Cmd::Vault { action } => commands::vault(action).await?,
+        Cmd::Sudo { action } => sudo::run(action)?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, unattended, allow, pretend, text } => {
+        Cmd::Ask { json, session, continue_last, space, unattended, allow, pretend, text } => {
             if unattended {
                 let mut client = Client::connect().await?;
                 let unattended = Some(omakai_proto::Unattended { allow, pretend });
-                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, json, unattended }).await;
+                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, space, json, unattended }).await;
             }
-            return chat_or_ask(text, continue_last, session, json).await;
+            return chat_or_ask(text, continue_last, session, space, json).await;
         }
         Cmd::Daemon { action } => return commands::daemon(action),
         Cmd::Doctor => return commands::doctor().await,
@@ -550,13 +769,13 @@ async fn run(cli: Cli) -> Result<i32> {
 }
 
 /// No prompt opens the chat; a prompt runs one turn.
-async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, json: bool) -> Result<i32> {
+async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, space: Option<String>, json: bool) -> Result<i32> {
     let text = prompt.join(" ");
     if text.trim().is_empty() {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
         }
-        tui::chat(Client::connect().await?, continue_last, session).await?;
+        tui::chat(Client::connect().await?, continue_last, session, space).await?;
         return Ok(0);
     }
     let mut client = Client::connect().await?;
@@ -568,7 +787,7 @@ async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<S
     // A plain one-shot is followed by another one, in a new session: say so, so the model
     // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
     let fresh_next = session.is_none() && !json;
-    let code = oneshot::run(&mut client, oneshot::Turn { text, session, json, unattended: None }).await?;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, session, space, json, unattended: None }).await?;
     if fresh_next {
         let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
     }

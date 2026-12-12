@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
 use crate::render::{self, DIM, RESET};
-use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SkillCmd, Usage, VaultCmd, tui};
+use crate::{ChannelCmd, DaemonCmd, EndpointCmd, McpCmd, McpSecretCmd, ModelCmd, SiteCmd, SkillCmd, Usage, VaultCmd, tui};
 
 /// Print a line to stdout. When the reader is gone (the widget closed its pipe) there is
 /// nobody left to talk to, so leave quietly.
@@ -514,6 +514,23 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             connects = true;
         }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
+        Some(ChannelCmd::Send { name, image, file, message }) => {
+            let text = message.join(" ");
+            if image.is_none() && file.is_none() && text.trim().is_empty() {
+                return Err(Usage("Give a message, --image <path> or --file <path>. Example: omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"".into()).into());
+            }
+            if let Some(path) = image {
+                omakai_channels::send_image_to(&name, &path, &text).await?;
+                say(&format!("Sent image to `{name}`."));
+            } else if let Some(path) = file {
+                omakai_channels::send_file_to(&name, &path, &text).await?;
+                say(&format!("Sent file to `{name}`."));
+            } else {
+                omakai_channels::send_to(&name, &text).await?;
+                say(&format!("Sent message to `{name}`."));
+            }
+            return Ok(());
+        }
         Some(ChannelCmd::Approvals { name, mode } | ChannelCmd::Yolo { name, mode }) => {
             let approvals = approvals_mode(&mode).map_err(Usage)?;
             let mut before = String::new();
@@ -997,6 +1014,28 @@ pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// The web sites allowed with "always" in an approval, and taking one back.
+pub async fn site(action: Option<SiteCmd>) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let (call, json, removed) = match action {
+        None => (Call::SitesList, false, None),
+        Some(SiteCmd::List { json }) => (Call::SitesList, json, None),
+        Some(SiteCmd::Remove { site }) => (Call::SiteRemove { site: site.clone() }, false, Some(site)),
+    };
+    let reply = client.call(call).await?;
+    let Reply::Sites { sites } = reply else { return Err(unexpected(&reply)) };
+    match removed {
+        Some(site) => say(&format!("Removed {}. Omakai asks again before each step there.", site.trim())),
+        None => say_rows(
+            &sites,
+            json,
+            |sites| render::site_rows(sites, now()),
+            "No site is allowed. Answering \"always\" to a question about a web site adds it here.",
+        ),
+    }
+    Ok(())
+}
+
 pub async fn yolo(mode: Option<String>) -> Result<()> {
     let mut client = Client::connect().await?;
     let reply = match mode.as_deref() {
@@ -1043,7 +1082,7 @@ pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Client::connect().await?.call(Call::Approve { approval_id, decision }).await?;
     say(match decision {
         Decision::Allow => "Allowed.",
-        Decision::AllowSession => "Allowed for the rest of the session.",
+        Decision::AllowSession => "Allowed for the rest of the session. If the question was about a web site, the site stays allowed: see omakai site list.",
         Decision::Deny => "Denied.",
     });
     Ok(())
@@ -1110,6 +1149,13 @@ pub async fn doctor() -> Result<i32> {
         },
         Err(_) => row(false, "model", "unknown while the daemon is down"),
     }
+    if let Ok(s) = &status
+        && let (Some(m), Some(fixed)) = (&s.model, s.fixed_prompt_tokens)
+        && s.state != State::ModelDown
+    {
+        let (ok, text) = render::context_room(m.context_tokens, fixed);
+        row(ok, "context", &text);
+    }
     for (name, missing) in [
         ("capyctl", "not found on PATH. Local recipes need CapyCTL; an endpoint in config.toml works without it"),
         ("omarchy", "not found on PATH. Desktop commands only work on Omarchy"),
@@ -1125,7 +1171,7 @@ pub async fn doctor() -> Result<i32> {
 // ---- triggers ----
 
 use crate::TriggerCmd;
-use crate::triggers::{self, Outcome, RunState, Trigger};
+use crate::triggers::{self, Outcome, Trigger};
 
 pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
     match action {
@@ -1142,19 +1188,28 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 let state = triggers::state(&t.name);
                 if json {
                     say(&serde_json::json!({
-                        "name": t.name, "description": t.description, "every": t.every, "enabled": t.enabled,
-                        "command": t.command, "prompt": t.prompt, "allow": t.allow,
-                        "next_run": t.next_run(&state), "runs": state.runs, "last_ok": state.ok, "last_summary": state.summary,
+                        "name": t.name, "description": t.description, "every": t.every, "at": t.at, "days": t.days,
+                        "once": t.once, "once_at": t.once_at, "watch": t.watch, "when": t.when, "condition": t.condition,
+                        "cooldown": t.cooldown, "schedule": t.schedule_label(), "enabled": t.enabled, "command": t.command, "prompt": t.prompt,
+                        "remind": t.remind, "allow": t.allow,
+                        "space": t.space, "channel": t.channel, "notify_on": t.notify_on.as_str(), "next_run": t.next_run(&state), "runs": state.runs,
+                        "last_ok": state.ok, "last_summary": state.summary,
                     }).to_string());
                     continue;
                 }
-                let next = match t.next_run(&state).saturating_sub(now) {
-                    _ if !t.enabled => "paused".to_string(),
-                    left if left < 60 => "due now".to_string(),
-                    left => format!("in {}", triggers::span(left)),
+                let next = if !t.enabled {
+                    if t.once && state.runs > 0 { "done".to_string() } else { "paused".to_string() }
+                } else if t.watch.is_some() {
+                    "watching".to_string()
+                } else {
+                    match t.next_run(&state).map(|ts| ts.saturating_sub(now)) {
+                        None => "done".to_string(),
+                        Some(left) if left < 60 => "due now".to_string(),
+                        Some(left) => format!("in {}", triggers::span(left)),
+                    }
                 };
                 let last = if state.runs == 0 { "not run yet".to_string() } else { outcome_line(state.ok, &state.summary) };
-                rows.push(vec![t.name.clone(), format!("every {}", t.every), next, render::truncate(&last, 60)]);
+                rows.push(vec![t.name.clone(), t.schedule_label(), next, render::truncate(&last, 60)]);
             }
             if !json {
                 for line in render::table(&rows) {
@@ -1162,13 +1217,108 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 }
             }
         }
-        Some(TriggerCmd::Add { name, every, command, prompt, allow, description, timeout, replace, yes }) => {
-            let trigger = Trigger { name, description, every, command, prompt, allow, enabled: true, timeout_secs: timeout.max(1) };
+        Some(TriggerCmd::Add(args)) => {
+            let crate::TriggerAddArgs {
+                name,
+                every,
+                at,
+                days,
+                once,
+                in_delay,
+                watch,
+                when,
+                condition,
+                cooldown,
+                command,
+                prompt,
+                remind,
+                allow,
+                space,
+                channel,
+                notify_on,
+                description,
+                timeout,
+                replace,
+                yes,
+            } = *args;
+            let now_ts = triggers::now();
+            let (at_canonical, once, once_at) = if let Some(delay_str) = in_delay {
+                if at.is_some() || every.is_some() || watch.is_some() {
+                    return Err(Usage("Choose one schedule: --every, --at, --in, or --watch.".into()).into());
+                }
+                let secs = triggers::parse_every(&delay_str).map_err(|e| Usage(format!("{e:#}")))?;
+                (None, true, Some(now_ts.saturating_add(secs)))
+            } else if let Some(at_raw) = at {
+                let (h, m) = triggers::parse_at(&at_raw).map_err(|e| Usage(format!("{e:#}")))?;
+                let canon = triggers::format_at(h, m);
+                let target = if once {
+                    triggers::next_wall_clock_after(now_ts, h, m, triggers::DayMask::ALL, &chrono::Local)
+                } else {
+                    None
+                };
+                (Some(canon), once, target)
+            } else {
+                (None, once, None)
+            };
+            let trigger = Trigger {
+                name,
+                description,
+                every,
+                at: at_canonical,
+                days,
+                once,
+                once_at,
+                // The timer does not run in this directory: a path given from here is saved in full.
+                watch: watch.as_deref().map(triggers::full_watch_path),
+                when,
+                condition,
+                cooldown,
+                command,
+                prompt,
+                remind,
+                allow,
+                space,
+                channel,
+                notify_on: notify_on.into(),
+                enabled: true,
+                timeout_secs: timeout.max(1),
+            };
             trigger.check().map_err(|e| Usage(format!("{e:#}")))?;
+            if let Some(raw_watch) = &trigger.watch {
+                let path = triggers::expand_watch_path(raw_watch);
+                if !path.exists() {
+                    return Err(Usage(format!("There is nothing to watch at `{}`. Create the file or folder first, or check the path.", path.display())).into());
+                }
+            }
+            if let Some(sp) = &trigger.space {
+                let spaces = omakai_spaces::Spaces::default_dir();
+                if spaces.get_space(sp)?.is_none() {
+                    return Err(Usage(format!("There is no Space named `{sp}`. Create it with: omakai space new {sp}")).into());
+                }
+            }
+            if let Some(ch) = &trigger.channel {
+                let path = omakai_channels::store::dir().join(format!("{ch}.toml"));
+                if !path.is_file() {
+                    return Err(Usage(format!("There is no channel named `{ch}`. See: omakai channel")).into());
+                }
+                omakai_channels::store::load(&path).map_err(|e| Usage(format!("{e:#}")))?;
+            }
             if triggers::exists(&trigger.name) && !replace {
                 return Err(Usage(format!("A trigger named `{}` exists. Choose another name, or add --replace.", trigger.name)).into());
             }
-            say(&format!("Trigger {}: every {}, {}", trigger.name, trigger.every, trigger.action()));
+            say(&format!("Trigger {}: {}, {}", trigger.name, trigger.schedule_label(), trigger.action()));
+            if let Some(cond) = trigger.condition_label() {
+                say(&format!("  condition: {cond}"));
+            }
+            if let Some(cd) = &trigger.cooldown {
+                say(&format!("  cooldown: {cd}"));
+            }
+            if let Some(sp) = &trigger.space {
+                say(&format!("  space: {sp}"));
+            }
+            if let Some(ch) = &trigger.channel {
+                say(&format!("  delivers to channel: {ch} ({})", trigger.notify_on));
+            }
             if trigger.prompt.is_some() {
                 say(&match trigger.allow.is_empty() {
                     true => "  It runs with nobody to approve, so it may only look, not change anything (no --allow given).".to_string(),
@@ -1188,9 +1338,15 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 }
             }
             triggers::save(&trigger)?;
-            // The clock starts now: the first run is one interval away.
-            triggers::set_state(&trigger.name, &RunState { last_run: triggers::now(), ..RunState::default() })?;
-            say(&format!("Saved. First run in {}. Run it now with: omakai trigger run {}", triggers::span(trigger.interval()), trigger.name));
+            // The clock starts now: intervals count from now, wall-clock schedules pick the next occurrence
+            // after now, and a watch starts from what is there now, so adding it does not fire it.
+            let initial_state = triggers::start_state(&trigger, now_ts);
+            triggers::set_state(&trigger.name, &initial_state)?;
+            let first = match trigger.next_run(&initial_state) {
+                Some(ts) => format!("First run in {}.", triggers::span(ts.saturating_sub(now_ts))),
+                None => "Watching for changes.".to_string(),
+            };
+            say(&format!("Saved. {first} Run it now with: omakai trigger run {}", trigger.name));
             if let Err(e) = triggers::ensure_timer().await {
                 note(&format!("{e:#}"));
             }
@@ -1202,7 +1358,22 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             if !t.description.is_empty() {
                 say(&format!("  {}", t.description));
             }
-            say(&format!("  every {}; {}", t.every, t.action()));
+            say(&format!("  {}; {}", t.schedule_label(), t.action()));
+            if let Some(w) = &t.watch {
+                say(&format!("  watch: {w}"));
+            }
+            if let Some(cond) = t.condition_label() {
+                say(&format!("  condition: {cond}"));
+            }
+            if let Some(cd) = &t.cooldown {
+                say(&format!("  cooldown: {cd}"));
+            }
+            if let Some(sp) = &t.space {
+                say(&format!("  space: {sp}"));
+            }
+            if let Some(ch) = &t.channel {
+                say(&format!("  channel: {ch} ({})", t.notify_on));
+            }
             if t.prompt.is_some() {
                 say(&format!("  may run: {}", if t.allow.is_empty() { "nothing that would ask".to_string() } else { t.allow.join(" | ") }));
             }
@@ -1223,17 +1394,19 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             let mut t = triggers::load(&name).map_err(|e| Usage(format!("{e:#}")))?;
             t.enabled = enable;
             triggers::save(&t)?;
-            if enable {
-                if let Err(e) = triggers::ensure_timer().await {
-                    note(&format!("{e:#}"));
-                }
+            if enable
+                && let Err(e) = triggers::ensure_timer().await
+            {
+                note(&format!("{e:#}"));
             }
             say(&format!("{name} is {}.", if enable { "on" } else { "paused" }));
         }
-        Some(TriggerCmd::Run { name }) => {
+        Some(TriggerCmd::Run { name, force }) => {
             let t = triggers::load(&name).map_err(|e| Usage(format!("{e:#}")))?;
-            let outcome = run_trigger(&t).await;
-            say(outcome.output.trim_end());
+            let outcome = run_trigger(&t, force).await;
+            if !outcome.output.trim().is_empty() {
+                say(outcome.output.trim_end());
+            }
             note(&outcome_line(outcome.ok, &outcome.summary));
             return Ok(if outcome.ok { 0 } else { 1 });
         }
@@ -1252,7 +1425,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
             let now = triggers::now();
             let mut failed = 0;
             for t in triggers::load_all() {
-                if t.due(&triggers::state(&t.name), now) && !run_trigger(&t).await.ok {
+                if t.due(&triggers::state(&t.name), now) && !run_trigger(&t, false).await.ok {
                     failed += 1;
                 }
             }
@@ -1262,37 +1435,97 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
     Ok(0)
 }
 
-/// `ok: moved 3 files`, or the failure as it is (its summary already says it failed).
+/// `ok: moved 3 files`, `skipped: condition not met`, or the failure as it is.
 fn outcome_line(ok: bool, summary: &str) -> String {
-    if ok { format!("ok: {summary}") } else { summary.to_string() }
+    if !ok || summary.starts_with("skipped:") {
+        summary.to_string()
+    } else {
+        format!("ok: {summary}")
+    }
 }
 
 /// Run one trigger now and record what happened.
-async fn run_trigger(trigger: &Trigger) -> Outcome {
+async fn run_trigger(trigger: &Trigger, force: bool) -> Outcome {
     let started = triggers::now();
     let timeout = std::time::Duration::from_secs(trigger.timeout_secs);
-    let outcome = match (&trigger.command, &trigger.prompt) {
-        (Some(command), _) => triggers::run_command(command, timeout).await,
-        (_, Some(prompt)) => match tokio::time::timeout(timeout, ask_unattended(prompt, &trigger.allow)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(e)) => Outcome { ok: false, summary: triggers::summarise(false, &format!("{e:#}")), output: format!("{e:#}") },
-            Err(_) => Outcome { ok: false, summary: format!("stopped: it ran longer than {} s", timeout.as_secs()), output: String::new() },
-        },
-        _ => Outcome { ok: false, summary: "failed: nothing to do".into(), output: String::new() },
+    let watch_path = trigger.watch.as_deref().map(triggers::expand_watch_path);
+    let watch_prev = watch_path.as_ref().map(|_| triggers::watch_prev_file(&trigger.name)).filter(|p| p.is_file());
+    let watch_env = watch_path.as_deref().map(|p| (p, watch_prev.as_deref()));
+    // Taken before anything runs: a change made during the run then fires the trigger again.
+    let seen = watch_path.as_deref().and_then(|path| triggers::observe_watch(&trigger.name, path));
+
+    // Fast shell pre-check: if `--when` exits non-zero, skip execution without waking the model or notifying.
+    let pre_check_outcome = if !force
+        && let Some(when_cmd) = trigger.when.as_deref()
+    {
+        let check_timeout = timeout.min(std::time::Duration::from_secs(30));
+        match triggers::check_when(when_cmd, check_timeout, watch_env).await {
+            triggers::WhenCheck::Proceed => None,
+            triggers::WhenCheck::Skip(reason) => Some(Outcome::skipped(reason)),
+            triggers::WhenCheck::Error(err) => {
+                Some(Outcome { ok: false, skipped: false, summary: triggers::summarise(false, &err), message: err.clone(), output: err })
+            }
+        }
+    } else {
+        None
     };
-    if let Err(e) = triggers::record(trigger, &outcome, started).await {
+
+    let outcome = if let Some(pre) = pre_check_outcome {
+        pre
+    } else {
+        match (&trigger.command, &trigger.prompt, &trigger.remind) {
+            (Some(command), _, _) => triggers::run_command(command, timeout, watch_env).await,
+            (_, Some(prompt), _) => {
+                let with_watch = match (&watch_path, &watch_prev) {
+                    (Some(path), Some(prev)) => format!(
+                        "Watched file changed: {} (previous copy saved at {} so you can diff what changed).\n\n{prompt}",
+                        path.display(),
+                        prev.display()
+                    ),
+                    (Some(path), None) => format!("Watched path changed: {}.\n\n{prompt}", path.display()),
+                    (None, _) => prompt.clone(),
+                };
+                let effective_prompt = match trigger.condition.as_deref() {
+                    Some(cond) => triggers::wrap_conditional_prompt(cond, &with_watch),
+                    None => with_watch,
+                };
+                match tokio::time::timeout(timeout, ask_unattended(&effective_prompt, &trigger.allow, trigger.space.as_deref(), trigger.condition.is_some())).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(e)) => Outcome { ok: false, skipped: false, summary: triggers::summarise(false, &format!("{e:#}")), output: format!("{e:#}"), message: String::new() },
+                    Err(_) => Outcome { ok: false, skipped: false, summary: format!("stopped: it ran longer than {} s", timeout.as_secs()), output: String::new(), message: String::new() },
+                }
+            }
+            (_, _, Some(remind)) => triggers::run_reminder(remind),
+            _ => Outcome { ok: false, skipped: false, summary: "failed: nothing to do".into(), output: String::new(), message: String::new() },
+        }
+    };
+    if let Err(e) = triggers::record(trigger, &outcome, started, seen).await {
         note(&format!("could not record the run of {}: {e:#}", trigger.name));
+    }
+    if trigger.once && trigger.enabled {
+        let mut done = trigger.clone();
+        done.enabled = false;
+        if let Err(e) = triggers::save(&done) {
+            note(&format!("could not disable completed one-shot trigger {}: {e:#}", trigger.name));
+        }
     }
     outcome
 }
 
 /// Ask Omakai with nobody to approve. The log gets every command it ran and its answer.
-async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
+async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, conditional: bool) -> Result<Outcome> {
+    // The daemon would run without the Space's instructions and say nothing about it.
+    if let Some(sp) = space
+        && omakai_spaces::Spaces::default_dir().get_space(sp)?.is_none()
+    {
+        return Err(anyhow!("Space `{sp}` no longer exists. Create it again with: omakai space new {sp}"));
+    }
     let mut client = Client::connect().await?;
     let params = omakai_proto::PromptParams {
         session: None,
         text: prompt.to_string(),
         cwd: std::env::var("HOME").ok(),
+        space: space.map(str::to_string),
         unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
         asking: None,
     };
@@ -1311,6 +1544,9 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
     let Reply::Turn { text, stopped, .. } = reply else { return Err(unexpected(&reply)) };
     log.push_str(text.trim());
     let finished = stopped == omakai_proto::StopReason::Done;
+    if !refused && finished && conditional && triggers::is_no_notify(&text) {
+        return Ok(Outcome::skipped(log));
+    }
     let summary = if refused {
         "failed: it wanted a command that is not approved; see: omakai trigger log".to_string()
     } else if !finished {
@@ -1318,7 +1554,262 @@ async fn ask_unattended(prompt: &str, allow: &[String]) -> Result<Outcome> {
     } else {
         triggers::summarise(true, text.trim())
     };
-    Ok(Outcome { ok: !refused && finished, summary, output: log })
+    Ok(Outcome { ok: !refused && finished, skipped: false, summary, output: log, message: text.trim().to_string() })
+}
+
+// ---- spaces & artifacts ----
+
+use crate::{ArtifactCmd, SpaceCmd};
+
+pub fn space(action: Option<SpaceCmd>) -> Result<()> {
+    let store = omakai_spaces::Spaces::default_dir();
+    match action {
+        None | Some(SpaceCmd::List { .. }) => {
+            let json = matches!(action, Some(SpaceCmd::List { json: true }));
+            let list = store.list_spaces()?;
+            if json {
+                for s in list {
+                    say(&serde_json::to_string(&s)?);
+                }
+            } else if list.is_empty() {
+                say("No spaces yet. Create one with: omakai space new <name> --description \"...\"");
+            } else {
+                let rows: Vec<Vec<String>> = list
+                    .into_iter()
+                    .map(|s| vec![s.name, format!("{} artifacts", s.artifacts), s.description])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SpaceCmd::New { name, description, cwd, instructions }) => {
+            let info = store
+                .create_space(&name, &description, cwd, instructions.as_deref())
+                .map_err(|e| Usage(format!("{e:#}")))?;
+            say(&format!("Space `{}` ready at {}", info.name, info.path));
+            say(&format!("Use it in chat with: omakai --space {}   (or `/space {}` inside chat)", info.name, info.name));
+        }
+        Some(SpaceCmd::Show { name, json }) => {
+            let detail = store
+                .get_space(&name)
+                .map_err(|e| Usage(format!("{e:#}")))?
+                .ok_or_else(|| Usage(format!("Space `{name}` was not found. List spaces with: omakai space list")))?;
+            if json {
+                say(&serde_json::json!({
+                    "space": detail.info,
+                    "instructions": detail.instructions,
+                    "artifacts": detail.artifacts,
+                })
+                .to_string());
+                return Ok(());
+            }
+            say(&format!("◆ {}", detail.info.name));
+            if !detail.info.description.is_empty() {
+                say(&format!("  {}", detail.info.description));
+            }
+            if let Some(cwd) = &detail.info.cwd {
+                say(&format!("  cwd: {cwd}"));
+            }
+            say(&format!("  path: {}", detail.info.path));
+            if !detail.instructions.trim().is_empty() {
+                say("");
+                say("Instructions:");
+                say(detail.instructions.trim());
+            }
+            say("");
+            if detail.artifacts.is_empty() {
+                say("Artifacts: (none yet)");
+            } else {
+                say("Artifacts:");
+                let rows: Vec<Vec<String>> = detail
+                    .artifacts
+                    .into_iter()
+                    .map(|a| vec![format!("{}.{}", a.name, a.format), format!("v{}", a.version), a.title])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(SpaceCmd::Instructions { name, text }) => {
+            let new_text = if !text.is_empty() {
+                Some(text.join(" "))
+            } else if !std::io::stdin().is_terminal() {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                // Nothing piped in is a request to print: the chat and the bar widget run
+                // commands with no input, and that must not erase the instructions.
+                (!buf.trim().is_empty()).then_some(buf)
+            } else {
+                None
+            };
+            if let Some(inst) = new_text {
+                store.set_instructions(&name, &inst).map_err(|e| Usage(format!("{e:#}")))?;
+                say(&format!("Updated instructions for space `{name}`."));
+            } else {
+                let detail = store
+                    .get_space(&name)
+                    .map_err(|e| Usage(format!("{e:#}")))?
+                    .ok_or_else(|| Usage(format!("Space `{name}` was not found.")))?;
+                if detail.instructions.trim().is_empty() {
+                    say(&format!("Space `{name}` has no instructions yet. Set them with: omakai space instructions {name} \"...\""));
+                } else {
+                    say(detail.instructions.trim_end());
+                }
+            }
+        }
+        Some(SpaceCmd::Remove { name }) => {
+            if !store.remove_space(&name).map_err(|e| Usage(format!("{e:#}")))? {
+                return Err(Usage(format!("Space `{name}` was not found. List spaces with: omakai space list")).into());
+            }
+            say(&format!("Removed space `{name}` and its artifacts."));
+        }
+    }
+    Ok(())
+}
+
+pub async fn artifact(action: Option<ArtifactCmd>) -> Result<()> {
+    let store = omakai_spaces::Spaces::default_dir();
+    match action {
+        None | Some(ArtifactCmd::List { .. }) => {
+            let (space, json) = match action {
+                Some(ArtifactCmd::List { space, json }) => (space, json),
+                _ => (None, false),
+            };
+            let items = match space {
+                Some(sp) => store.list_artifacts(&sp).map_err(|e| Usage(format!("{e:#}")))?,
+                None => {
+                    let mut all = Vec::new();
+                    for sp in store.list_spaces()? {
+                        all.extend(store.list_artifacts(&sp.name)?);
+                    }
+                    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+                    all
+                }
+            };
+            if json {
+                for a in items {
+                    say(&serde_json::to_string(&a)?);
+                }
+            } else if items.is_empty() {
+                say("No artifacts yet. Ask Omakai to create one, or open a Space with: omakai space new <name>");
+            } else {
+                let rows: Vec<Vec<String>> = items
+                    .into_iter()
+                    .map(|a| vec![a.space, format!("{}.{}", a.name, a.format), format!("v{}", a.version), a.title])
+                    .collect();
+                for line in render::table(&rows) {
+                    say(&line);
+                }
+            }
+        }
+        Some(ArtifactCmd::Show { space, name, version }) => {
+            let art = store.read_artifact(&space, &name, version)?;
+            say(&art.content);
+        }
+        Some(ArtifactCmd::History { space, name }) => {
+            let versions = store.artifact_versions(&space, &name)?;
+            let labels: Vec<String> = versions.into_iter().map(|v| format!("v{v}")).collect();
+            say(&format!("{space}/{name}: {}", labels.join("  ")));
+        }
+        Some(ArtifactCmd::Diff { space, name, from, to }) => {
+            let diff = store.diff_artifact(&space, &name, from, to)?;
+            say(diff.trim_end());
+        }
+        Some(ArtifactCmd::Open { space, name, serve }) => {
+            let info = store
+                .find_artifact(&space, &name)?
+                .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`. List with: omakai artifact list {space}")))?;
+            let filename = format!("{}.{}", info.name, info.format);
+            // Prefer the running daemon's built-in loopback artifact server in chromeless web-app mode,
+            // using a single-use `/open/<ticket>` launch URL so the daemon token never appears in argv or stdout.
+            if !serve
+                && let Ok(mut client) = Client::connect().await
+                && let Ok(Reply::Status { status }) = client.call(Call::Status).await
+                && let Some(base) = status.artifacts_url
+            {
+                match omakai_spaces::request_panel_action(&base, &info.space, &filename, omakai_spaces::PanelMode::Focus).await {
+                    Ok(omakai_spaces::PanelAction::Navigated { .. }) => {
+                        say(&format!("Switched artifact panel to {}/{filename}.", info.space));
+                        return Ok(());
+                    }
+                    Ok(omakai_spaces::PanelAction::Open { url }) => {
+                        let _ = omakai_spaces::open_webapp(&url);
+                        say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                        return Ok(());
+                    }
+                    _ => {
+                        if let Ok(ticket_url) = omakai_spaces::request_launch_ticket(&base, &info.space, &filename).await {
+                            let _ = omakai_spaces::open_webapp(&ticket_url);
+                            say(&format!("Opened {}/{filename} in artifact panel.", info.space));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let needs_server = serve || (info.format == "html" && store.references_sibling(&space, &info));
+            if needs_server {
+                let server = omakai_spaces::ArtifactServer::start_spaces(store.root().to_path_buf(), 0).await?;
+                let ticket_url = server.issue_viewer_ticket(&info.space, &filename)?;
+                let _ = omakai_spaces::open_webapp(&ticket_url);
+                say(&format!("Opened {}/{filename} in artifact panel on http://{}.", info.space, server.addr()));
+                say("Press Ctrl+C to stop serving.");
+                let _ = tokio::signal::ctrl_c().await;
+            } else {
+                let _ = omakai_spaces::open_default(&info.path);
+                say(&format!("Opened {}", info.path));
+            }
+        }
+        Some(ArtifactCmd::Serve { space, open, port }) => {
+            let dir = store.artifacts_dir(&space).map_err(|e| Usage(format!("{e:#}")))?;
+            if !dir.is_dir() {
+                return Err(Usage(format!("Space `{space}` has no artifacts yet. Create one first.")).into());
+            }
+            let server = omakai_spaces::ArtifactServer::start(dir, port).await?;
+            match open {
+                Some(ref name) => {
+                    let info = store
+                        .find_artifact(&space, name)?
+                        .ok_or_else(|| Usage(format!("No artifact `{name}` in space `{space}`.")))?;
+                    let filename = format!("{}.{}", info.name, info.format);
+                    let ticket_url = server.issue_artifact_ticket(&filename)?;
+                    open_desktop_target(&ticket_url);
+                    say(&format!(
+                        "Serving space `{space}` artifacts on http://{} (127.0.0.1 only, no-store); opened {filename}.",
+                        server.addr()
+                    ));
+                }
+                None => {
+                    let url = server.base_url();
+                    say(&format!("Serving space `{space}` artifacts on {url} (127.0.0.1 only, no-store)."));
+                }
+            }
+            say("Press Ctrl+C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Some(ArtifactCmd::Remove { space, name }) => {
+            if !store.remove_artifact(&space, &name)? {
+                return Err(Usage(format!("No artifact `{name}` in space `{space}`.")).into());
+            }
+            say(&format!("Removed `{space}/{name}` and its history."));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort desktop opener (`xdg-open` on Linux, `open` on macOS).
+pub fn open_desktop_target(target: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    if let Some(bin) = find_in_path(opener) {
+        let _ = Command::new(bin)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 #[cfg(test)]

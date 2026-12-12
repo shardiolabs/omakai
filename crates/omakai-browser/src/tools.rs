@@ -54,6 +54,10 @@ impl Tool for TabsTool {
     }
 
     async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         match self.cdp.list_pages(false, &ctx.cancel).await {
             Ok(pages) if pages.is_empty() => ToolOutput::ok("No browser tabs are open."),
             Ok(pages) => {
@@ -113,6 +117,10 @@ impl Tool for SnapshotTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         // Looking up by `tab_id` stays strictly read-only (never activates/switches tabs).
         let page = if let Some(tab_id) = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             match self.cdp.find_page(tab_id, &ctx.cancel).await {
@@ -154,7 +162,10 @@ fn extract_cached_snapshot(v: &Value) -> CachedSnapshot {
             let kind = format_kind(&tag, ty, role);
             let label = item.get("label").and_then(Value::as_str).unwrap_or("").to_string();
             let href = item.get("href").and_then(Value::as_str).unwrap_or("").to_string();
-            refs.insert(n, CachedRef { tag, kind, label, href });
+            // A snapshot that does not say is read as the careful answer.
+            let guarded = item.get("guarded").and_then(Value::as_bool).unwrap_or(true);
+            let action = item.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+            refs.insert(n, CachedRef { tag, kind, label, href, guarded, action });
         }
     }
     CachedSnapshot { url, refs }
@@ -322,15 +333,21 @@ impl Tool for NavigateTool {
     fn risk(&self, args: &Value) -> RiskDecision {
         let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
         match self.cdp.validate_nav_url(raw) {
-            Ok(url) => RiskDecision::ask(
-                format!("browser navigate {}", sanitize_inline(&url, 140)),
-                "it opens a web page in the browser",
-            ),
+            Ok(url) => {
+                // The model writes this address, and a query is where it can put what it has
+                // read: an address with one is asked about even inside an allowed site.
+                let site = site_of(&self.cdp, &url).filter(|_| !has_query(&url));
+                in_site(RiskDecision::ask(format!("browser navigate {}", sanitize_inline(&url, 140)), "it opens a web page in the browser"), site)
+            }
             Err(why) => RiskDecision::deny(format!("browser navigate {}", sanitize_inline(raw, 100)), format!("{why:#}")),
         }
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
         let url = match self.cdp.validate_nav_url(raw) {
             Ok(url) => url,
@@ -432,11 +449,23 @@ impl Tool for ClickTool {
             );
         }
         let target = describe_target(&self.cdp, args);
+        // Allowing a site covers the elements a snapshot numbered on it, except the ones that
+        // lead or send somewhere else and the ones in a form that holds a secret. An element
+        // found by selector was never shown, so it is asked about each time.
+        let site = args
+            .get("ref")
+            .and_then(Value::as_u64)
+            .and_then(|n| self.cdp.cached_ref_for_active(n))
+            .and_then(|(url, item)| site_of_element(&self.cdp, &url, &item));
         // Never allow session-wide approval or yolo: bare ref/selector args are not bound to one site.
-        RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page")
+        in_site(RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page"), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let ref_id = args.get("ref").and_then(Value::as_u64);
         let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         if ref_id.is_none() && selector.is_none() {
@@ -556,13 +585,28 @@ impl Tool for TypeTool {
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
         // Place `[submit]` before the typed text so long text cannot push it out of sight.
         let submit_tag = if submit { "[submit] " } else { "" };
-        RiskDecision::ask_always(
-            format!("browser type {submit_tag}{target} \"{text}\""),
-            if submit { "it enters text and submits a form on the web page" } else { "it enters text into a web page" },
+        // Allowing a site covers typing into the ordinary fields a snapshot numbered on it
+        // (search, filters). A field for a secret, a form that holds one or is sent to another
+        // site, and a field found by selector are asked about each time.
+        let site = args
+            .get("ref")
+            .and_then(Value::as_u64)
+            .and_then(|n| self.cdp.cached_ref_for_active(n))
+            .and_then(|(url, item)| site_of_element(&self.cdp, &url, &item));
+        in_site(
+            RiskDecision::ask_always(
+                format!("browser type {submit_tag}{target} \"{text}\""),
+                if submit { "it enters text and submits a form on the web page" } else { "it enters text into a web page" },
+            ),
+            site,
         )
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let ref_id = args.get("ref").and_then(Value::as_u64);
         let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let Some(text) = args.get("text").and_then(Value::as_str) else {
@@ -673,15 +717,23 @@ impl Tool for PressTool {
             );
         };
         let host = page_host_for_approval(&url);
-        let reason = if args.get("scroll").is_some() {
-            "it scrolls the current web page"
-        } else {
-            "it sends a key press to the current web page"
-        };
-        RiskDecision::ask_always(format!("{label} on {host}"), reason)
+        // Read the arguments the way `call` does: `scroll` counts only as text, else the key is
+        // pressed. Judging a call by an argument `call` then ignores would approve one thing
+        // and run another.
+        let scrolls = args.get("scroll").and_then(Value::as_str).is_some();
+        let reason = if scrolls { "it scrolls the current web page" } else { "it sends a key press to the current web page" };
+        // Only what moves the view is part of allowing a site. Enter and every other key act
+        // on whatever has the focus, which no snapshot showed: they can send a form.
+        let moves = scrolls || args.get("key").and_then(Value::as_str).is_some_and(|key| MOVING_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key.trim())));
+        let site = site_of(&self.cdp, &url).filter(|_| moves);
+        in_site(RiskDecision::ask_always(format!("{label} on {host}"), reason), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let active_id = match require_active_id(&self.cdp) {
             Ok(id) => id,
             Err(err) => return err,
@@ -781,10 +833,17 @@ impl Tool for HistoryTool {
             );
         };
         let host = page_host_for_approval(&url);
-        RiskDecision::ask_always(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs")
+        // Back and forward load whatever the tab showed before or after, which may be another
+        // site: nothing here knows, so they are asked about each time.
+        let site = site_of(&self.cdp, &url).filter(|_| matches!(action.as_str(), "reload" | "switch" | "close"));
+        in_site(RiskDecision::ask_always(format!("browser {action}{tab_suffix} on {host}"), "it changes browser navigation or tabs"), site)
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
+            Ok(driving) => driving,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         let explicit_tab = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty());
         match action {
@@ -997,6 +1056,157 @@ async fn wait_for_ready(cdp: &CdpClient, page: &crate::cdp::TargetInfo, cancel: 
             return;
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+/// The keys that only move the view. Compared without case: any spelling of these names is
+/// that key or no key at all.
+const MOVING_KEYS: &[&str] = &["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End"];
+
+/// Top-level domains under which a name is registered directly (`example.org`), so the last
+/// two labels are one owner. Only the ones known to have no second level of their own
+/// (`co.uk`, `com.br`): a domain under any other ending is allowed host by host.
+const PLAIN_TLDS: &[&str] = &[
+    "com", "org", "net", "edu", "gov", "mil", "int", "info", "biz", "dev", "app", "page", "xyz",
+    "de", "nl", "ch", "dk", "cz", "eu",
+];
+
+/// Two-part endings under which a name is registered (`bbc.co.uk`), so the last three labels
+/// are one owner.
+const TWO_PART_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au",
+    "com.br", "org.br", "net.br",
+    "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "co.nz", "org.nz", "net.nz",
+    "co.za", "org.za", "co.in", "org.in", "co.kr", "or.kr",
+    "com.mx", "com.ar", "com.cn", "com.tw", "com.hk", "com.sg",
+    "com.tr", "com.pl", "com.es", "com.ua", "com.co", "com.pe",
+    "co.id", "co.il", "co.th",
+];
+
+/// Domains that hand out subdomains to anyone (`alice.github.io`, a storage bucket, a blog).
+/// A host under one of these, at any depth, is its own site and never shares what was allowed.
+const SHARED_HOSTS: &[&str] = &[
+    "github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io", "pages.dev", "workers.dev",
+    "vercel.app", "netlify.app", "herokuapp.com", "herokudns.com", "fly.dev", "onrender.com",
+    "railway.app", "web.app", "firebaseapp.com", "appspot.com", "run.app", "cloudfunctions.net",
+    "googleusercontent.com", "azurewebsites.net", "azurestaticapps.net", "azureedge.net",
+    "windows.net", "cloudapp.net", "cloudfront.net", "amazonaws.com", "awsapps.com",
+    "digitaloceanspaces.com", "ondigitalocean.app", "ts.net", "ngrok.io", "ngrok.app",
+    "ngrok-free.app", "ngrok.dev", "trycloudflare.com", "repl.co", "replit.dev", "replit.app",
+    "glitch.me", "surge.sh", "deno.dev", "streamlit.app", "pythonanywhere.com",
+    "blogspot.com", "wordpress.com", "tumblr.com", "substack.com", "medium.com",
+    "myshopify.com", "wixsite.com", "weebly.com", "squarespace.com", "neocities.org",
+    "sharepoint.com", "atlassian.net", "zendesk.com", "slack.com", "force.com",
+    "salesforce.com", "service.gov.uk", "dyndns.org", "duckdns.org",
+];
+
+/// The name a person allows for a host. This is the host itself unless its ending is one
+/// this file knows: then it is the registered domain, so `example.org` and
+/// `docs.example.org` are one site. There is no full public-suffix list here, and guessing
+/// from the number of labels would hand `com.vn`, or every bucket of a storage service, to
+/// whoever allowed one name under it. An ending that is not known is never widened.
+fn registrable_domain(host: &str) -> String {
+    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = bare.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&bare);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return bare;
+    }
+    let labels: Vec<&str> = bare.split('.').collect();
+    // An empty label is not a name a registry gave out; leave such a host as it is.
+    if labels.len() <= 2 || labels.iter().any(|label| label.is_empty()) {
+        return bare;
+    }
+    let ending = |n: usize| labels[labels.len() - n..].join(".");
+    if (2..labels.len()).any(|n| SHARED_HOSTS.contains(&ending(n).as_str())) {
+        return bare;
+    }
+    if TWO_PART_SUFFIXES.contains(&ending(2).as_str()) {
+        return ending(3);
+    }
+    if PLAIN_TLDS.contains(&labels[labels.len() - 1]) {
+        return ending(2);
+    }
+    bare
+}
+
+/// The site a person allows when they let the agent work on a page: the registered domain
+/// when it is known, else the host, with a port that is not the default and plain HTTP kept
+/// apart. None for a browser Omakai did not launch, because that one carries the person's
+/// own logins.
+fn site_of(cdp: &CdpClient, url: &str) -> Option<String> {
+    if cdp.uses_external_browser() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let scope = match parsed.port() {
+        Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => registrable_domain(host),
+    };
+    match parsed.scheme() {
+        "https" => Some(scope),
+        "http" => Some(format!("http://{scope}")),
+        _ => None,
+    }
+}
+
+/// Whether an address carries a query. One that cannot be read counts as carrying one.
+fn has_query(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).map_or(true, |parsed| parsed.query().is_some())
+}
+
+/// True unless `target`, the address of a link or of a form as the snapshot recorded it, is
+/// known to stay inside `page_site`. An address that cannot be read counts as leaving.
+fn leaves_site(cdp: &CdpClient, page_url: &str, target: &str, page_site: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with('#') {
+        return false;
+    }
+    let Ok(here) = reqwest::Url::parse(page_url) else { return true };
+    let Ok(target) = here.join(target) else { return true };
+    match target.scheme() {
+        "http" | "https" => site_of(cdp, target.as_str()).as_deref() != Some(page_site),
+        // The page's own script, which it could run without the click.
+        "javascript" => false,
+        _ => true,
+    }
+}
+
+/// The site an element a snapshot numbered can be used in without asking again, once that
+/// site is allowed: none when it takes a secret, sits in a form that holds one, or leads or
+/// sends to another site.
+fn site_of_element(cdp: &CdpClient, page_url: &str, item: &CachedRef) -> Option<String> {
+    let page_site = site_of(cdp, page_url)?;
+    let stays = !item.guarded
+        && !is_sensitive_field(item)
+        && !leaves_site(cdp, page_url, &item.href, &page_site)
+        && !leaves_site(cdp, page_url, &item.action, &page_site);
+    stays.then_some(page_site)
+}
+
+/// True when a form field looks like a password, file upload, OTP, payment, or secret input,
+/// going by what the snapshot showed of it. The snapshot's own `guarded` mark sees more (the
+/// field's name, its autocomplete hint, the rest of its form); this is the second look.
+fn is_sensitive_field(item: &CachedRef) -> bool {
+    let kind = item.kind.to_ascii_lowercase();
+    if kind.contains("[password]") || kind.contains("[file]") {
+        return true;
+    }
+    let label = item.label.to_ascii_lowercase();
+    const SENSITIVE: &[&str] = &[
+        "password", "passcode", "passwd", "secret", "api key", "apikey", "access token",
+        "otp", "2fa", "mfa", "one-time", "verification code", "security code",
+        "cvv", "cvc", "card number", "credit card", "ssn", "social security",
+    ];
+    SENSITIVE.iter().any(|needle| label.contains(needle))
+}
+
+fn in_site(decision: RiskDecision, site: Option<String>) -> RiskDecision {
+    match site {
+        Some(site) => decision.within_site(site),
+        None => decision,
     }
 }
 

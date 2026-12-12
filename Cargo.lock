@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-agent"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-browser"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1648,17 +1648,20 @@ dependencies = [
  "omakai-proto",
  "omakai-testkit",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
 
 [[package]]
 name = "omakai-channels"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1675,9 +1678,10 @@ dependencies = [
 
 [[package]]
 name = "omakai-cli"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "crossterm",
  "futures",
@@ -1685,11 +1689,13 @@ dependencies = [
  "omakai-core",
  "omakai-mcp",
  "omakai-proto",
+ "omakai-spaces",
  "omakai-testkit",
  "omakai-vault",
  "ratatui",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml",
@@ -1698,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-core"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1713,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-mcp"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1737,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-model"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1757,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-omarchy"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1775,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-proto"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1783,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "omakai-skills"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1800,15 +1806,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "omakai-spaces"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "omakai-core",
+ "omakai-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "omakai-testkit"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "omakai-vault"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1826,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "omakaid"
-version = "0.5.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1839,6 +1861,7 @@ dependencies = [
  "omakai-omarchy",
  "omakai-proto",
  "omakai-skills",
+ "omakai-spaces",
  "omakai-vault",
  "serde",
  "serde_json",

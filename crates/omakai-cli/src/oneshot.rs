@@ -12,6 +12,7 @@ use crate::render::{self, DIM, RESET};
 pub struct Turn {
     pub text: String,
     pub session: Option<String>,
+    pub space: Option<String>,
     pub json: bool,
     /// Nobody is there to approve: only what this allows may run.
     pub unattended: Option<omakai_proto::Unattended>,
@@ -20,7 +21,7 @@ pub struct Turn {
 /// Run the turn and return the process exit code.
 pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-    let id = client.send(Call::Prompt(PromptParams { session: turn.session, text: turn.text, cwd, unattended: turn.unattended, asking: None })).await?;
+    let id = client.send(Call::Prompt(PromptParams { session: turn.session, text: turn.text, cwd, space: turn.space, unattended: turn.unattended, asking: None })).await?;
     let mut out = Output { mid_line: false, printed: false, colour: std::io::stderr().is_terminal() };
     let interactive = !turn.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut answers: Option<mpsc::UnboundedReceiver<String>> = None;
@@ -33,12 +34,14 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             frame = client.next_frame() => frame?,
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
-                    match parse_answer(&line, approval.always_ask) {
+                    // A question about a web site can be answered for good, although it always asks.
+                    let once_only = approval.always_ask && approval.site.is_none();
+                    match parse_answer(&line, once_only) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
                         }
                         None => {
-                            if approval.always_ask {
+                            if once_only {
                                 eprint!("Please answer y or n (this action always asks): ");
                             } else {
                                 eprint!("Please answer y, s or n: ");
@@ -74,11 +77,14 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 match event {
                     Event::ApprovalRequested { approval } if interactive => {
                         out.end_line();
-                        if approval.always_ask {
-                            eprint!("Allow {}? ({})  [y]es (once) / [n]o: ", approval.summary, approval.reason);
-                        } else {
-                            eprint!("Allow {}? ({})  [y]es / [s]ession / [n]o: ", approval.summary, approval.reason);
-                        }
+                        // A question about a web site can be answered for good; any other
+                        // question that always asks is for this once.
+                        let choices = match (&approval.site, approval.always_ask) {
+                            (Some(_), _) => "[y]es / [s] always / [n]o",
+                            (None, true) => "[y]es (once) / [n]o",
+                            (None, false) => "[y]es / [s]ession / [n]o",
+                        };
+                        eprint!("Allow {}? ({})  {choices}: ", approval.summary, approval.reason);
                         answers.get_or_insert_with(stdin_lines);
                         waiting = Some(approval);
                     }
@@ -302,6 +308,12 @@ impl Output {
             Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
             Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),
             Event::AuthUrl { url } => self.note(&format!("Open to sign in: {url}")),
+            Event::ArtifactUpdated { artifact } => {
+                self.note(&format!(
+                    "◆ artifact {}/{}.{} (v{}) — {}",
+                    artifact.space, artifact.name, artifact.format, artifact.version, artifact.path
+                ));
+            }
             // Calm output: successful tools, reasoning, metrics and status changes stay quiet.
             _ => {}
         }

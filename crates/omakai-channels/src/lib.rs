@@ -12,12 +12,12 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::Manager;
+pub use manager::{Manager, send_file_to, send_file_to_in_dirs, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
-use omakai_proto::{Decision, Event, PromptParams, Reply};
+use omakai_proto::{Decision, Event, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
 /// One message (or bound inline approval button tap) from the person on the other end.
@@ -42,6 +42,9 @@ pub struct Preview {
     /// The page's host only: a full address can hold a token.
     pub host: String,
     pub jpeg: Vec<u8>,
+    /// A link to the live view of the browser, for this turn of this channel only. Whoever
+    /// opens it can watch the page, so it is sent to the chat and never logged.
+    pub live_url: Option<String>,
 }
 
 impl Preview {
@@ -85,8 +88,40 @@ pub trait Channel: Send + Sync {
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {
         Ok(())
     }
+    /// Prompt the user to enter a credential privately (never in chat text). When `url` is
+    /// `Some`, it is a single-use HTTPS link to the local Secure Store form and must never
+    /// be logged.
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        let text = default_secret_message(request, url);
+        self.send(&text).await
+    }
+
+    /// Send a standalone image (e.g. a generated chart) with an optional caption.
+    /// Defaults to sending the caption text for transports that do not accept image uploads.
+    async fn send_image(&self, _mime: &str, _filename: &str, _bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        if caption.trim().is_empty() {
+            Ok(())
+        } else {
+            self.send(caption).await
+        }
+    }
+    /// Send a file as it is (a PDF, a spreadsheet, an archive) with an optional caption.
+    /// The default is for a service that takes no files: it fails, because a caption sent
+    /// alone would read as if the file had arrived.
+    async fn send_file(&self, _mime: &str, _filename: &str, _bytes: &[u8], _caption: &str) -> Result<(), ChannelError> {
+        Err(ChannelError::Temporary("this kind of channel cannot send files".into()))
+    }
+    /// Called at the start of each new turn so channels can reset per-turn state (such as
+    /// tracking a single in-place browser preview card).
+    fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}
+    /// How often to show [`Self::working`] again while a turn is being worked on: a little
+    /// less than the time the service keeps the mark up. `None` shows it when the turn
+    /// starts and when a question was answered, and no more.
+    fn working_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Longest message the service takes, in characters.
     fn max_len(&self) -> usize {
         4000
@@ -104,5 +139,38 @@ pub trait Host: Send + Sync {
     /// A picture of the page the agent's browser is on, when there is one to show.
     async fn browser_preview(&self) -> Option<Preview> {
         None
+    }
+    /// A turn of `channel` began that may show the browser. Until `browser_turn_ended`,
+    /// `browser_live_url` may give that channel a link to watch it. `may_control` is false
+    /// for a read-only channel: its link watches and stops, and changes nothing.
+    fn browser_turn_started(&self, _channel: &str, _cancel: CancellationToken, _may_control: bool) {}
+    /// The turn is over, however it ended: its link stops working.
+    fn browser_turn_ended(&self, _channel: &str) {}
+    /// The link to the live view for the running turn of `channel`, when the daemon offers
+    /// one. It must not wait on anything.
+    fn browser_live_url(&self, _channel: &str) -> Option<String> {
+        None
+    }
+    /// What the live view says the agent is doing (e.g. "Opening example.org...").
+    fn set_browser_activity(&self, _status: &str) {}
+    /// A single-use HTTPS link to the local Secure Store form for a pending `vault__request`.
+    fn secret_entry_url(&self, _channel: &str, _request: &SecretRequest) -> Option<String> {
+        None
+    }
+    /// Invalidate any pending mobile Secure Store link for `request_id`.
+    fn revoke_secret_url(&self, _request_id: &str) {}
+}
+
+/// Plain-text fallback for a Secure Store prompt, with or without a mobile HTTPS entry link.
+pub fn default_secret_message(request: &SecretRequest, url: Option<&str>) -> String {
+    match url {
+        Some(u) => format!(
+            "Secure Store — {}\nNever type passwords in chat. Enter credentials privately here: {u}\nOr reply stop to cancel.",
+            request.prompt
+        ),
+        None => format!(
+            "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
+            request.prompt
+        ),
     }
 }

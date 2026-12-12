@@ -1,6 +1,6 @@
 //! Text for people: compact rows built from protocol types. No IO here.
 
-use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SkillDetail, SkillInfo, State, Status};
+use omakai_proto::{ActiveModel, McpServerInfo, RecipeInfo, SessionInfo, SiteInfo, SkillDetail, SkillInfo, State, Status};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const DIM: &str = "\x1b[2m";
@@ -13,6 +13,30 @@ pub fn tokens(n: u32) -> String {
         _ if n.is_multiple_of(1024) => format!("{}k", n / 1024),
         _ => format!("{}k", (n + 500) / 1000),
     }
+}
+
+/// How much of a model's context a conversation holds: `6k/32k (19%)`.
+pub fn context_used(used: u32, window: u32) -> String {
+    let percent = if window == 0 { 0 } else { (u64::from(used) * 100 / u64::from(window)).min(999) };
+    format!("{}/{} ({percent}%)", tokens(used), tokens(window))
+}
+
+/// The doctor's line about the context, and whether it is enough: the instructions and
+/// the tool list are there before any message, so a small window leaves little to talk in.
+pub fn context_room(window: u32, fixed: u32) -> (bool, String) {
+    let left = window.saturating_sub(fixed);
+    if fixed.saturating_mul(2) > window {
+        return (
+            false,
+            format!(
+                "{} in all; instructions and tools take about {}, which leaves {} for a conversation. Choose a model with more context: omakai model",
+                tokens(window),
+                tokens(fixed),
+                tokens(left)
+            ),
+        );
+    }
+    (true, format!("{} in all; instructions and tools take about {}, {} left for a conversation", tokens(window), tokens(fixed), tokens(left)))
 }
 
 pub fn size(mib: u32) -> String {
@@ -385,6 +409,11 @@ pub fn session_rows(sessions: &[SessionInfo], now: i64, origins: bool) -> Vec<St
     table(&rows)
 }
 
+pub fn site_rows(sites: &[SiteInfo], now: i64) -> Vec<String> {
+    let rows: Vec<Vec<String>> = sites.iter().map(|s| vec![first_line(&s.site).to_string(), format!("allowed {}", age(now, s.allowed_at))]).collect();
+    table(&rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,7 +487,7 @@ mod tests {
 
     #[test]
     fn session_rows_say_where_a_session_came_from_only_when_asked() {
-        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into() };
+        let s = |id: &str, origin: &str| SessionInfo { id: id.into(), title: "Dark theme".into(), updated_at: 100, turns: 1, origin: origin.into(), space: None };
         let sessions = [s("s1", "desktop"), s("s2", "channel:telegram")];
         assert_eq!(session_rows(&sessions[..1], 100, false), ["s1  now  1 turn  Dark theme"]);
         assert_eq!(

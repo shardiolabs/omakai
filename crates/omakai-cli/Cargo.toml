@@ -12,6 +12,7 @@ path = "src/main.rs"
 omakai-core.workspace = true
 omakai-proto.workspace = true
 omakai-channels.workspace = true
+omakai-spaces.workspace = true
 omakai-mcp.workspace = true
 omakai-vault.workspace = true
 anyhow.workspace = true
@@ -23,6 +24,8 @@ clap.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 futures.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2 = "0.10"
 unicode-width = "0.2"
 
 [dev-dependencies]

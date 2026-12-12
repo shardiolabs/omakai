@@ -7,12 +7,14 @@
 //! it, and it can only write back to them.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, markdown};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown};
 use async_trait::async_trait;
+use omakai_proto::SecretRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -53,6 +55,7 @@ pub struct WhatsApp {
     cursor_file: PathBuf,
     state: Mutex<State>,
     send_lock: Mutex<()>,
+    live_link_sent: AtomicBool,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -97,6 +100,11 @@ fn error_of(body: &str) -> (Option<i64>, String) {
         Err(_) => (None, body.chars().take(200).collect()),
     }
 }
+
+/// The service's error code for a file whose declared type it does not show.
+const TYPE_NOT_TAKEN: i64 = 131053;
+/// The type a file is declared with when the service does not take its own.
+const PLAIN_BYTES: &str = "application/octet-stream";
 
 const KEY_HELP: &str = "WhatsApp did not accept the key. Open the agent's chat in WhatsApp, Chat info, API key, generate a new one and run: omakai channel add whatsapp";
 
@@ -153,6 +161,7 @@ impl WhatsApp {
             cursor_file,
             state: Mutex::new(State { cursor, ..State::default() }),
             send_lock: Mutex::new(()),
+            live_link_sent: AtomicBool::new(false),
         }
     }
 
@@ -199,33 +208,70 @@ impl WhatsApp {
     }
 
     /// Hand the service a picture; the id it gives back goes into a message.
-    async fn upload(&self, mime: &str, bytes: &[u8]) -> Result<String, ChannelError> {
-        let (content_type, body) = Form::new()
-            .text("messaging_product", "whatsapp")
-            .text("type", mime)
-            .file("file", "page.jpg", mime, bytes)
-            .finish();
-        let response = self
-            .http
-            .post(format!("{}/media", self.base_url))
-            .bearer_auth(&self.key)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .timeout(Duration::from_secs(60))
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            return Err(send_error(status, &text));
+    /// Upload a file and return the id the service gives it. The service takes only the
+    /// types it can show (pictures, PDF, plain text, office files) and refuses the rest by
+    /// the type they are declared with, not by what is in them. With `any_type`, a refused
+    /// file is offered once more as plain bytes, which it takes: the chat still shows it
+    /// under its own name, so an HTML page or an archive arrives whole.
+    async fn upload(&self, mime: &str, filename: &str, bytes: &[u8], any_type: bool) -> Result<String, ChannelError> {
+        let mut declared = mime;
+        loop {
+            let (content_type, body) = Form::new()
+                .text("messaging_product", "whatsapp")
+                .text("type", declared)
+                .file("file", filename, declared, bytes)
+                .finish();
+            let response = self
+                .http
+                .post(format!("{}/media", self.base_url))
+                .bearer_auth(&self.key)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .timeout(Duration::from_secs(60))
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                if any_type && declared != PLAIN_BYTES && error_of(&text).0 == Some(TYPE_NOT_TAKEN) {
+                    declared = PLAIN_BYTES;
+                    continue;
+                }
+                return Err(send_error(status, &text));
+            }
+            return serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["id"].as_str().map(str::to_string))
+                .ok_or_else(|| ChannelError::Temporary("WhatsApp took the file but gave no id for it".into()));
         }
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["id"].as_str().map(str::to_string))
-            .ok_or_else(|| {
-                ChannelError::Temporary("WhatsApp took the picture but gave no id for it".into())
-            })
+    }
+}
+
+impl WhatsApp {
+    /// Upload `bytes` and send them as a message of `kind` (`image` or `document`). A
+    /// document carries its file name, which is what the chat shows for it.
+    async fn send_media(&self, kind: &str, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary(
+                "nobody has written to this agent yet, so there is nobody to answer".into(),
+            ));
+        };
+        let id = self.upload(mime, filename, bytes, kind == "document").await?;
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        let formatted = to_whatsapp(caption.trim());
+        let trimmed: String = formatted.chars().take(MAX_CAPTION).collect();
+        let mut media = json!({ "id": id });
+        if kind == "document" {
+            media["filename"] = json!(filename);
+        }
+        if !trimmed.is_empty() {
+            media["caption"] = json!(trimmed);
+        }
+        let mut body = json!({ "messaging_product": "whatsapp", "to": user, "type": kind });
+        body[kind] = media;
+        self.post("/messages", body).await
     }
 }
 
@@ -301,6 +347,10 @@ impl Channel for WhatsApp {
         self.send_text(text).await
     }
 
+    fn begin_turn(&self) {
+        self.live_link_sent.store(false, Ordering::Release);
+    }
+
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
         let _sending = self.send_lock.lock().await;
         let Some(user) = self.state.lock().await.cursor.user.clone() else {
@@ -308,10 +358,29 @@ impl Channel for WhatsApp {
                 "nobody has written to this agent yet, so there is nobody to answer".into(),
             ));
         };
-        let id = self.upload("image/jpeg", &preview.jpeg).await?;
+        let id = self.upload("image/jpeg", "page.jpg", &preview.jpeg, false).await?;
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
-        let caption: String = preview.caption().chars().take(MAX_CAPTION).collect();
+        let base_caption = preview.caption();
+        let include_live = preview.live_url.is_some() && !self.live_link_sent.swap(true, Ordering::AcqRel);
+        let full_caption = match (&preview.live_url, include_live) {
+            (Some(url), true) => format!("{base_caption}\nOpen browser: {url}"),
+            _ => base_caption,
+        };
+        let caption: String = full_caption.chars().take(MAX_CAPTION).collect();
         self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "image", "image": { "id": id, "caption": caption } })).await
+    }
+
+    /// Send the Secure Store prompt unconverted so the URL and prompt arrive intact.
+    async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
+        self.send_text(&default_secret_message(request, url)).await
+    }
+
+    async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        self.send_media("image", mime, filename, bytes, caption).await
+    }
+
+    async fn send_file(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
+        self.send_media("document", mime, filename, bytes, caption).await
     }
 
     async fn working(&self) {
@@ -320,6 +389,11 @@ impl Channel for WhatsApp {
         if let Err(e) = self.post("/statuses", body).await {
             tracing::debug!("could not show typing in WhatsApp: {e}");
         }
+    }
+
+    fn working_interval(&self) -> Option<Duration> {
+        // WhatsApp's typing indicator expires after ~25 seconds.
+        Some(Duration::from_secs(20))
     }
 
     fn max_len(&self) -> usize {

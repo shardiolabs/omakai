@@ -135,6 +135,8 @@ fn status(state: State) -> Status {
         keep: Default::default(),
         yolo: false,
         asleep: None,
+        artifacts_url: None,
+        fixed_prompt_tokens: None,
     }
 }
 
@@ -175,6 +177,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "changes the desktop".into(),
         always_ask: false,
+        site: None,
     }
 }
 
@@ -693,7 +696,7 @@ fn skill_and_session_lists_have_json() {
             source: "bundled".into(),
         },
     ];
-    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into() }];
+    let sessions = vec![SessionInfo { id: "s1".into(), title: "Dark theme".into(), updated_at: 1, turns: 3, origin: "desktop".into(), space: None }];
     let (sk, se) = (skills.clone(), sessions.clone());
     let fake = Fake::start(move |r| match r.call {
         // As the daemon sends it: the disabled skills in their own field.
@@ -715,7 +718,7 @@ fn skill_and_session_lists_have_json() {
 /// A daemon with one session of each origin, the desktop's the oldest. Like the real
 /// one, it lists only desktop sessions unless asked for all.
 fn daemon_with_every_origin() -> Fake {
-    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into() };
+    let session = |id: &str, title: &str, at: i64, origin: &str| SessionInfo { id: id.into(), title: title.into(), updated_at: at, turns: 1, origin: origin.into(), space: None };
     let sessions = [
         session("t3", "Tidy downloads", 3, "trigger"),
         session("c2", "Lights off", 2, "channel:telegram"),
@@ -728,6 +731,45 @@ fn daemon_with_every_origin() -> Fake {
         }
         _ => turn(r.id),
     })
+}
+
+#[test]
+fn site_lists_what_was_allowed_and_remove_takes_one_back() {
+    use omakai_proto::SiteInfo;
+    let fake = Fake::start(|r| match r.call {
+        Call::SitesList => vec![ok(
+            r.id,
+            Reply::Sites {
+                sites: vec![SiteInfo { site: "shop.example".into(), allowed_at: 0 }, SiteInfo { site: "http://old.example:8080".into(), allowed_at: 0 }],
+            },
+        )],
+        Call::SiteRemove { ref site } if site == "shop.example" => vec![ok(r.id, Reply::Sites { sites: vec![] })],
+        Call::SiteRemove { .. } => vec![Frame::Error {
+            id: r.id,
+            error: ErrorBody { code: "not_found".into(), message: "`nope.example` is not an allowed site. See the allowed ones with: omakai site list".into() },
+        }],
+        _ => turn(r.id),
+    });
+    let list = fake.run(&["site", "list"]);
+    let rows: Vec<&str> = list.stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{}", list.stdout);
+    assert!(rows[0].starts_with("shop.example ") && rows[0].contains("allowed "), "{}", rows[0]);
+    assert!(rows[1].starts_with("http://old.example:8080 "), "{}", rows[1]);
+    assert_eq!(fake.run(&["site"]).stdout, list.stdout, "without a word it lists");
+    let json = fake.run(&["site", "list", "--json"]);
+    assert_eq!(json.stdout.lines().next(), Some(r#"{"site":"shop.example","allowed_at":0}"#));
+
+    let removed = fake.run(&["site", "remove", "shop.example"]);
+    assert_eq!(removed.stdout.trim(), "Removed shop.example. Omakai asks again before each step there.");
+    let missing = fake.run(&["site", "remove", "nope.example"]);
+    assert_eq!(missing.code, 1);
+    assert_eq!(missing.stderr.trim(), "`nope.example` is not an allowed site. See the allowed ones with: omakai site list");
+
+    let none = Fake::start(|r| match r.call {
+        Call::SitesList => vec![ok(r.id, Reply::Sites { sites: vec![] })],
+        _ => turn(r.id),
+    });
+    assert_eq!(none.run(&["site", "list"]).stdout.trim(), "No site is allowed. Answering \"always\" to a question about a web site adds it here.");
 }
 
 #[test]
@@ -930,7 +972,7 @@ fn a_prompt_may_contain_command_names() {
 fn one_shot_continue_uses_the_last_session() {
     let fake = Fake::start(|r| match r.call {
         Call::SessionsList { limit: 1, all: false } => {
-            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into() }] })]
+            vec![ok(r.id, Reply::Sessions { sessions: vec![SessionInfo { id: "s9".into(), title: "t".into(), updated_at: 1, turns: 1, origin: "desktop".into(), space: None }] })]
         }
         _ => turn(r.id),
     });
@@ -1122,6 +1164,38 @@ fn doctor_reports_each_check() {
 }
 
 #[test]
+fn doctor_says_how_much_of_the_context_is_left_for_a_conversation() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), ..status(State::Idle) } })]);
+    fake.stub("capyctl", "exit 0");
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("ok") && row.contains("context"), "{}", run.stdout);
+    assert!(row.contains("32k in all; instructions and tools take about 4k, 29k left for a conversation"), "{row}");
+
+    // A window the instructions fill by more than half is said to be too small, with what to do.
+    let small = ActiveModel { recipe: "tiny".into(), model: "tiny".into(), context_tokens: 6000, location: "local".into() };
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), model: Some(small.clone()), ..status(State::Idle) } })]);
+    let run = fake.run(&["doctor"]);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("--") && row.contains("omakai model"), "{}", run.stdout);
+}
+
+#[test]
+fn sudo_says_root_is_off_and_how_to_turn_it_on() {
+    let fake = Fake::down();
+    // No sudo on the PATH that lets the helper run: it reads as not set up.
+    fake.stub("sudo", "exit 1");
+    let run = fake.run(&["sudo"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Root is off") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+    std::fs::create_dir_all(fake.config()).unwrap();
+    std::fs::write(fake.config().join("config.toml"), "[sudo]\nenabled = true\n").unwrap();
+    let run = fake.run(&["sudo", "status"]);
+    assert!(run.stdout.contains("Root is on in config.toml, but") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+}
+
+#[test]
 fn doctor_without_the_daemon_is_exit_1() {
     let run = Fake::down().run(&["doctor"]);
     assert_eq!(run.code, 1);
@@ -1130,4 +1204,564 @@ fn doctor_without_the_daemon_is_exit_1() {
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0);
     assert!(run.stdout.lines().nth(1).unwrap().contains("omakai model"), "{}", run.stdout);
+}
+
+/// The chat and the bar widget run commands with no input. Asking for a Space's instructions
+/// that way prints them; only text given as words or piped in replaces them.
+#[test]
+fn space_instructions_are_printed_not_erased_when_nothing_is_piped_in() {
+    let fake = Fake::down();
+    let data_dir = fake.dir.path().join("data");
+    let space = |args: &[&str], stdin: Stdio| {
+        let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+            .arg("space")
+            .args(args)
+            .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+            .env("OMAKAI_CONFIG_DIR", fake.config())
+            .env("OMAKAI_DATA_DIR", &data_dir)
+            .current_dir(fake.dir.path())
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        Run::from(out)
+    };
+    let made = space(&["new", "trip", "--instructions", "Keep prices in JPY."], Stdio::null());
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    for _ in 0..2 {
+        let shown = space(&["instructions", "trip"], Stdio::null());
+        assert_eq!((shown.code, shown.stdout.trim()), (0, "Keep prices in JPY."), "{}", shown.stderr);
+    }
+    let set = space(&["instructions", "trip", "Use", "USD."], Stdio::null());
+    assert!(set.stdout.contains("Updated instructions"), "{}", set.stdout);
+    assert_eq!(space(&["instructions", "trip"], Stdio::null()).stdout.trim(), "Use USD.");
+}
+
+#[test]
+fn artifact_open_launches_single_use_ticket_without_exposing_token_in_argv_or_stdout() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let spaces_root = data_dir.join("spaces");
+    let store = omakai_spaces::Spaces::new(spaces_root.clone());
+    store
+        .write_artifact("demo", "report", "html", Some("Report"), "<h1>Report</h1>", None)
+        .unwrap();
+
+    let server = rt.block_on(omakai_spaces::ArtifactServer::start_spaces(spaces_root, 0)).unwrap();
+    let base_url = server.base_url();
+    let token = server.token().to_string();
+    let addr = server.addr();
+
+    let fake_base = base_url.clone();
+    let fake = Fake::start(move |r| {
+        let mut s = status(State::Idle);
+        s.artifacts_url = Some(fake_base.clone());
+        vec![ok(r.id, Reply::Status { status: s })]
+    });
+    fake.stub("chromium", "printf '%s\\n' \"$@\" > \"$STUB_LOG\"");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["artifact", "open", "demo", "report"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_DATA_DIR", &data_dir)
+        .env("PATH", fake.dir.path().join("bin"))
+        .env("STUB_LOG", fake.dir.path().join("log"))
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let run = Run::from(out);
+    assert_eq!(run.code, 0, "stderr={}", run.stderr);
+    assert!(!run.stdout.contains(&token), "stdout leaked master token: {}", run.stdout);
+    assert!(!run.stdout.contains("/t/"), "stdout leaked /t/ path: {}", run.stdout);
+
+    // The browser is detached, so `omakai` returns before the stub has run. On a loaded machine
+    // the stub can take seconds to start; wait for a whole line, not just a created file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let argv = loop {
+        let log = fake.log();
+        if log.ends_with('\n') || std::time::Instant::now() >= deadline {
+            break log;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let launched = argv.trim();
+    assert!(
+        launched.starts_with(&format!("--app=http://{addr}/open/")),
+        "expected ticket URL in browser argv, got: {launched}"
+    );
+    assert!(!launched.contains(&token), "browser argv leaked master token: {launched}");
+    assert!(!launched.contains("/t/"), "browser argv leaked /t/ path: {launched}");
+
+    // Redeem the launched ticket URL once -> 302 to bound viewer; second attempt -> 403.
+    let ticket_path = launched.strip_prefix(&format!("--app=http://{addr}")).unwrap().to_string();
+    let (first, second) = rt.block_on(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let get = |path: String| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let r1 = get(ticket_path.clone()).await;
+        let r2 = get(ticket_path).await;
+        (r1, r2)
+    });
+    assert!(first.starts_with("HTTP/1.1 302 Found"), "{first}");
+    assert!(first.contains(&format!("Location: /t/{token}/view/demo/report.html\r\n")), "{first}");
+    assert!(first.contains("Cache-Control: no-store"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "{second}");
+}
+
+// ---- scheduled tasks, reminders, file watches, and pre-execution conditions ----
+
+fn run_trigger(fake: &Fake, args: &[&str]) -> Run {
+    let state_dir = fake.dir.path().join("state");
+    let _ = std::fs::create_dir_all(&state_dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .arg("trigger")
+        .args(args)
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.dir.path().join("bin").display()))
+        .env("STUB_LOG", fake.dir.path().join("log"))
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run::from(out)
+}
+
+#[test]
+fn trigger_wall_clock_and_one_shot_reminder_fire_and_auto_disable() {
+    let fake = Fake::down();
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let add_briefing = run_trigger(
+        &fake,
+        &["add", "school-briefing", "--at", "17:00", "--days", "weekdays", "--prompt", "Summarise school activities", "--yes"],
+    );
+    assert_eq!(add_briefing.code, 0, "{}", add_briefing.stderr);
+    assert!(add_briefing.stdout.contains("weekdays at 17:00"), "{}", add_briefing.stdout);
+
+    let add_rem = run_trigger(&fake, &["add", "take-vitamins", "--at", "07:00", "--once", "--remind", "Take your vitamins", "--yes"]);
+    assert_eq!(add_rem.code, 0, "{}", add_rem.stderr);
+    assert!(add_rem.stdout.contains("once at 07:00"), "{}", add_rem.stdout);
+
+    // Running the one-shot reminder notifies and disables itself automatically.
+    let run = run_trigger(&fake, &["run", "take-vitamins"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Take your vitamins"), "{}", run.stdout);
+    assert!(fake.log().contains("Omakai reminder: take-vitamins"), "{}", fake.log());
+
+    let list = run_trigger(&fake, &["list", "--json"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    let rows: Vec<serde_json::Value> = lines(&list.stdout);
+    let rem = rows.iter().find(|r| r["name"] == "take-vitamins").unwrap();
+    assert_eq!(rem["enabled"], false);
+    assert_eq!(rem["once"], true);
+    assert_eq!(rem["runs"], 1);
+
+    // `omakai schedule` is a visible CLI alias for `omakai trigger`.
+    let state_dir = fake.dir.path().join("state");
+    let alias_out = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["schedule", "list", "--json"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .env("OMAKAI_STATE_DIR", &state_dir)
+        .env("OMAKAI_NO_TIMER", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let alias_run = Run::from(alias_out);
+    assert_eq!(alias_run.code, 0, "{}", alias_run.stderr);
+    assert_eq!(alias_run.stdout, list.stdout);
+}
+
+#[test]
+fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
+    // The second run finds the file changed again while the model was still answering.
+    let edit_during_run: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let edit = edit_during_run.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            if let Some(path) = edit.lock().unwrap().take() {
+                std::fs::write(path, "item,amount\ncoffee,5\nlunch,14\ndinner,30\ntaxi,9\n").unwrap();
+            }
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let csv = fake.dir.path().join("expenses.csv");
+    std::fs::write(&csv, "item,amount\ncoffee,5\n").unwrap();
+    let prev = fake.dir.path().join("state/triggers/watch-expenses.prev");
+
+    // Nothing there to watch: say so, and save nothing.
+    let missing = run_trigger(&fake, &["add", "watch-nothing", "--watch", "no-such-file.csv", "--remind", "changed", "--yes"]);
+    assert_eq!(missing.code, 2, "{}", missing.stderr);
+    assert!(missing.stderr.contains("There is nothing to watch at") && missing.stderr.contains("Create the file or folder first"), "{}", missing.stderr);
+
+    // A path given from the current directory is saved in full: the timer runs somewhere else.
+    let add = run_trigger(&fake, &["add", "watch-expenses", "--watch", "expenses.csv", "--prompt", "Tell me newly added rows", "--yes"]);
+    assert_eq!(add.code, 0, "{}", add.stderr);
+    let show = run_trigger(&fake, &["show", "watch-expenses"]);
+    let saved = show.stdout.lines().find_map(|l| l.trim().strip_prefix("watch: ")).unwrap_or_else(|| panic!("{}", show.stdout));
+    assert!(std::path::Path::new(saved).is_absolute() && saved.ends_with("/expenses.csv"), "{saved}");
+    // The first copy is there from the start, and only its owner can read it.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Tick while unchanged -> does NOT wake the model or notify.
+    let tick1 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick1.code, 0, "{}", tick1.stderr);
+    assert!(fake.calls().is_empty(), "unchanged file must not wake model: {:?}", fake.calls());
+    assert!(fake.log().is_empty(), "unchanged file must not notify: {}", fake.log());
+
+    // Append a row -> tick wakes the model with the `.prev` snapshot path and notifies.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\n").unwrap();
+    let tick2 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick2.code, 0, "{}", tick2.stderr);
+    let [Call::Prompt(p)] = &fake.calls()[..] else { panic!("expected 1 prompt call, got {:?}", fake.calls()) };
+    assert!(p.text.contains("expenses.csv"), "{}", p.text);
+    assert!(p.text.contains("watch-expenses.prev"), "prompt should reference .prev snapshot: {}", p.text);
+    assert!(fake.log().contains("Added row: lunch, 14"), "{}", fake.log());
+
+    // The copy now holds what the run saw, for the next comparison.
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\n");
+
+    // Next tick with no further changes -> silent again.
+    let tick3 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick3.code, 0, "{}", tick3.stderr);
+    assert_eq!(fake.calls().len(), 1);
+
+    // A change made while a run is under way is not lost: the copy is from when that run
+    // started, and the next tick fires for what came after.
+    std::fs::write(&csv, "item,amount\ncoffee,5\nlunch,14\ndinner,30\n").unwrap();
+    *edit_during_run.lock().unwrap() = Some(csv.clone());
+    let tick4 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick4.code, 0, "{}", tick4.stderr);
+    assert_eq!(fake.calls().len(), 2);
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), "item,amount\ncoffee,5\nlunch,14\ndinner,30\n");
+    let tick5 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick5.code, 0, "{}", tick5.stderr);
+    assert_eq!(fake.calls().len(), 3, "the row added during the run must fire the trigger again");
+    assert!(std::fs::read_to_string(&prev).unwrap().ends_with("taxi,9\n"));
+
+    // A file that has grown past the copy limit is still watched, but no stale copy is handed out.
+    std::fs::write(&csv, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let tick6 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick6.code, 0, "{}", tick6.stderr);
+    assert_eq!(fake.calls().len(), 4);
+    assert!(!prev.exists(), "a copy of an older version must not stay behind");
+    let tick7 = run_trigger(&fake, &["tick"]);
+    assert_eq!(tick7.code, 0, "{}", tick7.stderr);
+    assert_eq!(fake.calls().len(), 4);
+
+    // Removing the trigger removes its copy and its state.
+    std::fs::write(&csv, "item,amount\n").unwrap();
+    assert_eq!(run_trigger(&fake, &["tick"]).code, 0);
+    assert!(prev.exists());
+    assert_eq!(run_trigger(&fake, &["remove", "watch-expenses"]).code, 0);
+    assert!(!prev.exists());
+}
+
+#[test]
+fn trigger_pre_conditions_skip_silently_when_unmet_and_notify_when_met() {
+    let reply_text = Arc::new(Mutex::new("NONE".to_string()));
+    let reply_ref = reply_text.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Prompt(_) => {
+            let text = reply_ref.lock().unwrap().clone();
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text, stopped: StopReason::Done })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    // 1. `--when` shell pre-check failing skips execution without running command or notifying.
+    let marker = fake.dir.path().join("ran.txt");
+    let add_when = run_trigger(
+        &fake,
+        &[
+            "add",
+            "guarded-cmd",
+            "--every",
+            "1h",
+            "--when",
+            "false",
+            "--command",
+            &format!("echo ran > {}; echo executed", marker.display()),
+            "--yes",
+        ],
+    );
+    assert_eq!(add_when.code, 0, "{}", add_when.stderr);
+    let skipped = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(skipped.code, 0, "{}", skipped.stderr);
+    assert!(!marker.exists(), "--when failure must prevent command execution");
+    assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
+    assert!(fake.log().is_empty(), "skipped run must not call notify-send: {}", fake.log());
+
+    // A check that keeps saying no is written to the log once, not once a minute for ever.
+    let again = run_trigger(&fake, &["run", "guarded-cmd"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    let log = std::fs::read_to_string(fake.dir.path().join("state/triggers/guarded-cmd.log")).unwrap();
+    assert_eq!(log.matches(" skipped\n").count(), 1, "{log}");
+
+    // `--force` bypasses `--when` and runs the command.
+    let forced = run_trigger(&fake, &["run", "guarded-cmd", "--force"]);
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert!(marker.exists(), "--force must execute command");
+    assert!(fake.log().contains("executed"), "{}", fake.log());
+
+    // 2. `--if` semantic condition on `--prompt`: `NONE` skips notification cleanly, non-NONE notifies.
+    let add_if = run_trigger(
+        &fake,
+        &[
+            "add",
+            "my-tasks-9am",
+            "--at",
+            "09:00",
+            "--if",
+            "there is a task with my name",
+            "--prompt",
+            "List my tasks",
+            "--yes",
+        ],
+    );
+    assert_eq!(add_if.code, 0, "{}", add_if.stderr);
+    let log_before = fake.log();
+    let run_none = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_none.code, 0, "{}", run_none.stderr);
+    assert!(run_none.stderr.contains("skipped: condition not met"), "{}", run_none.stderr);
+    assert_eq!(fake.log(), log_before, "NONE reply must not raise notify-send");
+
+    // Verify the prompt sent to the daemon instructs `NONE` on unmet condition.
+    let Call::Prompt(p) = &fake.calls()[0] else { panic!("{:?}", fake.calls()) };
+    assert!(p.text.contains("there is a task with my name") && p.text.contains("NONE"), "{}", p.text);
+
+    // Now the condition IS met -> notifies with the task summary.
+    *reply_text.lock().unwrap() = "1 open task: Review Q4 roadmap".into();
+    let run_hit = run_trigger(&fake, &["run", "my-tasks-9am"]);
+    assert_eq!(run_hit.code, 0, "{}", run_hit.stderr);
+    assert!(fake.log().contains("Review Q4 roadmap"), "{}", fake.log());
+}
+
+#[test]
+fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
+    use std::sync::{Arc, Mutex};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+    let (base, _srv) = rt.block_on(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen_srv.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = r#"{"ok":true,"result":{"message_id":1}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    let fake = Fake::start(|r| match &r.call {
+        Call::Prompt(p) => {
+            assert_eq!(p.space.as_deref(), Some("briefing"), "trigger must bind prompt to its Space");
+            assert!(p.unattended.is_some());
+            vec![
+                ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "df -h".into() }),
+                ok(r.id, Reply::Turn { session: "s1".into(), text: "Disk 42% used.".into(), stopped: StopReason::Done }),
+            ]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    let data_dir = fake.dir.path().join("data");
+    let state_dir = fake.dir.path().join("state");
+    let spaces = omakai_spaces::Spaces::new(data_dir.join("spaces"));
+    spaces.create_space("briefing", "Daily briefing", None, Some("Keep it short.")).unwrap();
+    let ch_dir = fake.config().join("channels");
+    let ch_file = omakai_channels::store::ChannelFile {
+        kind: "telegram".into(),
+        enabled: true,
+        chat_id: Some(777),
+        base_url: base,
+        ..omakai_channels::store::ChannelFile::default()
+    };
+    omakai_channels::store::save(&ch_dir, "telegram", &ch_file).unwrap();
+    omakai_channels::store::save_key(&ch_dir, "telegram", "123:tok").unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Run::from(
+            Command::new(env!("CARGO_BIN_EXE_omakai"))
+                .args(args)
+                .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+                .env("OMAKAI_CONFIG_DIR", fake.config())
+                .env("OMAKAI_DATA_DIR", &data_dir)
+                .env("OMAKAI_STATE_DIR", &state_dir)
+                .env("OMAKAI_NO_TIMER", "1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap(),
+        )
+    };
+
+    // Missing space or channel is refused before saving.
+    let bad_space = run_cli(&["trigger", "add", "t1", "--every", "1d", "--prompt", "hi", "--space", "nope", "--yes"]);
+    assert_ne!(bad_space.code, 0);
+    assert!(bad_space.stderr.contains("no Space named `nope`"), "{}", bad_space.stderr);
+    let bad_chan = run_cli(&["trigger", "add", "t1", "--every", "1d", "--prompt", "hi", "--channel", "nope", "--yes"]);
+    assert_ne!(bad_chan.code, 0);
+    assert!(bad_chan.stderr.contains("no channel named `nope`"), "{}", bad_chan.stderr);
+
+    // Add trigger with --space and --channel, verify show & list --json.
+    let add = run_cli(&[
+        "trigger", "add", "daily-brief", "--every", "1d",
+        "--prompt", "Summarize disk usage", "--space", "briefing", "--channel", "telegram", "--yes",
+    ]);
+    assert_eq!(add.code, 0, "stderr={}", add.stderr);
+    assert!(add.stdout.contains("space: briefing"), "{}", add.stdout);
+    assert!(add.stdout.contains("delivers to channel: telegram (always)"), "{}", add.stdout);
+
+    let show = run_cli(&["trigger", "show", "daily-brief"]);
+    assert_eq!(show.code, 0, "stderr={}", show.stderr);
+    assert!(show.stdout.contains("space: briefing") && show.stdout.contains("channel: telegram (always)"), "{}", show.stdout);
+
+    let list_json = run_cli(&["trigger", "list", "--json"]);
+    assert_eq!(list_json.code, 0, "stderr={}", list_json.stderr);
+    let row: serde_json::Value = serde_json::from_str(list_json.stdout.trim()).unwrap();
+    assert_eq!(row["space"], "briefing");
+    assert_eq!(row["channel"], "telegram");
+    assert_eq!(row["notify_on"], "always");
+
+    // Running delivers clean reply (not tool trace) to Telegram.
+    let run = run_cli(&["trigger", "run", "daily-brief"]);
+    assert_eq!(run.code, 0, "stderr={}", run.stderr);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 1, "expected 1 Telegram delivery: {sent:?}");
+        assert!(sent[0].contains("<b>daily-brief</b>") && sent[0].contains("Disk 42% used."), "{}", sent[0]);
+        assert!(!sent[0].contains("df -h"), "tool trace should stay in the log, not the chat message: {}", sent[0]);
+    }
+
+    // With --notify-on failure, a succeeding run sends nothing.
+    let add_fail_only = run_cli(&[
+        "trigger", "add", "quiet-check", "--every", "1h",
+        "--command", "echo ok", "--channel", "telegram", "--notify-on", "failure", "--yes",
+    ]);
+    assert_eq!(add_fail_only.code, 0, "stderr={}", add_fail_only.stderr);
+    let quiet_run = run_cli(&["trigger", "run", "quiet-check"]);
+    assert_eq!(quiet_run.code, 0, "stderr={}", quiet_run.stderr);
+    assert_eq!(seen.lock().unwrap().len(), 1, "notify-on failure must stay silent when ok");
+
+    // `omakai channel send` delivers a message or image+caption directly to an enabled channel.
+    let chart = fake.dir.path().join("memory-breakdown.png");
+    std::fs::write(&chart, b"\x89PNG\r\n\x1a\nfake-chart-bytes").unwrap();
+    let img_run = run_cli(&["channel", "send", "telegram", "--image", chart.to_str().unwrap(), "Memory at 82%"]);
+    assert_eq!(img_run.code, 0, "stderr={}", img_run.stderr);
+    assert!(img_run.stdout.contains("Sent image to `telegram`"), "{}", img_run.stdout);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "expected 2 Telegram calls: {sent:?}");
+        assert!(sent[1].contains("Memory at 82%"), "{}", sent[1]);
+    }
+
+    // `--file` sends any file as a document, and cannot be given with `--image`.
+    let notes = fake.dir.path().join("notes.pdf");
+    std::fs::write(&notes, b"%PDF-1.7 fake-notes").unwrap();
+    let file_run = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "The notes"]);
+    assert_eq!(file_run.code, 0, "stderr={}", file_run.stderr);
+    assert!(file_run.stdout.contains("Sent file to `telegram`"), "{}", file_run.stdout);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3, "expected 3 Telegram calls: {sent:?}");
+        assert!(sent[2].contains("notes.pdf") && sent[2].contains("The notes"), "{}", sent[2]);
+    }
+    let both = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "--image", chart.to_str().unwrap()]);
+    assert_eq!(both.code, 2, "stderr={}", both.stderr);
+
+    // No message, --image or --file is a usage error (exit 2).
+    let empty_send = run_cli(&["channel", "send", "telegram"]);
+    assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
+
+    // A reminder with --channel sends its text, and a one-shot is done after it.
+    let sent_before = seen.lock().unwrap().len();
+    let tea = run_cli(&["trigger", "add", "tea-time", "--in", "5m", "--remind", "Tea is ready", "--channel", "telegram", "--yes"]);
+    assert_eq!(tea.code, 0, "stderr={}", tea.stderr);
+    assert!(tea.stdout.contains("delivers to channel: telegram (always)"), "{}", tea.stdout);
+    assert_eq!(run_cli(&["trigger", "run", "tea-time"]).code, 0);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), sent_before + 1, "{sent:?}");
+        assert!(sent[sent_before].contains("<b>tea-time</b>") && sent[sent_before].contains("Tea is ready"), "{}", sent[sent_before]);
+    }
+    let rows: Vec<serde_json::Value> = lines(&run_cli(&["trigger", "list", "--json"]).stdout);
+    let tea_row = rows.iter().find(|r| r["name"] == "tea-time").unwrap();
+    assert_eq!((&tea_row["enabled"], &tea_row["channel"], &tea_row["schedule"].as_str().map(|s| s.starts_with("once at"))), (&false.into(), &"telegram".into(), &Some(true)));
+
+    // A wall-clock prompt trigger in a Space, watching nothing: the Space and the answer both arrive.
+    let at = run_cli(&["trigger", "add", "evening-brief", "--at", "17:00", "--prompt", "Summarize", "--space", "briefing", "--channel", "telegram", "--yes"]);
+    assert_eq!(at.code, 0, "stderr={}", at.stderr);
+    assert_eq!(run_cli(&["trigger", "run", "evening-brief"]).code, 0);
+    assert!(seen.lock().unwrap().last().unwrap().contains("<b>evening-brief</b>"));
+
+    // A run skipped by --when sends nothing, whatever --notify-on says, and is not a failure.
+    let sent_before = seen.lock().unwrap().len();
+    for (name, notify_on) in [("skip-always", "always"), ("skip-failure", "failure")] {
+        let add = run_cli(&["trigger", "add", name, "--every", "1h", "--when", "false", "--command", "echo ran", "--channel", "telegram", "--notify-on", notify_on, "--yes"]);
+        assert_eq!(add.code, 0, "stderr={}", add.stderr);
+        let skipped = run_cli(&["trigger", "run", name]);
+        assert_eq!(skipped.code, 0, "stderr={}", skipped.stderr);
+        assert!(skipped.stderr.contains("skipped: condition not met"), "{}", skipped.stderr);
+    }
+    assert_eq!(seen.lock().unwrap().len(), sent_before, "a skipped run must not reach the channel");
+
+    // A one-shot is done even when the chat cannot be reached, and the run keeps its result.
+    let down = omakai_channels::store::ChannelFile {
+        kind: "telegram".into(),
+        enabled: true,
+        chat_id: Some(777),
+        base_url: "http://127.0.0.1:1".into(),
+        ..omakai_channels::store::ChannelFile::default()
+    };
+    omakai_channels::store::save(&ch_dir, "down", &down).unwrap();
+    omakai_channels::store::save_key(&ch_dir, "down", "123:tok").unwrap();
+    assert_eq!(run_cli(&["trigger", "add", "lost-note", "--in", "5m", "--remind", "Nobody hears this", "--channel", "down", "--yes"]).code, 0);
+    let lost = run_cli(&["trigger", "run", "lost-note"]);
+    assert_eq!(lost.code, 0, "stderr={}", lost.stderr);
+    assert!(lost.stderr.contains("delivery to channel `down` failed"), "{}", lost.stderr);
+    let rows: Vec<serde_json::Value> = lines(&run_cli(&["trigger", "list", "--json"]).stdout);
+    let lost_row = rows.iter().find(|r| r["name"] == "lost-note").unwrap();
+    assert_eq!((&lost_row["enabled"], &lost_row["last_ok"]), (&false.into(), &true.into()));
+
+    // A reminder does not run Omakai, so it cannot be bound to a Space.
+    let no_space = run_cli(&["trigger", "add", "spaced-note", "--in", "5m", "--remind", "x", "--space", "briefing", "--yes"]);
+    assert_eq!(no_space.code, 2, "stderr={}", no_space.stderr);
+    assert!(no_space.stderr.contains("--space only goes with --prompt"), "{}", no_space.stderr);
+
+    // A Space removed after the trigger was added fails the run with what to do, and the
+    // failure still reaches the channel.
+    let sent_before = seen.lock().unwrap().len();
+    std::fs::remove_dir_all(data_dir.join("spaces").join("briefing")).unwrap();
+    let gone = run_cli(&["trigger", "run", "daily-brief"]);
+    assert_eq!(gone.code, 1, "stderr={}", gone.stderr);
+    assert!(gone.stderr.contains("Space `briefing` no longer exists") && gone.stderr.contains("omakai space new briefing"), "{}", gone.stderr);
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), sent_before + 1, "expected the failure to be delivered: {sent:?}");
+    assert!(sent[sent_before].contains("<b>daily-brief failed</b>"), "{}", sent[sent_before]);
 }

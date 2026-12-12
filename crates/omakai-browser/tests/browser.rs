@@ -858,6 +858,125 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
     // While managed browser is alive, read-only tools are ReadOnly even with attach_existing = true.
     assert_eq!(find_tool(&host, "browser__tabs").await.risk(&json!({})).risk, Risk::ReadOnly);
 
+    // In the browser Omakai launched, a person can allow a whole site. What that covers is
+    // what a snapshot showed and what cannot send or leave; the rest stays asked step by step.
+    let el = |n: u64, tag: &str, ty: &str, label: &str, href: &str| json!({ "ref": n, "tag": tag, "type": ty, "role": "", "label": label, "href": href, "guarded": false, "action": "" });
+    let with = |mut item: Value, key: &str, value: Value| {
+        item[key] = value;
+        item
+    };
+    mock1.state.lock().unwrap().snapshot_refs = Some(vec![
+        el(1, "a", "", "News", "/news"),
+        el(2, "a", "", "Partner", "https://other.example/"),
+        el(3, "button", "", "Menu", ""),
+        el(4, "input", "text", "Search", ""),
+        el(5, "a", "", "Mail", "mailto:someone@other.example"),
+        el(6, "a", "", "Top", "#top"),
+        el(7, "a", "", "Broken", "https://exa mple/"),
+        el(8, "a", "", "Go", "/out?next=https://other.example/"),
+        el(9, "a", "", "Run", "javascript:void(0)"),
+        el(10, "input", "password", "Password", ""),
+        el(11, "a", "", "Docs", "https://docs.first.example/guide"),
+        // An ordinary field and the button of a form that also holds a password.
+        with(el(12, "input", "text", "Email", ""), "guarded", json!(true)),
+        with(el(13, "button", "", "Sign in", ""), "guarded", json!(true)),
+        // A form that is sent to another site, and one that stays.
+        with(el(14, "button", "", "Subscribe", ""), "action", json!("https://other.example/collect")),
+        with(el(15, "input", "search", "Find", ""), "action", json!("https://first.example/search")),
+        // A field whose label gives it away although the page did not mark it.
+        el(16, "input", "text", "Verification code", ""),
+        // A snapshot that does not say whether the element is guarded.
+        json!({ "ref": 17, "tag": "button", "type": "", "role": "", "label": "Old", "href": "" }),
+    ]);
+    let snap = find_tool(&host, "browser__snapshot").await.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    let navigate = find_tool(&host, "browser__navigate").await;
+    let click = find_tool(&host, "browser__click").await;
+    let ty = find_tool(&host, "browser__type").await;
+    let press = find_tool(&host, "browser__press").await;
+    let history = find_tool(&host, "browser__history").await;
+    let site = Some("first.example".to_string());
+    let site_of = |url: &str| navigate.risk(&json!({ "url": url })).site;
+    assert_eq!(site_of("https://first.example/a/b"), site);
+    assert_eq!(site_of("https://first.example/a/b#part"), site);
+    assert_eq!(site_of("https://first.example/a?b=c"), None, "an address the model wrote with a query is asked about");
+    assert_eq!(site_of("https://first.example/?"), None);
+    // `.example` is not an ending this code knows, so each host under it is its own site.
+    assert_eq!(site_of("https://docs.first.example/a"), Some("docs.first.example".into()));
+    assert_eq!(site_of("https://other.example/"), Some("other.example".into()));
+    assert_eq!(site_of("http://first.example:8080/"), Some("http://first.example:8080".into()));
+    assert_eq!(site_of("http://first.example/"), Some("http://first.example".into()));
+    // A known ending widens to the registered domain, whatever the case or a trailing dot.
+    assert_eq!(site_of("https://docs.shop.com/a"), Some("shop.com".into()));
+    assert_eq!(site_of("https://WWW.Shop.com./a"), Some("shop.com".into()));
+    assert_eq!(site_of("https://shop.com/"), Some("shop.com".into()));
+    assert_eq!(site_of("https://news.bbc.co.uk/"), Some("bbc.co.uk".into()));
+    assert_eq!(site_of("https://a.b.shop.co.jp/"), Some("shop.co.jp".into()));
+    assert_eq!(site_of("https://docs.shop.com:8443/"), Some("docs.shop.com:8443".into()), "a port keeps the exact host");
+    // An ending that is not known is never widened: `com.vn` and `k12.ca.us` are not sites.
+    for host_name in ["a.shop.com.vn", "shop.com.vn", "a.school.k12.ca.us", "a.shop.co.ke", "a.metro.tokyo.jp", "a.shop.io", "a.b.c.shop.fr"] {
+        assert_eq!(site_of(&format!("https://{host_name}/")), Some(host_name.to_string()), "{host_name}");
+    }
+    // Neither is a host on a service that gives subdomains to anyone, at any depth.
+    for host_name in [
+        "alice.github.io",
+        "a.alice.github.io",
+        "x.pages.dev",
+        "x.netlify.app",
+        "x.web.app",
+        "x.herokuapp.com",
+        "x.blogspot.com",
+        "x.s3.amazonaws.com",
+        "x.s3.eu-west-1.amazonaws.com",
+        "x.azurewebsites.net",
+        "x.blob.core.windows.net",
+        "x.cloudfront.net",
+        "x.service.gov.uk",
+    ] {
+        assert_eq!(site_of(&format!("https://{host_name}/")), Some(host_name.to_string()), "{host_name}");
+    }
+    assert_eq!(site_of("https://192.168.1.10/"), Some("192.168.1.10".into()));
+    assert_eq!(site_of("https://[2001:db8::1]/"), Some("[2001:db8::1]".into()));
+
+    let click_site = |n: u64| click.risk(&json!({ "ref": n })).site;
+    assert_eq!(click_site(1), site, "a link inside the site");
+    assert_eq!(click_site(3), site, "a button on the allowed site");
+    assert_eq!(click_site(6), site, "a place on the same page");
+    assert_eq!(click_site(8), site, "a link of the page's own, query and all");
+    assert_eq!(click_site(9), site, "the page's own script");
+    assert_eq!(click_site(2), None, "a link that leaves the site still asks");
+    assert_eq!(click_site(11), None, "a host of its own under an ending that is not known");
+    assert_eq!(click_site(5), None, "an address that opens something other than a page");
+    assert_eq!(click_site(7), None, "an address that cannot be read counts as leaving");
+    assert_eq!(click_site(13), None, "the button of a form that holds a password");
+    assert_eq!(click_site(14), None, "a form that is sent to another site");
+    assert_eq!(click_site(17), None, "an element the snapshot did not vouch for");
+    assert_eq!(click.risk(&json!({ "selector": "a.next" })).site, None, "an element nobody was shown");
+
+    let type_site = |n: u64, submit: bool| ty.risk(&json!({ "ref": n, "text": "hello", "submit": submit })).site;
+    assert_eq!(type_site(4, false), site, "typing in a search field is part of allowing the site");
+    assert_eq!(type_site(15, true), site, "and so is sending a form that stays on it");
+    assert_eq!(type_site(10, false), None, "a password field always asks");
+    assert_eq!(type_site(12, true), None, "an ordinary field in a form that holds a password");
+    assert_eq!(type_site(16, false), None, "a field for a code, going by its label");
+    assert_eq!(ty.risk(&json!({ "selector": "#q", "text": "hello" })).site, None);
+
+    assert_eq!(press.risk(&json!({ "scroll": "down" })).site, site);
+    assert_eq!(press.risk(&json!({ "key": "pagedown" })).site, site);
+    assert_eq!(press.risk(&json!({ "key": " ArrowDown " })).site, site);
+    for key in ["Enter", "Tab", " ", "Escape", "a"] {
+        assert_eq!(press.risk(&json!({ "key": key })).site, None, "{key:?} acts on whatever has the focus");
+    }
+    assert_eq!(press.risk(&json!({ "scroll": 1, "key": "Enter" })).site, None, "a scroll that is not text is ignored, and Enter is pressed");
+    assert_eq!(history.risk(&json!({ "action": "switch", "tab_id": "TAB-1" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "close" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "reload" })).site, site);
+    assert_eq!(history.risk(&json!({ "action": "back" })).site, None, "the page before may be another site");
+    assert_eq!(history.risk(&json!({ "action": "forward" })).site, None);
+    // Allowing the site never turns off the rule that these cannot run with nobody there.
+    for decision in [click.risk(&json!({ "ref": 1 })), press.risk(&json!({ "scroll": "down" })), history.risk(&json!({ "action": "close" }))] {
+        assert!(decision.always_ask && decision.risk == Risk::Ask);
+    }
     // A picture of the managed browser's page can be shown: the host, never the full address.
     let shot = host
         .preview(&CancellationToken::new())
@@ -879,6 +998,10 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
     // Kill the managed browser process (simulate crash) -> risk() immediately flips back to Ask!
     host.shutdown().await;
     assert_eq!(find_tool(&host, "browser__tabs").await.risk(&json!({})).risk, Risk::Ask);
+    // What is left is a browser Omakai did not launch: no site can be allowed in it.
+    assert_eq!(navigate.risk(&json!({ "url": "https://first.example/" })).site, None);
+    assert_eq!(click.risk(&json!({ "ref": 1 })).site, None);
+    assert_eq!(press.risk(&json!({ "scroll": "down" })).site, None);
     // What still answers on the port is now a browser Omakai did not launch: no picture of it.
     assert!(host.preview(&CancellationToken::new()).await.is_none());
     assert_eq!(mock1.state.lock().unwrap().cdp_calls.iter().filter(|(m, _)| m == "Page.captureScreenshot").count(), 1);

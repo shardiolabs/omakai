@@ -47,7 +47,8 @@ start_timeout_secs = 300
 stop_timeout_secs = 60
 
 [approvals]
-timeout_secs = 120             # an unanswered request counts as a no
+timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
+channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 yolo = false                   # allow everything that would ask
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on
@@ -55,6 +56,10 @@ ask_after_untrusted = true     # keep asking after reading MCP or browser tool o
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents
 disabled = []                  # skill names to leave out of new chats (updated by `omakai skill disable`)
+
+[spaces]
+tools = false                  # let the model read and write artifacts (the spaces skill and the space__ and artifact__ tools)
+artifact_server = true         # host the token-authenticated loopback preview server in omakaid
 
 [mcp]
 call_timeout_secs = 60
@@ -64,6 +69,10 @@ dpop = false                   # DPoP proof-of-possession for servers that ask f
 enabled = false                # expose deferred vault__list, vault__request, and vault__exec tools
 timeout_secs = 60
 output_bytes = 8000
+
+[sudo]
+enabled = false                # let the shell tool install packages, update the system and restart services as root; see sudo.md
+timeout_secs = 1800            # seconds Omakai waits for one root command
 
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
@@ -83,6 +92,11 @@ headless = false
 allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000           # max bytes returned by one browser tool call
+tailscale = false              # offer channels a live view of the browser on your tailnet, and with the vault on a form to enter a secret (or `omakaid --tailscale`)
+tailscale_port = 8443          # HTTPS port `tailscale serve` uses for it
+live_bind = ""                 # where the live view listens: a loopback address, 127.0.0.1:18443 when empty
+live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on
+live_allowed_users = []        # Tailscale logins that may open the live view and the secret form; empty means the owner of this machine, see channels.md
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.
@@ -106,6 +120,7 @@ Three older settings are still read, so that a file written for an earlier versi
 | Your channels and their keys | `~/.config/omakai/channels/` |
 | Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
 | Sessions and state | `~/.local/state/omakai/` |
+| Spaces and artifacts | `~/.local/share/omakai/spaces/` |
 | The browser profile Omakai launches | `~/.local/state/omakai/browser-profile` |
 | Bundled skills | `~/.local/share/omakai/share/skills` |
 | Bundled model recipes | `~/.local/share/omakai/share/recipes` |

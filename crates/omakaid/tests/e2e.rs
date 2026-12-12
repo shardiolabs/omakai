@@ -138,11 +138,13 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     let mut approver = Client::connect(&socket).await;
 
     let Reply::Status { status } = client.call(1, Call::Status).await else { panic!("expected status") };
+    // The instructions and the tool list are there before any message, and never nothing.
+    assert!(status.fixed_prompt_tokens.is_some_and(|n| n > 100), "{:?}", status.fixed_prompt_tokens);
     assert_eq!(status.state, State::Idle);
     let Reply::Skills { skills, .. } = client.call(2, Call::SkillsList).await else { panic!("expected skills") };
     assert!(skills.iter().any(|s| s.name == "demo"));
 
-    client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), unattended: None, asking: None })).await;
+    client.send(3, Call::Prompt(PromptParams { session: None, text: "say hi".into(), cwd: Some(home.path().display().to_string()), space: None, unattended: None, asking: None })).await;
     let mut text = String::new();
     let mut tool_ok = None;
     let mut cached = 0;
@@ -192,7 +194,20 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     let Reply::Status { status } = client.call(5, Call::Status).await else { panic!() };
     assert_eq!(status.state, State::Idle);
 
-    assert_eq!(client.call(6, Call::Shutdown).await, Reply::Ok);
+    // No site was allowed, and taking back one that is not there says so and what to run.
+    assert_eq!(client.call(6, Call::SitesList).await, Reply::Sites { sites: vec![] });
+    client.send(7, Call::SiteRemove { site: "shop.example".into() }).await;
+    let refused = loop {
+        match client.next().await {
+            Frame::Error { id: 7, error } => break error,
+            Frame::Result { id: 7, result } => panic!("removed a site that was never allowed: {result:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(refused.code, "not_found");
+    assert_eq!(refused.message, "`shop.example` is not an allowed site. See the allowed ones with: omakai site list");
+
+    assert_eq!(client.call(8, Call::Shutdown).await, Reply::Ok);
     serving.await.unwrap().unwrap();
     assert!(!socket.exists());
 }

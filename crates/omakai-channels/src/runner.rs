@@ -54,6 +54,19 @@ struct Turn {
     /// The page changed again too soon after a picture: the answer must not arrive while
     /// the chat still shows the page before.
     preview_due: bool,
+    /// True once this turn has used any browser tool.
+    used_browser: bool,
+    /// Pending `vault__request` ids whose mobile links must be revoked if the turn ends early.
+    pending_secrets: Vec<String>,
+    /// True while waiting for the person to enter a requested secret.
+    waiting_secret: bool,
+    /// The approval the turn waits on, whether or not its question reached the chat: it
+    /// may be answered on the desktop hours later, and nothing is being worked on until then.
+    waiting_approval: Option<String>,
+    /// When the next typing-indicator refresh is due, if the transport uses one.
+    next_typing: Option<tokio::time::Instant>,
+    /// The refresh on its way. One at a time, so a slow service never has calls piling up.
+    typing: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -72,8 +85,22 @@ const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
 /// Taking and sending one picture, all told. A page that does not paint or an upload that
 /// hangs is dropped; the answer does not wait for it longer than this.
 const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
+/// One refresh of the typing indicator. A service that does not answer is left alone.
+const TYPING_LIMIT: Duration = Duration::from_secs(5);
 
 impl Turn {
+    fn actively_working(&self) -> bool {
+        !self.cancel.is_cancelled() && self.waiting_approval.is_none() && !self.waiting_secret
+    }
+
+    /// Give up on the typing refresh on its way: one that lands after a question or the
+    /// answer would say more is coming.
+    fn drop_typing(&mut self) {
+        if let Some(typing) = self.typing.take() {
+            typing.abort();
+        }
+    }
+
     /// Give up on the picture on its way. True when there was one.
     fn drop_picture(&mut self) -> bool {
         match self.picture.take() {
@@ -89,6 +116,7 @@ impl Turn {
     fn stop(&mut self) {
         self.cancel.cancel();
         self.drop_picture();
+        self.drop_typing();
         self.preview_due = false;
     }
 }
@@ -109,16 +137,45 @@ impl Runner {
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
         loop {
+            let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
+            let typing_wait = async {
+                match typing_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut inbox).await,
                 Some(message) = inbox.recv() => self.on_message(message, &mut turn, &notes_tx).await,
+                _ = typing_wait => {
+                    if let Some(running) = turn.as_mut() {
+                        self.ping_working(running);
+                    }
+                }
             }
         }
         reader.abort();
         if let Some(mut turn) = turn {
             turn.stop();
+            for id in &turn.pending_secrets {
+                self.host.revoke_secret_url(id);
+            }
+            self.host.browser_turn_ended(&self.name);
         }
+    }
+
+    /// Refresh the typing indicator beside the loop and set when the next one is due. It
+    /// is never awaited: a stop, a question or the answer must not wait for a slow service.
+    fn ping_working(&self, turn: &mut Turn) {
+        turn.next_typing = self.channel.working_interval().map(|every| tokio::time::Instant::now() + every);
+        if !turn.actively_working() || turn.typing.as_ref().is_some_and(|typing| !typing.is_finished()) {
+            return;
+        }
+        let channel = self.channel.clone();
+        turn.typing = Some(tokio::spawn(async move {
+            let _ = tokio::time::timeout(TYPING_LIMIT, channel.working()).await;
+        }));
     }
 
     async fn say(&self, text: &str) -> Result<(), ChannelError> {
@@ -149,6 +206,8 @@ impl Runner {
                     let _ = self.say("That question was already answered or timed out.").await;
                 }
                 running.asking = None;
+                running.waiting_approval = None;
+                self.ping_working(running);
             }
             return;
         }
@@ -173,13 +232,16 @@ impl Runner {
                             let _ = self.say("That question was already answered or timed out.").await;
                         }
                         running.asking = None;
+                        running.waiting_approval = None;
+                        self.ping_working(running);
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
-                        let _ = self.say(&format!("Waiting for your answer about `{}`. Reply yes or no.", approval.summary)).await;
+                        let hint = if approval.always_ask { "Reply yes or no." } else { "Reply yes, always, or no." };
+                        let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
@@ -197,12 +259,18 @@ impl Runner {
             return;
         }
 
-        self.channel.working().await;
+        self.channel.begin_turn();
         let cancel = CancellationToken::new();
+        // Only a channel that shows the page gets a way to watch it, and a read-only one
+        // can watch and stop but not act: taking control changes things.
+        if self.previews {
+            self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
+        }
         let params = PromptParams {
             session: self.session(),
             text: text.to_string(),
             cwd: std::env::var("HOME").ok(),
+            space: None,
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly
@@ -224,6 +292,7 @@ impl Runner {
                             | Event::ApprovalRequested { .. }
                             | Event::ApprovalResolved { .. }
                             | Event::SecretRequested { .. }
+                            | Event::SecretResolved { .. }
                             | Event::ToolStarted { .. }
                             | Event::ToolFinished { .. }
                     ) {
@@ -239,19 +308,67 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
-        *turn = Some(Turn { cancel, asking: None, browsing: HashSet::new(), last_preview: None, picture: None, preview_due: false });
+        let mut running = Turn {
+            cancel,
+            asking: None,
+            browsing: HashSet::new(),
+            last_preview: None,
+            picture: None,
+            preview_due: false,
+            used_browser: false,
+            pending_secrets: Vec::new(),
+            waiting_secret: false,
+            waiting_approval: None,
+            next_typing: None,
+            typing: None,
+        };
+        self.ping_working(&mut running);
+        *turn = Some(running);
     }
 
     async fn on_note(&self, note: Note, turn: &mut Option<Turn>, inbox: &mut mpsc::Receiver<Inbound>) {
         match note {
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
-                let _ = self
-                    .say(&format!(
-                        "Omakai needs a secret ({}). Never type passwords in chat — open `omakai` on your desktop to enter it securely, or reply `stop` to cancel.",
-                        request.prompt
-                    ))
-                    .await;
+                // A read-only channel changes nothing, so it is never handed a way to store a
+                // secret (the tool refuses there before it asks; this holds even if it did not).
+                let url = if self.read_only { None } else { self.host.secret_entry_url(&self.name, &request) };
+                if let Some(running) = turn {
+                    running.waiting_secret = true;
+                    running.drop_typing();
+                    if url.is_some() {
+                        running.pending_secrets.push(request.id.clone());
+                    }
+                }
+                match self.channel.send_secret_card(&request, url.as_deref()).await {
+                    Ok(()) => {}
+                    Err(_) if url.is_some() => {
+                        // Nobody received the link, so it must not stay open. The error is
+                        // not logged: a service's answer can repeat the address it refused.
+                        self.host.revoke_secret_url(&request.id);
+                        tracing::warn!(channel = %self.name, "could not send the Secure Store link; it was withdrawn");
+                        let _ = self.channel.send_secret_card(&request, None).await;
+                    }
+                    Err(e) => tracing::warn!(channel = %self.name, "could not send secret prompt: {e}"),
+                }
+            }
+            Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
+                self.host.revoke_secret_url(&request_id);
+                if let Some(running) = turn {
+                    running.pending_secrets.retain(|id| id != &request_id);
+                    running.waiting_secret = false;
+                }
+                if submitted {
+                    let msg = if saved {
+                        "Credentials saved to local secure store. Continuing..."
+                    } else {
+                        "Credentials received for this session. Continuing..."
+                    };
+                    let _ = self.say(msg).await;
+                }
+                if let Some(running) = turn {
+                    self.ping_working(running);
+                }
             }
             Note::Event(Event::ApprovalRequested { approval }) => {
                 // The question goes first: a picture still on its way would hold the line
@@ -266,7 +383,21 @@ impl Runner {
                     let _ = self.say(&format!("Blocked (read-only channel): `{}`.", approval.summary)).await;
                     return;
                 }
-                let prompt = format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason);
+                if let Some(turn) = turn {
+                    turn.waiting_approval = Some(approval.id.clone());
+                    turn.drop_typing();
+                }
+                let prompt = match &approval.site {
+                    Some(site) => format!(
+                        "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
+                        approval.summary
+                    ),
+                    None if approval.always_ask => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None => format!(
+                        "Allow this?\n`{}`\n{}\nReply yes, always (for this chat), or no.",
+                        approval.summary, approval.reason
+                    ),
+                };
                 let sent = match self.channel.send_approval(&approval.id, &prompt).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
@@ -308,23 +439,39 @@ impl Runner {
             }
             Note::Event(Event::ApprovalResolved { approval_id, .. }) => {
                 // Answered here, on the desktop, or timed out: clear only if it matches.
-                if let Some(turn) = turn
-                    && turn.asking.as_ref().is_some_and(|a| a.id == approval_id)
-                {
-                    turn.asking = None;
+                if let Some(running) = turn {
+                    if running.asking.as_ref().is_some_and(|a| a.id == approval_id) {
+                        running.asking = None;
+                    }
+                    // Not yet answered in this chat: the work goes on from here.
+                    if running.waiting_approval.as_deref() == Some(approval_id.as_str()) {
+                        running.waiting_approval = None;
+                        self.ping_working(running);
+                    }
                 }
             }
-            Note::Event(Event::ToolStarted { call_id, tool, .. }) => {
+            Note::Event(Event::ToolStarted { call_id, tool, summary }) => {
                 if self.previews
-                    && PAGE_CHANGING.contains(&tool.as_str())
+                    && tool.starts_with("browser__")
                     && let Some(turn) = turn
                 {
-                    turn.browsing.insert(call_id);
+                    self.host.set_browser_activity(&browser_activity_label(&tool, &summary));
+                    turn.used_browser = true;
+                    if PAGE_CHANGING.contains(&tool.as_str()) {
+                        turn.browsing.insert(call_id);
+                    }
                 }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
-                if !turn.browsing.remove(&call_id) || !ok {
+                if !turn.browsing.remove(&call_id) {
+                    if turn.used_browser {
+                        self.host.set_browser_activity("Thinking...");
+                    }
+                    return;
+                }
+                self.host.set_browser_activity("Reading page...");
+                if !ok {
                     return;
                 }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
@@ -338,7 +485,16 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
+                // The turn is over, so is its live view: the last picture carries no link.
+                if self.previews {
+                    self.host.browser_turn_ended(&self.name);
+                    self.host.set_browser_activity("Completed");
+                }
                 if let Some(mut done) = turn.take() {
+                    for id in &done.pending_secrets {
+                        self.host.revoke_secret_url(id);
+                    }
+                    done.drop_typing();
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {
                         done.stop();
@@ -375,7 +531,8 @@ impl Runner {
         tokio::spawn(async move {
             let work = async {
                 tokio::time::sleep(settle).await;
-                let Some(preview) = host.browser_preview().await else { return };
+                let Some(mut preview) = host.browser_preview().await else { return };
+                preview.live_url = host.browser_live_url(&name);
                 // A picture that cannot be sent is not worth a message: the answer still comes.
                 if let Err(e) = channel.send_preview(&preview).await {
                     tracing::warn!(channel = %name, "could not send a page preview: {e}");
@@ -489,4 +646,31 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn browser_activity_label(tool: &str, summary: &str) -> String {
+    match tool {
+        "browser__navigate" => {
+            if let Some(url) = summary.split_whitespace().last().filter(|u| u.starts_with("http"))
+                && let Ok(parsed) = reqwest::Url::parse(url)
+                && let Some(host) = parsed.host_str()
+            {
+                return format!("Opening {host}...");
+            }
+            "Navigating...".into()
+        }
+        "browser__click" => "Clicking on page...".into(),
+        "browser__type" => "Typing on page...".into(),
+        "browser__press" => {
+            if summary.contains("scroll") {
+                "Scrolling page...".into()
+            } else {
+                "Pressing key...".into()
+            }
+        }
+        "browser__history" => "Navigating history...".into(),
+        "browser__snapshot" => "Reading page...".into(),
+        "browser__tabs" => "Checking tabs...".into(),
+        _ => "Browsing...".into(),
+    }
 }

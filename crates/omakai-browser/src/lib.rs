@@ -4,16 +4,20 @@
 //! behind `find_tools` and `call_tool`, preserving the fixed 6-tool prompt and cache.
 
 mod cdp;
+mod live;
 mod preview;
 mod scripts;
+mod tailscale;
 mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
+pub use live::{SecretHandler, SecretSubmission};
 pub use preview::Preview;
 
 use async_trait::async_trait;
 use cdp::CdpClient;
+use live::LiveServer;
 use omakai_core::{Config, Tool, ToolProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +26,8 @@ pub struct BrowserHost {
     enabled: bool,
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
+    live: Option<Arc<LiveServer>>,
+    tailscale_marker: PathBuf,
 }
 
 impl BrowserHost {
@@ -31,9 +37,21 @@ impl BrowserHost {
     }
 
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
+        let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
-        Arc::new(Self { enabled: config.browser.enabled, cdp, tools })
+        let live = if config.browser.enabled || config.vault.enabled { LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone()) } else { None };
+        Arc::new(Self { enabled: config.browser.enabled, cdp, tools, live, tailscale_marker: marker })
+    }
+
+    /// If a previous run crashed with Tailscale Serve on and the live view is off now, remove
+    /// the rule that run recorded. Only the daemon calls this, once, at start: anything else
+    /// that builds a host (a test, a second process) must not turn off the rule of a daemon
+    /// that is running. It works beside the caller and does nothing without a recorded rule.
+    pub fn remove_stale_tailscale_rule(&self) {
+        if self.live.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(tailscale::cleanup_stale(self.tailscale_marker.clone(), None));
+        }
     }
 
     /// A picture of the page the agent is on, for a client that cannot show the browser
@@ -45,8 +63,66 @@ impl BrowserHost {
         preview::capture(&self.cdp, cancel).await
     }
 
-    /// Stop any managed Chromium process launched by Omakai itself.
+    /// A channel turn began: until it ends, `live_url` gives that channel a link to the
+    /// live view. `may_control` is false for a read-only channel, whose link only watches.
+    /// Does nothing unless the live view is on.
+    pub fn live_turn_started(&self, channel: &str, cancel: omakai_core::CancellationToken, may_control: bool) {
+        if let Some(live) = &self.live {
+            live.turn_started(channel, cancel, may_control);
+        }
+    }
+
+    /// The channel's turn is over: its link stops working and control taken through it
+    /// goes back to the agent.
+    pub fn live_turn_ended(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.turn_ended(channel);
+        }
+    }
+
+    /// The link to the live view for the channel's running turn, when the live view is on
+    /// and reachable. Whoever opens it can watch the browser, so it goes only into the
+    /// chat the turn came from.
+    pub fn live_url(&self, channel: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        self.live.as_ref()?.viewer_url(channel)
+    }
+
+    /// Register the callback invoked when a user submits or cancels a mobile Secure Store
+    /// form (`/v/<token>`).
+    pub fn set_secret_handler(&self, handler: SecretHandler) {
+        if let Some(live) = &self.live {
+            live.set_secret_handler(handler);
+        }
+    }
+
+    /// Mint a single-use HTTPS link (`/v/<token>`) for a pending `vault__request` during a
+    /// channel turn. Returns `None` when remote HTTPS serving is off or no handler is wired.
+    pub fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
+        self.live.as_ref()?.secret_entry_url(channel, request)
+    }
+
+    /// Invalidate any pending mobile Secure Store link for `request_id`.
+    pub fn revoke_secret_url(&self, request_id: &str) {
+        if let Some(live) = &self.live {
+            live.revoke_secret(request_id);
+        }
+    }
+
+    /// Update the live viewer's activity line (e.g. "Opening example.org...", "Reading page...").
+    pub fn set_live_activity(&self, status: &str) {
+        if let Some(live) = &self.live {
+            live.set_activity(status);
+        }
+    }
+
+    /// Stop any managed Chromium process launched by Omakai itself and tear down live streaming.
     pub async fn shutdown(&self) {
+        if let Some(live) = &self.live {
+            live.shutdown().await;
+        }
         self.cdp.shutdown().await;
     }
 }

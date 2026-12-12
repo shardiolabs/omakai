@@ -18,6 +18,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # The test binaries are only run, never debugged here. With debug info the workspace no
+  # longer fits the runner's disk, and the linker dies with a bus error.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   test:
@@ -42,9 +45,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ci-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ci-nodebug-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ci-${{ runner.os }}-cargo-
+            ci-nodebug-${{ runner.os }}-cargo-
 
       # cargo fmt --check is not run: the tree is not rustfmt-clean yet (and has
       # no rustfmt.toml). Add it here once `cargo fmt --all` has been applied:

@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Omakai Browser</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; background: #000; color: #f5f7fa; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; overflow: hidden; display: flex; flex-direction: column; }
+  header { padding: max(12px, env(safe-area-inset-top)) 16px 10px; background: #000; text-align: center; flex-shrink: 0; }
+  .title { font-size: 16px; font-weight: 600; color: #f5f7fa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { margin-top: 2px; font-size: 12px; color: #8b919a; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #25d366; flex-shrink: 0; }
+  .dot.wait { background: #eab308; }
+  .dot.idle { background: #6b7280; }
+  .subtext { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #0a0b0d; position: relative; }
+  .stage { position: relative; max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center; }
+  #screen { max-width: 100vw; max-height: 100%; object-fit: contain; display: none; user-select: none; -webkit-user-select: none; touch-action: none; }
+  #screen.interactive { cursor: crosshair; box-shadow: 0 0 0 2px #25d366; }
+  #ripple { position: absolute; width: 28px; height: 28px; border-radius: 50%; border: 2px solid #25d366; background: rgba(37,211,102,0.28); transform: translate(-50%, -50%) scale(0.4); opacity: 0; pointer-events: none; transition: transform 240ms ease-out, opacity 240ms ease-out; }
+  #ripple.show { transform: translate(-50%, -50%) scale(1.25); opacity: 1; }
+  #empty { color: #8b919a; font-size: 14px; text-align: center; padding: 24px; }
+  .controls { display: none; padding: 8px 12px; gap: 6px; background: #111317; border-top: 1px solid #22262e; align-items: center; flex-shrink: 0; }
+  .controls.open { display: flex; }
+  .cbtn { height: 34px; min-width: 34px; padding: 0 9px; border-radius: 10px; border: 1px solid #2c313c; background: #1b1e24; color: #f5f7fa; font-size: 13px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+  .cbtn:active { background: #2c313c; }
+  #typeInput { flex: 1; min-width: 0; height: 34px; padding: 0 11px; border-radius: 10px; border: 1px solid #2c313c; background: #0b0d10; color: #f5f7fa; font-size: 14px; outline: none; }
+  #typeInput:focus { border-color: #25d366; }
+  .actions { display: flex; gap: 10px; padding: 10px 14px max(12px, env(safe-area-inset-bottom)); background: #000; border-top: 1px solid #181a1f; flex-shrink: 0; }
+  .pill { flex: 1; height: 46px; border-radius: 999px; border: none; font-size: 15px; font-weight: 600; cursor: pointer; transition: opacity 150ms ease, transform 80ms ease; }
+  .pill:active { transform: scale(0.98); }
+  .pill:disabled { opacity: 0.45; cursor: default; transform: none; }
+  .pill.stop { background: #24262a; color: #f5f7fa; border: 1px solid #32353b; }
+  .pill.take { background: #25d366; color: #06140b; }
+  .pill.resume { background: #f5f7fa; color: #0b0d10; }
+  .hint { display: none; text-align: center; font-size: 11px; color: #25d366; background: #0a170f; padding: 4px 10px; border-top: 1px solid #163321; flex-shrink: 0; }
+  .hint.open { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title" id="title">Connecting to browser...</div>
+  <div class="sub"><span class="dot wait" id="dot"></span><span class="subtext" id="sub">Omakai live view</span></div>
+</header>
+<main>
+  <div id="empty">Waiting for the browser page...</div>
+  <div class="stage">
+    <img id="screen" alt="Live browser view" draggable="false">
+    <div id="ripple"></div>
+  </div>
+</main>
+<div class="hint" id="hint">You are in control: tap the page to click, swipe to scroll, or type below.</div>
+<div class="controls" id="controls">
+  <button class="cbtn" id="btnBack" title="Back">&#8592;</button>
+  <button class="cbtn" id="btnReload" title="Reload">&#8635;</button>
+  <button class="cbtn" id="btnUp" title="Scroll up">&#9650;</button>
+  <button class="cbtn" id="btnDown" title="Scroll down">&#9660;</button>
+  <input id="typeInput" type="text" placeholder="Type text..." autocomplete="off" autocorrect="off" autocapitalize="off">
+  <button class="cbtn" id="btnSend">Send</button>
+  <button class="cbtn" id="btnEnter" title="Enter">&#8629;</button>
+  <button class="cbtn" id="btnBksp" title="Backspace">&#9003;</button>
+</div>
+<div class="actions">
+  <button class="pill stop" id="btnStop">Stop task</button>
+  <button class="pill take" id="btnControl">Take control</button>
+</div>
+<script>
+// The address of this page is the session: nothing about it is written into the page.
+const base = location.pathname.replace(/\/+$/, "");
+const mayControl = __MAY_CONTROL__;
+const img = document.getElementById("screen");
+const ripple = document.getElementById("ripple");
+const empty = document.getElementById("empty");
+const dot = document.getElementById("dot");
+const titleEl = document.getElementById("title");
+const subEl = document.getElementById("sub");
+const hintEl = document.getElementById("hint");
+const controlsEl = document.getElementById("controls");
+const typeInput = document.getElementById("typeInput");
+const btnStop = document.getElementById("btnStop");
+const btnControl = document.getElementById("btnControl");
+
+let seq = 0, frames = 0, prevUrl = null, inControl = false, isRunning = true;
+let touchStartY = null, touchMoved = false;
+
+function updateUi(act, host) {
+  btnControl.style.display = mayControl ? "" : "none";
+  btnControl.textContent = inControl ? "Resume agent" : "Take control";
+  btnControl.className = inControl ? "pill resume" : "pill take";
+  controlsEl.classList.toggle("open", inControl);
+  hintEl.classList.toggle("open", inControl);
+  img.classList.toggle("interactive", inControl);
+  btnStop.disabled = !isRunning && !inControl;
+  if (act !== undefined) {
+    const status = inControl ? "In control" : (act || (isRunning ? "Live" : "Completed"));
+    subEl.textContent = host ? (status + " · " + host) : status;
+    dot.className = inControl ? "dot" : (isRunning ? "dot" : "dot idle");
+  }
+}
+
+async function post(path, payload) {
+  return fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+    cache: "no-store",
+  });
+}
+
+async function sendInput(payload) {
+  if (!inControl) return;
+  try { await post("/input", payload); } catch (_) {}
+}
+
+btnControl.addEventListener("click", async () => {
+  const next = !inControl;
+  btnControl.disabled = true;
+  try {
+    const res = await post("/control", { active: next });
+    if (res.ok) {
+      const data = await res.json();
+      inControl = !!data.control;
+      updateUi(inControl ? "In control" : (isRunning ? "Resuming agent..." : "Completed"), "");
+    } else {
+      const data = await res.json().catch(() => ({}));
+      subEl.textContent = data.error || "Control could not be changed.";
+    }
+  } finally {
+    btnControl.disabled = false;
+  }
+});
+
+btnStop.addEventListener("click", async () => {
+  btnStop.disabled = true;
+  try {
+    await post("/stop", {});
+    inControl = false;
+    isRunning = false;
+    updateUi("Stopped", "");
+  } catch (_) {}
+});
+
+function sendTapAt(clientX, clientY) {
+  if (!inControl) return;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+  ripple.style.left = (clientX - rect.left) + "px";
+  ripple.style.top = (clientY - rect.top) + "px";
+  ripple.classList.remove("show");
+  void ripple.offsetWidth;
+  ripple.classList.add("show");
+  setTimeout(() => ripple.classList.remove("show"), 260);
+  sendInput({ kind: "click", nx, ny });
+}
+
+img.addEventListener("click", (e) => {
+  if (touchMoved) { touchMoved = false; return; }
+  sendTapAt(e.clientX, e.clientY);
+});
+
+img.addEventListener("touchstart", (e) => {
+  if (!inControl || e.touches.length !== 1) return;
+  touchStartY = e.touches[0].clientY;
+  touchMoved = false;
+}, { passive: true });
+
+img.addEventListener("touchmove", (e) => {
+  if (!inControl || touchStartY === null || e.touches.length !== 1) return;
+  const y = e.touches[0].clientY;
+  const dy = touchStartY - y;
+  if (Math.abs(dy) > 28) {
+    touchMoved = true;
+    touchStartY = y;
+    sendInput({ kind: "scroll", dy: dy * 2.5 });
+  }
+}, { passive: true });
+
+img.addEventListener("touchend", () => { touchStartY = null; }, { passive: true });
+
+document.getElementById("btnBack").addEventListener("click", () => sendInput({ kind: "back" }));
+document.getElementById("btnReload").addEventListener("click", () => sendInput({ kind: "reload" }));
+document.getElementById("btnUp").addEventListener("click", () => sendInput({ kind: "scroll", dy: -420 }));
+document.getElementById("btnDown").addEventListener("click", () => sendInput({ kind: "scroll", dy: 420 }));
+document.getElementById("btnEnter").addEventListener("click", () => sendInput({ kind: "key", key: "Enter" }));
+document.getElementById("btnBksp").addEventListener("click", () => sendInput({ kind: "key", key: "Backspace" }));
+
+async function submitText() {
+  const val = typeInput.value;
+  if (!val) return;
+  typeInput.value = "";
+  await sendInput({ kind: "text", text: val });
+}
+document.getElementById("btnSend").addEventListener("click", submitText);
+typeInput.addEventListener("keydown", async (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if (typeInput.value) {
+      await submitText();
+    } else {
+      await sendInput({ kind: "key", key: "Enter" });
+    }
+  }
+});
+
+async function poll() {
+  while (true) {
+    try {
+      const res = await fetch(base + "/frame?seq=" + seq, { cache: "no-store" });
+      if (res.status === 403) {
+        dot.className = "dot idle";
+        subEl.textContent = "Live view ended";
+        inControl = false;
+        isRunning = false;
+        updateUi(undefined, "");
+        empty.textContent = "This live view has ended. A link works for one request and for a short time; the next picture in the chat carries a new one.";
+        empty.style.display = "block";
+        img.style.display = "none";
+        return;
+      }
+      const ctrlHdr = res.headers.get("X-Control");
+      if (ctrlHdr !== null) inControl = ctrlHdr === "1";
+      if (res.status === 200) {
+        const nextSeq = Number(res.headers.get("X-Seq") || "0");
+        const host = res.headers.get("X-Host") || "";
+        const title = res.headers.get("X-Title") || host || "Browser";
+        const act = res.headers.get("X-Activity") || "Completed";
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          prevUrl = url;
+        };
+        img.src = url;
+        img.style.display = "block";
+        empty.style.display = "none";
+        titleEl.textContent = title;
+        updateUi(act, host);
+        if (nextSeq > seq) seq = nextSeq;
+        frames++;
+      } else if (res.status === 204) {
+        updateUi(undefined, "");
+        if (frames === 0) subEl.textContent = "Waiting for browser...";
+      }
+    } catch (_) {
+      dot.className = "dot wait";
+      subEl.textContent = "Reconnecting...";
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+updateUi("Connecting", "");
+poll();
+</script>
+</body>
+</html>

@@ -9,7 +9,7 @@ use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{Approval, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
 use omakai_core::{
     Approver, CancellationToken, ChatRequest, Config, Message, ModelEvent, ModelManager, Risk, Role, SkillSource, Tool,
     ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
@@ -33,6 +33,16 @@ const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 const MAX_ALLOWED_SESSIONS: usize = 256;
 
+/// Callback returning the compact context block for an active Space.
+pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+fn is_valid_space_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 pub struct AgentDeps {
     pub config: Config,
     pub store: Arc<Store>,
@@ -48,6 +58,9 @@ pub struct AgentDeps {
     pub hints: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
     /// Desktop context (date, active window). Called once per turn; goes in the user message.
     pub context: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync>,
+    /// Compact context block for an active Space (instructions & artifacts). Called once per turn;
+    /// goes inside `<context>` in the user message so the prompt cache stays byte-stable.
+    pub space_context: Option<SpaceContextFn>,
 }
 
 pub struct Agent {
@@ -80,6 +93,7 @@ impl Drop for Running<'_> {
 struct Turn<'a> {
     session: &'a str,
     cwd: PathBuf,
+    space: Option<String>,
     events: &'a mpsc::Sender<Event>,
     cancel: &'a CancellationToken,
     /// Set when nobody is there to approve: what may run anyway.
@@ -87,6 +101,8 @@ struct Turn<'a> {
     asking: Option<omakai_core::proto::Asking>,
     /// True once this session has read untrusted external content.
     tainted: AtomicBool,
+    /// Web sites the user allowed for this turn only.
+    sites: Mutex<HashSet<String>>,
 }
 
 impl Turn<'_> {
@@ -115,6 +131,16 @@ impl Agent {
     /// The sessions started at the desktop, or with `all` every session.
     pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         self.deps.store.list(limit, all)
+    }
+
+    /// The web sites the person allowed with "always", newest first.
+    pub fn allowed_sites(&self) -> Result<Vec<SiteInfo>> {
+        self.deps.store.list_allowed_sites()
+    }
+
+    /// Stop allowing a site. False when it was not allowed.
+    pub fn forget_site(&self, site: &str) -> Result<bool> {
+        self.deps.store.revoke_site(site)
     }
 
     /// `Reply::Transcript`
@@ -164,14 +190,27 @@ impl Agent {
                 .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?,
             None => self.new_session(&origin)?,
         };
+        let active_space = match params.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sp) => {
+                if !is_valid_space_slug(sp) {
+                    bail!("Invalid space name `{sp}`: use lowercase letters, digits, '-' or '_'.");
+                }
+                if session.space.as_deref() != Some(sp) {
+                    store.set_space(&session.id, Some(sp))?;
+                }
+                Some(sp.to_string())
+            }
+            None => session.space.clone(),
+        };
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
+        let full_context = self.merge_space_context(&desktop, active_space.as_deref());
         let commands = match (&self.deps.hints, self.deps.config.agent.command_hints) {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
-        let user = Message::user(prompt::user_message_with(&desktop, text, &commands));
+        let user = Message::user(prompt::user_message_with(&full_context, text, &commands));
         store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
@@ -186,11 +225,13 @@ impl Agent {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/")),
+            space: active_space,
             events: &events,
             cancel: &cancel,
             unattended: params.unattended.as_ref(),
             asking: params.asking,
             tainted: AtomicBool::new(session.tainted),
+            sites: Mutex::default(),
         };
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
@@ -363,19 +404,20 @@ impl Agent {
         if active.location != "local" {
             return Ok(());
         }
-        let (mut messages, tools) = match session {
+        let (mut messages, tools, space) = match session {
             Some(id) => {
                 let Some(session) = self.deps.store.session(id)? else { return Ok(()) };
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
                 if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
                     return Ok(()); // a turn is open; the next request is not a new question
                 }
-                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools)
+                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools, session.space)
             }
-            None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone()),
+            None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone(), None),
         };
         let desktop = (self.deps.context)().await;
-        messages.push(Message::user(prompt::user_message(&desktop, "")));
+        let full_context = self.merge_space_context(&desktop, space.as_deref());
+        messages.push(Message::user(prompt::user_message(&full_context, "")));
         let request = ChatRequest {
             messages,
             tools,
@@ -409,6 +451,13 @@ impl Agent {
         // Only when it is installed: asking for a skill that is not there is an error, not news.
         let quick = index.iter().any(|s| s.name == prompt::QUICK_SKILL).then(|| self.deps.skills.load(prompt::QUICK_SKILL).ok()).flatten();
         prompt::system_prompt_with(&index, quick.as_deref(), budget)
+    }
+
+    /// About how many tokens a new conversation holds before its first message: the
+    /// instructions and the tool list, at four bytes a token.
+    pub fn fixed_prompt_tokens(&self) -> u32 {
+        let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
+        u32::try_from((self.fresh_system_prompt().len() + tools_bytes) / 4).unwrap_or(u32::MAX)
     }
 
     fn new_session(&self, origin: &Origin) -> Result<SessionRecord> {
@@ -590,18 +639,30 @@ impl Agent {
                         decision.summary
                     )));
                 } else {
-                    let yolo_allowed = !force_ask
-                        && match turn.asking {
-                            Some(omakai_core::proto::Asking::ReadOnly) => false,
-                            Some(omakai_core::proto::Asking::Never) => true,
-                            // Yolo covers a channel that asks as it covers the desktop.
-                            Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
-                        };
-                    let session_allowed = !force_ask && self.is_allowed(turn.session, &key);
+                    let yolo_would_allow = match turn.asking {
+                        Some(omakai_core::proto::Asking::ReadOnly) => false,
+                        Some(omakai_core::proto::Asking::Never) => true,
+                        // Yolo covers a channel that asks as it covers the desktop.
+                        Some(omakai_core::proto::Asking::Ask) | None => self.deps.approver.allows_everything(),
+                    };
+                    let yolo_allowed = !force_ask && yolo_would_allow;
+                    let session_would_allow = self.is_allowed(turn.session, &key);
+                    let session_allowed = !force_ask && session_would_allow;
+                    // The one thing that outlasts `force_ask`: the person was asked about this
+                    // site by name and said the agent may move around in it.
+                    let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
                     if yolo_allowed {
                         tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                    } else if site_allowed {
+                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
                     } else if !session_allowed {
-                        let reason = if tainted && !decision.always_ask {
+                        let reason = if let Some(site) = &decision.site {
+                            // The answer covers more than this step, so the question says so.
+                            format!(
+                                "{} (Allowing also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
+                                decision.reason
+                            )
+                        } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {
                             format!(
                                 "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
                                 decision.reason
@@ -615,7 +676,10 @@ impl Agent {
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
-                            always_ask: force_ask || turn.asking == Some(omakai_core::proto::Asking::Ask),
+                            // A question about a site is for a person: nothing that answers
+                            // in their place (yolo) may be what allows the site.
+                            always_ask: force_ask || decision.site.is_some() || turn.asking == Some(omakai_core::proto::Asking::Ask),
+                            site: decision.site.clone(),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();
@@ -625,9 +689,15 @@ impl Agent {
                         };
                         self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
                         match answer {
-                            Decision::Allow => {}
+                            Decision::Allow => {
+                                if let Some(site) = &decision.site {
+                                    turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone());
+                                }
+                            }
                             Decision::AllowSession => {
-                                if !force_ask {
+                                if let Some(site) = &decision.site {
+                                    self.remember_site(turn, site);
+                                } else if !force_ask {
                                     self.remember(turn.session, key);
                                 }
                             }
@@ -647,6 +717,7 @@ impl Agent {
             session: turn.session.to_string(),
             cwd: turn.cwd.clone(),
             cancel: turn.cancel.clone(),
+            space: turn.space.clone(),
             events: Some(turn.events.clone()),
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
@@ -695,6 +766,20 @@ impl Agent {
         allowed.entry(session.to_string()).or_default().insert(key);
     }
 
+    fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
+        turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
+    }
+
+    /// Keep a site the person allowed with "always". The store is the only record, so the
+    /// list a person sees is the whole truth and removing a site there takes effect at once.
+    /// If it cannot be written, the answer still counts for this request.
+    fn remember_site(&self, turn: &Turn<'_>, site: &str) {
+        if let Err(e) = self.deps.store.allow_site(site) {
+            tracing::warn!(site, "cannot remember the allowed site; it is allowed for this request only: {e:#}");
+            turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.to_string());
+        }
+    }
+
     fn mark_tainted(&self, turn: &Turn<'_>) {
         if !turn.tainted.swap(true, Ordering::SeqCst)
             && let Err(e) = self.deps.store.mark_tainted(turn.session)
@@ -705,6 +790,22 @@ impl Agent {
 
     async fn emit(&self, turn: &Turn<'_>, event: Event) {
         let _ = turn.events.send(event).await;
+    }
+
+    fn merge_space_context(&self, desktop: &str, space: Option<&str>) -> String {
+        let Some(sp) = space else { return desktop.to_string() };
+        let Some(provider) = &self.deps.space_context else { return desktop.to_string() };
+        let block = provider(sp);
+        let block = block.trim();
+        if block.is_empty() {
+            return desktop.to_string();
+        }
+        if desktop.trim().is_empty() {
+            return block.to_string();
+        }
+        // Put Space context before desktop context so any trailing `Time: ...` line stays last
+        // and `prompt::user_message_with` still places `<time>` after the user's text.
+        format!("{block}\n{desktop}")
     }
 }
 
