@@ -23,6 +23,8 @@ pub use store::{
     ArtifactContent, ArtifactWriteResult, DEFAULT_SPACE, SpaceDetail, Spaces, check_slug, normalize_format,
 };
 
+pub use tools::SessionSpaceFn;
+
 use async_trait::async_trait;
 use omakai_core::{Tool, ToolProvider};
 use std::sync::Arc;
@@ -37,7 +39,13 @@ impl SpacesHost {
     }
 
     pub fn new_with_base_url(spaces: Arc<Spaces>, base_url: Option<String>) -> Arc<Self> {
-        Arc::new(Self { tools: tools::all_tools(spaces, base_url) })
+        Arc::new(Self { tools: tools::all_tools(spaces, base_url, None) })
+    }
+
+    /// Like [`Self::new_with_base_url`], knowing which Space each session is bound to, so
+    /// the question about removing or opening an artifact names the Space it is in.
+    pub fn new_for_sessions(spaces: Arc<Spaces>, base_url: Option<String>, session_space: SessionSpaceFn) -> Arc<Self> {
+        Arc::new(Self { tools: tools::all_tools(spaces, base_url, Some(session_space)) })
     }
 }
 

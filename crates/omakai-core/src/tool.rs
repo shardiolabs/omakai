@@ -93,6 +93,22 @@ impl RiskDecision {
     }
 }
 
+/// How much of a text a question shows before it is cut; see [`excerpt`].
+pub const QUESTION_TEXT_CHARS: usize = 1500;
+
+/// `text` as a question shows it: whole when it has at most `max_chars` characters, else
+/// its beginning and how many characters are left out. A person approving a write must
+/// know when they are not shown all of it.
+pub fn excerpt(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((at, _)) => {
+            let more = text[at..].chars().count();
+            format!("{}\n[{more} more characters are not shown]", &text[..at])
+        }
+        None => text.to_string(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolCtx {
     pub session: String,
