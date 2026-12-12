@@ -388,6 +388,9 @@ pub enum SudoCmd {
         /// Also allow `omarchy update`, the whole update. While one runs, your user can run anything as root
         #[arg(long)]
         full_update: bool,
+        /// Let Omakai run any command with sudo. Your user then has root without a password, always
+        #[arg(long, conflicts_with = "full_update")]
+        all: bool,
     },
     /// Remove the root helper and its sudoers rule (asks for your password)
     Remove,

@@ -441,13 +441,17 @@ pub struct SudoConfig {
     /// different things. While it runs, this user can run anything as root. Needs
     /// `enabled`, and `omakai sudo setup --full-update` on the machine.
     pub full_update: bool,
+    /// Let the `shell` tool run any command with `sudo`, as it is written, and let Omarchy
+    /// commands that need root run. This user then has root without a password, always.
+    /// Needs `enabled`, and `omakai sudo setup --all` on the machine.
+    pub all: bool,
     /// Seconds one root command may run. A system update takes far longer than a shell command.
     pub timeout_secs: u64,
 }
 
 impl Default for SudoConfig {
     fn default() -> Self {
-        Self { enabled: false, full_update: false, timeout_secs: 1800 }
+        Self { enabled: false, full_update: false, all: false, timeout_secs: 1800 }
     }
 }
 

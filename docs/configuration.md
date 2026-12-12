@@ -83,6 +83,7 @@ output_bytes = 8000
 [sudo]
 enabled = false                # let the shell tool install packages, update the system and restart services as root; see sudo.md
 full_update = false            # also let `omarchy update` run, with root open to your user while it does; see sudo.md
+all = false                    # let any command use sudo; your user then has root without a password; see sudo.md
 timeout_secs = 1800            # seconds Omakai waits for one root command
 
 [sandbox]

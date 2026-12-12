@@ -16,6 +16,8 @@ rule=/etc/sudoers.d/omakai-root
 # The helper opens root for a whole Omarchy update only while this file is there.
 mark=$dir/full-update
 window=/etc/sudoers.d/zz-omakai-update-window
+# With `all`, this user runs anything as root without a password, always.
+everything=/etc/sudoers.d/zz-omakai-all
 
 [ "$(id -u)" = 0 ] || { echo "this must run as root" >&2; exit 1; }
 
@@ -35,19 +37,26 @@ case "$action" in
     visudo -cf "$draft" >/dev/null
     install -o root -g root -m 0440 "$draft" "$rule"
     # Each setup says anew whether the full update is allowed: without the word it is not.
-    rm -f "$mark" "$window"
-    if [ "$full" = full-update ]; then
-      install -o root -g root -m 0644 /dev/null "$mark"
-    fi
+    rm -f "$mark" "$window" "$everything"
+    case "$full" in
+      full-update)
+        install -o root -g root -m 0644 /dev/null "$mark"
+        ;;
+      all)
+        printf '# Written by: omakai sudo setup --all. Remove with: omakai sudo remove\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" >"$draft"
+        visudo -cf "$draft" >/dev/null
+        install -o root -g root -m 0440 "$draft" "$everything"
+        ;;
+    esac
     echo "installed $helper and $rule"
     ;;
   remove)
-    rm -f "$rule" "$helper" "$mark" "$window"
+    rm -f "$rule" "$helper" "$mark" "$window" "$everything"
     rmdir "$dir" 2>/dev/null || true
     echo "removed $helper and $rule"
     ;;
   *)
-    echo "usage: root-setup.sh install <user> <helper-file> [full-update] | remove" >&2
+    echo "usage: root-setup.sh install <user> <helper-file> [full-update|all] | remove" >&2
     exit 1
     ;;
 esac

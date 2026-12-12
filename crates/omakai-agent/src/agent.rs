@@ -29,6 +29,11 @@ const COMPACT_ABOVE: f64 = 0.75;
 /// the prompt cache) stays rare.
 const COMPACT_TO: f64 = 0.50;
 const PREVIEW_CHARS: usize = 200;
+/// Added to the instructions where `[sudo] all` is on. Skills written for a machine without
+/// root say to hand such commands to the user; this says what is true here.
+const ROOT_NOTE: &str = "\n\nThis machine's owner lets you use `sudo` in the shell tool. It needs no password. When a skill or a refusal \
+says something needs root and must be run by the user, run it yourself with `shell: sudo <command>` instead. \
+Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
@@ -670,7 +675,12 @@ impl Agent {
         let index = self.deps.skills.index();
         // Only when it is installed: asking for a skill that is not there is an error, not news.
         let quick = index.iter().any(|s| s.name == prompt::QUICK_SKILL).then(|| self.deps.skills.load(prompt::QUICK_SKILL).ok()).flatten();
-        prompt::system_prompt_with(&index, quick.as_deref(), budget)
+        let mut system = prompt::system_prompt_with(&index, quick.as_deref(), budget);
+        if self.deps.config.sudo.enabled && self.deps.config.sudo.all {
+            // Only on a machine whose owner opened root, so the default prompt keeps its bytes.
+            system.push_str(ROOT_NOTE);
+        }
+        system
     }
 
     /// About how many tokens a new conversation holds before its first message: the
