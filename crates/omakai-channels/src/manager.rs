@@ -109,14 +109,57 @@ pub async fn send_image_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, ima
     };
     let filename = image_path.file_name().and_then(|n| n.to_str()).unwrap_or("image.png");
     let bytes = std::fs::read(image_path).with_context(|| format!("cannot read image {}", image_path.display()))?;
+    // WhatsApp enforces a 500 KiB limit on `image/webp`, and Telegram handles JPEG photos more
+    // reliably than WebP. Transcode WebP to JPEG when ImageMagick (`magick`) is installed,
+    // falling back to the original WebP bytes otherwise.
+    let (mime, filename, bytes) = if mime == "image/webp" {
+        match transcode_webp_to_jpeg(&bytes).await {
+            Some(jpeg) => {
+                let stem = image_path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                ("image/jpeg", format!("{stem}.jpg"), jpeg)
+            }
+            None => (mime, filename.to_string(), bytes),
+        }
+    } else {
+        (mime, filename.to_string(), bytes)
+    };
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
     let channel = build_channel(&file, key, cursor);
-    tokio::time::timeout(IMAGE_SEND_TIMEOUT, channel.send_image(mime, filename, &bytes, caption))
+    tokio::time::timeout(IMAGE_SEND_TIMEOUT, channel.send_image(mime, &filename, &bytes, caption))
         .await
         .map_err(|_| anyhow!("sending image to channel `{name}` timed out after {} s", IMAGE_SEND_TIMEOUT.as_secs()))?
         .map_err(|e| anyhow!("channel `{name}` refused the image: {e}"))?;
     Ok(())
+}
+
+/// Transcode WebP bytes to a <=1920px JPEG using `magick` (ImageMagick) over stdin/stdout.
+/// Returns `None` if `magick` is unavailable, fails, times out, or produces non-JPEG output.
+async fn transcode_webp_to_jpeg(webp: &[u8]) -> Option<Vec<u8>> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("magick")
+        .args(["webp:-", "-resize", "1920x1920>", "-quality", "85", "jpeg:-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input = webp.to_vec();
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&input).await;
+        let _ = stdin.shutdown().await;
+    });
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    let _ = writer.await;
+    if !output.status.success() || output.stdout.len() < 3 || output.stdout[..3] != [0xFF, 0xD8, 0xFF] {
+        return None;
+    }
+    Some(output.stdout)
 }
 
 /// Send any file as a document (a PDF, a spreadsheet, an archive) with an optional caption
