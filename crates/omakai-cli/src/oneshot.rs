@@ -274,9 +274,17 @@ impl Output {
         let _ = stdout.flush();
     }
 
+    /// Text for stdout. A closed pipe (`omakai "..." | head`) means the reader is gone, and
+    /// the turn goes on without it: `println!` would abort the process instead.
+    fn write_out(text: &str) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(text.as_bytes());
+        let _ = stdout.flush();
+    }
+
     fn end_line(&mut self) {
         if std::mem::take(&mut self.mid_line) {
-            println!();
+            Self::write_out("\n");
         }
     }
 
@@ -322,7 +330,7 @@ impl Output {
     fn finish(&mut self, text: &str, stopped: StopReason) -> i32 {
         // A daemon that did not stream still gets its answer shown.
         if !self.printed && !text.is_empty() {
-            println!("{}", text.trim_end());
+            Self::write_out(&format!("{}\n", text.trim_end()));
         }
         self.end_line();
         match stopped {

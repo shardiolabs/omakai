@@ -964,6 +964,27 @@ fn one_shot_streams_text_to_stdout_and_tools_to_stderr() {
 }
 
 #[test]
+fn one_shot_whose_reader_left_ends_quietly() {
+    // `omakai "..." | head -1`: the answer goes to a pipe nobody reads any more.
+    let fake = Fake::start(|r| turn(r.id));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omakai"))
+        .args(["what", "theme?"])
+        .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
+        .env("OMAKAI_CONFIG_DIR", fake.config())
+        .current_dir(fake.dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
 fn a_prompt_may_contain_command_names() {
     let fake = Fake::start(|r| turn(r.id));
     assert_eq!(fake.run(&["what", "is", "the", "status", "of", "my", "model"]).code, 0);
