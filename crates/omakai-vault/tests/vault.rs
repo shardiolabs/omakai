@@ -981,17 +981,19 @@ async fn login_for_origin_in_session_enforces_kind_and_exact_origin() {
         .unwrap();
 
     // Saved login works on matching origin (any path) and refuses subdomain/different origin.
-    let (origin, user) = vault
+    let (origin, user, rev) = vault
         .check_login_for_origin(Some("sess-a"), "portal", "https://portal.example.com/login")
         .unwrap();
     assert_eq!(origin, "https://portal.example.com");
     assert_eq!(user.as_deref(), Some("alice@example.com"));
-    let (meta, pw) = vault
+    assert_eq!(rev, 1);
+    let (meta, pw, rev2) = vault
         .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
         .await
         .unwrap();
     assert_eq!(meta.username.as_deref(), Some("alice@example.com"));
     assert_eq!(pw, "super-secret-pw");
+    assert_eq!(rev2, rev);
 
     assert!(vault.check_login_for_origin(Some("sess-a"), "portal", "https://evil.portal.example.com/login").is_err());
     assert!(vault.login_for_origin_in_session("sess-a", "portal", "https://evil.portal.example.com/login").await.is_err());
@@ -1001,10 +1003,42 @@ async fn login_for_origin_in_session_enforces_kind_and_exact_origin() {
     assert!(vault.login_for_origin_in_session("sess-a", "api", "https://portal.example.com/login").await.is_err());
 
     // Session-only login works in its own session and is invisible in another session.
-    let (_, ephem_pw) = vault
+    let (_, ephem_pw, ephem_rev) = vault
         .login_for_origin_in_session("sess-a", "temp-login", "https://temp.example.com/signin")
         .await
         .unwrap();
     assert_eq!(ephem_pw, "temp-secret-pw");
+    assert!(ephem_rev >= (1 << 63));
     assert!(vault.login_for_origin_in_session("sess-b", "temp-login", "https://temp.example.com/signin").await.is_err());
+}
+
+#[tokio::test]
+async fn secret_revision_envelope_refuses_mismatched_origin_or_concurrent_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let vault = Vault::new(dir.path().join("vault.toml"), secrets.clone());
+    vault
+        .add(
+            "portal",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://portal.example.com".into()),
+                username: Some("alice@example.com".into()),
+                env_var: None,
+                description: String::new(),
+            },
+            "pw-v1",
+        )
+        .await
+        .unwrap();
+    // Simulate a concurrent update that wrote a v2 secret for a different origin before vault.toml updated.
+    secrets
+        .save("portal", "\x1eomakai-vault-v1:2:https://other.example.com\x1fpw-v2")
+        .await
+        .unwrap();
+    let err = vault
+        .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("updated concurrently"), "{err:#}");
 }

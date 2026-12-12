@@ -119,11 +119,11 @@ impl omakai_browser::LoginProvider for VaultLoginProvider {
         entry: &str,
         target_url: &str,
     ) -> std::result::Result<omakai_browser::LoginMeta, String> {
-        let (origin, username) = self
+        let (origin, username, revision) = self
             .0
             .check_login_for_origin(session, entry, target_url)
             .map_err(|e| format!("{e:#}"))?;
-        Ok(omakai_browser::LoginMeta { origin, username })
+        Ok(omakai_browser::LoginMeta { origin, username, revision })
     }
 
     async fn resolve_login(
@@ -132,7 +132,7 @@ impl omakai_browser::LoginProvider for VaultLoginProvider {
         entry: &str,
         target_url: &str,
     ) -> std::result::Result<omakai_browser::ResolvedLogin, String> {
-        let (meta, password) = self
+        let (meta, password, revision) = self
             .0
             .login_for_origin_in_session(session, entry, target_url)
             .await
@@ -140,7 +140,7 @@ impl omakai_browser::LoginProvider for VaultLoginProvider {
         let origin = meta
             .origin
             .ok_or_else(|| format!("vault login `{entry}` has no bound origin"))?;
-        Ok(omakai_browser::ResolvedLogin { origin, username: meta.username, password })
+        Ok(omakai_browser::ResolvedLogin { origin, username: meta.username, password, revision })
     }
 }
 

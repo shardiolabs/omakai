@@ -25,7 +25,7 @@ pub(crate) fn all_tools(cdp: Arc<CdpClient>, logins: Option<Arc<dyn LoginProvide
         Arc::new(HistoryTool { cdp: cdp.clone() }),
     ];
     if let Some(logins) = logins {
-        tools.push(Arc::new(FillLoginTool { cdp, logins }));
+        tools.push(Arc::new(FillLoginTool { cdp, logins, pinned: std::sync::Mutex::new(None) }));
     }
     tools
 }
@@ -688,9 +688,31 @@ impl Tool for TypeTool {
 // browser__fill_login (Ask, always asks: origin-checked vault login injection)
 // ---------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovedFill {
+    session: Option<String>,
+    entry: String,
+    tab_id: String,
+    url: String,
+    username: Option<String>,
+    revision: u64,
+}
+
+fn is_submit_button_ref(item: &CachedRef) -> bool {
+    item.tag == "button"
+        || (item.tag == "input"
+            && matches!(
+                item.kind.to_ascii_lowercase().as_str(),
+                "input[submit]" | "input[button]" | "input[image]"
+            ))
+}
+
 struct FillLoginTool {
     cdp: Arc<CdpClient>,
     logins: Arc<dyn LoginProvider>,
+    /// Captures the exact `(session, entry, tab_id, url, username, revision)` shown in the
+    /// approval prompt so `call()` refuses if any of them changed before execution.
+    pinned: std::sync::Mutex<Option<ApprovedFill>>,
 }
 
 impl FillLoginTool {
@@ -701,6 +723,12 @@ impl FillLoginTool {
             return RiskDecision::deny(
                 "browser fill_login",
                 "Missing required `entry` (vault login entry name). Check `vault__list` or call `vault__request` first.",
+            );
+        }
+        if !self.cdp.is_loopback_cdp() {
+            return RiskDecision::deny(
+                format!("browser fill_login [{shown_entry}]"),
+                "Refused: `browser__fill_login` only runs against a local loopback CDP endpoint (127.0.0.1, [::1], or localhost) because CDP WebSockets are unencrypted.",
             );
         }
         let pw_ref = args.get("password_ref").and_then(Value::as_u64);
@@ -788,6 +816,15 @@ impl FillLoginTool {
                     "Submit button ref is not cached for the active tab. Call `browser__snapshot` first.",
                 );
             };
+            if !is_submit_button_ref(&s_item) {
+                return RiskDecision::deny(
+                    format!("browser fill_login [{shown_entry}] #{s_ref}"),
+                    format!(
+                        "`submit_ref` #{s_ref} must point to a button or submit input (got `{}`).",
+                        sanitize_inline(&s_item.kind, 40)
+                    ),
+                );
+            }
             if leaves_origin(&page_url, &s_item.action) {
                 return RiskDecision::deny(
                     format!("browser fill_login [{shown_entry}] #{s_ref}"),
@@ -797,13 +834,28 @@ impl FillLoginTool {
         }
         let meta = match self.logins.check_login(session, raw_entry, &page_url) {
             Ok(meta) => meta,
-            Err(why) => return RiskDecision::deny(format!("browser fill_login [{shown_entry}]"), why),
+            Err(why) => {
+                return RiskDecision::deny(
+                    format!("browser fill_login [{shown_entry}]"),
+                    sanitize_inline(&why, 240),
+                );
+            }
         };
         if pw_ref.is_none() && meta.username.as_deref().is_none_or(|u| u.trim().is_empty()) {
             return RiskDecision::deny(
                 format!("browser fill_login [{shown_entry}]"),
                 format!("Vault login `{shown_entry}` has no username stored; re-add it with a username or pass `password_ref`."),
             );
+        }
+        if let Some(tab_id) = self.cdp.active_tab_id() {
+            *self.pinned.lock().unwrap_or_else(|p| p.into_inner()) = Some(ApprovedFill {
+                session: session.map(str::to_string),
+                entry: raw_entry.to_string(),
+                tab_id,
+                url: page_url.clone(),
+                username: meta.username.clone(),
+                revision: meta.revision,
+            });
         }
         let submit = submit_ref.is_some() || args.get("submit").and_then(Value::as_bool).unwrap_or(true);
         let user_tag = meta
@@ -860,6 +912,11 @@ impl Tool for FillLoginTool {
         }
         if ctx.read_only {
             return ToolOutput::error("Not run: this channel is in read-only mode, so it cannot fill vault credentials.");
+        }
+        if !self.cdp.is_loopback_cdp() {
+            return ToolOutput::error(
+                "Refused: `browser__fill_login` only runs against a local loopback CDP endpoint (127.0.0.1, [::1], or localhost).",
+            );
         }
         let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
             Ok(driving) => driving,
@@ -939,6 +996,12 @@ impl Tool for FillLoginTool {
         let submit_item = match submit_ref {
             Some(n) => match self.cdp.cached_ref_for_tab(&active_id, n) {
                 Some((_, item)) => {
+                    if !is_submit_button_ref(&item) {
+                        return ToolOutput::error(format!(
+                            "`submit_ref` #{n} must point to a button or submit input (got `{}`).",
+                            sanitize_inline(&item.kind, 40)
+                        ));
+                    }
                     if leaves_origin(&expected_url, &item.action) {
                         return ToolOutput::error("Refused: the submit button's formaction points to another origin.");
                     }
@@ -953,6 +1016,16 @@ impl Tool for FillLoginTool {
             None => None,
         };
 
+        let pinned = self.pinned.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(ref approved) = pinned {
+            let session_matches = approved.session.as_deref().is_none_or(|s| s == ctx.session);
+            if !session_matches || approved.entry != entry || approved.tab_id != active_id || approved.url != expected_url {
+                return ToolOutput::error(
+                    "Refused: active tab, page URL, or login entry changed after approval. Call browser__snapshot and try again.",
+                );
+            }
+        }
+
         let page = match self.cdp.find_page(&active_id, &ctx.cancel).await {
             Ok(page) => page,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
@@ -962,10 +1035,10 @@ impl Tool for FillLoginTool {
         }
 
         // Only load the secret password when `password_ref` is actually being filled.
-        let (bound_origin, username_val, password_val) = if pw_item.is_some() {
+        let (bound_origin, username_val, password_val, resolved_rev) = if pw_item.is_some() {
             match self.logins.resolve_login(&ctx.session, entry, &expected_url).await {
-                Ok(login) => (login.origin, login.username, Some(login.password)),
-                Err(why) => return ToolOutput::error(why),
+                Ok(login) => (login.origin, login.username, Some(login.password), login.revision),
+                Err(why) => return ToolOutput::error(sanitize_inline(&why, 240)),
             }
         } else {
             match self.logins.check_login(Some(&ctx.session), entry, &expected_url) {
@@ -976,11 +1049,18 @@ impl Tool for FillLoginTool {
                             sanitize_inline(entry, 64)
                         ));
                     }
-                    (meta.origin, meta.username, None)
+                    (meta.origin, meta.username, None, meta.revision)
                 }
-                Err(why) => return ToolOutput::error(why),
+                Err(why) => return ToolOutput::error(sanitize_inline(&why, 240)),
             }
         };
+        if let Some(ref approved) = pinned
+            && (approved.username != username_val || approved.revision != resolved_rev)
+        {
+            return ToolOutput::error(
+                "Refused: vault login entry changed after approval. Retry so the approval shows the current account.",
+            );
+        }
 
         let password_target = match (&pw_item, password_val.as_deref()) {
             (Some((n, item)), Some(pw)) => Some((

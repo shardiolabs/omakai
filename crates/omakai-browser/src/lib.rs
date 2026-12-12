@@ -28,6 +28,7 @@ use std::sync::Arc;
 pub struct LoginMeta {
     pub origin: String,
     pub username: Option<String>,
+    pub revision: u64,
 }
 
 /// Resolved login credentials returned only after live origin verification inside `call()`.
@@ -37,6 +38,7 @@ pub struct ResolvedLogin {
     pub origin: String,
     pub username: Option<String>,
     pub password: String,
+    pub revision: u64,
 }
 
 /// Bridge from `omakai-browser` to an origin-bound credential vault without adding a crate cycle.

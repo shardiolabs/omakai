@@ -1445,6 +1445,7 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
             Ok(LoginMeta {
                 origin: "https://ottoevent.example".into(),
                 username: Some("player@example.com".into()),
+                revision: 1,
             })
         }
 
@@ -1454,6 +1455,7 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
                 origin: meta.origin,
                 username: meta.username,
                 password: "SUPER_SECRET_PASSWORD_999".into(),
+                revision: meta.revision,
             })
         }
     }
@@ -1487,6 +1489,7 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
             json!({ "ref": 2, "tag": "input", "type": "password", "role": "", "label": "Password", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
             json!({ "ref": 3, "tag": "button", "type": "submit", "role": "", "label": "Sign In", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
             json!({ "ref": 4, "tag": "input", "type": "password", "role": "", "label": "Phish", "href": "", "guarded": true, "action": "https://evil.example/steal" }),
+            json!({ "ref": 5, "tag": "a", "type": "", "role": "", "label": "Sign In", "href": "https://ottoevent.example/next", "guarded": false, "action": "" }),
         ]);
     }
     let snap = snapshot.call(json!({}), &ctx()).await;
@@ -1495,6 +1498,19 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
     // Non-password ref as password_ref is denied.
     let bad_pw = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 1 }), "s1");
     assert_eq!(bad_pw.risk, Risk::Deny);
+
+    // Link ref as submit_ref is denied before asking.
+    let bad_sub = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 2, "submit_ref": 5 }), "s1");
+    assert_eq!(bad_sub.risk, Risk::Deny);
+    assert!(bad_sub.reason.contains("button or submit input"), "{}", bad_sub.reason);
+
+    // Non-loopback CDP endpoint is refused for browser__fill_login.
+    let remote_cfg = enabled_config("http://192.0.2.10:9222");
+    let remote_host = BrowserHost::with_profile_and_logins(&remote_cfg, dir.path().join("remote"), Some(Arc::new(FakeLogins)));
+    let remote_fill = find_tool(&remote_host, "browser__fill_login").await;
+    let remote_dec = remote_fill.risk_in_session(&json!({ "entry": "otto", "password_ref": 2 }), "s1");
+    assert_eq!(remote_dec.risk, Risk::Deny);
+    assert!(remote_dec.reason.contains("loopback"), "{}", remote_dec.reason);
 
     // Cross-origin form action is denied before asking.
     let cross_form = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 4 }), "s1");
