@@ -121,6 +121,20 @@ pub async fn core_tools_and_hints_with(config: &Config, options: Options) -> (Ve
     (tools, hints)
 }
 
+/// Take away a root window left open by a daemon that was killed during a full update.
+/// Does nothing unless `[sudo] enabled` and `full_update` are on. Best effort: the window
+/// also expires by itself. The daemon runs this in a task at start, never waiting for it.
+pub async fn close_stale_update_window(config: &Config) {
+    close_stale_update_window_with(config, &Options::default()).await
+}
+
+/// [`close_stale_update_window`] on a machine described by `options`.
+pub async fn close_stale_update_window_with(config: &Config, options: &Options) {
+    if config.sudo.enabled && config.sudo.full_update {
+        tools::close_stale_update_window(&options.env()).await;
+    }
+}
+
 /// Late, uncached context for the user message: date and time, active window and
 /// workspace, current theme. Every part is optional; without a desktop it is the date.
 pub async fn desktop_context() -> String {

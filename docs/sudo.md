@@ -28,14 +28,17 @@ Omakai never sees or stores your password.
 
 ```
 omakai sudo           say whether root is on and working
-omakai sudo remove    remove the program and the rule (asks for your password)
+omakai sudo remove    remove the program and the rules (asks for your password)
 ```
+
+`omakai sudo` checks that sudo really runs without a password for what `config.toml` turns on, and names the setup command when it does not. `setup` and `remove` keep `config.toml` in step: what a setup leaves out, and everything on `remove`, is set to `false` under `[sudo]` (`full_update`, `all`), and the rest of the file is not touched. Restart the daemon after either.
 
 ## How it is kept narrow
 
 - Omakai reads the line the model wrote and accepts it only when it is exactly one of the three, alone on the line: no second command, no pipe, no redirect, no quotes, no path, no option other than `--noconfirm` and `--needed`. A name is a package or unit name: letters, digits and `@._+:-`.
 - The line is not run. Omakai calls `omakai-root` with `install`, `update` or `restart` and the names, and that program checks the names again before it runs `pacman` or `systemctl`.
-- A service whose restart would end your session is refused: the display manager, `systemd-logind`, `dbus`, a `getty@` or `user@` unit.
+- Only a service is restarted, named plainly or with `.service`: a target, slice, socket, timer or mount is refused (`poweroff.target`, `user.slice`).
+- A service whose restart would end your session or power the machine off is refused: the display manager, `systemd-logind`, `dbus`, a `getty@`, `autovt@` or `user@` unit, `systemd-poweroff`, `systemd-reboot`, `systemd-halt`, `systemd-kexec`, `systemd-suspend`, `systemd-hibernate`, `emergency`, `rescue`.
 - A trigger never runs anything as root, whatever it is allowed. A read-only channel does not either.
 
 ## What to know before turning it on
@@ -68,6 +71,8 @@ Then asking for an update, at the desktop or from a channel, runs `omarchy updat
 2. Omakai runs the update as you and waits for up to 2 hours.
 3. The root program removes the rule, whether the update worked, failed or was stopped.
 
+Should the daemon be killed during an update, it removes the rule when it next starts; the rule also ends by itself.
+
 What this means:
 
 - **While an update runs, your user is root.** Every program running as you can use `sudo` without a password until the rule is removed, not only the updater.
@@ -75,7 +80,7 @@ What this means:
 - It follows yolo like the other root commands, never runs from a trigger or a read-only channel, and is asked about with those words: "until it ends this user can run anything as root".
 - Stopping the turn stops the update like closing its terminal would: packages can be left half updated. Run `omarchy update` in a terminal to finish.
 - The update does not reboot. When it says a reboot is needed, that is yours to do.
-- Running `omakai sudo setup` again without `--full-update` takes the permission away; so does `omakai sudo remove`.
+- Running `omakai sudo setup` again without `--full-update` takes the permission away and sets `full_update = false`; so does `omakai sudo remove`.
 
 ## All of root
 
@@ -103,10 +108,27 @@ What this means:
 
 - **Your user is root, always.** Every program running as you can use `sudo` without a password, with or without Omakai. This is the same as writing `NOPASSWD: ALL` for yourself.
 - **It follows yolo.** With yolo on, or a channel set to yolo, a root command runs without asking you. If `ask_after_untrusted` is also off, text on a web page the model has just read can end in a command run as root. Keep one of the two on unless you accept that.
-- **Some things stay refused, with or without `sudo`:** erasing or overwriting a disk (`mkfs`, `wipefs`, `dd of=/dev/...`), deleting the system or your home directory, powering off or rebooting, piping a download into a shell, and Omarchy's destructive commands (reinstall, reset, factory reset). `su`, `doas` and `pkexec` are refused because they would wait for a password.
-- It never runs from a trigger or a read-only channel, and `auto` mode never answers for it: you are asked, or yolo decides.
-- A command started as root cannot be stopped from the chat.
-- Running `omakai sudo setup` again without `--all` takes the rule away; so does `omakai sudo remove`.
+- It never runs from a trigger or a read-only channel, and `auto` mode never answers for it: you are asked, or yolo decides. The same holds for a command that opens a new window (`omarchy launch ...`) and for one started through `systemd-run` or `uwsm app`, because what runs there could use `sudo` without the word being in the command.
+- A command started as root cannot be stopped from the chat. Omakai tells the model it may still be running, so it is not started twice.
+- Running `omakai sudo setup` again without `--all` takes the rule away and sets `all = false`; so does `omakai sudo remove`.
+
+### What stays refused
+
+With or without `sudo`, however the command is quoted or wrapped:
+
+- **Disks.** `mkfs`, `wipefs`, `dd of=/dev/...`, and writing to a disk by other means: a redirect, `tee`, `cp` or `mv` onto it, `shred`, `blkdiscard`, `mkswap`, `fdisk`, `cfdisk`, `gdisk` (`fdisk -l` is fine), `sgdisk --zap-all`, `parted mklabel` or `rm`, `cryptsetup luksFormat` or `erase`, `nvme format`, `hdparm --security-erase`. A disk is `/dev/sd*`, `/dev/nvme*`, `/dev/vd*`, `/dev/hd*`, `/dev/mmcblk*`, `/dev/mapper/*`, `/dev/disk/*`, `/dev/dm-*`, `/dev/md*`, `/dev/loop*`.
+- **Deleting or re-owning far too much.** `rm -r`, `find ... -delete` or `-exec rm` without a `-name`, and `chmod -R`, `chown -R` on `/`, a directory right under it (`/usr`, `/etc`), your home directory, or `.`.
+- **Power.** `shutdown`, `reboot`, `poweroff`, `halt`, `init 0` and `6`, `systemctl poweroff`, `reboot`, `halt`, `kexec`, `soft-reboot`, `rescue`, `emergency`, starting or isolating the targets of those names, and `/proc/sysrq-trigger`. `systemctl suspend` and `hibernate` are asked about.
+- **Locking you out.** `passwd -l` and `-d`, `usermod -L` and `-e`, `chage -E`, `userdel`, `visudo`, `sudoedit`, and writing, moving or removing `/etc/sudoers`, anything in `/etc/sudoers.d`, `/etc/shadow` or `/etc/passwd`. Reading them is asked about.
+- **Code nobody read.** Piping a download into a shell.
+- **A root shell.** `sudo -i`, `sudo -s`, `sudo bash` with nothing to run, and a shell or interpreter that would take its commands from a pipe or a redirect (`... | sudo sh`, `sudo sh < file`). Write the command after `sudo`, or name a script file.
+- **A root command that cannot be read.** A variable, a substitution or a pattern where the program stands (`sudo $x`, `sudo $(...)`), and an `rm` as root with a variable in its options or paths.
+- **Other ways to root.** `su`, `doas` and `pkexec`, because they would wait for a password. `sudo` inside a command for a new window.
+- Omarchy's destructive commands (reinstall, reset, factory reset), and anything under `~/.ssh`.
+
+As root these rules look at every word of the command, not only at the program, so a harmless line that names one (`sudo man mkfs`) is refused too. Run that one yourself.
+
+These rules stop the obvious. They are not a sandbox: a script or a program run as root can do anything, and with yolo on nobody reads it first.
 
 ## Settings
 
