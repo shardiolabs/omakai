@@ -1098,7 +1098,7 @@ const MOVING_KEYS: &[&str] = &["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Ho
 /// (`co.uk`, `com.br`): a domain under any other ending is allowed host by host.
 const PLAIN_TLDS: &[&str] = &[
     "com", "org", "net", "edu", "gov", "mil", "int", "info", "biz", "dev", "app", "page", "xyz",
-    "de", "nl", "ch", "dk", "cz", "eu",
+    "ai", "de", "nl", "ch", "dk", "cz", "eu",
 ];
 
 /// Two-part endings under which a name is registered (`bbc.co.uk`), so the last three labels
@@ -1113,6 +1113,7 @@ const TWO_PART_SUFFIXES: &[&str] = &[
     "com.mx", "com.ar", "com.cn", "com.tw", "com.hk", "com.sg",
     "com.tr", "com.pl", "com.es", "com.ua", "com.co", "com.pe",
     "co.id", "co.il", "co.th",
+    "com.ai", "net.ai", "org.ai", "off.ai",
 ];
 
 /// Domains that hand out subdomains to anyone (`alice.github.io`, a storage bucket, a blog).
@@ -1130,6 +1131,9 @@ const SHARED_HOSTS: &[&str] = &[
     "myshopify.com", "wixsite.com", "weebly.com", "squarespace.com", "neocities.org",
     "sharepoint.com", "atlassian.net", "zendesk.com", "slack.com", "force.com",
     "salesforce.com", "service.gov.uk", "dyndns.org", "duckdns.org",
+    "framer.ai", "lovable.ai", "bolt.ai", "replit.ai", "vercel.ai", "netlify.ai",
+    "fly.ai", "huggingface.ai", "modal.ai", "v0.ai", "gradio.ai", "streamlit.ai",
+    "pages.ai", "sites.ai", "app.ai", "koyeb.ai", "render.ai", "railway.ai", "runpod.ai",
 ];
 
 /// The name a person allows for a host. This is the host itself unless its ending is one
