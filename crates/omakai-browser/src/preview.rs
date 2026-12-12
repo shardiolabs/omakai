@@ -91,9 +91,8 @@ fn decode_html_entities(input: &str) -> String {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
         let mut decoded = None;
-        if let Some(semi) = after.find(';')
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';')
             && semi > 0
-            && semi <= 12
         {
             let entity = &after[..semi];
             let ch = match entity {
@@ -170,5 +169,12 @@ mod tests {
         );
         // Control characters encoded as numeric entities are still stripped.
         assert_eq!(clean_title("Line1&#10;Line2&#x0d;End"), "Line1 Line2 End");
+    }
+
+    #[test]
+    fn repeated_ampersands_without_semicolon_stay_linear() {
+        let many = "&".repeat(10_000);
+        assert_eq!(decode_html_entities(&many), many);
+        assert_eq!(clean_title(&many).len(), MAX_TITLE_CHARS);
     }
 }
