@@ -1887,3 +1887,76 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     assert!(log.iter().any(|(p, b)| p == "/botTEST_TOKEN/answerCallbackQuery" && b.contains("cb-space")));
     assert!(!log.iter().any(|(p, _)| p == "/botTEST_TOKEN/editMessageReplyMarkup"), "menu buttons stay tappable");
 }
+
+#[tokio::test]
+async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let poll_n = Arc::new(AtomicUsize::new(0));
+    let send_n = Arc::new(AtomicUsize::new(0));
+    let poll_c = poll_n.clone();
+    let send_c = send_n.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.starts_with("/updates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    r#"{"next_offset":1,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.IN1","timestamp":"1","type":"text","text":{"body":"hi"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"next_offset":2,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.R1","timestamp":"2","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"👍"}},
+                        {"from":"user:1","id":"wamid.R2","timestamp":"3","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"❤️"}},
+                        {"from":"user:1","id":"wamid.R3","timestamp":"4","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"👎🏻"}},
+                        {"from":"user:1","id":"wamid.R4","timestamp":"5","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"😂"}},
+                        {"from":"user:1","id":"wamid.R5","timestamp":"6","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":""}},
+                        {"from":"user:1","id":"wamid.R6","timestamp":"7","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":"👍"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            }
+        } else {
+            let n = send_c.fetch_add(1, Ordering::SeqCst);
+            let id = match n {
+                0 => "wamid.APPR1",
+                1 => "wamid.APPR2",
+                _ => "wamid.MSG3",
+            };
+            (200, format!(r#"{{"messages":[{{"id":"{id}"}}]}}"#))
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    chat.send_approval("a1", "Allow command 1?").await.unwrap();
+    chat.send_approval("a2", "Allow command 2?").await.unwrap();
+    chat.send("Want me to open it?").await.unwrap();
+
+    let before_poll = seen.lock().unwrap().len();
+    let got = chat.receive().await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
+            Inbound::text("[Reacted 👍]"),
+        ]
+    );
+
+    // No "I can only read text messages for now." fallback was sent for any reaction.
+    let after = seen.lock().unwrap();
+    let extra_posts: Vec<_> = after[before_poll..]
+        .iter()
+        .filter(|(head, _)| head.starts_with("POST /messages "))
+        .collect();
+    assert!(extra_posts.is_empty(), "reactions must not trigger unreadable-message reply: {extra_posts:?}");
+}

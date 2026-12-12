@@ -109,7 +109,7 @@ async fn deferred_tools_respect_risk_tiers_default_space_and_emit_events() {
     let store = Arc::new(Spaces::new(dir.path().to_path_buf()));
     let host = SpacesHost::new(store.clone());
     let tools = host.tools().await;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 10);
 
     let list_spaces = tools.iter().find(|t| t.spec().name == "space__list").unwrap();
     let read_space = tools.iter().find(|t| t.spec().name == "space__read").unwrap();
@@ -625,4 +625,71 @@ async fn launch_tickets_are_single_use_target_bound_expiring_and_keep_token_out_
         assert!(!recorded.contains(&tok), "browser argv leaked master token: {recorded}");
         assert!(!recorded.contains("/t/"), "browser argv leaked /t/ prefix: {recorded}");
     }
+}
+
+#[tokio::test]
+async fn space_create_remove_and_artifact_diff_remove_tools_enforce_risk_and_validation() {
+    use omakai_core::{CancellationToken, Risk, ToolCtx, ToolProvider};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Spaces::new(tmp.path().join("spaces")));
+    let host = SpacesHost::new(store.clone());
+    let tools = host.tools().await;
+    let find = |name: &str| tools.iter().find(|t| t.spec().name == name).unwrap().clone();
+    let ctx = ToolCtx::new("s1", tmp.path().to_path_buf(), CancellationToken::new());
+
+    let space_create = find("space__create");
+    let space_remove = find("space__remove");
+    let artifact_write = find("artifact__write");
+    let artifact_diff = find("artifact__diff");
+    let artifact_remove = find("artifact__remove");
+
+    // Validation & risk tiers.
+    assert_eq!(space_create.risk(&json!({"name": "../bad"})).risk, Risk::Deny);
+    let create_risk = space_create.risk(&json!({"name": "volleyball", "instructions": "Track scores."}));
+    assert_eq!(create_risk.risk, Risk::Ask);
+    assert!(!create_risk.always_ask);
+
+    let rm_space_risk = space_remove.risk(&json!({"name": "volleyball"}));
+    assert_eq!(rm_space_risk.risk, Risk::Ask);
+    assert!(rm_space_risk.always_ask);
+
+    assert_eq!(artifact_diff.risk(&json!({"space": "volleyball", "name": "scores"})).risk, Risk::ReadOnly);
+    let rm_art_risk = artifact_remove.risk(&json!({"space": "volleyball", "name": "scores"}));
+    assert_eq!(rm_art_risk.risk, Risk::Ask);
+    assert!(rm_art_risk.always_ask);
+
+    // Create space with instructions, then verify user-set description is preserved on update.
+    let out = space_create.call(json!({"name": "volleyball", "instructions": "Keep sets."}), &ctx).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(!out.untrusted);
+    let detail = store.get_space("volleyball").unwrap().unwrap();
+    assert_eq!(detail.instructions, "Keep sets.");
+    assert_eq!(detail.info.description, "");
+
+    // Write two versions and diff them (diff output must be marked untrusted).
+    let w1 = artifact_write
+        .call(json!({"space": "volleyball", "name": "scores", "format": "json", "content": "{\"sets\":[]}\n"}), &ctx)
+        .await;
+    assert!(!w1.is_error, "{}", w1.content);
+    let w2 = artifact_write
+        .call(json!({"space": "volleyball", "name": "scores", "format": "json", "content": "{\"sets\":[25]}\n"}), &ctx)
+        .await;
+    assert!(!w2.is_error, "{}", w2.content);
+
+    let diff = artifact_diff.call(json!({"space": "volleyball", "name": "scores"}), &ctx).await;
+    assert!(!diff.is_error, "{}", diff.content);
+    assert!(diff.untrusted, "artifact__diff echoes stored content and must taint");
+    assert!(diff.content.contains("25"), "{}", diff.content);
+
+    // Remove artifact, then remove space.
+    let rm_a = artifact_remove.call(json!({"space": "volleyball", "name": "scores"}), &ctx).await;
+    assert!(!rm_a.is_error, "{}", rm_a.content);
+    assert!(store.find_artifact("volleyball", "scores").unwrap().is_none());
+
+    let rm_s = space_remove.call(json!({"name": "volleyball"}), &ctx).await;
+    assert!(!rm_s.is_error, "{}", rm_s.content);
+    assert!(store.space_info("volleyball").unwrap().is_none());
 }

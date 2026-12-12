@@ -9,7 +9,7 @@
 use crate::multipart::Form;
 use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown};
 use async_trait::async_trait;
-use omakai_proto::SecretRequest;
+use omakai_proto::{Decision, SecretRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -44,6 +44,9 @@ struct State {
     cursor: Cursor,
     /// The newest message, to mark as read when work on it starts.
     last_message: Option<String>,
+    /// Sent approval prompts `(whatsapp_message_id, approval_id)` so a reaction on that
+    /// message resolves only the exact approval it was sent for.
+    approvals: VecDeque<(String, String)>,
     polls: VecDeque<Instant>,
     sends: VecDeque<Instant>,
 }
@@ -65,12 +68,21 @@ pub struct Batch {
     pub messages: Vec<Message>,
 }
 
+/// An emoji reaction to an earlier message in the chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    pub message_id: String,
+    pub emoji: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Message {
     pub id: String,
     pub from: String,
     /// The text of a text message; `None` for a picture, a voice note and so on.
     pub text: Option<String>,
+    /// Target message and emoji when `kind == "reaction"`.
+    pub reaction: Option<Reaction>,
     pub kind: String,
 }
 
@@ -83,11 +95,26 @@ pub fn parse_updates(body: &Value) -> Batch {
                 let (Some(id), Some(from)) = (message["id"].as_str(), message["from"].as_str()) else { continue };
                 let kind = message["type"].as_str().unwrap_or("unknown").to_string();
                 let text = (kind == "text").then(|| message["text"]["body"].as_str().unwrap_or_default().to_string());
-                batch.messages.push(Message { id: id.into(), from: from.into(), text, kind });
+                let reaction = (kind == "reaction").then(|| Reaction {
+                    message_id: message["reaction"]["message_id"].as_str().unwrap_or_default().to_string(),
+                    emoji: message["reaction"]["emoji"].as_str().unwrap_or_default().to_string(),
+                });
+                batch.messages.push(Message { id: id.into(), from: from.into(), text, reaction, kind });
             }
         }
     }
     batch
+}
+
+/// Map an emoji reaction on an approval prompt to a [`Decision`].
+/// Matches the base code point so skin-tone modifiers (`👍🏻`) and variation selectors (`❤️`) work.
+fn reaction_decision(emoji: &str) -> Option<Decision> {
+    match emoji.trim().chars().next()? {
+        '👍' | '✅' | '✔' | '👌' => Some(Decision::Allow),
+        '❤' | '♥' | '⭐' | '🌟' | '🔁' | '♾' => Some(Decision::AllowSession),
+        '👎' | '❌' | '✖' | '🚫' | '🛑' => Some(Decision::Deny),
+        _ => None,
+    }
 }
 
 /// The service's error code and sentence, when the body carries them.
@@ -177,7 +204,7 @@ impl WhatsApp {
         }
     }
 
-    async fn post(&self, path: &str, body: Value) -> Result<(), ChannelError> {
+    async fn post_json(&self, path: &str, body: Value) -> Result<Option<Value>, ChannelError> {
         let response = self
             .http
             .post(format!("{}{path}", self.base_url))
@@ -189,22 +216,35 @@ impl WhatsApp {
             .await
             .map_err(|e| ChannelError::Temporary(format!("could not reach WhatsApp: {e}")))?;
         let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(serde_json::from_str::<Value>(&text).ok());
         }
-        Err(send_error(status, &response.text().await.unwrap_or_default()))
+        Err(send_error(status, &text))
     }
 
-    /// Send `body` to the person as it is. `send` converts the model's Markdown first; an
-    /// approval question does not go through that.
-    async fn send_text(&self, body: &str) -> Result<(), ChannelError> {
+    async fn post(&self, path: &str, body: Value) -> Result<(), ChannelError> {
+        self.post_json(path, body).await.map(|_| ())
+    }
+
+    /// Send `body` as-is and return the WhatsApp message id (`messages[0].id`) if present.
+    async fn send_text_id(&self, body: &str) -> Result<Option<String>, ChannelError> {
         // Hold `send_lock` across pace + post so concurrent sends never overlap on the wire.
         let _sending = self.send_lock.lock().await;
         let Some(user) = self.state.lock().await.cursor.user.clone() else {
             return Err(ChannelError::Temporary("nobody has written to this agent yet, so there is nobody to answer".into()));
         };
         pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
-        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": body } })).await
+        let reply = self
+            .post_json("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "text", "text": { "body": body } }))
+            .await?;
+        Ok(reply.and_then(|v| v["messages"][0]["id"].as_str().map(str::to_string)))
+    }
+
+    /// Send `body` to the person as it is. `send` converts the model's Markdown first; an
+    /// approval question does not go through that.
+    async fn send_text(&self, body: &str) -> Result<(), ChannelError> {
+        self.send_text_id(body).await.map(|_| ())
     }
 
     /// Hand the service a picture; the id it gives back goes into a message.
@@ -318,10 +358,36 @@ impl Channel for WhatsApp {
                     state.cursor.seen.pop_front();
                 }
                 state.cursor.user = Some(message.from);
-                state.last_message = Some(message.id);
-                match message.text {
-                    Some(text) => out.push(Inbound::text(text)),
-                    None => unreadable = true,
+                if let Some(text) = message.text {
+                    state.last_message = Some(message.id);
+                    out.push(Inbound::text(text));
+                } else if let Some(reaction) = message.reaction {
+                    if state.last_message.is_none() {
+                        state.last_message = Some(message.id);
+                    }
+                    let emoji = reaction.emoji.trim();
+                    if emoji.is_empty() {
+                        // Reaction removed by the user: ignore silently.
+                    } else if let Some((_, approval_id)) = state
+                        .approvals
+                        .iter()
+                        .rev()
+                        .find(|(wamid, _)| wamid == &reaction.message_id)
+                        .cloned()
+                    {
+                        if let Some(decision) = reaction_decision(emoji) {
+                            out.push(Inbound {
+                                text: String::new(),
+                                approval_reply: Some((approval_id, decision)),
+                                menu_command: None,
+                            });
+                        }
+                    } else {
+                        out.push(Inbound::text(format!("[Reacted {emoji}]")));
+                    }
+                } else {
+                    state.last_message = Some(message.id);
+                    unreadable = true;
                 }
             }
             if batch.next_offset.is_some() {
@@ -342,9 +408,17 @@ impl Channel for WhatsApp {
 
     /// The question holds the command being approved, and the person must read exactly
     /// what will run: converted, a `**`, a link or a line with `|` in the command would
-    /// arrive as something else. The service has no buttons, so the answer is typed.
-    async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
-        self.send_text(text).await
+    /// arrive as something else. The service has no buttons, so the answer is typed or
+    /// given as a reaction on this message.
+    async fn send_approval(&self, approval_id: &str, text: &str) -> Result<(), ChannelError> {
+        if let Some(wamid) = self.send_text_id(text).await? {
+            let mut state = self.state.lock().await;
+            state.approvals.push_back((wamid, approval_id.to_string()));
+            while state.approvals.len() > 32 {
+                state.approvals.pop_front();
+            }
+        }
+        Ok(())
     }
 
     fn begin_turn(&self) {
@@ -489,7 +563,9 @@ mod tests {
                 "contacts": [{ "wa_id": "user:50972923564215", "profile": { "name": "Alex" } }],
                 "messages": [
                     { "from": "user:50972923564215", "id": "wamid.A", "timestamp": "1736844652", "type": "text", "text": { "body": "Hello agent" } },
-                    { "from": "user:50972923564215", "id": "wamid.B", "timestamp": "1736844653", "type": "image", "image": { "id": "m1" } }
+                    { "from": "user:50972923564215", "id": "wamid.B", "timestamp": "1736844653", "type": "image", "image": { "id": "m1" } },
+                    { "from": "user:50972923564215", "id": "wamid.C", "timestamp": "1736844654", "type": "reaction", "reaction": { "message_id": "wamid.PREV", "emoji": "👍" } },
+                    { "from": "user:50972923564215", "id": "wamid.D", "timestamp": "1736844655", "type": "reaction", "reaction": { "message_id": "wamid.PREV", "emoji": "" } }
                 ],
                 "statuses": []
             }}]}],
@@ -497,8 +573,31 @@ mod tests {
         });
         let batch = parse_updates(&body);
         assert_eq!(batch.next_offset, Some(1287));
-        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), kind: "text".into() });
+        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), reaction: None, kind: "text".into() });
         assert_eq!(batch.messages[1].text, None);
+        assert_eq!(batch.messages[1].reaction, None);
+        assert_eq!(
+            batch.messages[2].reaction,
+            Some(Reaction { message_id: "wamid.PREV".into(), emoji: "👍".into() })
+        );
+        assert_eq!(
+            batch.messages[3].reaction,
+            Some(Reaction { message_id: "wamid.PREV".into(), emoji: String::new() })
+        );
+    }
+
+    #[test]
+    fn reaction_emojis_map_to_approval_decisions() {
+        assert_eq!(reaction_decision("👍"), Some(Decision::Allow));
+        assert_eq!(reaction_decision("👍🏽"), Some(Decision::Allow));
+        assert_eq!(reaction_decision("✅"), Some(Decision::Allow));
+        assert_eq!(reaction_decision("❤️"), Some(Decision::AllowSession));
+        assert_eq!(reaction_decision("⭐"), Some(Decision::AllowSession));
+        assert_eq!(reaction_decision("👎"), Some(Decision::Deny));
+        assert_eq!(reaction_decision("👎🏻"), Some(Decision::Deny));
+        assert_eq!(reaction_decision("❌"), Some(Decision::Deny));
+        assert_eq!(reaction_decision("😂"), None);
+        assert_eq!(reaction_decision(""), None);
     }
 
     #[test]

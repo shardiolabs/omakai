@@ -931,8 +931,10 @@ where
                     shared.cdp.dispatch_click(nx, ny, &shared.stop).await
                 }
                 "scroll" => {
+                    let nx = parsed.get("nx").and_then(Value::as_f64).unwrap_or(0.5);
+                    let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
                     let dy = parsed.get("dy").and_then(Value::as_f64).unwrap_or(360.0);
-                    shared.cdp.dispatch_scroll(dy, &shared.stop).await
+                    shared.cdp.dispatch_scroll(nx, ny, dy, &shared.stop).await
                 }
                 "text" => {
                     let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
