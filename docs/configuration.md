@@ -52,7 +52,7 @@ channel_timeout_secs = 0       # the same for a question asked in a channel (0 =
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 mode = "ask"                   # "ask" (default), "auto" (decision model via CapyCTL), or "yolo"
 yolo = false                   # legacy alias for mode = "yolo"
-ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo or auto on
+ask_after_untrusted = true     # keep asking after reading MCP or browser tool output when yolo or session-allow is on; in auto mode the decision model evaluates tainted steps under a stricter confidence threshold (at least 0.88)
 
 [approvals.decision]
 model = "clef-flash-q4km-8gib" # CapyCTL deployment name queried at POST /v1/systemone in auto mode

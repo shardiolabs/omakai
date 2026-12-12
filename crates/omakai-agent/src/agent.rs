@@ -671,7 +671,12 @@ impl Agent {
                     // site by name and said the agent may move around in it.
                     let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
                     let mut auto_note: Option<String> = None;
-                    let auto_allowed = if !yolo_allowed && !site_allowed && !session_allowed && !force_ask && auto_would_judge {
+                    let auto_allowed = if !yolo_allowed
+                        && !site_allowed
+                        && !session_allowed
+                        && auto_would_judge
+                        && auto_can_judge(name, &decision)
+                    {
                         if let Some(judge) = &self.judge {
                             let req = JudgeRequest {
                                 user_prompt: turn.user_prompt.to_string(),
@@ -721,9 +726,9 @@ impl Agent {
                                 "{} (Allowing also covers Omakai's later steps on {site} until this request is answered. Always covers them in every conversation, until you run: omakai site remove {site})",
                                 decision.reason
                             )
-                        } else if tainted && !decision.always_ask && (yolo_would_allow || auto_would_judge || session_would_allow) {
+                        } else if tainted && !decision.always_ask && (yolo_would_allow || session_would_allow) {
                             format!(
-                                "{} (This session read untrusted external content; asking even with yolo, auto, or session-allow on.)",
+                                "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
                                 decision.reason
                             )
                         } else if let Some(note) = auto_note {
@@ -923,6 +928,28 @@ impl Agent {
         // and `prompt::user_message_with` still places `<time>` after the user's text.
         format!("{block}\n{desktop}")
     }
+}
+
+/// Whether `auto` mode may consult the decision model for a `Risk::Ask` tool call.
+///
+/// Hard security boundaries never go to the decision model: vault/credential tools,
+/// password/secret fields, and non-browser `always_ask` tools (`sudo`, trigger creation,
+/// explicit MCP `always_ask` overrides). Standard browser navigation and page interactions
+/// set `always_ask` to stop blind `yolo`/`session-allow`, so the reasoning decision model
+/// may evaluate them (with taint state and stricter confidence thresholds).
+fn auto_can_judge(name: &str, decision: &omakai_core::RiskDecision) -> bool {
+    if name.starts_with("vault__") || name == "browser__fill_login" {
+        return false;
+    }
+    let reason_lower = decision.reason.to_ascii_lowercase();
+    if reason_lower.contains("password") || reason_lower.contains("secret") || reason_lower.contains("vault") {
+        return false;
+    }
+    let is_browser_interaction = matches!(
+        name,
+        "browser__navigate" | "browser__click" | "browser__type" | "browser__press" | "browser__history" | "browser__tabs"
+    );
+    !decision.always_ask || is_browser_interaction
 }
 
 fn push_pending(pending: &mut VecDeque<Event>, event: Event) {

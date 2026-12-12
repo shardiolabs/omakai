@@ -1773,3 +1773,140 @@ async fn auto_mode_uses_decision_judge_forwards_skill_policies_and_protects_alwa
     assert_eq!(approver.seen().len(), 1);
     assert!(approver.seen()[0].reason.contains("system change needs confirmation"));
 }
+
+#[tokio::test]
+async fn auto_mode_judges_browser_and_tainted_steps_but_never_vault_or_passwords() {
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{Asking, Decision, PromptParams};
+    use omakai_core::{ApprovalJudge, CancellationToken, Config, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct BrowserNavTool;
+    #[async_trait::async_trait]
+    impl Tool for BrowserNavTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "browser__navigate".into(), description: "open page".into(), parameters: json!({"type":"object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::ask_always("browser navigate https://www.google.com/", "opens a web page").within_site("google.com")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok("Google home page")
+        }
+    }
+
+    struct BrowserTypeTool;
+    #[async_trait::async_trait]
+    impl Tool for BrowserTypeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "browser__type".into(), description: "type text".into(), parameters: json!({"type":"object"}) }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            if args.get("secret").and_then(Value::as_bool).unwrap_or(false) {
+                RiskDecision::ask_always("browser type #2 password", "enters a password into a login form")
+            } else {
+                RiskDecision::ask_always("browser type [submit] #13 Search shardio", "it enters text and submits a form")
+            }
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok("typed")
+        }
+    }
+
+    struct VaultExecTool;
+    #[async_trait::async_trait]
+    impl Tool for VaultExecTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "vault__exec".into(), description: "run with secret".into(), parameters: json!({"type":"object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::ask_always("vault exec [gh] curl ...", "runs command with a vault secret")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok("ran")
+        }
+    }
+
+    struct Provider(Vec<Arc<dyn Tool>>);
+    #[async_trait::async_trait]
+    impl ToolProvider for Provider {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.clone()
+        }
+    }
+
+    struct AlwaysAllowJudge(Mutex<Vec<JudgeRequest>>);
+    #[async_trait::async_trait]
+    impl ApprovalJudge for AlwaysAllowJudge {
+        async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
+            self.0.lock().unwrap().push(req.clone());
+            JudgeVerdict::Allow { probability: 0.95, note: "safe".into() }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::Deny, Decision::Deny].into()),
+        seen: Mutex::default(),
+        everything: Mutex::new(false),
+    });
+    let judge = Arc::new(AlwaysAllowJudge(Mutex::new(Vec::new())));
+
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            FakeTool::new("omarchy", "omarchy", "ok"),
+            FakeTool::new("hyprctl", "hyprctl", "ok"),
+            FakeTool::new("shell", "shell", "ok"),
+            FakeTool::new("load_skill", "load_skill", "ok"),
+        ],
+        deferred: vec![Arc::new(Provider(vec![
+            Arc::new(BrowserNavTool),
+            Arc::new(BrowserTypeTool),
+            Arc::new(VaultExecTool),
+        ]))],
+        skills: Arc::new(Skills(Mutex::new(vec![]))),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { String::new() })),
+        space_context: None,
+    })
+    .with_judge(judge.clone());
+
+    model.push(vec![
+        Step::Calls(vec![("c1", "call_tool", r#"{"name":"browser__navigate","arguments":{"url":"https://www.google.com/"}}"#)]),
+        Step::Calls(vec![("c2", "call_tool", r#"{"name":"browser__type","arguments":{"ref":13,"text":"shardio"}}"#)]),
+        Step::Calls(vec![("c3", "call_tool", r#"{"name":"browser__type","arguments":{"ref":2,"secret":true}}"#)]),
+        Step::Calls(vec![("c4", "call_tool", r#"{"name":"vault__exec","arguments":{}}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let params = PromptParams {
+        session: None,
+        text: "Open google and search about shardio".into(),
+        cwd: None,
+        space: None,
+        unattended: None,
+        asking: Some(Asking::Auto),
+    };
+    agent.run_turn(params, tx, CancellationToken::new()).await.unwrap();
+
+    // Judge evaluated navigate (untainted) and normal search type (tainted=true),
+    // while password typing and vault__exec bypassed the judge and went straight to human approval.
+    let judged = judge.0.lock().unwrap();
+    assert_eq!(judged.len(), 2, "expected only navigate + normal type to reach judge, got {judged:?}");
+    assert_eq!(judged[0].tool, "browser__navigate");
+    assert!(!judged[0].tainted);
+    assert_eq!(judged[1].tool, "browser__type");
+    assert!(judged[1].tainted);
+
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 2, "password field and vault__exec must always ask human");
+    assert_eq!(asked[0].tool, "browser__type");
+    assert_eq!(asked[1].tool, "vault__exec");
+}
