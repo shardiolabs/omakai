@@ -36,6 +36,11 @@ says something needs root and must be run by the user, run it yourself with `she
 Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
+/// Told to the model after its tool call arrived cut off, so the next try is shorter.
+const CUT_OFF_NOTE: &str = "[Your last tool call was cut off before it was complete, so nothing ran. Try again with a much shorter call: \
+write a long script to a file in several small steps, then run the file.]";
+/// How often one turn recovers from a cut-off tool call before it gives up.
+const MAX_CUT_OFF_RECOVERIES: u32 = 3;
 const MAX_ALLOWED_SESSIONS: usize = 256;
 
 /// Callback returning the compact context block for an active Space.
@@ -376,6 +381,11 @@ impl Agent {
         let mut last_text = String::new();
 
         let max_steps = self.deps.config.agent.max_steps.max(1);
+        // What the server counted for the last request of this turn: the byte estimate
+        // runs low on code and JSON, and this is the real number.
+        let mut last_prompt_tokens: Option<u32> = None;
+        let mut cut_off_recoveries = 0;
+        let mut make_room = false;
         for step in 0..max_steps {
             if cancel.is_cancelled() {
                 self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
@@ -393,7 +403,18 @@ impl Agent {
             }
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
-            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens, turn_start_seq) {
+            // No room left for an answer by the server's own count, or the last call came
+            // back cut off: drop every earlier turn, whatever the estimate says.
+            let answer_room = self.deps.config.agent.max_output_tokens;
+            let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
+            let cut = if make_room || full {
+                make_room = false;
+                last_prompt_tokens = None;
+                cut_to_this_turn(&history, turn_start_seq)
+            } else {
+                choose_cut(&history, fixed_bytes, context_tokens, turn_start_seq)
+            };
+            if let Some(cut) = cut {
                 store.set_cut(&session.id, cut)?;
                 let before = history.len();
                 history.retain(|(seq, _)| *seq >= cut);
@@ -456,6 +477,23 @@ impl Agent {
                     store.append(&session.id, &Message::assistant(said, vec![]))?;
                     return reply(streamed, StopReason::Cancelled);
                 }
+                // The server could not read a tool call the model did not finish writing:
+                // it ran out of room. That must not end the turn, and it must not leave a
+                // session where every next message fails the same way. Make room, say what
+                // happened, and let the model try again.
+                Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
+                    cut_off_recoveries += 1;
+                    make_room = true;
+                    tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call arrived cut off; making room and trying again: {e:#}");
+                    // After the first try the model is told, so it writes less. The note is
+                    // only ever appended, like a message sent while the turn runs.
+                    if cut_off_recoveries > 1 {
+                        let note = Message::user(CUT_OFF_NOTE);
+                        let seq = store.append(&session.id, &note)?;
+                        history.push((seq, note));
+                    }
+                    continue;
+                }
                 Some(Err(e)) => {
                     self.close_open_turn(&session.id, &history, FAILED_NOTE);
                     return Err(e.context(format!("The model call failed (step {} of this turn)", step + 1)));
@@ -482,6 +520,7 @@ impl Agent {
             }
 
             let usage = &outcome.usage;
+            last_prompt_tokens = (usage.prompt_tokens > 0).then_some(usage.prompt_tokens);
             let _ = events
                 .send(Event::Metrics {
                     metrics: TurnMetrics {
@@ -1162,6 +1201,21 @@ fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u3
         remaining -= sizes[i];
     }
     best
+}
+
+/// The cut that leaves only the running turn: the sequence number of its first message,
+/// or `None` when nothing older is left to drop.
+fn cut_to_this_turn(history: &[(i64, Message)], turn_start_seq: i64) -> Option<i64> {
+    let first = history.first().map(|(seq, _)| *seq)?;
+    (first < turn_start_seq && history.iter().any(|(seq, _)| *seq == turn_start_seq)).then_some(turn_start_seq)
+}
+
+/// True when a model call failed because the server could not read a tool call the model
+/// had not finished writing. llama.cpp says so in these words when the answer hits the
+/// token limit or the end of the context window in the middle of the arguments.
+fn is_cut_off_call(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_lowercase();
+    text.contains("failed to parse tool call") || (text.contains("tool call") && text.contains("parse error"))
 }
 
 /// The model's argument text as a JSON object. Empty text counts as `{}`.
