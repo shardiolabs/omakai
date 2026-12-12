@@ -26,7 +26,7 @@ const EXPECTED: [&str; 15] = [
 
 /// Skills whose tools are only reached through `find_tools` and `call_tool`. Every other
 /// skill must name one of the tools the model always has.
-const DEFERRED_ONLY: [&str; 3] = ["create-skill", "spaces", "vault"];
+const DEFERRED_ONLY: [&str; 2] = ["spaces", "vault"];
 
 fn skills_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
