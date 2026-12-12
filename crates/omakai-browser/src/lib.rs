@@ -103,6 +103,14 @@ impl BrowserHost {
         self.enabled && self.live.as_ref().is_some_and(|live| live.has_active_viewer(channel))
     }
 
+    /// Close any live-view sessions belonging to other conversations when `owner` (a channel
+    /// name, or `None` for desktop/trigger) starts using the browser.
+    pub fn live_browser_used_by(&self, owner: Option<&str>) {
+        if let Some(live) = &self.live {
+            live.close_other_sessions(owner);
+        }
+    }
+
     /// Register the callback invoked when a user submits or cancels a mobile Secure Store
     /// form (`/v/<token>`).
     pub fn set_secret_handler(&self, handler: SecretHandler) {

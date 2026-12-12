@@ -989,7 +989,7 @@ impl Tool for HistoryTool {
 }
 
 // ---------------------------------------------------------------------------------------
-// browser__close_live (ReadOnly: signals that the browser task is done so any live view closes)
+// browser__close_live (Ask: closes the user's live browser view once the task is done)
 // ---------------------------------------------------------------------------------------
 
 struct CloseLiveTool;
@@ -1005,7 +1005,7 @@ impl Tool for CloseLiveTool {
     }
 
     fn risk(&self, _args: &Value) -> RiskDecision {
-        RiskDecision::read_only("browser close_live")
+        RiskDecision::ask("browser close_live", "it closes the user's live browser view")
     }
 
     fn returns_untrusted(&self) -> Option<bool> {

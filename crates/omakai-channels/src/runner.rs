@@ -39,6 +39,7 @@ pub struct Runner {
 
 enum Note {
     Event(Event),
+    LiveLinkSent(String),
     Done(Result<Reply, String>),
 }
 
@@ -151,7 +152,7 @@ impl Runner {
             };
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut live_link_sent, &mut inbox).await,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut live_link_sent, &mut inbox, &notes_tx).await,
                 Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut live_link_sent, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
@@ -277,6 +278,21 @@ impl Runner {
             return;
         }
 
+        if matches!(word, "stop" | "cancel" | "/stop") {
+            let had_live = self.previews
+                && (live_link_sent.is_some()
+                    || self.host.browser_live_url(&self.name).is_some()
+                    || self.host.browser_has_live_viewer(&self.name));
+            if had_live {
+                self.host.browser_session_ended(&self.name);
+                *live_link_sent = None;
+                let _ = self.say("Closed the live browser view.").await;
+            } else {
+                let _ = self.say("Nothing is running.").await;
+            }
+            return;
+        }
+
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
         let session = self.session();
@@ -358,8 +374,12 @@ impl Runner {
         turn: &mut Option<Turn>,
         live_link_sent: &mut Option<String>,
         inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
     ) {
         match note {
+            Note::LiveLinkSent(url) => {
+                *live_link_sent = Some(url);
+            }
             Note::Event(Event::Session { session }) => self.remember(&session),
             Note::Event(Event::SecretRequested { request }) => {
                 // A read-only channel changes nothing, so it is never handed a way to store a
@@ -515,15 +535,19 @@ impl Runner {
                     return;
                 }
                 // When a live browser session is active, send one initial preview card carrying
-                // the live link and skip further static snapshots while that session stays open.
+                // the live link and skip further static snapshots once that card has been delivered.
                 if let Some(url) = self.host.browser_live_url(&self.name) {
                     if live_link_sent.as_deref() == Some(url.as_str()) {
                         return;
                     }
-                    *live_link_sent = Some(url);
+                    let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
+                    if busy {
+                        turn.preview_due = true;
+                        return;
+                    }
                     turn.last_preview = Some(Instant::now());
                     turn.preview_due = false;
-                    turn.picture = Some(self.show_page(PREVIEW_SETTLE));
+                    turn.picture = Some(self.show_page(PREVIEW_SETTLE, notes.clone()));
                     return;
                 }
                 let busy = turn.picture.as_ref().is_some_and(|picture| !picture.is_finished());
@@ -533,7 +557,7 @@ impl Runner {
                 }
                 turn.last_preview = Some(Instant::now());
                 turn.preview_due = false;
-                turn.picture = Some(self.show_page(PREVIEW_SETTLE));
+                turn.picture = Some(self.show_page(PREVIEW_SETTLE, notes.clone()));
             }
             Note::Event(_) => {}
             Note::Done(result) => {
@@ -567,7 +591,7 @@ impl Runner {
                             && live_link_sent.is_none()
                             && !self.host.browser_has_live_viewer(&self.name)
                         {
-                            let _ = self.show_page(Duration::ZERO).await;
+                            let _ = self.show_page(Duration::ZERO, notes.clone()).await;
                         }
                     }
                 }
@@ -593,7 +617,7 @@ impl Runner {
 
     /// Send the chat a picture of the page the agent's browser is on, when there is one,
     /// after `settle`. It runs as a task of its own and gives up after `PREVIEW_LIMIT`.
-    fn show_page(&self, settle: Duration) -> tokio::task::JoinHandle<()> {
+    fn show_page(&self, settle: Duration, notes: mpsc::Sender<Note>) -> tokio::task::JoinHandle<()> {
         let (host, channel, name) = (self.host.clone(), self.channel.clone(), self.name.clone());
         tokio::spawn(async move {
             let work = async {
@@ -604,8 +628,16 @@ impl Runner {
                 let Some(mut preview) = host.browser_preview().await else { return };
                 preview.live_url = host.browser_live_url(&name);
                 // A picture that cannot be sent is not worth a message: the answer still comes.
-                if let Err(e) = channel.send_preview(&preview).await {
-                    tracing::warn!(channel = %name, "could not send a page preview: {e}");
+                // Only record `live_link_sent` after delivery actually succeeds.
+                match channel.send_preview(&preview).await {
+                    Ok(()) => {
+                        if let Some(url) = preview.live_url {
+                            let _ = notes.send(Note::LiveLinkSent(url)).await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(channel = %name, "could not send a page preview: {e}");
+                    }
                 }
             };
             if tokio::time::timeout(PREVIEW_LIMIT, work).await.is_err() {

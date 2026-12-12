@@ -512,6 +512,10 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
+        let browser_owner = match &origin {
+            Origin::Channel(ch) => Some(ch.clone()),
+            Origin::Desktop | Origin::Trigger => None,
+        };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
             && !p.hub.begin_origin(session, is_channel)
@@ -538,6 +542,11 @@ impl Daemon {
                 p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
+            }
+            if let Event::ToolStarted { ref tool, .. } = event
+                && tool.starts_with("browser__")
+            {
+                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
             let _ = out.send(Frame::Event { id, event }).await;

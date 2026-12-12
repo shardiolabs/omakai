@@ -135,13 +135,22 @@ btnControl.addEventListener("click", async () => {
 btnStop.addEventListener("click", async () => {
   btnStop.disabled = true;
   try {
-    await post("/stop", {});
-  } catch (_) {}
-  inControl = false;
-  isRunning = false;
-  ended = true;
-  updateUi("Closed", "");
-  try { window.close(); } catch (_) {}
+    const res = await post("/stop", {});
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      subEl.textContent = data.error || "Could not close live view. Try again.";
+      btnStop.disabled = false;
+      return;
+    }
+    inControl = false;
+    isRunning = false;
+    ended = true;
+    updateUi("Closed", "");
+    try { window.close(); } catch (_) {}
+  } catch (_) {
+    subEl.textContent = "Could not reach Omakai. Try again.";
+    btnStop.disabled = false;
+  }
 });
 
 function sendTapAt(clientX, clientY) {

@@ -825,3 +825,27 @@ async fn has_active_viewer_tracks_open_live_page_per_channel() {
 
     live.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn another_conversation_using_the_browser_closes_previous_idle_live_link() {
+    let live = start();
+    let (_cancel_a, url_a) = live.turn("whatsapp", true);
+    assert_eq!(live.get(&url_a).await, 200);
+    // WhatsApp's turn finishes, leaving its persistent live link open while idle.
+    live.server.turn_ended("whatsapp");
+    assert_eq!(live.get(&url_a).await, 200);
+
+    // A second channel starting a turn revokes WhatsApp's idle persistent link immediately.
+    let (_cancel_b, url_b) = live.turn("telegram", true);
+    assert_eq!(live.get(&url_a).await, 403, "idle channel A link must close when channel B starts");
+    assert_eq!(live.get(&url_b).await, 200);
+
+    // Telegram finishes its turn; then a desktop/trigger turn drives the browser (`None`),
+    // which revokes Telegram's idle link as well.
+    live.server.turn_ended("telegram");
+    assert_eq!(live.get(&url_b).await, 200);
+    live.server.close_other_sessions(None);
+    assert_eq!(live.get(&url_b).await, 403, "desktop browser activity must close idle channel links");
+
+    live.server.shutdown().await;
+}

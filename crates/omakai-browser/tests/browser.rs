@@ -519,7 +519,7 @@ async fn risk_tiers_enforce_read_only_ask_and_scheme_deny() {
 
     assert_eq!(find_tool(&host, "browser__tabs").await.risk(&json!({})).risk, Risk::ReadOnly);
     assert_eq!(find_tool(&host, "browser__snapshot").await.risk(&json!({})).risk, Risk::ReadOnly);
-    assert_eq!(find_tool(&host, "browser__close_live").await.risk(&json!({})).risk, Risk::ReadOnly);
+    assert_eq!(find_tool(&host, "browser__close_live").await.risk(&json!({})).risk, Risk::Ask);
 
     let nav = find_tool(&host, "browser__navigate").await;
     assert_eq!(nav.risk(&json!({ "url": "https://example.com" })).risk, Risk::Ask);

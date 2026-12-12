@@ -456,11 +456,15 @@ impl LiveServer {
 
     /// A channel turn began. Reuses the channel's active live-view link across turns in the
     /// same conversation (extending its expiry), or starts a fresh session if none is active.
+    /// Any other channel's idle persistent link is closed so one chat never watches another's work.
     pub(crate) fn turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
         let now = Instant::now();
         lock(&self.shared.secrets).retain(|s| s.owner != owner);
-        {
+        let dropped_other_idle = {
             let mut turns = lock(&self.shared.turns);
+            let before = turns.len();
+            turns.retain(|t| t.owner == owner || t.cancel.is_some());
+            let dropped = turns.len() != before;
             if let Some(existing) = turns
                 .iter_mut()
                 .find(|t| t.owner == owner && t.alive() && t.link.as_ref().is_none_or(|l| l.expires_at > now))
@@ -480,7 +484,46 @@ impl LiveServer {
                     viewer_until: None,
                 });
             }
+            dropped
+        };
+        if dropped_other_idle {
+            let release = {
+                let turns = lock(&self.shared.turns);
+                lock(&self.shared.control)
+                    .as_ref()
+                    .is_some_and(|c| !turns.iter().any(|t| t.owner == c.owner))
+            };
+            if release {
+                self.shared.release_control();
+            }
+            self.shared.frames_tx.send_modify(|f| f.preview = None);
         }
+        self.shared.broadcast_meta();
+    }
+
+    /// Close every live-view session not owned by `keep_owner` (or all of them when `None`,
+    /// e.g. when a desktop or trigger turn starts driving the browser) so an idle persistent link
+    /// can never observe or control another conversation's browser activity.
+    pub(crate) fn close_other_sessions(&self, keep_owner: Option<&str>) {
+        let removed_any = {
+            let mut turns = lock(&self.shared.turns);
+            let before = turns.len();
+            match keep_owner {
+                Some(keep) => turns.retain(|t| t.owner == keep),
+                None => turns.clear(),
+            }
+            turns.len() != before
+        };
+        if !removed_any {
+            return;
+        }
+        let release = lock(&self.shared.control)
+            .as_ref()
+            .is_some_and(|c| Some(c.owner.as_str()) != keep_owner);
+        if release {
+            self.shared.release_control();
+        }
+        self.shared.frames_tx.send_modify(|f| f.preview = None);
         self.shared.broadcast_meta();
     }
 

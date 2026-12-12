@@ -1802,3 +1802,22 @@ async fn skips_chat_snapshots_while_live_viewer_is_active() {
     );
     s.stop.cancel();
 }
+
+#[tokio::test]
+async fn idle_stop_closes_open_live_browser_view_without_starting_a_turn() {
+    let mut s = start_with(false, true);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    *s.daemon.live_viewer_active.lock().unwrap() = true;
+
+    s.say("browse");
+    assert_eq!(s.next().await, "echo: browse");
+    let before = s.daemon.ended_sessions.lock().unwrap().len();
+    let turns_before = s.daemon.prompts.lock().unwrap().len();
+
+    // Sending `stop` while idle closes the persistent live link without starting a model turn.
+    s.say("stop");
+    assert_eq!(s.next().await, "Closed the live browser view.");
+    assert_eq!(s.daemon.ended_sessions.lock().unwrap().len(), before + 1);
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), turns_before);
+    s.stop.cancel();
+}
