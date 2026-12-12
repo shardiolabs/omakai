@@ -5,9 +5,9 @@
 //!   `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`,
 //!   `skill__list`, `skill__show`, `skill__reload`, `trigger__list`, `trigger__show`, `trigger__log`.
 //! - Validated mutations (`Risk::Ask` / `ask_always`): `model__keep`, `mcp__enable`,
-//!   `mcp__disable`, `mcp__remove`, `site__remove`, `skill__write`, `skill__enable`,
-//!   `skill__disable`, `skill__remove`, `trigger__add`, `trigger__enable`,
-//!   `trigger__disable`, `trigger__remove`, `trigger__run`.
+//!   `mcp__disable`, `mcp__remove`, `channel__send_image`, `channel__send_file`, `site__remove`,
+//!   `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, `trigger__add`,
+//!   `trigger__enable`, `trigger__disable`, `trigger__remove`, `trigger__run`.
 //!
 //! Intentionally NOT exposed as model tools: `yolo`, `approve`, `daemon`, `model use/stop`,
 //! `channel add/remove/approvals`, `mcp add/login/secret`, and `vault add/remove/totp`.
@@ -132,6 +132,8 @@ impl ToolProvider for SelfTools {
             Arc::new(McpSetEnabledTool { deps: d.clone(), enable: false }),
             Arc::new(McpRemoveTool(d.clone())),
             Arc::new(ChannelListTool(d.clone())),
+            Arc::new(ChannelSendImageTool(d.clone())),
+            Arc::new(ChannelSendFileTool(d.clone())),
             Arc::new(SiteListTool(d.clone())),
             Arc::new(SiteRemoveTool(d.clone())),
             Arc::new(SkillListTool(d.clone())),
@@ -665,6 +667,411 @@ impl Tool for ChannelListTool {
             })
             .collect();
         ToolOutput::ok(lines.join("\n"))
+    }
+}
+
+const MAX_BATCH_IMAGES: usize = 10;
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn private_secret_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from("/etc/shadow"),
+        PathBuf::from("/etc/gshadow"),
+        PathBuf::from("/etc/sudoers"),
+        PathBuf::from("/etc/sudoers.d"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        paths::config_dir().join("channels"),
+        paths::config_dir().join("vault"),
+        paths::state_dir().join("channels"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join(".ssh"));
+        roots.push(home.join(".gnupg"));
+        roots.push(home.join(".aws"));
+        roots.push(home.join(".kube"));
+        roots.push(home.join(".config/omakai/channels"));
+        roots.push(home.join(".config/omakai/vault"));
+        roots.push(home.join(".local/state/omakai/channels"));
+    }
+    roots
+}
+
+fn is_private_secret_path(path: &Path) -> bool {
+    let roots = private_secret_roots();
+    let cleaned = lexically_clean(path);
+    let canonical = std::fs::canonicalize(path).ok();
+    for root in &roots {
+        let root_clean = lexically_clean(root);
+        if cleaned.starts_with(&root_clean) {
+            return true;
+        }
+        if let Some(ref c) = canonical {
+            let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root_clean.clone());
+            if c.starts_with(&root_canon) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp")
+    )
+}
+
+fn has_supported_image_magic(head: &[u8]) -> bool {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if head.len() >= 8 && head[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return true;
+    }
+    // JPEG: FF D8 FF
+    if head.len() >= 3 && head[..3] == [0xFF, 0xD8, 0xFF] {
+        return true;
+    }
+    // WebP: RIFF....WEBP
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
+
+fn validate_image_file(path: &Path) -> std::result::Result<(), String> {
+    if is_private_secret_path(path) {
+        return Err(format!("refusing to send private credential path `{}`", path.display()));
+    }
+    if !is_supported_image_ext(path) {
+        return Err(format!(
+            "`{}` is not a supported image (expected .png, .jpg, .jpeg, or .webp)",
+            path.display()
+        ));
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+    let mut head = [0u8; 16];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if !has_supported_image_magic(&head[..n]) {
+        return Err(format!(
+            "`{}` does not have a valid PNG, JPEG, or WebP header",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn collect_image_paths(args: &Value) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    if let Some(p) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(expand_user_path(p));
+    }
+    if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+        for v in arr {
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("each entry in `paths` must be a non-empty file path string".into());
+            };
+            out.push(expand_user_path(s));
+        }
+    }
+    if out.is_empty() {
+        return Err("provide `path` or `paths` with at least one local image file".into());
+    }
+    if out.len() > MAX_BATCH_IMAGES {
+        return Err(format!(
+            "at most {MAX_BATCH_IMAGES} images can be sent in one call (got {})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn resolve_target_channel(
+    deps: &SelfDeps,
+    explicit: Option<&str>,
+    session_id: &str,
+) -> std::result::Result<String, String> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_server_name(name) {
+            return Err(format!("invalid channel name `{name}`"));
+        }
+        return Ok(name.to_string());
+    }
+    if let Ok(Some(rec)) = deps.store.session(session_id)
+        && let Some(ch) = rec.origin.strip_prefix("channel:")
+        && !ch.is_empty()
+    {
+        return Ok(ch.to_string());
+    }
+    let available: Vec<String> = deps
+        .channels
+        .get()
+        .map(|m| m.list().into_iter().filter(|c| c.enabled).map(|c| c.name).collect())
+        .unwrap_or_default();
+    if available.is_empty() {
+        Err("This conversation is not on a chat channel and no channels are configured. Add one with `omakai channel add <whatsapp|telegram>`.".into())
+    } else {
+        Err(format!(
+            "This conversation is not on a chat channel. Pass `channel` explicitly (available: {}).",
+            available.join(", ")
+        ))
+    }
+}
+
+struct ChannelSendImageTool(Arc<SelfDeps>);
+
+#[async_trait]
+impl Tool for ChannelSendImageTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "channel__send_image".into(),
+            description: "Send one or more local images (.png, .jpg, .jpeg, .webp; up to 10) directly into a chat channel (Telegram or WhatsApp). Omit `channel` to send to the current chat.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a single local image file" },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Up to 10 local image file paths to send in order"
+                    },
+                    "caption": { "type": "string", "description": "Optional caption (applied to the image, or to the first image when sending multiple)" },
+                    "channel": { "type": "string", "description": "Target channel name from `channel__list`; omit to send to the active chat" }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        if let Some(ch) = args.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            && !valid_server_name(ch)
+        {
+            return RiskDecision::deny("channel send image", format!("invalid channel name `{ch}`"));
+        }
+        let paths = match collect_image_paths(args) {
+            Ok(p) => p,
+            Err(e) => return RiskDecision::deny("channel send image", e),
+        };
+        for p in &paths {
+            if is_private_secret_path(p) {
+                return RiskDecision::deny(
+                    "channel send image",
+                    format!("refusing to send private credential path `{}`", p.display()),
+                );
+            }
+            if !is_supported_image_ext(p) {
+                return RiskDecision::deny(
+                    "channel send image",
+                    format!(
+                        "`{}` is not a supported image (.png, .jpg, .jpeg, .webp)",
+                        p.display()
+                    ),
+                );
+            }
+        }
+        let target = args
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("current chat");
+        let summary = if paths.len() == 1 {
+            format!("send image `{}` to {target}", paths[0].display())
+        } else {
+            format!("send {} images to {target}", paths.len())
+        };
+        RiskDecision::ask(summary, "it uploads local image(s) to the external chat channel")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let paths = match collect_image_paths(&args) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let channel = match resolve_target_channel(
+            &self.0,
+            args.get("channel").and_then(Value::as_str),
+            &ctx.session,
+        ) {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::error(e),
+        };
+        for p in &paths {
+            if let Err(e) = validate_image_file(p) {
+                return ToolOutput::error(e);
+            }
+        }
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mut sent = Vec::with_capacity(paths.len());
+        for (i, p) in paths.iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                return ToolOutput::error("cancelled");
+            }
+            let cap = if paths.len() == 1 || (i == 0 && !caption.is_empty()) {
+                caption.to_string()
+            } else {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if let Err(e) = omakai_channels::send_image_to(&channel, p, &cap).await {
+                return ToolOutput::error(format!(
+                    "failed to send `{}` to `{channel}`: {e:#}",
+                    p.display()
+                ));
+            }
+            sent.push(p.display().to_string());
+        }
+        if sent.len() == 1 {
+            ToolOutput::ok(format!("Sent image `{}` to channel `{channel}`.", sent[0]))
+        } else {
+            ToolOutput::ok(format!(
+                "Sent {} images to channel `{channel}`:\n{}",
+                sent.len(),
+                sent.join("\n")
+            ))
+        }
+    }
+}
+
+struct ChannelSendFileTool(Arc<SelfDeps>);
+
+#[async_trait]
+impl Tool for ChannelSendFileTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "channel__send_file".into(),
+            description: "Send a local file or document directly into a chat channel (Telegram or WhatsApp). Omit `channel` to send to the current chat.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the local file to send" },
+                    "caption": { "type": "string", "description": "Optional caption shown with the file" },
+                    "channel": { "type": "string", "description": "Target channel name from `channel__list`; omit to send to the active chat" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        if let Some(ch) = args.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            && !valid_server_name(ch)
+        {
+            return RiskDecision::deny("channel send file", format!("invalid channel name `{ch}`"));
+        }
+        let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return RiskDecision::deny("channel send file", "missing `path`");
+        };
+        let path = expand_user_path(raw);
+        if is_private_secret_path(&path) {
+            return RiskDecision::deny(
+                "channel send file",
+                format!("refusing to send private credential path `{}`", path.display()),
+            );
+        }
+        let target = args
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("current chat");
+        RiskDecision::ask_always(
+            format!("send file `{}` to {target}", path.display()),
+            "it uploads a local file to the external chat channel",
+        )
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return ToolOutput::error("missing `path`");
+        };
+        let path = expand_user_path(raw);
+        if is_private_secret_path(&path) {
+            return ToolOutput::error(format!(
+                "refusing to send private credential path `{}`",
+                path.display()
+            ));
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => return ToolOutput::error(format!("cannot read `{}`: {e}", path.display())),
+        };
+        if !meta.is_file() {
+            return ToolOutput::error(format!("`{}` is not a regular file", path.display()));
+        }
+        let channel = match resolve_target_channel(
+            &self.0,
+            args.get("channel").and_then(Value::as_str),
+            &ctx.session,
+        ) {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match omakai_channels::send_file_to(&channel, &path, caption).await {
+            Ok(()) => ToolOutput::ok(format!("Sent file `{}` to channel `{channel}`.", path.display())),
+            Err(e) => ToolOutput::error(format!(
+                "failed to send `{}` to `{channel}`: {e:#}",
+                path.display()
+            )),
+        }
     }
 }
 
@@ -1863,5 +2270,41 @@ mod tests {
         assert_eq!(add_risk.risk, Risk::Ask);
         assert!(add_risk.always_ask);
         assert_eq!(tadd.risk(&json!({"name": "bad name", "at": "08:00", "remind": "x"})).risk, Risk::Deny);
+
+        // Channel media tools: risk classification, private-path block, magic-byte validation,
+        // and active-channel default from session origin.
+        let send_img = find("channel__send_image");
+        assert_eq!(send_img.risk(&json!({})).risk, Risk::Deny);
+        assert_eq!(send_img.risk(&json!({"path": "/etc/shadow"})).risk, Risk::Deny);
+        assert_eq!(send_img.risk(&json!({"path": "~/.ssh/id_ed25519.png"})).risk, Risk::Deny);
+        assert_eq!(send_img.risk(&json!({"path": "/tmp/notes.txt"})).risk, Risk::Deny);
+        let too_many: Vec<String> = (0..11).map(|i| format!("/tmp/img{i}.png")).collect();
+        assert_eq!(send_img.risk(&json!({"paths": too_many})).risk, Risk::Deny);
+
+        let fake_png = dir.path().join("fake.png");
+        std::fs::write(&fake_png, b"not a real png").unwrap();
+        assert_eq!(send_img.risk(&json!({"path": fake_png})).risk, Risk::Ask);
+        let bad_img = send_img
+            .call(json!({"path": fake_png, "channel": "whatsapp"}), &ctx)
+            .await;
+        assert!(bad_img.is_error && bad_img.content.contains("valid PNG, JPEG, or WebP"), "{}", bad_img.content);
+
+        let send_file = find("channel__send_file");
+        assert_eq!(send_file.risk(&json!({"path": "/etc/shadow"})).risk, Risk::Deny);
+        let file_risk = send_file.risk(&json!({"path": "/tmp/report.pdf"}));
+        assert_eq!(file_risk.risk, Risk::Ask);
+        assert!(file_risk.always_ask);
+
+        // Session origin "channel:whatsapp" resolves automatically when `channel` is omitted.
+        let wa_sess = self_tools
+            .inner
+            .store
+            .create_session("sys", &[], &omakai_agent::Origin::Channel("whatsapp".into()))
+            .unwrap();
+        assert_eq!(
+            resolve_target_channel(&self_tools.inner, None, &wa_sess.id).unwrap(),
+            "whatsapp"
+        );
+        assert!(resolve_target_channel(&self_tools.inner, None, &ctx.session).is_err());
     }
 }

@@ -66,7 +66,7 @@ MCP servers add external tools (GitHub, Linear, databases). None is installed by
 ## Sites, channels, triggers, skills
 
 - Allowed web sites: inspect with `site__list`; revoke with `call_tool: {"name": "site__remove", "arguments": {"site": "<host>"}}`.
-- External chat channels (Telegram, WhatsApp): inspect with `channel__list`. Adding, removing, or changing channel approvals is done by the user (`omakai channel add|remove|approvals`).
+- External chat channels (Telegram, WhatsApp): inspect with `channel__list`. Send local images or files directly into the active chat with `channel__send_image` (`path` or `paths`) and `channel__send_file` (`path`; omit `channel` for the current chat). Adding, removing, or changing channel approvals is done by the user (`omakai channel add|remove|approvals`).
 - Triggers (schedules): list with `trigger__list`; to add, edit or inspect logs, `load_skill: manage-triggers`.
 - Skills: list with `skill__list`; to create, edit or remove one, `load_skill: create-skill`.
 - Spaces and artifacts: when enabled, `load_skill: spaces`.

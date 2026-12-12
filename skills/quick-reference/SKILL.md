@@ -79,6 +79,7 @@ Omakai itself (reads need no approval; use `call_tool`, never `shell: omakai ...
 - `call_tool: {"name": "skill__list", "arguments": {}}` (reload: `skill__reload`; create/edit: load `create-skill`)
 - `call_tool: {"name": "mcp__list", "arguments": {}}` (presets: `mcp__catalog`)
 - `call_tool: {"name": "channel__list", "arguments": {}}`, `call_tool: {"name": "site__list", "arguments": {}}`
+- Send image(s) or a file into chat: `call_tool: {"name": "channel__send_image", "arguments": {"path": "<path>", "caption": "<text>"}}` (or `"paths": [...]` for up to 10 images; omit `channel` to send to the current chat; files: `channel__send_file`)
 - `shell: omakai doctor` (check that Omakai's whole setup is healthy)
 - User-only (tell the user to type in a terminal): `omakai model use <name>`, `omakai model stop`, `omakai yolo on|off`, `omakai daemon restart`.
 
