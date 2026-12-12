@@ -54,6 +54,11 @@ impl Tool for LoadSkill {
         };
 
         let wanted = normalize(asked);
+        // A skill whose feature is off is answered about in the daemon's own words, the
+        // same ones the skill tools and `omakai skill` use for it.
+        if let Some(refusal) = self.source.refusal(asked).or_else(|| self.source.refusal(&wanted)) {
+            return ToolOutput::error(refusal);
+        }
         if self.source.is_disabled(asked) {
             return ToolOutput::error(format!(
                 "The skill '{asked}' is disabled. Re-enable it with: omakai skill enable {asked}"
@@ -83,7 +88,9 @@ impl Tool for LoadSkill {
         };
 
         match self.source.load(&meta.name) {
-            Ok(body) => ToolOutput::ok(cut(body, &meta.path)),
+            // A skill that did not ship with Omakai is stored text like any other: an
+            // earlier session may have written it, so reading it taints this one.
+            Ok(body) => ToolOutput::ok(cut(body, &meta.path)).with_untrusted(self.source.untrusted(&meta.name)),
             Err(e) => ToolOutput::error(format!("Could not load the skill '{}': {e}", meta.name)),
         }
     }

@@ -31,4 +31,17 @@ pub trait SkillSource: Send + Sync {
     fn approval_policy(&self, _name: &str) -> Option<String> {
         None
     }
+    /// Whether the text of `name` was written by someone other than Omakai: a skill the
+    /// user, a community or another program put on disk, which a session that had read
+    /// untrusted content may have written. Loading one taints the session, as reading
+    /// any stored text does. Skills that ship with Omakai are not.
+    fn untrusted(&self, _name: &str) -> bool {
+        false
+    }
+    /// What to answer instead of loading `name`, when the skill belongs to a feature that
+    /// is turned off and the answer should say so. `None` for every other name, so a
+    /// skill that must read as missing is answered like any unknown name.
+    fn refusal(&self, _name: &str) -> Option<String> {
+        None
+    }
 }

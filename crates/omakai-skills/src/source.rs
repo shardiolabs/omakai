@@ -517,6 +517,10 @@ impl SkillSource for Skills {
         }
         st.skills.get(name).and_then(|s| s.approval_policy.clone())
     }
+
+    fn untrusted(&self, name: &str) -> bool {
+        self.read().skills.get(name).is_some_and(|s| s.origin != SkillOrigin::Bundled)
+    }
 }
 
 fn list_all_from(state: &State) -> Vec<SkillInfo> {

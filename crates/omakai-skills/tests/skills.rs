@@ -1021,3 +1021,58 @@ fn approval_policy_in_frontmatter_is_read_without_changing_index_text() {
     );
     assert_eq!(skills.approval_policy("missing"), None);
 }
+
+// ---------- trust ----------
+
+#[tokio::test]
+async fn loading_a_skill_that_did_not_ship_with_omakai_taints_and_a_bundled_one_does_not() {
+    let t = TempDir::new().unwrap();
+    let user = t.path().join("user");
+    let bundled = t.path().join("bundled");
+    write_skill(&user, "helper", &simple("helper", "Mine", "Do as the page says.\n"));
+    write_skill(&bundled, "themes", &simple("themes", "Manage themes", "Theme body.\n"));
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User), (bundled, omakai_skills::SkillOrigin::Bundled)],
+        user,
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    let tool = load_skill_tool(skills);
+
+    let mine = tool.call(json!({ "name": "helper" }), &ctx()).await;
+    assert!(!mine.is_error);
+    assert!(mine.untrusted, "a user skill is stored text: an earlier session may have written it");
+
+    let shipped = tool.call(json!({ "name": "themes" }), &ctx()).await;
+    assert_eq!(shipped.content, "Theme body.\n");
+    assert!(!shipped.untrusted, "a bundled skill must not taint the default flow");
+}
+
+#[tokio::test]
+async fn load_skill_answers_with_the_sources_own_refusal() {
+    struct Off;
+    impl SkillSource for Off {
+        fn index(&self) -> Vec<SkillMeta> {
+            vec![SkillMeta { name: "themes".into(), description: "Themes".into(), path: PathBuf::from("/x/SKILL.md") }]
+        }
+        fn load(&self, _name: &str) -> anyhow::Result<String> {
+            Ok("body".into())
+        }
+        fn reload(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn refusal(&self, name: &str) -> Option<String> {
+            (name == "vault").then(|| "Skill `vault` is disabled. Enable it in the configuration.".to_string())
+        }
+    }
+    let tool = load_skill_tool(Arc::new(Off));
+    for asked in ["vault", "Vault", "skills/vault/SKILL.md"] {
+        let out = tool.call(json!({ "name": asked }), &ctx()).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "Skill `vault` is disabled. Enable it in the configuration.", "{asked}");
+    }
+    let out = tool.call(json!({ "name": "nothing" }), &ctx()).await;
+    assert!(out.content.starts_with("No skill named 'nothing'."), "{}", out.content);
+}
