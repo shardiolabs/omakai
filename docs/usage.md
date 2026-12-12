@@ -2,7 +2,7 @@
 
 ## Ways to ask
 
-**Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval and sleep switches, and your triggers.
+**Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval mode, the sleep switch, and your triggers.
 
 **Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
 
@@ -16,6 +16,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/new` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/status` | what is running |
+| `/mode ask` / `auto` / `yolo` | choose how changes are approved; see [auto mode](#auto-mode) |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
@@ -24,7 +25,7 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 | `/triggers` / `/schedule` | a window with the triggers in the chat, to pause, run or remove one; the list in the widget (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
-| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|yolo\|read-only`) |
+| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|auto\|yolo\|read-only`) |
 | `/doctor` | check the setup |
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
@@ -68,9 +69,31 @@ omakai yolo off    # ask again
 omakai yolo        # show which
 ```
 
-The same switch is in the widget's right-click menu. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
+The same choice is in the widget's Settings. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
 Yolo covers the [channels](channels.md) too: while it is on, a request from a chat is not asked about either. A channel set to `read-only` still refuses every change. Each channel also has its own mode: `omakai channel approvals <name> yolo` (skip asking in that chat only), `ask` (ask, unless yolo is on), or `read-only` (refuse all changes).
+
+## Auto mode
+
+```
+omakai mode auto   # let a decision model answer plain steps
+omakai mode ask    # ask about every change (the default)
+omakai mode yolo   # the same as: omakai yolo on
+omakai mode        # show which
+```
+
+Between asking about everything and asking about nothing. In auto mode a second, small model (a CapyCTL decision deployment, set under `[approvals.decision]` in [`config.toml`](configuration.md)) is shown the step and what you asked for. When it is confident the step is what you asked for and harmless, the step runs; otherwise you are asked as usual. If that model is missing, slow or unsure, you are asked.
+
+You are always asked yourself, never the decision model, about:
+
+- anything that always asks even with yolo on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, an MCP tool set to `always_ask`
+- every change once the conversation has read a web page or MCP output
+- anything run as root
+- a command that names Omakai itself or its files (`omakai mode`, `omakai mcp`, `omakai skill`, its settings, state and skills directories), that schedules something (`crontab`, `at`, `systemctl --user enable`), or that touches a shell startup file, `~/.ssh` or `~/.config/systemd`
+
+What Omakai refuses outright stays refused. Triggers and read-only channels never use the decision model. You can give it rules of your own: see [a skill as the rules for auto mode](skills.md#a-skill-as-the-rules-for-auto-mode).
+
+The widget's Settings list the three modes; pick one. A channel is set on the computer with `omakai channel approvals <name> auto`, never from the chat.
 
 ## Sessions
 

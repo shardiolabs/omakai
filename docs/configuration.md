@@ -52,7 +52,7 @@ channel_timeout_secs = 0       # the same for a question asked in a channel (0 =
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
 mode = "ask"                   # "ask" (default), "auto" (decision model via CapyCTL), or "yolo"
 yolo = false                   # legacy alias for mode = "yolo"
-ask_after_untrusted = true     # keep asking after reading MCP or browser tool output when yolo or session-allow is on; in auto mode the decision model evaluates tainted steps under a stricter confidence threshold (at least 0.88)
+ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on (auto mode always asks you after such output, whatever this says)
 
 [approvals.decision]
 model = "clef-flash-q4km-8gib" # CapyCTL deployment name queried at POST /v1/systemone in auto mode
@@ -60,7 +60,7 @@ base_url = ""                  # optional inference URL override; empty uses [ca
 # api_key_file = "~/.local/state/capyctl/identity/credentials"  # empty uses [capyctl] api_key_file
 min_allow_probability = 0.85   # minimum calibrated P(allow) to run without asking (always fails closed)
 timeout_secs = 15              # timeout per decision call; timeouts fall back to asking
-policy_skill = ""              # optional skill name whose instructions/approval_policy guide auto mode
+policy_skill = ""              # a skill of yours whose rules guide auto mode; no other skill is used. Over 800 bytes, every step asks instead
 
 [skills]
 include_omarchy = false        # also load the skills Omarchy ships for coding agents

@@ -749,6 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn the_approval_mode_works_across_versions() {
+        for (mode, word) in [(ApprovalMode::Ask, "ask"), (ApprovalMode::Auto, "auto"), (ApprovalMode::Yolo, "yolo")] {
+            let request = Request { id: 9, call: Call::Mode { mode } };
+            let wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(wire, serde_json::json!({"id": 9, "method": "mode", "params": {"mode": word}}));
+            assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), request);
+            assert_eq!(ApprovalMode::parse(word), Some(mode));
+            assert_eq!(mode.as_str(), word);
+        }
+        // A mode this version does not know is an error, never a guess at a looser one.
+        assert!(serde_json::from_str::<Request>(r#"{"id":9,"method":"mode","params":{"mode":"anything"}}"#).is_err());
+        assert_eq!(ApprovalMode::parse("anything"), None);
+
+        // An older daemon's status has no `approval_mode`: it reads as `ask`, and `yolo`
+        // still says whether asking is off, so a client looks at both.
+        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[],"yolo":true}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert_eq!((status.approval_mode, status.yolo), (ApprovalMode::Ask, true));
+        // A new daemon's status keeps `yolo` for an older client and round-trips.
+        let new = Status { approval_mode: ApprovalMode::Auto, yolo: false, ..status };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!((&wire["approval_mode"], &wire["yolo"]), (&serde_json::json!("auto"), &serde_json::json!(false)));
+        assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), new);
+    }
+
+    #[test]
     fn a_client_cannot_name_where_its_turn_came_from() {
         // Whatever a client adds to a prompt, nothing about its origin or asking is read.
         let r: Request = serde_json::from_str(
