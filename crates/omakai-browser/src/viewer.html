@@ -156,16 +156,24 @@ function renderedRect() {
   };
 }
 
+function normalizedPoint(clientX, clientY) {
+  const box = renderedRect();
+  if (!box) return null;
+  if (clientX < box.left || clientX > box.left + box.width || clientY < box.top || clientY > box.top + box.height) return null;
+  return {
+    nx: Math.max(0, Math.min(1, (clientX - box.left) / box.width)),
+    ny: Math.max(0, Math.min(1, (clientY - box.top) / box.height)),
+    box,
+  };
+}
+
 function sendTapAt(clientX, clientY) {
   if (!inControl) {
     if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
     return;
   }
-  const box = renderedRect();
-  if (!box) return;
-  if (clientX < box.left || clientX > box.left + box.width || clientY < box.top || clientY > box.top + box.height) return;
-  const nx = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
-  const ny = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
+  const pt = normalizedPoint(clientX, clientY);
+  if (!pt) return;
   const stageRect = img.parentElement.getBoundingClientRect();
   ripple.style.left = (clientX - stageRect.left) + "px";
   ripple.style.top = (clientY - stageRect.top) + "px";
@@ -173,7 +181,7 @@ function sendTapAt(clientX, clientY) {
   void ripple.offsetWidth;
   ripple.classList.add("show");
   setTimeout(() => ripple.classList.remove("show"), 260);
-  sendInput({ kind: "click", nx, ny });
+  sendInput({ kind: "click", nx: pt.nx, ny: pt.ny });
 }
 
 img.addEventListener("click", (e) => {
@@ -181,20 +189,28 @@ img.addEventListener("click", (e) => {
   sendTapAt(e.clientX, e.clientY);
 });
 
-let wheelAccum = 0, wheelTimer = null;
+let wheelAccum = 0, wheelNx = 0.5, wheelNy = 0.5, wheelTimer = null;
 img.addEventListener("wheel", (e) => {
   if (!inControl) {
     if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
     return;
   }
   e.preventDefault();
-  wheelAccum += e.deltaY;
+  const pt = normalizedPoint(e.clientX, e.clientY);
+  const pageH = pt ? pt.box.height : (img.clientHeight || 800);
+  if (pt) {
+    wheelNx = pt.nx;
+    wheelNy = pt.ny;
+  }
+  const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? pageH : 1;
+  wheelAccum += e.deltaY * scale;
   if (!wheelTimer) {
     wheelTimer = setTimeout(() => {
       const dy = wheelAccum;
+      const nx = wheelNx, ny = wheelNy;
       wheelAccum = 0;
       wheelTimer = null;
-      if (dy !== 0) sendInput({ kind: "scroll", dy });
+      if (dy !== 0) sendInput({ kind: "scroll", dy, nx, ny });
     }, 50);
   }
 }, { passive: false });
@@ -207,12 +223,14 @@ img.addEventListener("touchstart", (e) => {
 
 img.addEventListener("touchmove", (e) => {
   if (!inControl || touchStartY === null || e.touches.length !== 1) return;
-  const y = e.touches[0].clientY;
+  const t = e.touches[0];
+  const y = t.clientY;
   const dy = touchStartY - y;
   if (Math.abs(dy) > 28) {
     touchMoved = true;
     touchStartY = y;
-    sendInput({ kind: "scroll", dy: dy * 2.5 });
+    const pt = normalizedPoint(t.clientX, y);
+    sendInput({ kind: "scroll", dy: dy * 2.5, nx: pt ? pt.nx : 0.5, ny: pt ? pt.ny : 0.5 });
   }
 }, { passive: true });
 

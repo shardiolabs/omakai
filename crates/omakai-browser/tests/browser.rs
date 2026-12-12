@@ -935,6 +935,10 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         "x.blob.core.windows.net",
         "x.cloudfront.net",
         "x.service.gov.uk",
+        "a.framer.ai",
+        "b.framer.ai",
+        "x.lovable.ai",
+        "x.replit.ai",
     ] {
         assert_eq!(site_of(&format!("https://{host_name}/")), Some(host_name.to_string()), "{host_name}");
     }
