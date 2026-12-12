@@ -78,6 +78,8 @@ struct Index {
     gpu_mib: Option<u32>,
     ram_mib: Option<u32>,
     download_mib: Option<u32>,
+    /// Listed and usable, but never the one Omakai suggests or starts by itself.
+    optional: bool,
     download: Download,
 }
 
@@ -107,6 +109,8 @@ pub struct Recipe {
     pub gpu_mib: Option<u32>,
     pub ram_mib: Option<u32>,
     pub download_mib: Option<u32>,
+    /// `optional = true` in `omakai.toml`: the user can pick it, Omakai never does.
+    pub optional: bool,
     /// Shell command that fetches the model, run in the recipe directory.
     pub download_command: Option<String>,
     /// Exists once the model is downloaded. `~` and paths relative to the recipe directory work.
@@ -146,6 +150,7 @@ impl Recipe {
             gpu_mib: index.gpu_mib.or_else(|| parse_mib(yaml.get("resources.gpu")?)),
             ram_mib: index.ram_mib.or_else(|| parse_mib(yaml.get("resources.ram")?)),
             download_mib: index.download_mib,
+            optional: index.optional,
             download_command: index.download.command.filter(|c| !c.trim().is_empty()),
             check_path,
             name,
@@ -193,6 +198,7 @@ impl Recipe {
             source: self.source.clone(),
             provider: "capyctl".into(),
             recommended: false,
+            optional: self.optional,
         }
     }
 }
