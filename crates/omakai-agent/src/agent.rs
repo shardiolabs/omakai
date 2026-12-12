@@ -453,6 +453,13 @@ impl Agent {
         prompt::system_prompt_with(&index, quick.as_deref(), budget)
     }
 
+    /// About how many tokens a new conversation holds before its first message: the
+    /// instructions and the tool list, at four bytes a token.
+    pub fn fixed_prompt_tokens(&self) -> u32 {
+        let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
+        u32::try_from((self.fresh_system_prompt().len() + tools_bytes) / 4).unwrap_or(u32::MAX)
+    }
+
     fn new_session(&self, origin: &Origin) -> Result<SessionRecord> {
         let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
         let system = self.fresh_system_prompt();

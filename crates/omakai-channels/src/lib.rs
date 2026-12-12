@@ -12,7 +12,7 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::{Manager, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
+pub use manager::{Manager, send_file_to, send_file_to_in_dirs, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
@@ -104,6 +104,12 @@ pub trait Channel: Send + Sync {
         } else {
             self.send(caption).await
         }
+    }
+    /// Send a file as it is (a PDF, a spreadsheet, an archive) with an optional caption.
+    /// The default is for a service that takes no files: it fails, because a caption sent
+    /// alone would read as if the file had arrived.
+    async fn send_file(&self, _mime: &str, _filename: &str, _bytes: &[u8], _caption: &str) -> Result<(), ChannelError> {
+        Err(ChannelError::Temporary("this kind of channel cannot send files".into()))
     }
     /// Called at the start of each new turn so channels can reset per-turn state (such as
     /// tracking a single in-place browser preview card).

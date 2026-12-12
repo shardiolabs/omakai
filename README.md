@@ -56,6 +56,7 @@ omakai doctor                     check the setup
 - [MCP servers](docs/mcp.md)
 - [Browser navigation](docs/browser.md): navigate pages, read snapshots, click and fill forms
 - [Credential vault](docs/vault.md): origin-bound secrets outside the model context
+- [Commands as root](docs/sudo.md): package installs, system updates and service restarts, when you turn it on
 - [Configuration](docs/configuration.md): every setting and file
 - [Benchmark](docs/benchmark.md): pass rates and speed by model, and what the skills add
 

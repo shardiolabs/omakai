@@ -7,6 +7,7 @@ mod client;
 mod commands;
 mod oneshot;
 mod render;
+mod sudo;
 mod triggers;
 mod tui;
 
@@ -132,6 +133,11 @@ enum Cmd {
     Vault {
         #[command(subcommand)]
         action: Option<VaultCmd>,
+    },
+    /// Let Omakai install packages, update the system and restart services as root: status, setup, remove
+    Sudo {
+        #[command(subcommand)]
+        action: Option<SudoCmd>,
     },
     /// Tell the daemon a question is coming, so the model reads ahead (used by the bar widget)
     #[command(hide = true)]
@@ -348,21 +354,34 @@ pub enum ChannelCmd {
     /// What a chat may change: `ask` (asks in the chat first), `yolo` (asks nothing) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
-    /// Send a message and/or image chart to an enabled channel (e.g. from a trigger)
-    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"")]
+    /// Send a message, a picture or a file to an enabled channel (e.g. from a trigger)
+    #[command(after_help = "Examples:\n  omakai channel send whatsapp \"Backup complete\"\n  omakai channel send whatsapp --image /tmp/memory.png \"Memory at 82% (13.1 / 16.0 GiB)\"\n  omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"")]
     Send {
         /// Configured channel name (e.g. whatsapp or telegram)
         name: String,
         /// Optional PNG, JPEG, or WebP image to attach (e.g. a generated chart)
         #[arg(long, value_name = "PATH")]
         image: Option<std::path::PathBuf>,
-        /// Message text (or image caption when --image is given)
+        /// Any file to send as it is, under its own name (a PDF, a spreadsheet, an archive)
+        #[arg(long, value_name = "PATH", conflicts_with = "image")]
+        file: Option<std::path::PathBuf>,
+        /// Message text (the caption when --image or --file is given)
         #[arg(value_name = "MESSAGE")]
         message: Vec<String>,
     },
     /// The older spelling of `approvals`: `on` is yolo, `off` is ask
     #[command(hide = true)]
     Yolo { name: String, mode: String },
+}
+
+#[derive(Subcommand)]
+pub enum SudoCmd {
+    /// Say whether Omakai may run anything as root
+    Status,
+    /// Install the root helper and its sudoers rule, and turn root on (asks for your password)
+    Setup,
+    /// Remove the root helper and its sudoers rule (asks for your password)
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -731,6 +750,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Artifact { action } => commands::artifact(action).await?,
         Cmd::Site { action } => commands::site(action).await?,
         Cmd::Vault { action } => commands::vault(action).await?,
+        Cmd::Sudo { action } => sudo::run(action)?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,

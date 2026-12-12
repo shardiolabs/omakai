@@ -136,6 +136,7 @@ fn status(state: State) -> Status {
         yolo: false,
         asleep: None,
         artifacts_url: None,
+        fixed_prompt_tokens: None,
     }
 }
 
@@ -153,6 +154,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "shipped".into(),
             provider: "capyctl".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
         RecipeInfo {
@@ -163,6 +165,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "community".into(),
             provider: "omarchy".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
     ]
@@ -1163,6 +1166,38 @@ fn doctor_reports_each_check() {
 }
 
 #[test]
+fn doctor_says_how_much_of_the_context_is_left_for_a_conversation() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), ..status(State::Idle) } })]);
+    fake.stub("capyctl", "exit 0");
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("ok") && row.contains("context"), "{}", run.stdout);
+    assert!(row.contains("32k in all; instructions and tools take about 4k, 29k left for a conversation"), "{row}");
+
+    // A window the instructions fill by more than half is said to be too small, with what to do.
+    let small = ActiveModel { recipe: "tiny".into(), model: "tiny".into(), context_tokens: 6000, location: "local".into() };
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), model: Some(small.clone()), ..status(State::Idle) } })]);
+    let run = fake.run(&["doctor"]);
+    let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();
+    assert!(row.starts_with("--") && row.contains("omakai model"), "{}", run.stdout);
+}
+
+#[test]
+fn sudo_says_root_is_off_and_how_to_turn_it_on() {
+    let fake = Fake::down();
+    // No sudo on the PATH that lets the helper run: it reads as not set up.
+    fake.stub("sudo", "exit 1");
+    let run = fake.run(&["sudo"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Root is off") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+    std::fs::create_dir_all(fake.config()).unwrap();
+    std::fs::write(fake.config().join("config.toml"), "[sudo]\nenabled = true\n").unwrap();
+    let run = fake.run(&["sudo", "status"]);
+    assert!(run.stdout.contains("Root is on in config.toml, but") && run.stdout.contains("omakai sudo setup"), "{}", run.stdout);
+}
+
+#[test]
 fn doctor_without_the_daemon_is_exit_1() {
     let run = Fake::down().run(&["doctor"]);
     assert_eq!(run.code, 1);
@@ -1648,7 +1683,21 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
         assert!(sent[1].contains("Memory at 82%"), "{}", sent[1]);
     }
 
-    // Neither message nor --image is a usage error (exit 2).
+    // `--file` sends any file as a document, and cannot be given with `--image`.
+    let notes = fake.dir.path().join("notes.pdf");
+    std::fs::write(&notes, b"%PDF-1.7 fake-notes").unwrap();
+    let file_run = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "The notes"]);
+    assert_eq!(file_run.code, 0, "stderr={}", file_run.stderr);
+    assert!(file_run.stdout.contains("Sent file to `telegram`"), "{}", file_run.stdout);
+    {
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3, "expected 3 Telegram calls: {sent:?}");
+        assert!(sent[2].contains("notes.pdf") && sent[2].contains("The notes"), "{}", sent[2]);
+    }
+    let both = run_cli(&["channel", "send", "telegram", "--file", notes.to_str().unwrap(), "--image", chart.to_str().unwrap()]);
+    assert_eq!(both.code, 2, "stderr={}", both.stderr);
+
+    // No message, --image or --file is a usage error (exit 2).
     let empty_send = run_cli(&["channel", "send", "telegram"]);
     assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
 

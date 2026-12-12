@@ -424,6 +424,11 @@ pub struct Status {
     /// Loopback base URL (`http://127.0.0.1:<port>`) served by `omakaid` for Space artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts_url: Option<String>,
+    /// About how many tokens a conversation holds before its first message: the
+    /// instructions and the tool list. An estimate (bytes / 4), sent in answer to
+    /// `Call::Status` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_prompt_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -513,6 +518,9 @@ pub struct RecipeInfo {
     /// The model Omakai suggests for this machine when none was chosen: at most one row.
     #[serde(default)]
     pub recommended: bool,
+    /// A recipe its author marked as never to be suggested or started unasked.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

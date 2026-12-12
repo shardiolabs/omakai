@@ -43,6 +43,9 @@ impl Form {
     }
 
     pub(crate) fn file(mut self, name: &str, filename: &str, mime: &str, bytes: &[u8]) -> Self {
+        // A file's name is whatever is on disk. A quote or a line break in it would end the
+        // header early, so they are written the way a browser writes them in a form.
+        let filename = filename.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
         self.body.extend_from_slice(
             format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n",
@@ -89,5 +92,12 @@ mod tests {
             )
         );
         assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+    }
+
+    #[test]
+    fn a_file_name_cannot_end_its_header_early() {
+        let (_, body) = Form::new().file("document", "a \"b\"\r\nX-Evil: 1.pdf", "application/pdf", b"x").finish();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("filename=\"a %22b%22%0D%0AX-Evil: 1.pdf\"\r\nContent-Type: application/pdf"), "{body}");
     }
 }

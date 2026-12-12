@@ -975,6 +975,12 @@ async fn telegram_formats_a_reply_as_html_not_an_approval_and_falls_back_on_400(
 /// A chat service on a local port that answers every request with `answer(path)` and keeps
 /// what it was sent, whole: a picture does not fit in one read.
 async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    fake_service_with(move |path, _| (200, answer(path))).await
+}
+
+/// [`fake_service`] whose answer also sees what was sent and chooses the status.
+async fn fake_service_with(answer: impl Fn(&str, &[u8]) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    let answer = Arc::new(answer);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -983,6 +989,7 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let keep = keep.clone();
+            let answer = answer.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -1011,11 +1018,11 @@ async fn fake_service(answer: fn(&str) -> String) -> (String, Arc<Mutex<Vec<(Str
                 }
                 let head = String::from_utf8_lossy(&request[..head_end]).to_string();
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                let body = answer(&path);
+                let (status, body) = answer(&path, &request[head_end..]);
                 keep.lock()
                     .unwrap()
                     .push((head, request[head_end..].to_vec()));
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             });
         }
     });
@@ -1605,4 +1612,210 @@ async fn send_image_to_uploads_and_delivers_on_whatsapp_and_telegram() {
     std::fs::write(&txt, b"hello").unwrap();
     let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &txt, "hi").await.unwrap_err();
     assert!(err.to_string().contains("Unsupported image format"), "{err}");
+}
+
+#[tokio::test]
+async fn send_file_to_sends_a_document_under_its_own_name_on_whatsapp_and_telegram() {
+    use omakai_channels::store::{self, ChannelFile};
+    let (wa_base, wa_seen) = fake_service(|path| {
+        if path == "/media" {
+            r#"{"id":"media-7"}"#.into()
+        } else {
+            r#"{"messages":[{"id":"wamid.1"}]}"#.into()
+        }
+    })
+    .await;
+    let (tg_base, tg_seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":9}}"#.into()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let report = dir.path().join("march report.pdf");
+    std::fs::write(&report, b"%PDF-1.7 fake-pdf-bytes").unwrap();
+
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: wa_base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "The **March** report").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /media "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"application/pdf"));
+        assert!(contains(&seen[0].1, b"filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[1].1).unwrap();
+        assert_eq!(body["to"], "user:1");
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-7");
+        assert_eq!(body["document"]["filename"], "march report.pdf");
+        assert_eq!(body["document"]["caption"], "The *March* report");
+        assert!(body.get("image").is_none(), "{body}");
+    }
+
+    // A file of a kind nobody listed still goes, as plain bytes, and with no caption key.
+    let odd = dir.path().join("save.dat");
+    std::fs::write(&odd, b"odd-bytes").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &odd, "  ").await.unwrap();
+    {
+        let seen = wa_seen.lock().unwrap();
+        assert!(contains(&seen[2].1, b"application/octet-stream"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[3].1).unwrap();
+        assert_eq!(body["document"]["filename"], "save.dat");
+        assert!(body["document"].get("caption").is_none(), "{body}");
+    }
+
+    let tg = ChannelFile { kind: "telegram".into(), enabled: true, chat_id: Some(777), base_url: tg_base, ..ChannelFile::default() };
+    store::save(&cfg, "telegram", &tg).unwrap();
+    store::save_key(&cfg, "telegram", "123:abc").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "telegram", &report, "The **March** report").await.unwrap();
+    {
+        let seen = tg_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /bot123:abc/sendDocument "), "{}", seen[0].0);
+        assert!(contains(&seen[0].1, b"name=\"document\"; filename=\"march report.pdf\""));
+        assert!(contains(&seen[0].1, b"fake-pdf-bytes"));
+        assert!(contains(&seen[0].1, b"The <b>March</b> report"));
+    }
+
+    // What cannot be sent is refused before the service is contacted.
+    let before = wa_seen.lock().unwrap().len();
+    let empty = dir.path().join("empty.pdf");
+    std::fs::write(&empty, b"").unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &empty, "").await.unwrap_err();
+    assert!(err.to_string().contains("is empty"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", dir.path(), "").await.unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &dir.path().join("gone.pdf"), "").await.unwrap_err();
+    assert!(err.to_string().contains("cannot read file"), "{err}");
+    let mut off = store::load(&cfg.join("whatsapp.toml")).unwrap();
+    off.enabled = false;
+    store::save(&cfg, "whatsapp", &off).unwrap();
+    let err = omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &report, "").await.unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(wa_seen.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_file_whatsapp_does_not_show_is_sent_again_as_plain_bytes_under_its_name() {
+    use omakai_channels::store::{self, ChannelFile};
+    const REFUSED: &str = r#"{"error":{"message":"(#131053) The declared media type is not one WhatsApp can render","code":131053,"type":"OAuthException","error_data":{"messaging_product":"whatsapp","details":"text/html is not a supported media type"}}}"#;
+    // Like the service: it goes by the declared type, and takes only a few.
+    let (base, seen) = fake_service_with(|path, body| {
+        if path != "/media" {
+            (200, r#"{"messages":[{"id":"wamid.1"}]}"#.into())
+        } else if contains(body, b"application/octet-stream") || contains(body, b"application/pdf") {
+            (200, r#"{"id":"media-9"}"#.into())
+        } else {
+            (400, REFUSED.into())
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("channels");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let wa = ChannelFile { kind: "whatsapp".into(), enabled: true, base_url: base, ..ChannelFile::default() };
+    store::save(&cfg, "whatsapp", &wa).unwrap();
+    store::save_key(&cfg, "whatsapp", "wa-secret-key").unwrap();
+    std::fs::write(state.join("whatsapp.cursor"), r#"{"offset":10,"user":"user:1"}"#).unwrap();
+
+    let page = dir.path().join("snake.html");
+    std::fs::write(&page, b"<!doctype html><h1>snake</h1>").unwrap();
+    omakai_channels::send_file_to_in_dirs(&cfg, &state, "whatsapp", &page, "The game").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "refused upload, upload as plain bytes, message");
+        assert!(contains(&seen[0].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"application/octet-stream") && !contains(&seen[1].1, b"text/html"));
+        assert!(contains(&seen[1].1, b"filename=\"snake.html\"") && contains(&seen[1].1, b"<h1>snake</h1>"));
+        let body: serde_json::Value = serde_json::from_slice(&seen[2].1).unwrap();
+        assert_eq!(body["type"], "document");
+        assert_eq!(body["document"]["id"], "media-9");
+        assert_eq!(body["document"]["filename"], "snake.html");
+    }
+
+    // A picture is not sent as something else: the refusal is reported, once.
+    let before = seen.lock().unwrap().len();
+    let picture = dir.path().join("chart.png");
+    std::fs::write(&picture, b"\x89PNG fake").unwrap();
+    let err = omakai_channels::send_image_to_in_dirs(&cfg, &state, "whatsapp", &picture, "").await.unwrap_err();
+    assert!(err.to_string().contains("not a supported media type"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let poll_n = Arc::new(AtomicUsize::new(0));
+    let send_n = Arc::new(AtomicUsize::new(0));
+    let poll_c = poll_n.clone();
+    let send_c = send_n.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.starts_with("/updates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    r#"{"next_offset":1,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.IN1","timestamp":"1","type":"text","text":{"body":"hi"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"next_offset":2,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.R1","timestamp":"2","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"👍"}},
+                        {"from":"user:1","id":"wamid.R2","timestamp":"3","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"❤️"}},
+                        {"from":"user:1","id":"wamid.R3","timestamp":"4","type":"reaction","reaction":{"message_id":"wamid.APPR2","emoji":"👎🏻"}},
+                        {"from":"user:1","id":"wamid.R4","timestamp":"5","type":"reaction","reaction":{"message_id":"wamid.APPR1","emoji":"😂"}},
+                        {"from":"user:1","id":"wamid.R5","timestamp":"6","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":""}},
+                        {"from":"user:1","id":"wamid.R6","timestamp":"7","type":"reaction","reaction":{"message_id":"wamid.MSG3","emoji":"👍"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            }
+        } else {
+            let n = send_c.fetch_add(1, Ordering::SeqCst);
+            let id = match n {
+                0 => "wamid.APPR1",
+                1 => "wamid.APPR2",
+                _ => "wamid.MSG3",
+            };
+            (200, format!(r#"{{"messages":[{{"id":"{id}"}}]}}"#))
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    assert_eq!(chat.receive().await.unwrap(), vec![Inbound::text("hi")]);
+
+    chat.send_approval("a1", "Allow command 1?").await.unwrap();
+    chat.send_approval("a2", "Allow command 2?").await.unwrap();
+    chat.send("Want me to open it?").await.unwrap();
+
+    let before_poll = seen.lock().unwrap().len();
+    let got = chat.receive().await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::AllowSession)) },
+            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::Deny)) },
+            Inbound::text("[Reacted 👍]"),
+        ]
+    );
+
+    // No "I can only read text messages for now." fallback was sent for any reaction.
+    let after = seen.lock().unwrap();
+    let extra_posts: Vec<_> = after[before_poll..]
+        .iter()
+        .filter(|(head, _)| head.starts_with("POST /messages "))
+        .collect();
+    assert!(extra_posts.is_empty(), "reactions must not trigger unreadable-message reply: {extra_posts:?}");
 }

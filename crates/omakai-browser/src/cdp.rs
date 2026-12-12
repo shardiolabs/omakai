@@ -337,14 +337,22 @@ impl CdpClient {
     }
 
     /// Forward a vertical scroll delta from the live viewer to the managed browser.
-    pub(crate) async fn dispatch_scroll(&self, delta_y: f64, cancel: &CancellationToken) -> Result<()> {
+    pub(crate) async fn dispatch_scroll(
+        &self,
+        nx: f64,
+        ny: f64,
+        delta_y: f64,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let page = self.managed_active_page(cancel).await?;
         let (w, h) = self.viewport_size(&page, cancel).await;
+        let x = (nx.clamp(0.0, 1.0) * w).round();
+        let y = (ny.clamp(0.0, 1.0) * h).round();
         let dy = delta_y.clamp(-1200.0, 1200.0);
         self.send_cdp(
             &page,
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": (w / 2.0).round(), "y": (h / 2.0).round(), "deltaX": 0, "deltaY": dy }),
+            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy }),
             cancel,
         )
         .await?;

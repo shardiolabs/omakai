@@ -171,6 +171,36 @@ fn the_shipped_recipes_load_and_say_what_they_need() {
 }
 
 #[test]
+fn the_shipped_gemma4_recipe_fits_an_8_gb_gpu_and_16_gb_ram() {
+    let r = Recipe::load(&Path::new(SHIPPED).join("gemma4-26b-8gib"), "shipped").unwrap();
+    assert_eq!(r.name, "gemma4-26b-8gib");
+    assert_eq!(r.engine.as_deref(), Some("llamacpp"));
+    assert_eq!(r.context_tokens, Some(32768));
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(16 * 1024) }).is_none());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(6144), ram_mib: Some(16 * 1024) }).is_some());
+    assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(12 * 1024) }).is_some());
+}
+
+#[test]
+fn the_gemma4_recipe_is_optional_and_never_the_one_suggested_or_started() {
+    use omakai_model::{built_in_default, recommended};
+    let hw = Hardware { gpu_mib: Some(8192), ram_mib: Some(32 * 1024) };
+    let load = |name: &str| Recipe::load(&Path::new(SHIPPED).join(name), "shipped").unwrap();
+    let (gemma, qwen) = (load("gemma4-26b-8gib"), load("qwen4-35b-a3b-iq1s-8gib"));
+    assert!(gemma.optional && !qwen.optional);
+    // Both fit this machine and Gemma sorts first by name: the other one is still suggested.
+    let mut rows = vec![gemma.info(&hw, false), qwen.info(&hw, false)];
+    assert_eq!(recommended(&rows), Some(1));
+    // Even when Gemma is the only one downloaded, it is not started unasked.
+    rows[0].downloaded = true;
+    rows[1].downloaded = false;
+    assert_eq!(recommended(&rows), Some(1));
+    assert_eq!(built_in_default(&rows), None);
+    // Alone, it is still not suggested.
+    assert_eq!(recommended(&rows[..1]), None);
+}
+
+#[test]
 fn the_shipped_qwen4_recipe_fits_an_8_gb_gpu_and_no_smaller_one() {
     let r = Recipe::load(&Path::new(SHIPPED).join("qwen4-35b-a3b-iq1s-8gib"), "shipped").unwrap();
     assert_eq!(r.name, "qwen4-35b-a3b-8gib");

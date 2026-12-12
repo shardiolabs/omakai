@@ -500,13 +500,20 @@ fn sensitive_sandbox_masks() -> Vec<PathBuf> {
 /// child gets its own process group so stopping it also stops what it started.
 /// On Linux, sets `PR_SET_NO_NEW_PRIVS` so background tool calls cannot escalate via setuid.
 pub async fn run(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
-    run_inner(cmd, timeout, cap, cancel, true).await
+    run_inner(cmd, timeout, cap, cancel, true, false).await
+}
+
+/// Like [`run`], for `sudo` and nothing else: the child may gain privileges, which every
+/// other command started here is barred from. A root process cannot be killed from here,
+/// so after a timeout or a stop this returns without waiting for it to end.
+pub async fn run_sudo(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, true, true).await
 }
 
 /// Like [`run`], but captures only stdout on success (stderr is kept only when the
 /// process fails) so stderr warnings cannot corrupt machine-parsed JSON output.
 pub async fn run_stdout(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
-    run_inner(cmd, timeout, cap, cancel, false).await
+    run_inner(cmd, timeout, cap, cancel, false, false).await
 }
 
 async fn run_inner(
@@ -515,17 +522,20 @@ async fn run_inner(
     cap: usize,
     cancel: &CancellationToken,
     merge_stderr: bool,
+    may_gain_privileges: bool,
 ) -> Finished {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
     #[cfg(target_os = "linux")]
-    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and takes no pointers.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if !may_gain_privileges {
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and takes no pointers.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -557,7 +567,12 @@ async fn run_inner(
     };
     if matches!(outcome, Outcome::TimedOut(_) | Outcome::Cancelled) {
         pg_guard.kill_now();
-        let _ = child.wait().await;
+        if may_gain_privileges {
+            // The kill does not reach a root process: do not wait for one that goes on.
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        } else {
+            let _ = child.wait().await;
+        }
     }
     // A background grandchild can keep the pipes open; do not wait for it.
     let drain = async { while pumps.join_next().await.is_some() {} };
