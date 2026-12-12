@@ -162,7 +162,6 @@ pub trait ArtifactProvider: Send + Sync {
 struct PendingArtifactLink {
     token: String,
     space: String,
-    initial_file: Option<String>,
     expires_at: Instant,
 }
 
@@ -588,15 +587,15 @@ impl LiveServer {
             return None;
         }
         let now = Instant::now();
-        let initial = initial_file.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let initial = initial_file.map(str::trim).filter(|s| !s.is_empty());
+        let query = initial.map(|f| format!("?file={}", percent_encode_query(f))).unwrap_or_default();
         let mut links = lock(&self.shared.artifacts);
         links.retain(|l| l.expires_at > now);
         if let Some(existing) = links.iter().find(|l| {
             l.space == space
-                && l.initial_file == initial
                 && l.expires_at.saturating_duration_since(now) > Duration::from_secs(10 * 60)
         }) {
-            return Some(format!("{base}/a/{}", existing.token));
+            return Some(format!("{base}/a/{}{query}", existing.token));
         }
         let token = new_token()?;
         while links.len() >= MAX_ARTIFACT_LINKS {
@@ -605,10 +604,9 @@ impl LiveServer {
         links.push(PendingArtifactLink {
             token: token.clone(),
             space: space.to_string(),
-            initial_file: initial,
             expires_at: now + ARTIFACT_TOKEN_TTL,
         });
-        Some(format!("{base}/a/{token}"))
+        Some(format!("{base}/a/{token}{query}"))
     }
 
     /// Update the short status label shown in the live viewer header (e.g. "Opening example.org...").
@@ -1294,17 +1292,29 @@ fn expire_artifacts(shared: &Shared, now: Instant) {
     lock(&shared.artifacts).retain(|entry| entry.expires_at > now);
 }
 
-fn find_artifact_link(shared: &Shared, candidate: &str) -> Option<(String, Option<String>)> {
+fn find_artifact_link(shared: &Shared, candidate: &str) -> Option<String> {
     let now = Instant::now();
     let links = lock(&shared.artifacts);
     let mut matched = None;
     for entry in links.iter() {
         let same = constant_time_eq(entry.token.as_bytes(), candidate.as_bytes());
         if same && entry.expires_at > now {
-            matched = Some((entry.space.clone(), entry.initial_file.clone()));
+            matched = Some(entry.space.clone());
         }
     }
     matched
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1350,7 +1360,7 @@ fn safe_artifact_file(raw: &str) -> Option<String> {
 
 async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
     let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
-    let Some((space, initial_file)) = find_artifact_link(shared, token) else {
+    let Some(space) = find_artifact_link(shared, token) else {
         let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"this artifact link has expired").await;
         return;
     };
@@ -1387,13 +1397,10 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
         return;
     }
     if sub == "api/space" {
-        let Some(mut data) = provider.space_json(&space) else {
+        let Some(data) = provider.space_json(&space) else {
             respond_json(stream, "404 Not Found", json!({ "error": "space not found" })).await;
             return;
         };
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert("initial_file".into(), json!(initial_file));
-        }
         respond_json(stream, "200 OK", data).await;
         return;
     }
@@ -1419,10 +1426,28 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
         };
         match provider.read_file(&space, &file) {
             Some(art) => {
-                // Scoped to this Space's `/a/<token>/raw/` directory: sibling fetches work,
-                // external network requests and framing outside this viewer are blocked.
-                let raw_csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
-                let _ = write_response_csp(stream, "200 OK", art.content_type, raw_csp, &[], &art.bytes).await;
+                // Rendered inside an opaque-origin `sandbox="allow-scripts"` iframe so artifact JS
+                // cannot touch the parent viewer or `/s/`/`/v/`. Scope CSP sources strictly to this
+                // Space's `/a/<token>/raw/` prefix and allow `Origin: null` reads for sibling files.
+                let mut raw_sources = vec![format!("{}/a/{token}/raw/", shared.local_origin)];
+                if let Some(pub_origin) = lock(&shared.public).as_ref().map(|p| p.origin.clone())
+                    && pub_origin != shared.local_origin
+                {
+                    raw_sources.push(format!("{pub_origin}/a/{token}/raw/"));
+                }
+                let src = raw_sources.join(" ");
+                let raw_csp = format!(
+                    "default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org"
+                );
+                let _ = write_response_csp(
+                    stream,
+                    "200 OK",
+                    art.content_type,
+                    &raw_csp,
+                    &[("Access-Control-Allow-Origin", "null")],
+                    &art.bytes,
+                )
+                .await;
             }
             None => {
                 let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;

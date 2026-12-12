@@ -311,9 +311,9 @@ impl Channel for Telegram {
                     if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
                         self.clear_keyboard(chat_id, msg_id).await;
                     }
-                    inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed) });
-                } else if let Some(cmd) = cb.data.as_deref().and_then(|d| d.strip_prefix("cmd:")).map(str::trim).filter(|c| !c.is_empty()) {
-                    inbound.push(Inbound::text(cmd));
+                    inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed), menu_command: None });
+                } else if let Some(cmd) = cb.data.as_deref().and_then(parse_menu_callback) {
+                    inbound.push(Inbound { text: String::new(), approval_reply: None, menu_command: Some(cmd) });
                 }
             }
         }
@@ -667,6 +667,29 @@ fn parse_approval_callback(data: &str) -> Option<(String, Decision)> {
         _ => return None,
     };
     Some((id.to_string(), decision))
+}
+
+/// Only accept menu callbacks for `/spaces` or `/spaces <valid-slug>`. Arbitrary callback data
+/// is ignored so a forged or stale button can never reach approval or chat handling.
+fn parse_menu_callback(data: &str) -> Option<String> {
+    let cmd = data.strip_prefix("cmd:")?.trim();
+    let mut parts = cmd.split_whitespace();
+    let head = parts.next()?;
+    if !head.eq_ignore_ascii_case("/spaces") {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (None, _) => Some("/spaces".into()),
+        (Some(slug), None)
+            if !slug.is_empty()
+                && slug.len() <= 48
+                && (slug.as_bytes()[0].is_ascii_lowercase() || slug.as_bytes()[0].is_ascii_digit())
+                && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') =>
+        {
+            Some(format!("/spaces {slug}"))
+        }
+        _ => None,
+    }
 }
 
 /// Never let reqwest's error URL leak the Telegram bot token into logs or status output.

@@ -831,7 +831,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
         msgs,
         [
             Inbound::text("check disk"),
-            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) },
+            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
         ]
     );
     assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
@@ -873,7 +873,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Orphan button tap when no turn is running must NOT start a turn.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     // Start a real turn that asks for approval `a1`.
     write.send(Ok(Inbound::text("please change it"))).unwrap();
@@ -882,14 +882,14 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
 
     // Tap with matching `a1` answers `a1` cleanly.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)) }))
+        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
@@ -1874,7 +1874,10 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     .unwrap();
 
     let msgs = tg.receive().await.unwrap();
-    assert_eq!(msgs, [Inbound::text("/spaces research")]);
+    assert_eq!(
+        msgs,
+        [Inbound { text: String::new(), approval_reply: None, menu_command: Some("/spaces research".into()) }]
+    );
     server.abort();
 
     let log = seen.lock().unwrap();

@@ -20,18 +20,21 @@ use omakai_core::CancellationToken;
 use omakai_proto::{Decision, Event, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
-/// One message (or bound inline approval button tap) from the person on the other end.
+/// One message (or bound inline button tap) from the person on the other end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inbound {
     pub text: String,
     /// Set when an inline approval button (e.g. Telegram callback) was tapped, binding the
     /// decision strictly to the `approval_id` on that button.
     pub approval_reply: Option<(String, Decision)>,
+    /// Set when an inline menu button (e.g. Telegram `/spaces` callback) was tapped; never
+    /// falls through to approvals or chat prompts.
+    pub menu_command: Option<String>,
 }
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), approval_reply: None }
+        Self { text: text.into(), approval_reply: None, menu_command: None }
     }
 }
 

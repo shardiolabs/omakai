@@ -840,26 +840,33 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         .server
         .artifact_view_url_over("research", Some("dashboard.html"), true)
         .expect("artifact viewer url");
-    // Reuses the active token for the same (space, file).
-    assert_eq!(live.server.artifact_view_url_over("research", Some("dashboard.html"), true).as_deref(), Some(url.as_str()));
+    let url_data = live
+        .server
+        .artifact_view_url_over("research", Some("data.json"), true)
+        .expect("artifact viewer url for second file");
+    let (base_url, query) = url.split_once('?').expect("url carries ?file= query");
+    assert_eq!(query, "file=dashboard.html");
+    // One token per Space: sibling artifacts share the same token and differ only by `?file=`.
+    assert_eq!(url_data, format!("{base_url}?file=data.json"));
 
     // Missing or wrong Tailscale login is refused.
     assert_eq!(live.get(&url).await, 403);
     assert_eq!(live.http.get(&url).header("Tailscale-User-Login", "bob@example.com").send().await.unwrap().status(), 403);
 
-    // Allowed login gets the viewer shell (with nonce CSP, no token embedded in HTML).
+    // Allowed login gets the viewer shell (with nonce CSP, opaque iframe sandbox, no token embedded).
     let page = live.http.get(&url).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap();
     assert_eq!(page.status(), 200);
     let csp = page.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
     assert!(csp.contains("frame-ancestors https://web.telegram.org") && csp.contains("nonce-"));
-    let token = url.rsplit('/').next().unwrap();
+    let token = base_url.rsplit('/').next().unwrap();
     let html = page.text().await.unwrap();
     assert!(!html.contains(token), "token must not appear in viewer HTML");
+    assert!(html.contains(r#"sandbox="allow-scripts""#) && !html.contains("allow-same-origin"), "iframe must be opaque-origin isolated");
 
-    // Space JSON includes initial_file.
+    // Space JSON lists artifacts.
     let meta: Value = live
         .http
-        .get(format!("{url}/api/space"))
+        .get(format!("{base_url}/api/space"))
         .header("Tailscale-User-Login", "alice@example.com")
         .send()
         .await
@@ -867,23 +874,26 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         .json()
         .await
         .unwrap();
-    assert_eq!(meta["initial_file"], "dashboard.html");
     assert_eq!(meta["artifacts"].as_array().unwrap().len(), 2);
 
-    // Sibling raw files and diffs work; traversal/dotfiles and POSTs are refused.
+    // Sibling raw files carry scoped CSP, Telegram Web frame-ancestors, and ACAO: null for opaque iframe fetches.
     let raw = live
         .http
-        .get(format!("{url}/raw/data.json"))
+        .get(format!("{base_url}/raw/data.json"))
         .header("Tailscale-User-Login", "alice@example.com")
         .send()
         .await
         .unwrap();
     assert_eq!(raw.status(), 200);
+    let raw_csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(raw_csp.contains("frame-ancestors 'self' https://web.telegram.org"), "{raw_csp}");
+    assert!(raw_csp.contains(&format!("/a/{token}/raw/")), "{raw_csp}");
+    assert_eq!(raw.headers().get("access-control-allow-origin").unwrap(), "null");
     assert_eq!(raw.text().await.unwrap(), "{\"ok\":true}");
 
     let diff = live
         .http
-        .get(format!("{url}/api/diff/dashboard.html"))
+        .get(format!("{base_url}/api/diff/dashboard.html"))
         .header("Tailscale-User-Login", "alice@example.com")
         .send()
         .await
@@ -892,15 +902,15 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
     assert!(diff.text().await.unwrap().contains("+ <h1>Dashboard</h1>"));
 
     assert_eq!(
-        live.http.get(format!("{url}/raw/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        live.http.get(format!("{base_url}/raw/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         403
     );
     assert_eq!(
-        live.http.get(format!("{url}/raw/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        live.http.get(format!("{base_url}/raw/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         403
     );
     assert_eq!(
-        live.http.post(format!("{url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        live.http.post(format!("{base_url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         405
     );
     live.server.shutdown().await;

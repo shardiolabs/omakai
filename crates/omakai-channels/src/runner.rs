@@ -218,6 +218,16 @@ impl Runner {
             }
             return;
         }
+        // Inline menu button taps (e.g. Telegram `/spaces`) are routed strictly to menu
+        // handling and can never answer approvals or start chat prompts.
+        if let Some(cmd) = message.menu_command {
+            if turn.is_none()
+                && let Some(arg) = parse_spaces_command(&cmd)
+            {
+                self.handle_spaces_command(arg, pending_menu).await;
+            }
+            return;
+        }
         let text = message.text.trim();
         if text.is_empty() {
             return;
@@ -268,14 +278,19 @@ impl Runner {
         }
 
         // Resolve a numeric reply (`1`, `2`, ...) against the last text menu shown (e.g. WhatsApp `/spaces`).
-        if !pending_menu.is_empty()
-            && let Ok(idx) = text.parse::<usize>()
-            && idx >= 1
-            && idx <= pending_menu.len()
-        {
-            let chosen = pending_menu[idx - 1].clone();
-            pending_menu.clear();
-            Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, notes)).await;
+        if !pending_menu.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = text.parse::<usize>()
+                && idx >= 1
+                && idx <= pending_menu.len()
+            {
+                let chosen = pending_menu[idx - 1].clone();
+                pending_menu.clear();
+                Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, notes)).await;
+            } else {
+                let _ = self
+                    .say(&format!("Choose a number from 1 to {}, or send /spaces.", pending_menu.len()))
+                    .await;
+            }
             return;
         }
 
@@ -580,6 +595,7 @@ impl Runner {
                     return;
                 }
                 let mut items = Vec::with_capacity(spaces.len());
+                let mut next_menu = Vec::with_capacity(spaces.len());
                 for sp in spaces {
                     let count = if sp.artifacts == 1 {
                         "1 artifact".to_string()
@@ -593,12 +609,13 @@ impl Runner {
                         format!("{} ({count}) — {desc}", sp.name)
                     };
                     let cmd = format!("/spaces {}", sp.name);
-                    pending_menu.push(cmd.clone());
+                    next_menu.push(cmd.clone());
                     items.push(MenuItem { label, action: MenuAction::Command(cmd) });
                 }
                 let header = "Spaces — choose one to view its artifacts (or send /spaces <name>):";
-                if let Err(e) = self.channel.send_menu(header, &items).await {
-                    tracing::warn!(channel = %self.name, "could not send spaces menu: {e}");
+                match self.channel.send_menu(header, &items).await {
+                    Ok(()) => *pending_menu = next_menu,
+                    Err(e) => tracing::warn!(channel = %self.name, "could not send spaces menu: {e}"),
                 }
             }
             Some(slug) => {
@@ -611,11 +628,14 @@ impl Runner {
                         label: "All spaces".into(),
                         action: MenuAction::Command("/spaces".into()),
                     }];
-                    pending_menu.push("/spaces".into());
-                    let _ = self
+                    if self
                         .channel
                         .send_menu(&format!("Space `{slug}` has no artifacts yet."), &items)
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        pending_menu.push("/spaces".into());
+                    }
                     return;
                 }
                 let mut items = Vec::new();
@@ -635,10 +655,13 @@ impl Runner {
                         label: "All spaces".into(),
                         action: MenuAction::Command("/spaces".into()),
                     });
-                    pending_menu.push("/spaces".into());
                     let header = format!("Space `{slug}` — open an artifact:");
-                    if let Err(e) = self.channel.send_menu(&header, &items).await {
-                        tracing::warn!(channel = %self.name, "could not send artifacts menu: {e}");
+                    // Do not log transport error details here: an upstream rejection can repeat
+                    // the HTTPS bearer URL sent in the menu payload.
+                    if self.channel.send_menu(&header, &items).await.is_ok() {
+                        pending_menu.push("/spaces".into());
+                    } else {
+                        tracing::warn!(channel = %self.name, "could not send artifacts menu");
                     }
                 } else {
                     let mut lines = vec![format!("Space `{slug}` artifacts:")];

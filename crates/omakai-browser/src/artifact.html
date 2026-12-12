@@ -95,13 +95,14 @@
     </div>
   </div>
   <div class="stage">
-    <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
+    <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
     <div class="pane" id="rich"></div>
     <div class="pane" id="codepane"><pre class="code-view" id="codeview"></pre></div>
   </div>
 </div>
 <script nonce="__NONCE__">
   const BASE = location.pathname.replace(/\/$/, '');
+  const INITIAL_FILE = new URLSearchParams(location.search).get('file') || '';
   let spaceName = '';
   let activeFile = '';
   let viewMode = 'preview';
@@ -263,8 +264,8 @@
       }
       artifacts = data.artifacts || [];
       if (!activeFile) {
-        if (data.initial_file && artifacts.some(a => fileOf(a) === data.initial_file)) {
-          activeFile = data.initial_file;
+        if (INITIAL_FILE && artifacts.some(a => fileOf(a) === INITIAL_FILE)) {
+          activeFile = INITIAL_FILE;
         } else if (artifacts.length > 0) {
           const html = artifacts.find(a => a.format === 'html');
           activeFile = fileOf(html || artifacts[0]);
