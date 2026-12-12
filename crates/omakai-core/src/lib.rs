@@ -13,5 +13,8 @@ pub use model::{ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager,
 pub use omakai_proto as proto;
 pub use omakai_proto::paths;
 pub use skill::{SkillMeta, SkillSource};
-pub use tool::{Approver, Risk, RiskDecision, SecretOutcome, SecretRequester, Tool, ToolCtx, ToolOutput, ToolProvider};
+pub use tool::{
+    ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, Risk, RiskDecision, SecretOutcome, SecretRequester, Tool,
+    ToolCtx, ToolOutput, ToolProvider, names_omakai, names_omakai_in,
+};
 pub use tokio_util::sync::CancellationToken;

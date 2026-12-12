@@ -4,7 +4,7 @@
 
 use crate::{Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
+use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,8 @@ pub struct Runner {
     pub channel: Arc<dyn Channel>,
     pub host: Arc<dyn Host>,
     pub yolo: bool,
+    /// When true, the configured decision model decides whether `Ask` tool calls run automatically.
+    pub auto: bool,
     /// When true, every state-changing approval is denied automatically without prompting.
     pub read_only: bool,
     /// Send a picture of the page while the agent works in the browser.
@@ -35,6 +37,10 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
+    /// Writes `approvals = "ask"` to the channel's file when `/mode ask` is sent in the
+    /// chat. It takes no mode on purpose: asking again is the one change a chat message may
+    /// make, so there is nothing here that could write a looser one.
+    pub on_ask: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 /// What the loop keeps for a chat beside its running turn.
@@ -49,6 +55,10 @@ struct Conversation {
     /// Whether this conversation's chat was sent a link to the live view. Only then does
     /// an idle `stop` mean "close it".
     live_link_sent: bool,
+    /// `/mode ask` was sent in this chat: it asks before changes whatever its file said
+    /// when the loop began. A flag and not a mode, so a chat message has nothing to set
+    /// that could make the channel ask less.
+    asks_again: bool,
 }
 
 enum Note {
@@ -240,6 +250,77 @@ impl Runner {
         Ok(())
     }
 
+    /// How this channel asks now: as its file says, or `ask` once `/mode ask` was sent.
+    /// Every turn start reads it here, so one started from the queue asks the same way.
+    fn mode(&self, conv: &Conversation) -> ApprovalMode {
+        if conv.asks_again {
+            ApprovalMode::Ask
+        } else if self.yolo {
+            ApprovalMode::Yolo
+        } else if self.auto {
+            ApprovalMode::Auto
+        } else {
+            ApprovalMode::Ask
+        }
+    }
+
+    /// Answer `/mode` sent in the chat. How a channel asks is set by the owner on the
+    /// machine; a chat message comes from outside it, so it may read the mode and may make
+    /// the channel ask again, and that is all. It never moves a channel to `auto` or `yolo`
+    /// and never out of read-only: the answer names the command to run on the computer.
+    fn mode_command(&self, wanted: Option<&str>, conv: &mut Conversation) -> String {
+        let mode = self.mode(conv);
+        let on_the_computer = format!("omakai channel approvals {} ask|auto|yolo|read-only", self.name);
+        let Some(raw) = wanted else {
+            if self.read_only {
+                return format!("Mode: read-only (every change is refused). Change it on the computer with: {on_the_computer}");
+            }
+            let desc = match mode {
+                ApprovalMode::Ask => "ask (asks before changes)",
+                ApprovalMode::Auto => "auto (a decision model decides when to ask)",
+                ApprovalMode::Yolo => "yolo (nothing is asked)",
+            };
+            let global = self.host.approval_mode();
+            let note = if mode == ApprovalMode::Ask && global != ApprovalMode::Ask {
+                format!(" The computer is in {} mode, which applies here too.", global.as_str())
+            } else {
+                String::new()
+            };
+            return format!("Mode: {desc}.{note} Send /mode ask to be asked before changes. Other modes are set on the computer with: {on_the_computer}");
+        };
+        let Some(next) = ApprovalMode::parse(raw) else {
+            return format!("Unknown mode `{raw}`. Send /mode to see the mode, or /mode ask to be asked before changes.");
+        };
+        if self.read_only {
+            return format!("This channel is read-only, and a chat message cannot change that. Change it on the computer with: {on_the_computer}");
+        }
+        if next == mode {
+            return format!("Already in {} mode.", next.as_str());
+        }
+        if next != ApprovalMode::Ask {
+            return format!(
+                "Not changed: a chat message cannot make this channel ask less. Set it on the computer with: omakai channel approvals {} {}",
+                self.name,
+                next.as_str()
+            );
+        }
+        if let Some(save) = &self.on_ask
+            && let Err(e) = save()
+        {
+            return format!("Could not save the mode: {e}. Set it on the computer with: omakai channel approvals {} ask", self.name);
+        }
+        conv.asks_again = true;
+        // A fresh conversation, as `/new` makes one: nothing allowed "always" under the
+        // looser mode carries over.
+        self.host.revoke_artifact_links(&self.name);
+        let _ = std::fs::remove_file(&self.session_file);
+        if self.previews {
+            self.host.browser_session_ended(&self.name);
+        }
+        conv.live_link_sent = false;
+        "Mode set to ask. Started a new conversation.".into()
+    }
+
     /// True when a queue holding `held` messages takes one more. When it does not, the
     /// person is told: a message is never dropped without a word.
     async fn has_room(&self, held: usize) -> bool {
@@ -376,6 +457,12 @@ impl Runner {
             return;
         }
 
+        let mut parts = text.split_whitespace();
+        if parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
+            let _ = self.say(&self.mode_command(parts.next(), conv)).await;
+            return;
+        }
+
         if let Some(menu) = menu
             && text.bytes().all(|b| b.is_ascii_digit())
         {
@@ -460,10 +547,12 @@ impl Runner {
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly
-            } else if self.yolo {
-                Asking::Never
             } else {
-                Asking::Ask
+                match self.mode(conv) {
+                    ApprovalMode::Ask => Asking::Ask,
+                    ApprovalMode::Auto => Asking::Auto,
+                    ApprovalMode::Yolo => Asking::Never,
+                }
             }),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);

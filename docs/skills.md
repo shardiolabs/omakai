@@ -102,3 +102,26 @@ What makes a skill work:
 Your skills live in `~/.config/omakai/skills/`. One with the same name as a bundled skill replaces it. A directory there whose name starts with `.` is skipped.
 
 Omarchy ships its own, much longer skills for coding agents. Omakai leaves them out by default; `include_omarchy = true` under `[skills]` adds them. To disable individual skills in `config.toml`, list them in `disabled = ["<name>"]` under `[skills]`.
+
+## A skill as the rules for auto mode
+
+In [auto mode](usage.md#auto-mode) a decision model answers some approval questions in your place. You can give it your own rules by naming one skill in `config.toml`:
+
+```toml
+[approvals.decision]
+policy_skill = "house-rules"
+```
+
+Only that skill is used, and only because you named it there. A skill the assistant loads during a request, a skill someone else wrote, and a skill that happens to be called `auto-approval` are never passed to the decision model, whatever they say.
+
+The rules are the skill's `approval_policy:` line when it has one, otherwise its body:
+
+```yaml
+---
+name: house-rules
+description: When a change may run without asking.
+approval_policy: Reading system state and writing charts to /tmp can run; ask before deleting files or changing settings.
+---
+```
+
+Keep the rules under 800 bytes. Longer rules are not cut short: every step is asked about instead, and the question says the policy skill is too long. The rules can only make the decision model more careful about what it is allowed to answer; what always asks, and anything after untrusted content was read, is still asked of you.

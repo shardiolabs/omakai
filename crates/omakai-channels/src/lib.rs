@@ -187,6 +187,10 @@ pub trait Host: Send + Sync {
     async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
     /// Answer a pending approval. False when it is no longer pending.
     fn answer(&self, approval_id: &str, decision: Decision) -> bool;
+    /// Current global desktop approval mode, so `/mode` can report the effective mode.
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        omakai_proto::ApprovalMode::Ask
+    }
     /// Hand a follow-up message to the turn `channel` is running in `session`, which reads
     /// it before its next step. False when it was not taken: no turn of this channel is
     /// running there, or the turn holds as many messages as it takes.

@@ -134,6 +134,7 @@ fn status(state: State) -> Status {
         busy_sessions: vec![],
         keep: Default::default(),
         yolo: false,
+        approval_mode: Default::default(),
         asleep: None,
         artifacts_url: None,
         fixed_prompt_tokens: None,

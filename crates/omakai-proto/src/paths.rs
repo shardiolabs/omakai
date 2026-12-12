@@ -4,7 +4,9 @@
 use std::env;
 use std::path::PathBuf;
 
-fn home() -> PathBuf {
+/// The user's home directory. The one place that reads `HOME`, so a `~` in a setting and
+/// the default directories below always agree.
+pub fn home_dir() -> PathBuf {
     PathBuf::from(env::var_os("HOME").filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into()))
 }
 
@@ -14,7 +16,7 @@ fn dir(override_var: &str, xdg_var: &str, home_default: &str) -> PathBuf {
     }
     match env::var_os(xdg_var).filter(|p| !p.is_empty()) {
         Some(p) => PathBuf::from(p).join("omakai"),
-        None => home().join(home_default).join("omakai"),
+        None => home_dir().join(home_default).join("omakai"),
     }
 }
 

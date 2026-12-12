@@ -1537,6 +1537,7 @@ async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_s
     assert_eq!(decision.risk, Risk::Ask);
     assert!(decision.always_ask);
     assert!(decision.site.is_none(), "vault login fill must never be covered by site grants");
+    assert!(!decision.auto_judgeable, "typing a vault password is never the decision model's to approve");
     assert!(decision.summary.contains("otto") && decision.summary.contains("https://ottoevent.example"));
 
     // Read-only channel and unattended turns are refused in call().

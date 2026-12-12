@@ -30,17 +30,49 @@ pub struct RiskDecision {
     /// `always_ask` or not. Nothing else is loosened: unattended runs, read-only channels and
     /// yolo treat the call as if this were unset.
     pub site: Option<String>,
+    /// Whether `auto` approval mode may ask the decision model about this `Risk::Ask` call
+    /// instead of the person. Set only by the tool: `true` for a plain `Ask`, `false` for
+    /// `ask_always` and for anything [`Self::no_auto`] marks. It never loosens `always_ask`:
+    /// what even yolo asks about is asked of the person in `auto` mode too.
+    pub auto_judgeable: bool,
 }
 
 impl RiskDecision {
     pub fn read_only(summary: impl Into<String>) -> Self {
-        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new(), always_ask: false, site: None }
+        Self {
+            risk: Risk::ReadOnly,
+            summary: summary.into(),
+            reason: String::new(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: false,
+        }
     }
     pub fn ask(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
+        Self {
+            risk: Risk::Ask,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: true,
+        }
     }
     pub fn ask_always(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: true, site: None }
+        Self {
+            risk: Risk::Ask,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: true,
+            site: None,
+            auto_judgeable: false,
+        }
+    }
+    /// Prevent `auto` mode from delegating this `Ask` call to the decision model (for example
+    /// root commands or scheduling triggers).
+    pub fn no_auto(mut self) -> Self {
+        self.auto_judgeable = false;
+        self
     }
     /// Mark an `Ask` call as staying inside `site`; see [`RiskDecision::site`].
     pub fn within_site(mut self, site: impl Into<String>) -> Self {
@@ -50,7 +82,14 @@ impl RiskDecision {
         self
     }
     pub fn deny(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
+        Self {
+            risk: Risk::Deny,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: false,
+        }
     }
 }
 
@@ -143,6 +182,86 @@ pub trait Approver: Send + Sync {
     fn allows_everything(&self) -> bool {
         false
     }
+    /// Current global approval mode (`ask`, `auto`, or `yolo`).
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        if self.allows_everything() {
+            omakai_proto::ApprovalMode::Yolo
+        } else {
+            omakai_proto::ApprovalMode::Ask
+        }
+    }
+}
+
+/// True when `text` (a command line, a tool's arguments) names Omakai's own command or
+/// its config, state, data or runtime directory. Such a call can change who approves the
+/// next one, so `auto` mode never lets the decision model answer it. A mention is enough.
+pub fn names_omakai(text: &str) -> bool {
+    use omakai_proto::paths;
+    let dirs = [paths::config_dir(), paths::state_dir(), paths::data_dir(), paths::runtime_dir()];
+    names_omakai_in(text, &dirs, &paths::home_dir())
+}
+
+/// [`names_omakai`] for the given directories, so it can be checked without the environment.
+pub fn names_omakai_in(text: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> bool {
+    // Quotes and backslashes do not change what a shell runs (`om"ak"ai`), so they are
+    // dropped before looking; names are compared without case, which only asks more often.
+    let plain: String = text.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect::<String>().to_lowercase();
+    if plain.contains("omakai") {
+        return true;
+    }
+    // The directories as they are on this machine, for when an `OMAKAI_*_DIR` moved them
+    // somewhere that does not carry the name: written out, or from the home directory.
+    let home = home.to_string_lossy().to_lowercase();
+    let home = home.trim_end_matches('/');
+    dirs.iter().any(|dir| {
+        let full = dir.to_string_lossy().to_lowercase();
+        let full = full.trim_end_matches('/');
+        if full.is_empty() {
+            return false;
+        }
+        plain.contains(full)
+            || full
+                .strip_prefix(home)
+                .filter(|rest| !home.is_empty() && rest.starts_with('/'))
+                .is_some_and(|rest| ["~", "$home", "${home}"].iter().any(|h| plain.contains(&format!("{h}{rest}"))))
+    })
+}
+
+/// Context sent to an [`ApprovalJudge`] in `auto` mode to decide whether a `Risk::Ask`
+/// tool call can execute automatically or requires explicit user approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeRequest {
+    /// Original user request for the current turn.
+    pub user_prompt: String,
+    /// Tool name (e.g. `shell`, `omarchy`, `browser__click`).
+    pub tool: String,
+    /// Exact human-readable summary of the command/action.
+    pub summary: String,
+    /// Serialized JSON arguments of the tool call.
+    pub args_json: String,
+    /// Policy reason why this call is classified `Ask`.
+    pub reason: String,
+    /// Web site covered by the action, if any.
+    pub site: Option<String>,
+    /// The owner's guidance: the skill named in `[approvals.decision] policy_skill`, and
+    /// nothing else. A skill the model loaded or wrote must never reach the judge as guidance.
+    pub owner_policy: Option<String>,
+}
+
+/// Fail-closed verdict returned by an [`ApprovalJudge`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeVerdict {
+    /// Calibrated probability cleared the threshold: run without asking.
+    Allow { probability: f64, note: String },
+    /// Ask the human user (also used on low confidence, timeout, or transport error).
+    Ask { reason: String },
+}
+
+/// Evaluates whether a `Risk::Ask` tool call can run automatically in `auto` mode
+/// (e.g. backed by a CapyCTL decision model such as Clef-Flash at `POST /v1/systemone`).
+#[async_trait]
+pub trait ApprovalJudge: Send + Sync {
+    async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict;
 }
 
 /// Outcome of an interactive [`SecretRequester`] prompt.

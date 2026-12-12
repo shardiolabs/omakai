@@ -7,6 +7,7 @@
 mod capy_recipes;
 pub mod capyctl;
 pub mod client;
+pub mod decision;
 mod endpoint;
 pub mod manager;
 pub mod omarchy;
@@ -14,5 +15,6 @@ pub mod provider;
 pub mod recipe;
 
 pub use client::{OpenAiClient, nearest_effort};
+pub use decision::CapyctlDecisionJudge;
 pub use manager::{add_recipes, built_in_default, manager, manager_with, preferred_recipe, recommended};
 pub use recipe::{Dirs, Hardware, Recipe};

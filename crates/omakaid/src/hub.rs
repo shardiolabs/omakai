@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use omakai_core::{Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester};
-use omakai_proto::{Approval, Decision, KeepMode, SecretRequest, State, Status};
+use omakai_proto::{Approval, ApprovalMode, Decision, KeepMode, SecretRequest, State, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,8 +38,9 @@ pub struct Hub {
     timeout: Option<Duration>,
     channel_timeout: Option<Duration>,
     notify: bool,
-    /// Allow without asking. Set in the config or with `omakai yolo`, which is remembered in `yolo_file`.
-    yolo: std::sync::atomic::AtomicBool,
+    /// Active approval mode (`ask`, `auto`, or `yolo`). Persisted in `mode_file` (and `yolo_file` for compatibility).
+    approval_mode: Mutex<ApprovalMode>,
+    mode_file: std::path::PathBuf,
     yolo_file: std::path::PathBuf,
     /// In-flight daemon work (turns before session assignment and read-ahead primes).
     active_work: std::sync::atomic::AtomicUsize,
@@ -70,18 +71,26 @@ impl Drop for PendingGuard<'_> {
 
 impl Hub {
     pub fn new(config: &Config) -> Arc<Self> {
-        let yolo_file = omakai_core::paths::state_dir().join("yolo");
+        let state_dir = omakai_core::paths::state_dir();
+        let mode_file = state_dir.join("approval_mode");
+        let yolo_file = state_dir.join("yolo");
+        let initial_mode = std::fs::read_to_string(&mode_file)
+            .ok()
+            .and_then(|s| ApprovalMode::parse(&s))
+            .or_else(|| match std::fs::read_to_string(&yolo_file).as_deref().map(str::trim) {
+                Ok("on") => Some(ApprovalMode::Yolo),
+                Ok("off") => Some(ApprovalMode::Ask),
+                _ => None,
+            })
+            .unwrap_or_else(|| config.approvals.effective_mode());
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             changed: watch::channel(0).0,
             timeout: (config.approvals.timeout_secs > 0).then(|| Duration::from_secs(config.approvals.timeout_secs)),
             channel_timeout: (config.approvals.channel_timeout_secs > 0).then(|| Duration::from_secs(config.approvals.channel_timeout_secs)),
             notify: config.approvals.notify,
-            yolo: std::sync::atomic::AtomicBool::new(match std::fs::read_to_string(&yolo_file).as_deref().map(str::trim) {
-                Ok("on") => true,
-                Ok("off") => false,
-                _ => config.approvals.yolo,
-            }),
+            approval_mode: Mutex::new(initial_mode),
+            mode_file,
             yolo_file,
             active_work: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -95,20 +104,30 @@ impl Hub {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    pub fn approval_mode(&self) -> ApprovalMode {
+        *self.approval_mode.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn yolo(&self) -> bool {
-        self.yolo.load(std::sync::atomic::Ordering::SeqCst)
+        self.approval_mode() == ApprovalMode::Yolo
+    }
+
+    /// Set approval mode (`ask`, `auto`, or `yolo`). Remembered across restarts.
+    pub fn set_mode(&self, mode: ApprovalMode) -> std::io::Result<()> {
+        if let Some(dir) = self.mode_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.mode_file, format!("{}\n", mode.as_str()))?;
+        let _ = std::fs::write(&self.yolo_file, if mode == ApprovalMode::Yolo { "on\n" } else { "off\n" });
+        *self.approval_mode.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+        tracing::info!(mode = mode.as_str(), "approval mode changed");
+        self.touch();
+        Ok(())
     }
 
     /// Stop or resume asking. Remembered across restarts.
     pub fn set_yolo(&self, on: bool) -> std::io::Result<()> {
-        if let Some(dir) = self.yolo_file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&self.yolo_file, if on { "on\n" } else { "off\n" })?;
-        self.yolo.store(on, std::sync::atomic::Ordering::SeqCst);
-        tracing::info!(on, "yolo mode changed");
-        self.touch();
-        Ok(())
+        self.set_mode(if on { ApprovalMode::Yolo } else { ApprovalMode::Ask })
     }
 
     /// What the keeper wants shown: its mode, the sleeping model and whether one is loading.
@@ -218,6 +237,7 @@ impl Hub {
             pending_secrets: inner.pending_secrets.values().map(|p| p.request.clone()).collect(),
             busy_sessions: inner.busy.clone(),
             yolo: self.yolo(),
+            approval_mode: self.approval_mode(),
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
             artifacts_url: inner.artifacts_url.clone(),
@@ -230,6 +250,10 @@ impl Hub {
 impl Approver for Hub {
     fn allows_everything(&self) -> bool {
         self.yolo()
+    }
+
+    fn approval_mode(&self) -> ApprovalMode {
+        Hub::approval_mode(self)
     }
 
     async fn request(&self, approval: Approval) -> Decision {

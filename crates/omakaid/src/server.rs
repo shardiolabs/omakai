@@ -65,6 +65,10 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        self.0.upgrade().map_or(omakai_proto::ApprovalMode::Ask, |d| d.parts.hub.approval_mode())
+    }
+
     fn steer(&self, channel: &str, session: &str, text: &str) -> bool {
         // Only a turn this channel started takes its messages: one the desktop runs in the
         // same session has the desktop's approval settings.
@@ -436,6 +440,10 @@ impl Daemon {
             }
             Call::Yolo { on } => {
                 p.hub.set_yolo(on).map_err(|e| Failure::new("internal", format!("cannot remember the yolo setting: {e}")))?;
+                Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
+            }
+            Call::Mode { mode } => {
+                p.hub.set_mode(mode).map_err(|e| Failure::new("internal", format!("cannot remember the approval mode: {e}")))?;
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
             }
             Call::ModelKeep { mode } => {

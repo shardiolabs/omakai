@@ -36,6 +36,7 @@ omakai status                     what is running
 omakai model                      pick a model
 omakai model keep always|smart    keep the model loaded, or let it sleep while unused
 omakai yolo on|off                stop or resume asking for approval
+omakai mode ask|auto|yolo         or let a decision model answer the plain steps (auto)
 omakai skill list                 what it knows how to do
 omakai space list                 persistent project workspaces and artifacts
 omakai trigger list               what it does on a schedule
@@ -47,7 +48,7 @@ omakai doctor                     check the setup
 ## Documentation
 
 - [Install and remove](docs/install.md)
-- [Using Omakai](docs/usage.md): chat, approvals, yolo, sessions
+- [Using Omakai](docs/usage.md): chat, approvals, auto mode, yolo, sessions
 - [Models](docs/models.md): sources, switching, sleeping and speed
 - [Skills](docs/skills.md): what ships, and teaching it new ones
 - [Spaces and Artifacts](docs/spaces.md): persistent workspaces, versioned artifacts, and the preview panel

@@ -15,7 +15,14 @@ use std::time::Duration;
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn decision(verdict: Verdict, summary: String) -> RiskDecision {
-    RiskDecision { risk: verdict.risk, summary, reason: verdict.reason, always_ask: false, site: None }
+    RiskDecision {
+        risk: verdict.risk,
+        summary,
+        reason: verdict.reason,
+        always_ask: false,
+        site: None,
+        auto_judgeable: verdict.auto_judgeable,
+    }
 }
 
 /// The string argument `key`, or a message the model can act on.
@@ -62,8 +69,14 @@ fn bare_route(entry: &CommandEntry) -> &str {
 }
 
 fn stricter(a: Verdict, b: Verdict) -> Verdict {
-    // On a tie the later, more specific reason wins.
-    if b.risk >= a.risk { b } else { a }
+    // On a tie the later, more specific reason wins, and `auto_judgeable` stays true only if both allow it.
+    if b.risk > a.risk {
+        b
+    } else if a.risk > b.risk {
+        a
+    } else {
+        Verdict { auto_judgeable: a.auto_judgeable && b.auto_judgeable, ..b }
+    }
 }
 
 /// The tier of running `entry` with `args`: the route's own tier, raised by what the
@@ -73,20 +86,27 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
     if verdict.risk == Risk::Deny {
         return verdict;
     }
-    match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
+    let verdict = match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
         Some(wrapper) => stricter(verdict, inner_verdict(catalog, wrapper, args, depth)),
         // Other commands may still run what an argument says (`notification send --exec
         // <program>`, `restart app <name>`), so every argument list gets the shell screening.
         None => match policy::shell_deny_reason(&args.join(" ")) {
-            Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}") },
+            Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
             None => verdict,
         },
-    }
+    };
+    kept_for_the_person(verdict, &args.join(" "))
+}
+
+/// What the shell tool keeps from `auto` mode is kept from it here too: a command line in
+/// an argument (a launch, an `--exec`) must not be a way around it.
+fn kept_for_the_person(verdict: Verdict, text: &str) -> Verdict {
+    if verdict.risk == Risk::Ask && policy::never_auto_reason(text).is_some() { verdict.without_auto() } else { verdict }
 }
 
 /// Classify the command a wrapper route would run. Never below `Ask`.
 fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: usize) -> Verdict {
-    let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into() };
+    let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into(), auto_judgeable: true };
     // Options of the wrapper itself come first (`--app-id=...`, `--pid=...`, `--`).
     let inner: Vec<&String> = args.iter().skip(wrapper.skip).skip_while(|a| a.starts_with('-')).collect();
     if inner.is_empty() {
@@ -99,7 +119,7 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
         words::join(&inner.iter().map(|w| w.to_string()).collect::<Vec<_>>())
     };
     if let Some(why) = policy::shell_deny_reason(&line) {
-        return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}") };
+        return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false };
     }
     let mut verdict = ask;
     for command in policy::shell_commands(&line) {
@@ -120,13 +140,21 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
         let Some((inner_entry, used)) = catalog.resolve(&route) else { continue };
         let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
         if own.risk == Risk::Deny {
-            return Verdict { risk: Risk::Deny, reason: format!("{} inside the window is {}", inner_entry.route, own.reason) };
+            return Verdict {
+                risk: Risk::Deny,
+                reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
+                auto_judgeable: false,
+            };
         }
         verdict = stricter(verdict, own);
         // A wrapper inside a wrapper: look one level further, but not forever.
         if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
             if depth >= 3 {
-                return Verdict { risk: Risk::Deny, reason: "blocked: too many nested launch commands".into() };
+                return Verdict {
+                    risk: Risk::Deny,
+                    reason: "blocked: too many nested launch commands".into(),
+                    auto_judgeable: false,
+                };
             }
             verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1));
         }
@@ -342,7 +370,7 @@ impl Tool for HyprctlTool {
                 if tokens.first().is_some_and(|t| t == "hyprctl") {
                     tokens.remove(0);
                 }
-                decision(policy::hyprctl_risk(&tokens), summary)
+                decision(kept_for_the_person(policy::hyprctl_risk(&tokens), text), summary)
             }
             // Nothing will run: `call` reports the quoting problem.
             Err(_) => RiskDecision::read_only(summary),

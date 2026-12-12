@@ -40,7 +40,8 @@ impl KeySource {
     }
 }
 
-/// An API key file: the bare key, or JSON with an `api_key` field.
+/// An API key file: the bare key, JSON with an `api_key` field, or a `key: value` file
+/// (such as CapyCTL's `~/.local/state/capyctl/identity/credentials` containing `api_key: ...`).
 pub fn read_key_file(path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the API key file {}", path.display()))?;
     let text = text.trim();
@@ -50,6 +51,12 @@ pub fn read_key_file(path: &Path) -> Result<String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("{} is JSON without an `api_key` field", path.display()))?
+    } else if let Some(found) = text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("api_key:")?;
+        let val = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+        (!val.is_empty()).then(|| val.to_string())
+    }) {
+        found
     } else {
         text.to_string()
     };

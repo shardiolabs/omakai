@@ -92,6 +92,18 @@ pub fn yolo(on: bool) -> &'static str {
     }
 }
 
+pub fn approval_mode(mode: omakai_proto::ApprovalMode) -> &'static str {
+    match mode {
+        omakai_proto::ApprovalMode::Ask => "Mode is ask: Omakai asks before anything that changes your system.",
+        omakai_proto::ApprovalMode::Auto => {
+            "Mode is auto: the configured CapyCTL decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
+        }
+        omakai_proto::ApprovalMode::Yolo => {
+            "Mode is yolo: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Switch back with: omakai mode ask"
+        }
+    }
+}
+
 pub fn keep(mode: omakai_proto::KeepMode) -> &'static str {
     match mode {
         omakai_proto::KeepMode::Smart => "Smart: the model sleeps while unused and loads when a question is coming.",
@@ -202,8 +214,19 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         (None, Some(name)) => format!("model    {name} is asleep; it loads when you ask"),
         (None, None) => "model    none running. Choose one with: omakai model".into(),
     });
-    if s.yolo {
-        out.push("approve  yolo: everything is allowed without asking, also from channels".into());
+    let effective_mode = if s.approval_mode == omakai_proto::ApprovalMode::Ask && s.yolo {
+        omakai_proto::ApprovalMode::Yolo
+    } else {
+        s.approval_mode
+    };
+    match effective_mode {
+        omakai_proto::ApprovalMode::Yolo => {
+            out.push("approve  yolo: everything is allowed without asking, also from channels".into());
+        }
+        omakai_proto::ApprovalMode::Auto => {
+            out.push("approve  auto: decision model decides when to ask".into());
+        }
+        omakai_proto::ApprovalMode::Ask => {}
     }
     if s.keep == omakai_proto::KeepMode::AlwaysOn {
         out.push("keep     always on".into());
@@ -328,6 +351,7 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
         .map(|c| {
             let approvals = match c.approvals.as_str() {
                 "yolo" => "yolo, nothing is asked",
+                "auto" => "auto, decision model decides",
                 "read_only" => "read-only, changes are refused",
                 _ => "asks in the chat, unless yolo is on",
             };

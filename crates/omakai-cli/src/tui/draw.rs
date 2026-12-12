@@ -998,7 +998,7 @@ mod tests {
         assert_eq!(lines[8], "> /tr");
         // A long list scrolls with the highlighted row, and a small window keeps its input.
         app.input = "/".into();
-        for _ in 0..12 {
+        for _ in 0..13 {
             app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Down, crossterm::event::KeyModifiers::NONE));
         }
         let lines = screen(&mut app, 60, 24);

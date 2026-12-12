@@ -465,12 +465,14 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             let mut client = Client::connect().await?;
             return say_channels(client.call(Call::ChannelsList).await?, json);
         }
-        Some(ChannelCmd::Add { kind, name, chat_id, key_file, yolo, read_only }) => {
+        Some(ChannelCmd::Add { kind, name, chat_id, key_file, yolo, auto, read_only }) => {
             let name = name.unwrap_or_else(|| kind.clone());
             let approvals = if read_only {
                 "read_only"
             } else if yolo {
                 "yolo"
+            } else if auto {
+                "auto"
             } else {
                 "ask"
             };
@@ -489,6 +491,8 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
                 "With --read-only, every state-changing action from this chat is denied automatically (queries only)."
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
+            } else if auto {
+                "With --auto, the configured CapyCTL decision model decides which changes run automatically and which ask in the chat."
             } else {
                 "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
@@ -599,9 +603,10 @@ fn edit_channel(dir: &std::path::Path, name: &str, change: impl FnOnce(&mut omak
 fn approvals_mode(mode: &str) -> std::result::Result<&'static str, String> {
     match mode {
         "ask" | "off" => Ok("ask"),
+        "auto" => Ok("auto"),
         "yolo" | "on" => Ok("yolo"),
         "read-only" | "read_only" => Ok("read_only"),
-        other => Err(format!("`omakai channel approvals <name>` takes ask, yolo or read-only, not `{other}`.")),
+        other => Err(format!("`omakai channel approvals <name>` takes ask, auto, yolo or read-only, not `{other}`.")),
     }
 }
 
@@ -1045,7 +1050,35 @@ pub async fn yolo(mode: Option<String>) -> Result<()> {
         Some(other) => return Err(Usage(format!("`{other}` is neither on nor off. Use: omakai yolo on, or: omakai yolo off")).into()),
     };
     let Reply::Status { status } = reply else { return Err(unexpected(&reply)) };
-    say(render::yolo(status.yolo));
+    if mode.is_none() && status.approval_mode == omakai_proto::ApprovalMode::Auto {
+        say(render::approval_mode(omakai_proto::ApprovalMode::Auto));
+    } else {
+        say(render::yolo(status.yolo));
+    }
+    Ok(())
+}
+
+pub async fn mode(mode: Option<String>) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let reply = match mode.as_deref() {
+        None => client.call(Call::Status).await?,
+        Some(raw) => match omakai_proto::ApprovalMode::parse(raw) {
+            Some(parsed) => client.call(Call::Mode { mode: parsed }).await?,
+            None => {
+                return Err(Usage(format!(
+                    "`{raw}` is not an approval mode. Use: omakai mode ask, omakai mode auto, or omakai mode yolo"
+                ))
+                .into());
+            }
+        },
+    };
+    let Reply::Status { status } = reply else { return Err(unexpected(&reply)) };
+    let active = if status.approval_mode == omakai_proto::ApprovalMode::Ask && status.yolo {
+        omakai_proto::ApprovalMode::Yolo
+    } else {
+        status.approval_mode
+    };
+    say(render::approval_mode(active));
     Ok(())
 }
 
@@ -1829,10 +1862,18 @@ mod tests {
 
     #[test]
     fn a_channel_mode_is_stored_the_same_whichever_spelling_was_typed() {
-        for (typed, stored) in [("ask", "ask"), ("off", "ask"), ("yolo", "yolo"), ("on", "yolo"), ("read-only", "read_only"), ("read_only", "read_only")] {
+        for (typed, stored) in [
+            ("ask", "ask"),
+            ("off", "ask"),
+            ("auto", "auto"),
+            ("yolo", "yolo"),
+            ("on", "yolo"),
+            ("read-only", "read_only"),
+            ("read_only", "read_only"),
+        ] {
             assert_eq!(approvals_mode(typed), Ok(stored), "{typed}");
         }
         let refused = approvals_mode("maybe").unwrap_err();
-        assert!(refused.contains("ask, yolo or read-only") && refused.contains("maybe"), "{refused}");
+        assert!(refused.contains("ask, auto, yolo or read-only") && refused.contains("maybe"), "{refused}");
     }
 }
