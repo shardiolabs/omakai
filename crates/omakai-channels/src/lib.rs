@@ -20,19 +20,55 @@ use omakai_core::CancellationToken;
 use omakai_proto::{Decision, Event, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
-/// One message (or bound inline approval button tap) from the person on the other end.
+/// One message (or bound inline button tap) from the person on the other end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inbound {
     pub text: String,
     /// Set when an inline approval button (e.g. Telegram callback) was tapped, binding the
     /// decision strictly to the `approval_id` on that button.
     pub approval_reply: Option<(String, Decision)>,
+    /// Set when an inline menu button (e.g. Telegram `/spaces` callback) was tapped; never
+    /// falls through to approvals or chat prompts.
+    pub menu_command: Option<String>,
 }
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), approval_reply: None }
+        Self { text: text.into(), approval_reply: None, menu_command: None }
     }
+}
+
+/// Summary of one Space, for `/spaces` in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    pub name: String,
+    pub description: String,
+    pub artifacts: usize,
+}
+
+/// Summary of one artifact inside a Space, for `/spaces <space>` in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactSummary {
+    pub space: String,
+    pub name: String,
+    pub format: String,
+    pub version: u32,
+}
+
+/// Action attached to a channel menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Send a channel command back into the runner when tapped/selected (e.g. `"/spaces notes"`).
+    Command(String),
+    /// Open an HTTPS viewer page (Telegram Mini App `web_app` button; WhatsApp clickable URL).
+    OpenUrl(String),
+}
+
+/// One interactive option in a channel menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub label: String,
+    pub action: MenuAction,
 }
 
 /// A picture of the web page the agent is on, to show in the chat.
@@ -96,6 +132,21 @@ pub trait Channel: Send + Sync {
         self.send(&text).await
     }
 
+    /// Send a message with interactive choices. Transports with inline buttons (Telegram)
+    /// render callback / Mini App buttons; others render a numbered or linked plain-text list.
+    async fn send_menu(&self, text: &str, items: &[MenuItem]) -> Result<(), ChannelError> {
+        for part in split_message(&format_text_menu(text, items), self.max_len()) {
+            self.send(&part).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `send_menu` shows choices as buttons to tap. Where it does not, the runner
+    /// reads a number sent right after a menu as a choice from it.
+    fn menu_buttons(&self) -> bool {
+        false
+    }
+
     /// Send a standalone image (e.g. a generated chart) with an optional caption.
     /// Defaults to sending the caption text for transports that do not accept image uploads.
     async fn send_image(&self, _mime: &str, _filename: &str, _bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
@@ -154,12 +205,21 @@ pub trait Host: Send + Sync {
     /// `browser_live_url` may give that channel a link to watch it. `may_control` is false
     /// for a read-only channel: its link watches and stops, and changes nothing.
     fn browser_turn_started(&self, _channel: &str, _cancel: CancellationToken, _may_control: bool) {}
-    /// The turn is over, however it ended: its link stops working.
+    /// The turn finished. A normal turn keeps the conversation's live view open so the user
+    /// can watch or guide the browser between turns; a cancelled turn ends it immediately.
     fn browser_turn_ended(&self, _channel: &str) {}
+    /// The conversation ended (e.g. `/new`, `stop`, or channel shutdown): its live view ends
+    /// immediately.
+    fn browser_session_ended(&self, _channel: &str) {}
     /// The link to the live view for the running turn of `channel`, when the daemon offers
     /// one. It must not wait on anything.
     fn browser_live_url(&self, _channel: &str) -> Option<String> {
         None
+    }
+    /// True while the person on `channel` is actively watching the live browser view.
+    /// Channels skip static chat snapshot photos while true.
+    fn browser_has_live_viewer(&self, _channel: &str) -> bool {
+        false
     }
     /// What the live view says the agent is doing (e.g. "Opening example.org...").
     fn set_browser_activity(&self, _status: &str) {}
@@ -169,6 +229,42 @@ pub trait Host: Send + Sync {
     }
     /// Invalidate any pending mobile Secure Store link for `request_id`.
     fn revoke_secret_url(&self, _request_id: &str) {}
+    /// List existing Spaces (for `/spaces`).
+    fn list_spaces(&self) -> Vec<SpaceSummary> {
+        Vec::new()
+    }
+    /// List artifacts in one Space (for `/spaces <name>`). Returns `None` if no such Space exists.
+    fn list_space_artifacts(&self, _space: &str) -> Option<Vec<ArtifactSummary>> {
+        None
+    }
+    /// Mint (or reuse) an HTTPS viewer link (`/a/<token>`) for one Space and optional artifact file.
+    fn artifact_view_url(&self, _channel: &str, _space: &str, _file: Option<&str>) -> Option<String> {
+        None
+    }
+    /// End every artifact viewer link made for `channel`: its conversation started fresh, or
+    /// its loop is stopping (the channel was removed or disabled, or the daemon is stopping).
+    fn revoke_artifact_links(&self, _channel: &str) {}
+}
+
+/// Format a menu for text-only channels such as WhatsApp.
+pub fn format_text_menu(text: &str, items: &[MenuItem]) -> String {
+    if items.is_empty() {
+        return text.to_string();
+    }
+    let mut lines = vec![text.to_string()];
+    let mut num = 1usize;
+    for item in items {
+        match &item.action {
+            MenuAction::Command(_) => {
+                lines.push(format!("{num}. {}", item.label));
+                num += 1;
+            }
+            MenuAction::OpenUrl(url) => {
+                lines.push(format!("- {} — {url}", item.label));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// Plain-text fallback for a Secure Store prompt, with or without a mobile HTTPS entry link.
