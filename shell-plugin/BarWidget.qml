@@ -16,6 +16,9 @@ import qs.Ui
 //                                          final "turn" or "error" line; --space
 //                                          when a Space is picked in Settings
 //   approve   omakai approve <id> [--deny]
+//   mode      omakai mode ask|auto|yolo    how changes are approved; the current one
+//                                          is `approval_mode` in the state (`yolo`
+//                                          alone from an older daemon)
 //   models    omakai model list --json     one RecipeInfo object per line, from
 //                                          every provider (capyctl, omarchy, endpoint)
 //   switch    omakai model use <name>      the listed name, whichever provider runs it
@@ -71,6 +74,13 @@ BarWidget {
   readonly property string approvalMode: status && typeof status.approval_mode === "string"
     ? status.approval_mode
     : (yolo ? "yolo" : "ask")
+  // The three ways to be asked, strictest first. Each row sets its own mode, so going
+  // back to asking never passes through yolo.
+  readonly property var approvalModes: [
+    { mode: "ask", title: "Ask", detail: "You approve each change" },
+    { mode: "auto", title: "Auto", detail: "A decision model approves plain steps; the rest ask you" },
+    { mode: "yolo", title: "Yolo", detail: "Changes run without asking" }
+  ]
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
   property var lastArtifact: null
@@ -1376,12 +1386,30 @@ BarWidget {
           foreground: root.textColor
         }
 
-        MenuRow {
-          title: "Approval mode: " + root.approvalMode
-          detail: root.approvalMode === "yolo" ? "Yolo: commands run without asking (click to switch to ask)"
-            : root.approvalMode === "auto" ? "Auto: decision model decides when to ask (click to switch to yolo)"
-            : "Ask: you approve each change (click to switch to auto)"
-          onTriggered: root.run(["mode", root.approvalMode === "ask" ? "auto" : root.approvalMode === "auto" ? "yolo" : "ask"])
+        Label {
+          width: parent.width
+          text: "Before a change"
+          color: root.dimColor
+          font.pixelSize: Style.font.caption
+        }
+        Repeater {
+          model: root.approvalModes
+
+          MenuRow {
+            required property var modelData
+            title: modelData.title
+            detail: modelData.detail
+            checked: root.approvalMode === modelData.mode
+            onTriggered: if (!checked) root.run(["mode", modelData.mode])
+          }
+        }
+        Label {
+          width: parent.width
+          // A mode from a newer daemon: say what it is called instead of marking none.
+          visible: root.approvalModes.every(function(m) { return m.mode !== root.approvalMode })
+          text: "Mode is " + root.approvalMode + ". Pick one above to change it."
+          color: root.dimColor
+          font.pixelSize: Style.font.caption
         }
         SwitchRow {
           title: "Keep the model loaded"
