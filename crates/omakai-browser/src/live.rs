@@ -9,9 +9,12 @@
 //! - Off by default: on with `omakaid --tailscale` (`[browser] tailscale = true`), which puts
 //!   the server behind Tailscale Serve, or with `live_public_url`, the HTTPS address of the
 //!   user's own reverse proxy. The server itself listens on loopback only.
-//! - A link belongs to one turn of one channel. It is made when that turn first shows the
-//!   page, dies when the turn ends or is stopped, and after `TOKEN_TTL` at the latest. There
-//!   is no link without a running channel turn, so none for a trigger or the desktop.
+//! - A link belongs to one conversation of one channel. It is made when a turn of that
+//!   channel first shows the page and stays open between its turns. Each new turn gives it
+//!   `TOKEN_TTL` more, but never past `LINK_MAX_AGE` from when it was made; it dies at once
+//!   when the turn is stopped, the conversation ends (`/new`, `stop`, the model closing it)
+//!   or another conversation starts using the browser. There is no link without a channel
+//!   conversation, so none for a trigger or the desktop.
 //! - The link is the only credential, and it passes through the chat service. Whoever holds
 //!   it and can reach the address can watch, and can take control unless the channel is
 //!   read-only. `docs/channels.md` says so; keep it true.
@@ -42,10 +45,18 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 /// Where the server listens when `live_bind` is empty.
 const DEFAULT_BIND: &str = "127.0.0.1:18443";
-/// How long a link works at most. The turn ending or being stopped ends it sooner.
+/// How long a link works after the last turn of its conversation began.
 const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long a link works at most, counted from when it was made. New turns never move it
+/// past this: a link sent in the morning must not still open the browser in the evening
+/// because the owner kept chatting.
+const LINK_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long a single-use mobile Secure Store link works before expiring.
 const SECRET_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a mobile Space artifact viewer link (`/a/<token>`) works before expiring.
+const ARTIFACT_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+/// Maximum concurrent artifact viewer links kept in memory.
+const MAX_ARTIFACT_LINKS: usize = 32;
 /// Keep capturing live frames for this long after the last request from a viewer.
 const VIEWER_LEASE: Duration = Duration::from_secs(12);
 /// Capture cadence while at least one viewer is watching.
@@ -80,25 +91,37 @@ struct FrameState {
     activity: String,
 }
 
-/// One running channel turn that may be watched.
+/// One channel's live browser session, shared across turns in the same conversation so the
+/// person can inspect and guide the browser between turns without the link expiring.
 struct LiveTurn {
-    /// The channel the turn came from.
+    /// The channel the session came from.
     owner: String,
-    cancel: CancellationToken,
-    /// False for a read-only channel: its link shows the page and can stop the turn, but
-    /// cannot change anything.
+    /// Present while a turn of `owner` is actively running; `None` while idle between turns.
+    cancel: Option<CancellationToken>,
+    /// False for a read-only channel: its link shows the page and can stop a running turn,
+    /// but cannot take control.
     may_control: bool,
     link: Option<Link>,
+    /// Set when the person opens or polls this channel's live viewer; used to suppress
+    /// redundant chat snapshot images while they are already watching live.
+    viewer_until: Option<Instant>,
 }
 
 struct Link {
     token: String,
+    created_at: Instant,
     expires_at: Instant,
+}
+
+/// When a link made at `created_at` runs out, given a turn of its conversation began at
+/// `now`: `TOKEN_TTL` later, but never past `LINK_MAX_AGE` from when it was made.
+fn extended_expiry(created_at: Instant, now: Instant) -> Instant {
+    (now + TOKEN_TTL).min(created_at + LINK_MAX_AGE)
 }
 
 impl LiveTurn {
     fn alive(&self) -> bool {
-        !self.cancel.is_cancelled()
+        self.cancel.as_ref().is_none_or(|c| !c.is_cancelled())
     }
 }
 
@@ -113,7 +136,7 @@ struct Control {
 /// What a request with a valid token may do.
 struct Access {
     owner: String,
-    cancel: CancellationToken,
+    cancel: Option<CancellationToken>,
     may_control: bool,
 }
 
@@ -136,6 +159,32 @@ pub struct SecretSubmission {
 /// Callback invoked when the user submits or cancels a mobile Secure Store entry.
 pub type SecretHandler =
     Arc<dyn Fn(SecretSubmission) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// One artifact file returned by [`ArtifactProvider`] for the mobile viewer (`/a/<token>`).
+#[derive(Debug, Clone)]
+pub struct ArtifactFile {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Read-only callback interface wired by `omakaid` so `/a/<token>` can serve one Space's
+/// artifacts and diffs without coupling `omakai-browser` to `omakai-spaces`.
+pub trait ArtifactProvider: Send + Sync {
+    /// JSON payload `{ "space": ..., "artifacts": [...] }` for one Space.
+    fn space_json(&self, space: &str) -> Option<Value>;
+    /// Read one artifact file inside `space`'s `artifacts/` directory.
+    fn read_file(&self, space: &str, file: &str) -> Option<ArtifactFile>;
+    /// Unified diff text for one artifact file inside `space`.
+    fn diff_file(&self, space: &str, file: &str) -> Option<String>;
+}
+
+struct PendingArtifactLink {
+    token: String,
+    /// The channel the link was sent to, so starting fresh there or removing it ends the link.
+    owner: String,
+    space: String,
+    expires_at: Instant,
+}
 
 struct PendingSecretLink {
     token: String,
@@ -163,6 +212,8 @@ struct Shared {
     allowed_users: Mutex<Vec<String>>,
     local_origin: String,
     tailscale: Mutex<Option<TailscaleServe>>,
+    /// `turns` and `control` are never held together: read what is needed from one, let
+    /// go, then take the other. Two paths that nested them in opposite orders deadlocked.
     turns: Mutex<Vec<LiveTurn>>,
     control: Mutex<Option<Control>>,
     viewer_until: Mutex<Option<Instant>>,
@@ -172,6 +223,8 @@ struct Shared {
     frames_rx: watch::Receiver<FrameState>,
     secret_handler: Mutex<Option<SecretHandler>>,
     secrets: Mutex<Vec<PendingSecretLink>>,
+    artifact_provider: Mutex<Option<Arc<dyn ArtifactProvider>>>,
+    artifacts: Mutex<Vec<PendingArtifactLink>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -226,19 +279,59 @@ impl Shared {
     /// Take control back when the turn it was taken in is over, its link ran out, or the
     /// viewer went away. Otherwise a closed phone would hold the agent forever.
     fn expire_control(&self, idle: Duration) {
-        let stale = {
-            let control = lock(&self.control);
-            let Some(control) = control.as_ref() else { return };
-            let now = Instant::now();
-            let turn_open = lock(&self.turns)
-                .iter()
-                .any(|t| t.owner == control.owner && t.alive() && t.link.as_ref().is_some_and(|l| l.expires_at > now));
-            !turn_open || control.seen.elapsed() > idle
+        let Some((owner, silent)) = lock(&self.control).as_ref().map(|c| (c.owner.clone(), c.seen.elapsed() > idle)) else {
+            return;
         };
+        let now = Instant::now();
+        let turn_open = lock(&self.turns)
+            .iter()
+            .any(|t| t.owner == owner && t.alive() && t.link.as_ref().is_some_and(|l| l.expires_at > now));
+        // Whoever held control when this began: a holder that changed in between is left
+        // for the next pass.
+        let stale = (!turn_open || silent) && lock(&self.control).as_ref().is_some_and(|c| c.owner == owner);
         if stale {
             self.release_control();
             self.broadcast_meta();
         }
+    }
+
+    /// End `owner`'s live view: its link stops working at once and control goes back to
+    /// the agent.
+    fn end_session(&self, owner: &str) {
+        let none_left = {
+            let mut turns = lock(&self.turns);
+            turns.retain(|t| t.owner != owner);
+            turns.is_empty()
+        };
+        lock(&self.secrets).retain(|s| s.owner != owner);
+        if none_left {
+            // The next conversation's viewer must not open on the last page of this one.
+            self.frames_tx.send_modify(|f| f.preview = None);
+        }
+        let held = lock(&self.control).as_ref().is_some_and(|c| c.owner == owner);
+        if held {
+            self.release_control();
+        }
+    }
+
+    /// Close every session that is idle between turns, except `keep`'s: an idle link must
+    /// not watch another conversation use the browser. A session whose turn is running is
+    /// spared, because closing it would take the link from a person in the middle of a task.
+    fn close_idle_sessions(&self, keep: Option<&str>) {
+        let (closed_any, left) = {
+            let mut turns = lock(&self.turns);
+            let before = turns.len();
+            turns.retain(|t| Some(t.owner.as_str()) == keep || t.cancel.is_some());
+            (turns.len() != before, turns.iter().map(|t| t.owner.clone()).collect::<Vec<_>>())
+        };
+        if !closed_any {
+            return;
+        }
+        let orphaned = lock(&self.control).as_ref().is_some_and(|c| !left.contains(&c.owner));
+        if orphaned {
+            self.release_control();
+        }
+        self.frames_tx.send_modify(|f| f.preview = None);
     }
 
     fn user_allowed(&self, header: Option<&str>) -> bool {
@@ -246,7 +339,13 @@ impl Shared {
     }
 
     fn touch(&self, owner: &str) {
-        *lock(&self.viewer_until) = Some(Instant::now() + VIEWER_LEASE);
+        let lease = Instant::now() + VIEWER_LEASE;
+        *lock(&self.viewer_until) = Some(lease);
+        for turn in lock(&self.turns).iter_mut() {
+            if turn.owner == owner {
+                turn.viewer_until = Some(lease);
+            }
+        }
         if let Some(control) = lock(&self.control).as_mut()
             && control.owner == owner
         {
@@ -361,6 +460,8 @@ impl LiveServer {
             frames_rx,
             secret_handler: Mutex::new(None),
             secrets: Mutex::new(Vec::new()),
+            artifact_provider: Mutex::new(None),
+            artifacts: Mutex::new(Vec::new()),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -435,6 +536,7 @@ impl LiveServer {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         watch_shared.expire_control(CONTROL_IDLE);
                         expire_secrets(&watch_shared, Instant::now()).await;
+                        expire_artifacts(&watch_shared, Instant::now());
                     }
                 }
             }
@@ -443,25 +545,88 @@ impl LiveServer {
         Some(Arc::new(Self { shared }))
     }
 
-    /// A channel turn began. Until it ends, `viewer_url` gives that channel a link.
+    /// A channel turn began. The channel's session is kept across the turns of one
+    /// conversation, and its link gets `TOKEN_TTL` more, up to `LINK_MAX_AGE` from when it
+    /// was made. A link that ran out ends the session: this turn starts a new one, and its
+    /// first picture carries a new link. Any other channel's idle link is closed so one chat
+    /// never watches another's work.
     pub(crate) fn turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
-        self.turn_ended(owner);
-        lock(&self.shared.turns).push(LiveTurn { owner: owner.to_string(), cancel, may_control, link: None });
+        self.turn_started_at(owner, cancel, may_control, Instant::now());
+    }
+
+    /// `now` is given so a test can let hours pass.
+    fn turn_started_at(&self, owner: &str, cancel: CancellationToken, may_control: bool, now: Instant) {
+        lock(&self.shared.secrets).retain(|s| s.owner != owner);
+        self.shared.close_idle_sessions(Some(owner));
+        let ran_out = {
+            let mut turns = lock(&self.shared.turns);
+            let live = turns
+                .iter()
+                .position(|t| t.owner == owner && t.alive() && t.link.as_ref().is_none_or(|l| l.expires_at > now));
+            match live {
+                Some(at) => {
+                    let existing = &mut turns[at];
+                    existing.cancel = Some(cancel);
+                    existing.may_control = may_control;
+                    if let Some(link) = existing.link.as_mut() {
+                        link.expires_at = extended_expiry(link.created_at, now);
+                    }
+                    false
+                }
+                None => {
+                    let before = turns.len();
+                    turns.retain(|t| t.owner != owner);
+                    let ran_out = turns.len() != before;
+                    turns.push(LiveTurn {
+                        owner: owner.to_string(),
+                        cancel: Some(cancel),
+                        may_control,
+                        link: None,
+                        viewer_until: None,
+                    });
+                    ran_out
+                }
+            }
+        };
+        // Control taken through the old link does not pass to the new session.
+        if ran_out && lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner) {
+            self.shared.release_control();
+        }
         self.shared.broadcast_meta();
     }
 
-    /// The turn is over: its link stops working, and control taken through it goes back.
+    /// Another conversation (`keep_owner`, or the desktop or a trigger when `None`) started
+    /// using the browser: close every other idle live view. See `close_idle_sessions`.
+    pub(crate) fn close_other_sessions(&self, keep_owner: Option<&str>) {
+        self.shared.close_idle_sessions(keep_owner);
+        self.shared.broadcast_meta();
+    }
+
+    /// A turn finished. Pending Secure Store links for the turn are revoked immediately.
+    /// If the turn was cancelled, the live-view session ends immediately too; otherwise the
+    /// live-view link stays open across turns in the same conversation until it runs out
+    /// (`TOKEN_TTL`, `LINK_MAX_AGE`) or `session_ended` (e.g. `/new` or shutdown) so the user
+    /// can watch or guide the browser between turns.
     pub(crate) fn turn_ended(&self, owner: &str) {
-        let none_left = {
-            let mut turns = lock(&self.shared.turns);
-            turns.retain(|t| t.owner != owner);
-            turns.is_empty()
-        };
         lock(&self.shared.secrets).retain(|s| s.owner != owner);
-        if none_left {
-            // The next turn's viewer must not open on the last page of this one.
-            self.shared.frames_tx.send_modify(|f| f.preview = None);
+        let was_cancelled = {
+            let mut turns = lock(&self.shared.turns);
+            let mut cancelled = false;
+            for turn in turns.iter_mut().filter(|t| t.owner == owner) {
+                if turn.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    cancelled = true;
+                } else {
+                    turn.cancel = None;
+                }
+            }
+            cancelled
+        };
+        if was_cancelled {
+            self.session_ended(owner);
+            return;
         }
+        // Release any active takeover from the finished turn so the next turn starts unblocked;
+        // the viewer link stays open so the person can still watch or tap Take control again.
         let held = lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner);
         if held {
             self.shared.release_control();
@@ -469,9 +634,16 @@ impl LiveServer {
         self.shared.broadcast_meta();
     }
 
-    /// The link for the channel's running turn: the same one while it lasts, a new one for
-    /// every turn. Nothing when no turn of that channel runs, when the browser is not one
-    /// Omakai launched, or when the public address is not known (yet).
+    /// End the channel's conversation live-view session (on `/new`, stop/cancel, or channel
+    /// shutdown): its link stops working at once and control goes back to the agent.
+    pub(crate) fn session_ended(&self, owner: &str) {
+        self.shared.end_session(owner);
+        self.shared.broadcast_meta();
+    }
+
+    /// The link for the channel's conversation: the same one while it lasts, a new one once
+    /// it ran out or the conversation ended. Nothing when the channel has no session, when
+    /// the browser is not one Omakai launched, or when the public address is not known (yet).
     pub(crate) fn viewer_url(&self, owner: &str) -> Option<String> {
         if self.shared.cdp.uses_external_browser() {
             return None;
@@ -484,11 +656,20 @@ impl LiveServer {
             Some(link) if link.expires_at > now => link.token.clone(),
             _ => {
                 let token = new_token()?;
-                turn.link = Some(Link { token: token.clone(), expires_at: now + TOKEN_TTL });
+                turn.link = Some(Link { token: token.clone(), created_at: now, expires_at: now + TOKEN_TTL });
                 token
             }
         };
         Some(format!("{base}/s/{token}"))
+    }
+
+    /// True when the person on `owner` currently has the live browser view open (polled
+    /// within `VIEWER_LEASE`). Channels skip sending static snapshot images while true.
+    pub(crate) fn has_active_viewer(&self, owner: &str) -> bool {
+        let now = Instant::now();
+        lock(&self.shared.turns)
+            .iter()
+            .any(|t| t.owner == owner && t.alive() && t.viewer_until.is_some_and(|until| until > now))
     }
 
     /// Register the daemon callback that persists or stages a secret submitted via `/v/<token>`.
@@ -534,6 +715,57 @@ impl LiveServer {
         lock(&self.shared.secrets).retain(|s| s.request.id != request_id);
     }
 
+    /// Register the read-only Spaces/Artifacts provider for `/a/<token>`.
+    pub(crate) fn set_artifact_provider(&self, provider: Arc<dyn ArtifactProvider>) {
+        *lock(&self.shared.artifact_provider) = Some(provider);
+    }
+
+    /// Mint (or reuse) a scoped HTTPS link (`/a/<token>`) for `channel` to view one Space's
+    /// artifacts. A link belongs to the channel it was made for and is never shared with another.
+    pub(crate) fn artifact_view_url(&self, channel: &str, space: &str, initial_file: Option<&str>) -> Option<String> {
+        self.artifact_view_url_over(channel, space, initial_file, false)
+    }
+
+    /// End every artifact link made for `channel`: its conversation started fresh, or the
+    /// channel was removed or disabled.
+    pub(crate) fn revoke_artifact_links(&self, channel: &str) {
+        lock(&self.shared.artifacts).retain(|l| l.owner != channel);
+    }
+
+    /// `plain_http` is for the tests, which have no HTTPS proxy in front of the server.
+    fn artifact_view_url_over(&self, channel: &str, space: &str, initial_file: Option<&str>, plain_http: bool) -> Option<String> {
+        if lock(&self.shared.artifact_provider).is_none() {
+            return None;
+        }
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        if !plain_http && !base.starts_with("https://") {
+            return None;
+        }
+        let now = Instant::now();
+        let initial = initial_file.map(str::trim).filter(|s| !s.is_empty());
+        let query = initial.map(|f| format!("?file={}", percent_encode_query(f))).unwrap_or_default();
+        let mut links = lock(&self.shared.artifacts);
+        links.retain(|l| l.expires_at > now);
+        if let Some(existing) = links.iter().find(|l| {
+            l.owner == channel
+                && l.space == space
+                && l.expires_at.saturating_duration_since(now) > Duration::from_secs(10 * 60)
+        }) {
+            return Some(format!("{base}/a/{}{query}", existing.token));
+        }
+        let token = new_token()?;
+        while links.len() >= MAX_ARTIFACT_LINKS {
+            links.remove(0);
+        }
+        links.push(PendingArtifactLink {
+            token: token.clone(),
+            owner: channel.to_string(),
+            space: space.to_string(),
+            expires_at: now + ARTIFACT_TOKEN_TTL,
+        });
+        Some(format!("{base}/a/{token}{query}"))
+    }
+
     /// Update the short status label shown in the live viewer header (e.g. "Opening example.org...").
     pub(crate) fn set_activity(&self, status: &str) {
         let clean = sanitize_header_value(status);
@@ -546,6 +778,7 @@ impl LiveServer {
     pub(crate) async fn shutdown(&self) {
         lock(&self.shared.turns).clear();
         lock(&self.shared.secrets).clear();
+        lock(&self.shared.artifacts).clear();
         self.shared.release_control();
         self.shared.stop.cancel();
         let tailscale = lock(&self.shared.tailscale).take();
@@ -723,6 +956,14 @@ where
         handle_secret(&mut stream, &request, rest, &shared).await;
         return;
     }
+    // Without a provider the remote viewer is off (`[spaces] remote_view`), and `/a/` is then
+    // not a route at all: it gets the same answer as any unknown path.
+    if let Some(rest) = path.strip_prefix("/a/")
+        && lock(&shared.artifact_provider).is_some()
+    {
+        handle_artifact(&mut stream, &request, rest, &shared).await;
+        return;
+    }
     let Some(rest) = path.strip_prefix("/s/") else {
         let _ = write_response(&mut stream, "404 Not Found", "text/plain", &[], b"not found").await;
         return;
@@ -766,6 +1007,7 @@ where
                 frame = Some(rx.borrow().clone()).filter(ready);
             }
             let ctrl = if shared.controlled_by(&access.owner) { "1" } else { "0" };
+            let running = if access.cancel.is_some() { "1" } else { "0" };
             match frame {
                 Some(FrameState { seq, preview: Some(p), activity }) => {
                     let seq_s = seq.to_string();
@@ -778,11 +1020,19 @@ where
                         ("X-Title", title.as_str()),
                         ("X-Activity", act.as_str()),
                         ("X-Control", ctrl),
+                        ("X-Running", running),
                     ];
                     let _ = write_response(&mut stream, "200 OK", "image/jpeg", &extra, &p.jpeg).await;
                 }
                 _ => {
-                    let _ = write_response(&mut stream, "204 No Content", "text/plain", &[("X-Control", ctrl)], b"").await;
+                    let _ = write_response(
+                        &mut stream,
+                        "204 No Content",
+                        "text/plain",
+                        &[("X-Control", ctrl), ("X-Running", running)],
+                        b"",
+                    )
+                    .await;
                 }
             }
         }
@@ -820,7 +1070,7 @@ where
                 }
             } else if shared.controlled_by(&access.owner) {
                 shared.release_control();
-                shared.set_activity("Resuming agent...");
+                shared.set_activity(if access.cancel.is_some() { "Resuming agent..." } else { "Completed" });
             }
             shared.wake_pump.notify_one();
             respond_json(&mut stream, "200 OK", json!({ "control": shared.controlled_by(&access.owner) })).await;
@@ -879,11 +1129,11 @@ where
             }
         }
         (true, "stop") => {
-            // Only the turn this link was made for. Cancelling it also ends the link.
-            access.cancel.cancel();
-            if lock(&shared.control).as_ref().is_some_and(|c| c.owner == access.owner) {
-                shared.release_control();
+            // Only the channel session this link was made for. Stopping ends the link too.
+            if let Some(cancel) = &access.cancel {
+                cancel.cancel();
             }
+            shared.end_session(&access.owner);
             shared.set_activity("Stopped");
             respond_json(&mut stream, "200 OK", json!({ "stopped": true })).await;
         }
@@ -985,6 +1235,9 @@ const VIEWER_HTML: &str = include_str!("viewer.html");
 
 /// The mobile Secure Store entry page (`/v/<token>`).
 const SECRET_HTML: &str = include_str!("secret.html");
+
+/// The mobile Space Artifact viewer page (`/a/<token>`).
+const ARTIFACT_HTML: &str = include_str!("artifact.html");
 
 fn origin_allowed(request: &Request, shared: &Shared) -> bool {
     let Some(origin) = &request.origin else {
@@ -1205,6 +1458,183 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
             let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
         }
     }
+}
+
+/// The policy sent with a raw artifact file. `src` is where its sibling files may come from.
+fn raw_artifact_csp(src: &str) -> String {
+    format!(
+        "sandbox allow-scripts; default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
+}
+
+fn expire_artifacts(shared: &Shared, now: Instant) {
+    lock(&shared.artifacts).retain(|entry| entry.expires_at > now);
+}
+
+fn find_artifact_link(shared: &Shared, candidate: &str) -> Option<String> {
+    let now = Instant::now();
+    let links = lock(&shared.artifacts);
+    let mut matched = None;
+    for entry in links.iter() {
+        let same = constant_time_eq(entry.token.as_bytes(), candidate.as_bytes());
+        if same && entry.expires_at > now {
+            matched = Some(entry.space.clone());
+        }
+    }
+    matched
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn safe_artifact_file(raw: &str) -> Option<String> {
+    let decoded = percent_decode(raw);
+    if decoded.is_empty()
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.starts_with('.')
+        || decoded.contains('\0')
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
+    let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some(space) = find_artifact_link(shared, token) else {
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"This artifact link has expired. Send /spaces in the chat for a new one.").await;
+        return;
+    };
+    if !shared.user_allowed(request.tailscale_user.as_deref()) {
+        let _ = write_response(
+            stream,
+            "403 Forbidden",
+            "text/plain",
+            &[],
+            b"this artifact viewer is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
+        )
+        .await;
+        return;
+    }
+    if request.method != "GET" {
+        let _ = write_response(stream, "405 Method Not Allowed", "text/plain", &[], b"method not allowed").await;
+        return;
+    }
+    let Some(provider) = lock(&shared.artifact_provider).clone() else {
+        let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"artifacts unavailable").await;
+        return;
+    };
+
+    if sub.is_empty() {
+        let Some(nonce) = new_token() else {
+            let _ = write_response(stream, "503 Service Unavailable", "text/plain", &[], b"try again").await;
+            return;
+        };
+        let html = ARTIFACT_HTML.replace("__NONCE__", &nonce);
+        let csp = format!(
+            "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org"
+        );
+        let _ = write_response_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], html.as_bytes()).await;
+        return;
+    }
+    if sub == "api/space" {
+        let Some(data) = provider.space_json(&space) else {
+            respond_json(stream, "404 Not Found", json!({ "error": "space not found" })).await;
+            return;
+        };
+        respond_json(stream, "200 OK", data).await;
+        return;
+    }
+    if let Some(raw_name) = sub.strip_prefix("api/diff/") {
+        let Some(file) = safe_artifact_file(raw_name) else {
+            let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"forbidden").await;
+            return;
+        };
+        match provider.diff_file(&space, &file) {
+            Some(diff) => {
+                let _ = write_response(stream, "200 OK", "text/plain; charset=utf-8", &[], diff.as_bytes()).await;
+            }
+            None => {
+                let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+            }
+        }
+        return;
+    }
+    if let Some(raw_name) = sub.strip_prefix("raw/") {
+        let Some(file) = safe_artifact_file(raw_name) else {
+            let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"forbidden").await;
+            return;
+        };
+        match provider.read_file(&space, &file) {
+            Some(art) => {
+                // An artifact is written by the model and may hold script. `sandbox` in the
+                // response's own policy gives it an opaque origin however it is loaded (in the
+                // viewer's frame, top-level, or framed by another page), so it never runs in the
+                // origin of `/s/` and `/v/`. The sources stop at `/a/`: it can load its sibling
+                // files and reach nothing else here. The token is left out of the header on
+                // purpose; `Origin: null` reads are allowed for those sibling files.
+                let mut raw_sources = vec![format!("{}/a/", shared.local_origin)];
+                if let Some(pub_origin) = lock(&shared.public).as_ref().map(|p| p.origin.clone())
+                    && pub_origin != shared.local_origin
+                {
+                    raw_sources.push(format!("{pub_origin}/a/"));
+                }
+                let raw_csp = raw_artifact_csp(&raw_sources.join(" "));
+                let _ = write_response_csp(
+                    stream,
+                    "200 OK",
+                    art.content_type,
+                    &raw_csp,
+                    &[("Access-Control-Allow-Origin", "null")],
+                    &art.bytes,
+                )
+                .await;
+            }
+            None => {
+                let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+            }
+        }
+        return;
+    }
+    let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
 }
 
 #[cfg(test)]

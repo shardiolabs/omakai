@@ -1,4 +1,4 @@
-//! Seven focused browser navigation tools (`browser__*`) and, when the vault is on,
+//! Focused browser navigation tools (`browser__*`) and, when the vault is on,
 //! `browser__fill_login`, exposed through `find_tools` and `call_tool` so the fixed 6-tool
 //! prompt stays unchanged.
 
@@ -25,6 +25,7 @@ pub(crate) fn all_tools(cdp: Arc<CdpClient>, logins: Option<Arc<dyn LoginProvide
         Arc::new(TypeTool { cdp: cdp.clone() }),
         Arc::new(PressTool { cdp: cdp.clone() }),
         Arc::new(HistoryTool { cdp: cdp.clone() }),
+        Arc::new(CloseLiveTool),
     ];
     if let Some(logins) = logins {
         tools.push(Arc::new(FillLoginTool {
@@ -1520,6 +1521,35 @@ impl Tool for HistoryTool {
             }
             other => ToolOutput::error(format!("Unknown action `{other}`. Use back, forward, reload, switch, or close.")),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// browser__close_live (Ask: closes the user's live browser view once the task is done)
+// ---------------------------------------------------------------------------------------
+
+struct CloseLiveTool;
+
+#[async_trait]
+impl Tool for CloseLiveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser__close_live".into(),
+            description: "Close the user's live browser view once the browser task/request is completely finished. Do not call this if the user still needs to watch the page, take control, solve a CAPTCHA, or send follow-up instructions.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn risk(&self, _args: &Value) -> RiskDecision {
+        RiskDecision::ask("browser close_live", "it closes the user's live browser view")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+        ToolOutput::ok("Live browser view will close once your reply is sent.")
     }
 }
 

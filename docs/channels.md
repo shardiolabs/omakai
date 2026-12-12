@@ -44,6 +44,7 @@ These work for every kind of channel:
 | `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web site, `yes` covers that site until the answer arrives, and `always` keeps it allowed in every conversation, at the desktop too, until `omakai site remove <site>` is run on the computer; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
+| `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
 
 A conversation left alone for four hours starts fresh by itself. Text messages and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
@@ -74,14 +75,14 @@ omakaid --tailscale
 
 Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops. After a crash, the next start of `omakaid` turns off the rule on the port the last run recorded; to do it yourself, run `tailscale serve --https=8443 off`.
 
-- On Telegram the picture gets an **Open browser** button; on WhatsApp the first picture of a request carries the link.
+- Each picture carries the link: an **Open browser** button on Telegram, a line under the picture on WhatsApp. While you have the page open, Omakai sends no pictures; when you close it, they come again.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
-- **Stop task** stops the request the link came with, like sending `stop`.
-- A link is for one request. It stops working when that request ends or is stopped, and after 15 minutes at the latest; the next request gets a new one.
+- **Stop task** (shown as **Close** once a request finishes) stops any running request, ends the live view, and closes the viewer window when the browser allows it.
+- A link lasts across follow-up turns in the conversation so you can watch or guide the browser between turns. It stops working 15 minutes after your last request, and two hours after it was made at the latest, however much you write; the next request that uses the browser sends a new one. When Omakai finishes the browser task (`browser__close_live`), or when you send `/new`, send `stop` after a link was sent, tap **Stop task** / **Close**, or start a fresh conversation after the idle timeout, the link ends immediately and closes the viewer window when the browser allows it. It also ends when another conversation starts using the browser while yours is idle.
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control.
 - Only the browser Omakai started itself is shown, and only web pages.
 
-**Who can use the link.** The link is the first key: it is made for one request and travels through Telegram or WhatsApp. With `--tailscale` there is a second check. Tailscale Serve tells Omakai which Tailscale user opened the page, and only the user who owns this machine gets in, so another person on a shared tailnet cannot use a forwarded link. To let other logins in, list them: `live_allowed_users = ["you@example.com"]` under `[browser]` replaces the owner. A request with no Tailscale user is refused, and that includes a device that is tagged instead of signed in as a user.
+**Who can use the link.** The link is the first key: a link to the live view is made for one conversation and travels through Telegram or WhatsApp. The same server also hands out two other kinds of link, each with its own life: the form for a secret ([below](#entering-a-secret-from-the-chat), one secret, ten minutes) and, only with `[spaces] remote_view` on, the artifact viewer ([below](#browsing-spaces-and-artifacts-spaces), one Space for one channel, thirty minutes, not tied to a request). The second check described here applies to all three. With `--tailscale` there is a second check. Tailscale Serve tells Omakai which Tailscale user opened the page, and only the user who owns this machine gets in, so another person on a shared tailnet cannot use a forwarded link. To let other logins in, list them: `live_allowed_users = ["you@example.com"]` under `[browser]` replaces the owner. A request with no Tailscale user is refused, and that includes a device that is tagged instead of signed in as a user.
 
 - A machine that is itself tagged has no owner. There the live view stays off until `live_allowed_users` is set; the log says so.
 - The check is about other devices on the tailnet. A program already running on this machine can reach `127.0.0.1:18443` directly and claim any login, so there the link is the only key.
@@ -100,6 +101,31 @@ When the [vault](vault.md) is on (`[vault] enabled = true`) and Omakai needs a c
 - The link is offered only over HTTPS. With no `https://` address there is no link, and the chat is told to open `omakai` on the desktop.
 - A read-only channel gets no link: it cannot ask for a secret at all.
 - A secret can be up to about 4,000 characters. Add a longer one on the desktop with `omakai vault add`.
+
+### Browsing Spaces and artifacts (`/spaces`)
+
+Send `/spaces` in the chat to list your [Spaces](spaces.md), or `/spaces <name>` to go straight to one Space's artifacts. This starts no request and the model sees none of it.
+
+- **Telegram**: each Space is a button. Tapping one lists its artifacts.
+- **WhatsApp**: the Spaces come as a numbered list. Reply with the number, or send `/spaces <name>`. A number counts as a choice only in the message right after the list, within five minutes; after that, or after any other message, a number is an ordinary message again.
+
+By default that is all: the names and versions, as text. Nothing is served and no link is sent.
+
+**Opening an artifact from the chat** is off until you turn it on, because it lets a chat read your Spaces from outside this machine:
+
+```toml
+[spaces]
+remote_view = true
+```
+
+It uses the same server and the same setup as the live view: `omakaid --tailscale`, or your own proxy in `live_public_url`. It does not need the browser, the vault or `previews` to be on; with only this on, `--tailscale` publishes the Tailscale Serve address for the artifact viewer alone. Run `omakai daemon restart` after changing it. Each artifact in the list is then a button that opens the viewer inside Telegram (`Preview`, `Code` and `Diff`, with a tab per artifact), or a link on WhatsApp.
+
+- It is one switch for every channel. A read-only channel and a channel with `previews` off get links too: looking at an artifact changes nothing.
+- A link shows one Space, read-only, to the channel it was sent to. It stops working after 30 minutes, when you send `/new` in that chat, when the channel is removed or disabled, and when the daemon stops. Send `/spaces` again for a new one.
+- **Who can use the link** is the same as for the live view: the link, and under `--tailscale` (or with `live_allowed_users`) the Tailscale login of whoever opens it. With your own proxy and no `live_allowed_users` the link is the only key, so anyone who gets it can read that Space until it runs out.
+- The page is told an artifact's name, format, version, date and size, and its content. It is not told where the files are on this machine.
+- An HTML or SVG artifact may hold script the model wrote. It runs shut off from the rest of the server: it cannot reach the live view or the secret form, and it can load only files of its own Space. Its address holds the link's key, so a script in an artifact can read the other artifacts of that Space while the link works, and nothing else.
+- In Telegram's web client (`web.telegram.org`) the `Preview` of an HTML or SVG artifact stays empty, because such an artifact may be framed only by Omakai's own page. Use `Code` there, or the Telegram app.
 
 ## Manage
 

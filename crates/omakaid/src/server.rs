@@ -19,6 +19,7 @@ pub struct Parts {
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
     pub browser: Arc<omakai_browser::BrowserHost>,
+    pub spaces: Arc<omakai_spaces::Spaces>,
     pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
@@ -94,8 +95,18 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
+    fn browser_session_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_session_ended(channel);
+        }
+    }
+
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
+    }
+
+    fn browser_has_live_viewer(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.has_live_viewer(channel))
     }
 
     fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
@@ -105,6 +116,56 @@ impl omakai_channels::Host for ChannelHost {
     fn revoke_secret_url(&self, request_id: &str) {
         if let Some(daemon) = self.0.upgrade() {
             daemon.parts.browser.revoke_secret_url(request_id);
+        }
+    }
+
+    fn list_spaces(&self) -> Vec<omakai_channels::SpaceSummary> {
+        let Some(daemon) = self.0.upgrade() else { return Vec::new() };
+        daemon
+            .parts
+            .spaces
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sp| omakai_channels::SpaceSummary {
+                name: sp.name,
+                description: sp.description,
+                artifacts: sp.artifacts as usize,
+            })
+            .collect()
+    }
+
+    fn list_space_artifacts(&self, space: &str) -> Option<Vec<omakai_channels::ArtifactSummary>> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        let detail = daemon.parts.spaces.get_space(space).ok()??;
+        Some(
+            detail
+                .artifacts
+                .into_iter()
+                .map(|a| omakai_channels::ArtifactSummary {
+                    space: a.space,
+                    name: a.name,
+                    format: a.format,
+                    version: a.version,
+                })
+                .collect(),
+        )
+    }
+
+    fn artifact_view_url(&self, channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        daemon.parts.browser.artifact_view_url(channel, space, file)
+    }
+
+    fn revoke_artifact_links(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_artifact_links(channel);
         }
     }
 }
@@ -502,6 +563,10 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
+        let browser_owner = match &origin {
+            Origin::Channel(ch) => Some(ch.clone()),
+            Origin::Desktop | Origin::Trigger => None,
+        };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
             && !p.hub.begin_origin(session, is_channel)
@@ -528,6 +593,11 @@ impl Daemon {
                 p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
+            }
+            if let Event::ToolStarted { ref tool, .. } = event
+                && tool.starts_with("browser__")
+            {
+                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
             let _ = out.send(Frame::Event { id, event }).await;

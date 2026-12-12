@@ -379,6 +379,7 @@ impl Channel for WhatsApp {
                             out.push(Inbound {
                                 text: String::new(),
                                 approval_reply: Some((approval_id, decision)),
+                                menu_command: None,
                             });
                         }
                     } else {
