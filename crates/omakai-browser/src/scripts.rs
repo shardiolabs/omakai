@@ -37,13 +37,27 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   const attr = (el, k) => String((proto ? proto.getAttribute.call(el, k) : el.getAttribute(k)) || "");
   const fields = form => Array.from(proto ? proto.querySelectorAll.call(form, "input,textarea") : form.querySelectorAll("input,textarea"));
   const SECRET = /pass|pwd|secret|token|otp|2fa|mfa|\bpin\b|one.?time|verif|security.?code|auth.?code|cvv|cvc|card|iban|ssn|social.?security|api.?key|private.?key|seed.?phrase|recovery/i;
+  const inputProto = typeof HTMLInputElement !== "undefined" && HTMLInputElement.prototype;
+  const filesDesc = inputProto && Object.getOwnPropertyDescriptor(inputProto, "files");
+  const hasSelectedFile = el => {
+    try {
+      const files = filesDesc && filesDesc.get ? filesDesc.get.call(el) : el.files;
+      return !(files && typeof files.length === "number" && files.length === 0);
+    } catch (_) {
+      return true;
+    }
+  };
   // Whether a field takes a password, a code, a card or a file. Decided from its attributes
-  // alone, never from what it holds.
-  const secretField = el => {
+  // alone, never from what it holds (except checking whether a sibling file input has a file).
+  const secretField = (el, inFormCheck) => {
     const tag = String(el.tagName || "").toLowerCase();
     if (tag !== "input" && tag !== "textarea") return false;
     const type = attr(el, "type").toLowerCase();
-    if (type === "password" || type === "file") return true;
+    if (type === "password") return true;
+    // Direct interaction with a file input always asks. A sibling empty file input inside a
+    // search or composer form holds no file and cannot upload anything on submit, whereas one
+    // with a selected file keeps the whole form guarded.
+    if (type === "file") return !inFormCheck || hasSelectedFile(el);
     // A hidden field is the page's own (a request token), not something a person enters.
     if (type === "hidden") return false;
     if (/password|one-time-code|cc-|webauthn/.test(attr(el, "autocomplete").toLowerCase())) return true;
@@ -55,9 +69,9 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   // sends the secret. Anything that cannot be read counts as secret.
   const guarded = (el, form) => {
     try {
-      if (secretField(el)) return true;
+      if (secretField(el, false)) return true;
       if (!form) return false;
-      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(secretField));
+      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(f => secretField(f, true)));
       return secretForms.get(form);
     } catch (_) {
       return true;
@@ -409,6 +423,7 @@ class FakeEl {{
     this.attrs = Object.assign({{}}, attrs || {{}});
     this.innerText = opts.innerText || "";
     this.value = opts.value || "";
+    this.files = opts.files;
     this.hidden = !!opts.hidden;
     this.isContentEditable = !!opts.contentEditable;
     this.clicked = false;
@@ -451,6 +466,13 @@ const inForm = (el, action, others) => {{
 inForm(new FakeEl("input", {{ type: "text", name: "user", placeholder: "Email" }}), "/session", [new FakeEl("input", {{ type: "password" }})]);
 inForm(new FakeEl("button", {{}}, {{ innerText: "Send" }}), "https://collect.example/in", []);
 inForm(new FakeEl("input", {{ type: "search", placeholder: "Find" }}), "/search", [new FakeEl("input", {{ type: "hidden", name: "csrf_token" }})]);
+// Search box beside an empty file input (e.g. Google Search / chat composer) is NOT guarded,
+// while the file input itself and any form whose file input has a selected file stay guarded.
+const emptyFile = new FakeEl("input", {{ type: "file" }}, {{ files: [] }});
+inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search" }}), "/search", [emptyFile]);
+elements.push(emptyFile);
+const chosenFile = new FakeEl("input", {{ type: "file" }}, {{ files: [{{ name: "doc.pdf" }}] }});
+inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search with file" }}), "/search", [chosenFile]);
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
 }}
@@ -555,8 +577,8 @@ printFn(JSON.stringify(out));
         // What may not be used without asking is marked: a password, a card field by its
         // autocomplete hint, and an ordinary field in a form that holds a password. A search
         // field is not, even beside the page's hidden token.
-        let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11].iter().map(|&i| refs[i]["guarded"] == true).collect();
-        assert_eq!(guarded, [true, true, false, false, true, false, false]);
+        let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11, 12, 13, 14].iter().map(|&i| refs[i]["guarded"] == true).collect();
+        assert_eq!(guarded, [true, true, false, false, true, false, false, false, true, true]);
         assert_eq!(refs[4]["action"], "");
         if res["hasUrl"] == true {
             assert_eq!(refs[10]["action"], "https://collect.example/in");
