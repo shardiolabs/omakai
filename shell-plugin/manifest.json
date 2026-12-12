@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "omakai.assistant",
   "name": "Omakai",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "author": "Omakai",
   "license": "MIT",
   "description": "Omakai assistant in the bar: state at a glance, ask without a terminal, answer approvals, switch model.",
