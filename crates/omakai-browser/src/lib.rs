@@ -87,11 +87,19 @@ impl BrowserHost {
         }
     }
 
-    /// The channel's turn is over: its link stops working and control taken through it
-    /// goes back to the agent.
+    /// The channel's turn finished. Keeps the live-view link open across turns in the same
+    /// conversation unless the turn was cancelled.
     pub fn live_turn_ended(&self, channel: &str) {
         if let Some(live) = &self.live {
             live.turn_ended(channel);
+        }
+    }
+
+    /// The channel's conversation ended (e.g. `/new`, stop, or channel shutdown): its link
+    /// stops working immediately and control taken through it goes back to the agent.
+    pub fn live_session_ended(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.session_ended(channel);
         }
     }
 
@@ -103,6 +111,19 @@ impl BrowserHost {
             return None;
         }
         self.live.as_ref()?.viewer_url(channel)
+    }
+
+    /// True when the person on `channel` currently has the live browser viewer open.
+    pub fn has_live_viewer(&self, channel: &str) -> bool {
+        self.enabled && self.live.as_ref().is_some_and(|live| live.has_active_viewer(channel))
+    }
+
+    /// Close any live-view sessions belonging to other conversations when `owner` (a channel
+    /// name, or `None` for desktop/trigger) starts using the browser.
+    pub fn live_browser_used_by(&self, owner: Option<&str>) {
+        if let Some(live) = &self.live {
+            live.close_other_sessions(owner);
+        }
     }
 
     /// Register the callback invoked when a user submits or cancels a mobile Secure Store

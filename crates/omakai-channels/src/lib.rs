@@ -195,12 +195,21 @@ pub trait Host: Send + Sync {
     /// `browser_live_url` may give that channel a link to watch it. `may_control` is false
     /// for a read-only channel: its link watches and stops, and changes nothing.
     fn browser_turn_started(&self, _channel: &str, _cancel: CancellationToken, _may_control: bool) {}
-    /// The turn is over, however it ended: its link stops working.
+    /// The turn finished. A normal turn keeps the conversation's live view open so the user
+    /// can watch or guide the browser between turns; a cancelled turn ends it immediately.
     fn browser_turn_ended(&self, _channel: &str) {}
+    /// The conversation ended (e.g. `/new`, `stop`, or channel shutdown): its live view ends
+    /// immediately.
+    fn browser_session_ended(&self, _channel: &str) {}
     /// The link to the live view for the running turn of `channel`, when the daemon offers
     /// one. It must not wait on anything.
     fn browser_live_url(&self, _channel: &str) -> Option<String> {
         None
+    }
+    /// True while the person on `channel` is actively watching the live browser view.
+    /// Channels skip static chat snapshot photos while true.
+    fn browser_has_live_viewer(&self, _channel: &str) -> bool {
+        false
     }
     /// What the live view says the agent is doing (e.g. "Opening example.org...").
     fn set_browser_activity(&self, _status: &str) {}
