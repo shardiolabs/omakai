@@ -204,6 +204,12 @@ pub async fn build(config: Config) -> Result<Built> {
         if hidden.is_empty() { skills.clone() } else { Arc::new(FilteredSkills { inner: skills.clone(), hidden }) };
 
     let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
+    if config.sudo.enabled && config.sudo.full_update {
+        // A daemon killed during a full update never closed root again. In a task of its
+        // own: starting must not wait for `sudo`.
+        let config = config.clone();
+        tokio::spawn(async move { omakai_omarchy::close_stale_update_window(&config).await });
+    }
     core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);

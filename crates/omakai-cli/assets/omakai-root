@@ -17,11 +17,16 @@
 #   omakai-root update-window close    takes that away again
 #
 # A name holds letters, digits and @._+:- only and does not start with - or . so it can
-# never be an option or a path.
+# never be an option or a path. A unit is a service, named plainly or with .service, and
+# not one that ends the session or is a power state.
 set -eu
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 unset IFS
+# In another locale `[A-Za-z]` can take in letters that are not ASCII, and a name would
+# no longer be what the check below says it is.
+LC_ALL=C
+export LC_ALL
 
 die() {
   printf 'omakai-root: %s\n' "$1" >&2
@@ -58,9 +63,18 @@ case "$verb" in
   restart)
     names_ok "$@"
     for unit in "$@"; do
-      case "${unit%.service}" in
-        display-manager | sddm | gdm | lightdm | greetd | ly | systemd-logind | dbus | dbus-broker | getty@* | user@*)
-          die "restarting $unit would end the session"
+      # Only a service: a target, slice or socket reaches the power states
+      # (poweroff.target) or the whole session (user.slice).
+      case "$unit" in
+        *.service) name="${unit%.service}" ;;
+        *.*) die "not a service: $unit. Name a service plainly or with .service" ;;
+        *) name="$unit" ;;
+      esac
+      case "$name" in
+        display-manager | sddm | gdm | lightdm | greetd | ly | systemd-logind | dbus | dbus-broker | getty@* | user@* | autovt@* | \
+          systemd-poweroff | systemd-reboot | systemd-halt | systemd-kexec | systemd-soft-reboot | \
+          systemd-suspend | systemd-hibernate | systemd-hybrid-sleep | emergency | rescue)
+          die "restarting $unit would end the session or power the machine off"
           ;;
       esac
     done

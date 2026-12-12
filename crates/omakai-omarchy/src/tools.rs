@@ -82,21 +82,35 @@ fn stricter(a: Verdict, b: Verdict) -> Verdict {
 
 /// The tier of running `entry` with `args`: the route's own tier, raised by what the
 /// arguments would run.
-fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: usize) -> Verdict {
+///
+/// `all_root` is `[sudo] all`: this user's `sudo` asks for no password, and what a launch
+/// starts is outside the limits put on the shell tool. A line that hides the word, or a
+/// script that calls it, would then run as root, so a launch is never for `auto` mode
+/// there and its line is read the way a root line is.
+fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: usize, all_root: bool) -> Verdict {
     let verdict = entry.risk();
     if verdict.risk == Risk::Deny {
         return verdict;
     }
     let verdict = match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
-        Some(wrapper) => stricter(verdict, inner_verdict(catalog, wrapper, args, depth)),
+        Some(wrapper) => {
+            let verdict = stricter(verdict, inner_verdict(catalog, wrapper, args, depth, all_root));
+            if all_root { verdict.without_auto() } else { verdict }
+        }
         // Other commands may still run what an argument says (`notification send --exec
         // <program>`, `restart app <name>`), so every argument list gets the shell screening.
-        None => match policy::shell_deny_reason(&args.join(" ")) {
+        None => match screened(&args.join(" "), all_root) {
             Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
             None => verdict,
         },
     };
     kept_for_the_person(verdict, &args.join(" "))
+}
+
+/// The shell screening of a command line in an argument, and on a machine with
+/// `[sudo] all` the screening of a line that can reach root as well.
+fn screened(line: &str, all_root: bool) -> Option<String> {
+    policy::shell_deny_reason(line).or_else(|| if all_root { policy::window_deny_reason(line) } else { None })
 }
 
 /// What the shell tool keeps from `auto` mode is kept from it here too: a command line in
@@ -106,7 +120,7 @@ fn kept_for_the_person(verdict: Verdict, text: &str) -> Verdict {
 }
 
 /// Classify the command a wrapper route would run. Never below `Ask`.
-fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: usize) -> Verdict {
+fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: usize, all_root: bool) -> Verdict {
     let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into(), auto_judgeable: true };
     // Options of the wrapper itself come first (`--app-id=...`, `--pid=...`, `--`).
     let inner: Vec<&String> = args.iter().skip(wrapper.skip).skip_while(|a| a.starts_with('-')).collect();
@@ -119,7 +133,7 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
     } else {
         words::join(&inner.iter().map(|w| w.to_string()).collect::<Vec<_>>())
     };
-    if let Some(why) = policy::shell_deny_reason(&line) {
+    if let Some(why) = screened(&line, all_root) {
         return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false };
     }
     let mut verdict = ask;
@@ -157,7 +171,7 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
                     auto_judgeable: false,
                 };
             }
-            verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1));
+            verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1, all_root));
         }
     }
     verdict
@@ -247,7 +261,7 @@ impl OmarchyTool {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Plan::Describe(entry));
         }
-        let mut verdict = run_verdict(catalog, entry, &args, 0);
+        let mut verdict = run_verdict(catalog, entry, &args, 0, self.all_root());
         let mut root = false;
         // Refused only for needing root, on a machine where root is open: it asks instead.
         // What is refused for what it does stays refused, and the arguments are still screened.
@@ -309,6 +323,10 @@ impl Tool for OmarchyTool {
         }
     }
 
+    fn reports_after_stop(&self) -> bool {
+        self.sudo.enabled
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let command = match string_arg(&args, "command", "help theme") {
             Ok(command) => command,
@@ -316,7 +334,7 @@ impl Tool for OmarchyTool {
         };
         match self.update_verdict(command) {
             Some(verdict) if verdict.risk == Risk::Deny => return ToolOutput::error(format!("omarchy update was not run: {}", verdict.reason)),
-            Some(_) => return run_full_update(&self.env, self.cap, ctx, !self.sudo.all).await,
+            Some(_) => return run_full_update(self.env.clone(), self.cap, ctx, !self.sudo.all).await,
             None => {}
         }
         let (entry, args, root) = match self.plan(command) {
@@ -341,6 +359,14 @@ impl Tool for OmarchyTool {
         };
         if root && let Some(refusal) = no_root_here(ctx) {
             return refusal;
+        }
+        // What a launch starts could use `sudo` unseen here, so it is held to what a root command is.
+        if self.all_root() && WRAPPERS.iter().any(|w| w.route == bare_route(entry)) && (ctx.unattended || ctx.read_only) {
+            return ToolOutput::error(if ctx.unattended {
+                "The command was not run: on this machine a command in a new window can use sudo without a password, and nothing that can reach root runs with nobody there."
+            } else {
+                "The command was not run: this chat is read-only, and on this machine a command in a new window can use sudo without a password."
+            });
         }
         let Some(binary) = self.env.find(&entry.binary) else {
             return ToolOutput::error(format!(
@@ -489,7 +515,7 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// itself for many different things, so the root helper first lets this user run anything
 /// as root, and takes that away again when the update ends, however it ends. The rule
 /// the helper writes also expires by itself, should this process die in between.
-async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx, window: bool) -> ToolOutput {
+async fn run_full_update(env: Arc<Env>, cap: usize, ctx: &ToolCtx, window: bool) -> ToolOutput {
     if ctx.unattended {
         return ToolOutput::error("The update was not run: nothing runs as root with nobody there. A trigger cannot update the system.");
     }
@@ -506,22 +532,38 @@ async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx, window: bool) -> 
         cmd.args(["update", "-y"]);
         return finish_root(run::run_sudo(cmd, FULL_UPDATE_TIMEOUT, cap, &ctx.cancel).await);
     }
-    let window = |word: &str| {
-        let mut cmd = env.command(&sudo);
-        cmd.arg("-n").arg("--").arg(omakai_core::config::ROOT_HELPER).args(["update-window", word]);
-        cmd
-    };
-    let opened = run::run_sudo(window("open"), WINDOW_TIMEOUT, cap, &ctx.cancel).await;
+    // In a task of its own: a stopped turn drops this call where it waits, and what was
+    // opened must still be closed. The task stops the update on the turn's token and then
+    // closes, whether or not anyone is left to read what it returns.
+    let task = tokio::spawn(update_in_window(env, sudo, omarchy, cap, ctx.cancel.clone()));
+    task.await.unwrap_or_else(|_| {
+        ToolOutput::error(
+            "The update stopped in a way Omakai did not expect. Root may still be open for this user; it closes by itself within two and a half hours. \
+             Tell the user to close it now, in a terminal: sudo rm /etc/sudoers.d/zz-omakai-update-window",
+        )
+    })
+}
+
+/// The root helper's `update-window <word>`, through `sudo -n`.
+fn update_window(env: &Env, sudo: &std::path::Path, word: &str) -> tokio::process::Command {
+    let mut cmd = env.command(sudo);
+    cmd.arg("-n").arg("--").arg(omakai_core::config::ROOT_HELPER).args(["update-window", word]);
+    cmd
+}
+
+/// Open root, run the update, close root. Never dropped half way: see [`run_full_update`].
+async fn update_in_window(env: Arc<Env>, sudo: std::path::PathBuf, omarchy: std::path::PathBuf, cap: usize, cancel: CancellationToken) -> ToolOutput {
+    let opened = run::run_sudo(update_window(&env, &sudo, "open"), WINDOW_TIMEOUT, cap, &cancel).await;
     let update = if opened.success() {
         let mut cmd = env.command(&omarchy);
         cmd.args(["update", "-y"]);
-        Some(run::run_sudo(cmd, FULL_UPDATE_TIMEOUT, cap, &ctx.cancel).await)
+        Some(run::run_sudo(cmd, FULL_UPDATE_TIMEOUT, cap, &cancel).await)
     } else {
         None
     };
     // Closed after every attempt to open, and with a token of its own: a stopped turn
     // must still take root away again.
-    let closed = run::run_sudo(window("close"), WINDOW_TIMEOUT, cap, &CancellationToken::new()).await.success();
+    let closed = run::run_sudo(update_window(&env, &sudo, "close"), WINDOW_TIMEOUT, cap, &CancellationToken::new()).await.success();
     let Some(finished) = update else {
         let (mut content, _) = opened.into_text();
         content.push_str("\nThe update was not started: the full update is not set up on this machine. The user sets it up once, in a terminal: omakai sudo setup --full-update");
@@ -536,6 +578,17 @@ async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx, window: bool) -> 
         content.push_str("\nRoot could not be closed again for this user. It closes by itself within two and a half hours. Tell the user to close it now, in a terminal: sudo rm /etc/sudoers.d/zz-omakai-update-window");
     }
     ToolOutput { content, is_error, untrusted: false }
+}
+
+/// Close a root window that a daemon killed in the middle of an update left open. Called
+/// when the daemon starts, where the full update is allowed. It only ever takes root away,
+/// and a machine where it fails (no helper, a password asked for) has no window to close.
+pub(crate) async fn close_stale_update_window(env: &Env) {
+    let Some(sudo) = env.find("sudo") else { return };
+    let closed = run::run_sudo(update_window(env, &sudo, "close"), WINDOW_TIMEOUT, 4096, &CancellationToken::new()).await;
+    if !closed.success() {
+        tracing::debug!("no root window was closed at start");
+    }
 }
 
 pub struct ShellTool {
@@ -652,6 +705,10 @@ impl Tool for ShellTool {
         }
     }
 
+    fn reports_after_stop(&self) -> bool {
+        self.sudo.enabled
+    }
+
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let command = match string_arg(&args, "command", "ls -la") {
             Ok(command) => command,
@@ -666,9 +723,15 @@ impl Tool for ShellTool {
         }
         let all = self.sudo.enabled && self.sudo.all;
         if self.sudo.enabled && (self.sudo.full_update || all) && policy::is_full_update(command) {
-            return run_full_update(&self.env, self.cap, ctx, !all).await;
+            return run_full_update(self.env.clone(), self.cap, ctx, !all).await;
         }
-        if all && policy::mentions_root(command) {
+        // A line that only names `sudo` (`man sudo`) is asked about as a root line, and
+        // refused where one is, but it runs like any other: inside the sandbox, for 60 seconds.
+        let names_root = all && policy::names_root(command);
+        if names_root && let Some(refusal) = no_root_here(ctx) {
+            return refusal;
+        }
+        if names_root && policy::runs_sudo(command) {
             return self.run_with_sudo(command, ctx).await;
         }
         if self.sudo.enabled
@@ -690,7 +753,11 @@ impl Tool for ShellTool {
             }
             cmd
         };
-        finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await)
+        let mut out = finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await);
+        if names_root && out.is_error && out.content.contains("no new privileges") {
+            out.content.push_str("\nsudo works here only where it is the command itself. Write `sudo` in front of the command it should run, not inside another program's arguments.");
+        }
+        out
     }
 }
 

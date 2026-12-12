@@ -1120,3 +1120,175 @@ async fn with_all_root_an_omarchy_command_that_needs_root_asks_and_a_destructive
         std::fs::remove_file(&log).unwrap();
     }
 }
+
+// --------------------------------------------------------------------------- root, the edges
+
+#[tokio::test]
+async fn root_is_closed_again_when_the_call_is_dropped_in_the_middle_of_the_update() {
+    let machine = Machine::new();
+    let log = machine.dir.path().join("ran.log");
+    machine.stub("sudo", &format!("#!/bin/sh\necho \"sudo $*\" >> {}\necho done\n", log.display()));
+    // An update that does not end by itself.
+    machine.stub("omarchy", &format!("#!/bin/sh\necho \"omarchy $*\" >> {}\nsleep 60\n", log.display()));
+    let (omarchy, _) = tools_with_full_update(&machine).await;
+    let ctx = machine.ctx();
+    let ran = || std::fs::read_to_string(&log).unwrap_or_default();
+    {
+        let call = omarchy.call(json!({"command": "update"}), &ctx);
+        tokio::pin!(call);
+        let started = async {
+            while !ran().contains("omarchy update -y") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut call => panic!("the update ended by itself"),
+            started = tokio::time::timeout(Duration::from_secs(20), started) => started.expect("the update started"),
+        }
+        // What the agent loop does when a turn is stopped: the token, and the call is
+        // dropped where it waits, here at the end of this block.
+        ctx.cancel.cancel();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ran().lines().last() != Some(CLOSE) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ran().lines().collect::<Vec<_>>(), [OPEN, "omarchy update -y", CLOSE]);
+}
+
+#[tokio::test]
+async fn a_root_window_left_open_is_closed_when_the_daemon_starts_where_the_full_update_is_on() {
+    let machine = Machine::new();
+    let log = update_stubs(&machine, 0);
+    let mut config = Config::default();
+    omakai_omarchy::close_stale_update_window_with(&config, &machine.options()).await;
+    config.sudo.enabled = true;
+    omakai_omarchy::close_stale_update_window_with(&config, &machine.options()).await;
+    assert!(!log.exists(), "sudo ran: {}", std::fs::read_to_string(&log).unwrap_or_default());
+
+    config.sudo.full_update = true;
+    omakai_omarchy::close_stale_update_window_with(&config, &machine.options()).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [CLOSE]);
+
+    // Where sudo refuses, or is not there at all, starting goes on.
+    machine.stub("sudo", "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n");
+    omakai_omarchy::close_stale_update_window_with(&config, &machine.options()).await;
+    std::fs::remove_file(machine.bin().join("sudo")).unwrap();
+    omakai_omarchy::close_stale_update_window_with(&config, &machine.options()).await;
+}
+
+#[tokio::test]
+async fn with_all_root_a_launch_is_the_persons_to_decide_and_hides_no_sudo() {
+    let machine = Machine::new();
+    let log = machine.dir.path().join("launched");
+    machine.stub("omarchy-launch-tui", &format!("#!/bin/sh\necho \"$@\" > {}\n", log.display()));
+    let (omarchy, _) = tools_with_all_root(&machine).await;
+    let plain = machine.tools().await.remove(0);
+
+    // A window is outside the shell tool: what it runs could use sudo unseen.
+    for command in ["launch tui btop", "launch terminal", "launch floating terminal with presentation 'omarchy theme set nord'", "launch or focus Firefox firefox"] {
+        let here = omarchy.risk(&json!({ "command": command }));
+        assert_eq!(here.risk, Risk::Ask, "{command}");
+        assert!(!here.auto_judgeable, "{command}");
+        // Every other machine answers as it did.
+        let there = plain.risk(&json!({ "command": command }));
+        assert!(there.risk == Risk::Ask && there.auto_judgeable, "{command}");
+    }
+    // The word behind a quote or a backslash, and what was refused in plain sight.
+    for command in [
+        r"launch tui s\udo dmesg",
+        "launch floating terminal with presentation 'su\"\"do dmesg'",
+        r"launch terminal bash -c 's\udo rm -rf /var/x'",
+        r"launch floating terminal with presentation '\rm -rf ~'",
+        "launch tui sudo pacman -Syu",
+        "launch floating terminal with presentation 'rm -rf ~'",
+        r"notification send hi --exec s\udo dmesg",
+    ] {
+        assert_eq!(risk(&omarchy, "command", command), Risk::Deny, "{command}");
+        let out = omarchy.call(json!({ "command": command }), &machine.ctx()).await;
+        assert!(out.is_error && out.content.contains("not run"), "{command}: {}", out.content);
+    }
+    let hidden = omarchy.risk(&json!({"command": "launch floating terminal with presentation 'su\"\"do dmesg'"}));
+    assert!(hidden.reason.contains("shell tool"), "{}", hidden.reason);
+
+    // Never for a trigger, never from a read-only chat.
+    let mut unattended = machine.ctx();
+    unattended.unattended = true;
+    let out = omarchy.call(json!({"command": "launch tui btop"}), &unattended).await;
+    assert!(out.is_error && out.content.contains("nobody there"), "{}", out.content);
+    let mut read_only = machine.ctx();
+    read_only.read_only = true;
+    let out = omarchy.call(json!({"command": "launch tui btop"}), &read_only).await;
+    assert!(out.is_error && out.content.contains("read-only"), "{}", out.content);
+    assert!(!log.exists(), "the window opened: {}", std::fs::read_to_string(&log).unwrap_or_default());
+
+    // Asked for by a person, it opens as before; and a trigger on any other machine still may.
+    let out = omarchy.call(json!({"command": "launch tui btop"}), &machine.ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "btop");
+    std::fs::remove_file(&log).unwrap();
+    assert!(!plain.call(json!({"command": "launch tui btop"}), &unattended).await.is_error);
+    assert!(log.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn with_all_root_only_a_line_that_runs_sudo_leaves_the_sandbox() {
+    let machine = Machine::new();
+    let sudo_log = machine.dir.path().join("sudo.log");
+    machine.stub("sudo", &sudo_stub(&sudo_log));
+    let boxed = machine.dir.path().join("boxed");
+    let fake_bwrap = machine.dir.path().join("fake-bwrap");
+    // Writes down that it was used, then runs what follows `--`.
+    let script = format!("#!/usr/bin/env bash\necho used >> \"{}\"\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = \"--\" ]; then shift; exec \"$@\"; fi; shift; done\nexit 2\n", boxed.display());
+    omakai_testkit::write_executable(&fake_bwrap, &script);
+    let mut config = Config::default();
+    config.sudo.enabled = true;
+    config.sudo.all = true;
+    config.sandbox.shell = true;
+    config.sandbox.bwrap_binary = Some(fake_bwrap);
+    let shell = core_tools_with(&config, machine.options()).await.remove(2);
+
+    // Naming sudo is asked about as a root line and kept from auto mode, but it runs like any line.
+    for line in ["echo sudo", "printf '%s\\n' sudo"] {
+        let asked = shell.risk(&json!({ "command": line }));
+        assert!(asked.risk == Risk::Ask && !asked.auto_judgeable, "{line}");
+        let out = shell.call(json!({ "command": line }), &machine.ctx()).await;
+        assert_eq!((out.content.as_str(), out.is_error), ("sudo", false), "{line}");
+    }
+    assert_eq!(std::fs::read_to_string(&boxed).unwrap().lines().count(), 2, "both ran inside the sandbox");
+    // And it is still held to where a root line may run.
+    let mut unattended = machine.ctx();
+    unattended.unattended = true;
+    assert!(shell.call(json!({"command": "echo sudo"}), &unattended).await.content.contains("nobody there"));
+
+    // A line that runs sudo gets no sandbox, however the word is spelled.
+    std::fs::remove_file(&boxed).unwrap();
+    let sudo = machine.bin().join("sudo");
+    for line in [format!("{} dmesg", sudo.display()), format!("{}/s\\udo dmesg", machine.bin().display())] {
+        let out = shell.call(json!({ "command": line }), &machine.ctx()).await;
+        assert!(!out.is_error, "{line}: {}", out.content);
+    }
+    assert!(!boxed.exists(), "a sudo line went through the sandbox");
+    assert_eq!(std::fs::read_to_string(&sudo_log).unwrap().lines().collect::<Vec<_>>(), ["dmesg", "dmesg"]);
+}
+
+#[tokio::test]
+async fn a_stopped_root_command_says_it_may_still_be_running() {
+    let machine = Machine::new();
+    machine.stub("sudo", "#!/bin/sh\necho started\nsleep 60\n");
+    let (_, shell) = tools_with_all_root(&machine).await;
+    let ctx = machine.ctx();
+    let stop = ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stop.cancel();
+    });
+    let line = format!("{} pacman -Syu", machine.bin().join("sudo").display());
+    let started = Instant::now();
+    let out = shell.call(json!({ "command": line }), &ctx).await;
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(out.is_error && out.content.contains("may still be running") && out.content.contains("Do not start it again"), "{}", out.content);
+    assert!(shell.reports_after_stop(), "the loop must wait for these words");
+    assert!(!machine.tools().await[2].reports_after_stop(), "with root off a stopped command is simply dropped");
+}

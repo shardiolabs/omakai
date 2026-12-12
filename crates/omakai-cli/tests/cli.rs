@@ -1220,6 +1220,21 @@ fn sudo_says_root_is_off_and_how_to_turn_it_on() {
 }
 
 #[test]
+fn sudo_status_checks_that_all_of_root_needs_no_password_before_saying_so() {
+    let fake = Fake::down();
+    std::fs::create_dir_all(fake.config()).unwrap();
+    std::fs::write(fake.config().join("config.toml"), "[sudo]\nenabled = true\nall = true\n").unwrap();
+    // The helper's rule is there, the rule for everything is not: what a plain `setup` leaves.
+    fake.stub("sudo", "[ \"$4\" = check ] && { echo ok; exit 0; }\nexit 1");
+    let run = fake.run(&["sudo"]);
+    assert!(run.stdout.contains("asks for a password") && run.stdout.contains("omakai sudo setup --all"), "{}", run.stdout);
+    assert!(!run.stdout.contains("Root is on, all of it:"), "{}", run.stdout);
+    fake.stub("sudo", "[ \"$4\" = check ] && echo ok\nexit 0");
+    let run = fake.run(&["sudo"]);
+    assert!(run.stdout.contains("Root is on, all of it:"), "{}", run.stdout);
+}
+
+#[test]
 fn doctor_without_the_daemon_is_exit_1() {
     let run = Fake::down().run(&["doctor"]);
     assert_eq!(run.code, 1);

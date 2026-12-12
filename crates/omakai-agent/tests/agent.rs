@@ -2329,3 +2329,74 @@ async fn giving_up_on_a_cut_off_leaves_a_session_that_still_answers() {
     assert_eq!(h.model.requests().len(), before + 1);
     assert_eq!(h.turn(None, "are you there?").await.text, "Still here.");
 }
+
+/// A stopped root command may go on running, and only the tool can say so. The loop lets
+/// such a tool finish on the turn's token and keeps its words; any other tool is dropped
+/// at once, as before.
+#[tokio::test]
+async fn a_stopped_call_that_reports_for_itself_is_heard_and_any_other_is_dropped() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct Lingering {
+        reports: bool,
+    }
+
+    #[async_trait]
+    impl Tool for Lingering {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "linger".into(), description: "Starts something it cannot stop".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("linger")
+        }
+        fn reports_after_stop(&self) -> bool {
+            self.reports
+        }
+        async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+            ctx.cancel.cancelled().await;
+            // What stopping takes: longer than the loop would wait without the report.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            ToolOutput::error("It may still be running as root. Do not start it again.")
+        }
+    }
+
+    for (reports, heard) in [(true, "It may still be running as root. Do not start it again."), (false, "Stopped: the user cancelled.")] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(AgentDeps {
+            config: Config::default(),
+            store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+            models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+            core_tools: vec![Arc::new(Lingering { reports })],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), cwd: None, space: None, unattended: None, asking: None };
+
+        model.push(vec![Step::Calls(vec![("c1", "linger", "{}")])]);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let Reply::Turn { session, stopped, .. } = agent.run_turn(params(None), tx, cancel).await.unwrap() else { panic!("not a turn") };
+        assert_eq!(stopped, StopReason::Cancelled);
+
+        // What the model reads about that call on the next turn.
+        model.push(vec![Step::Say("ok")]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        agent.run_turn(params(Some(session)), tx, CancellationToken::new()).await.unwrap();
+        let requests = model.requests();
+        assert_eq!(tool_results(requests.last().unwrap()), [heard], "reports_after_stop = {reports}");
+    }
+}
