@@ -21,6 +21,8 @@ pub struct Parts {
     pub browser: Arc<omakai_browser::BrowserHost>,
     pub spaces: Arc<omakai_spaces::Spaces>,
     pub skills: Arc<omakai_skills::Skills>,
+    /// The vault the tools use: it holds the secrets given for one session only.
+    pub vault: Arc<omakai_vault::Vault>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
 
@@ -182,6 +184,12 @@ impl omakai_channels::Host for ChannelHost {
     fn revoke_artifact_links(&self, channel: &str) {
         if let Some(daemon) = self.0.upgrade() {
             daemon.parts.browser.revoke_artifact_links(channel);
+        }
+    }
+
+    fn session_ended(&self, session: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.vault.end_session(session);
         }
     }
 }

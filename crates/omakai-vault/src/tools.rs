@@ -546,7 +546,15 @@ impl Tool for VaultExecTool {
             Ok(valid) => valid,
             Err((_, why)) => return ToolOutput::error(why),
         };
-        let approved = self.take_approved(&ctx.session, &valid.entry, &valid.command);
+        // Never optional: with no record of what the question showed (dropped when the map
+        // was full, already used, or asked for another entry or command) there is nothing to
+        // compare the entry with, so this is a refusal, not a run without the check.
+        let Some(approved) = self.take_approved(&ctx.session, &valid.entry, &valid.command) else {
+            return ToolOutput::error(format!(
+                "Refused: there is no approval on record for this `vault__exec` call with entry `{}` (it was already used, or the question was for another entry or command). Nothing was run. Call `vault__exec` again so the user is asked.",
+                valid.entry
+            ));
+        };
         let resolved = match self.vault.resolve_exec_env_in_session(&ctx.session, &valid.entry).await {
             Ok(resolved) => resolved,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
@@ -574,12 +582,10 @@ impl Tool for VaultExecTool {
                 valid.entry, validated_meta.env_var, current.env_var
             ));
         }
-        if let Some(expected) = approved
-            && current != expected
-        {
+        if current != approved {
             return ToolOutput::error(format!(
                 "Refused: vault entry `{}` changed after approval (approved `${}`, resolved `${}`). Ask for approval again.",
-                valid.entry, expected.env_var, current.env_var
+                valid.entry, approved.env_var, current.env_var
             ));
         }
 

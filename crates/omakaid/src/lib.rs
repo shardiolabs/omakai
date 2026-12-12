@@ -366,6 +366,7 @@ pub async fn build(config: Config) -> Result<Built> {
         browser: browser.clone(),
         spaces: spaces.clone(),
         skills,
+        vault: vault_store,
         keeper: keeper.clone(),
     });
     if let Some(channels) = daemon.channels() {
