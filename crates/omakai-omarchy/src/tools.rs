@@ -10,6 +10,7 @@ use omakai_core::{Risk, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// How long one command may run before it is stopped.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -155,6 +156,7 @@ pub struct OmarchyTool {
     env: Arc<Env>,
     cap: usize,
     timeout: Duration,
+    sudo: SudoConfig,
 }
 
 /// What one `command` string turns out to be.
@@ -168,8 +170,15 @@ enum Plan<'a> {
 }
 
 impl OmarchyTool {
-    pub(crate) fn new(catalog: Result<Arc<Catalog>, String>, env: Arc<Env>, cap: usize) -> Self {
-        Self { catalog, env, cap, timeout: COMMAND_TIMEOUT }
+    pub(crate) fn new(catalog: Result<Arc<Catalog>, String>, env: Arc<Env>, cap: usize, sudo: SudoConfig) -> Self {
+        Self { catalog, env, cap, timeout: COMMAND_TIMEOUT, sudo }
+    }
+
+    /// `update` on a machine with root turned on: asked about where its owner allowed
+    /// the full update, refused with what works instead where they did not. With root
+    /// off this is `None` and the catalog's verdict stands, in its old words.
+    fn update_verdict(&self, command: &str) -> Option<Verdict> {
+        (self.sudo.enabled && policy::is_full_update_command(command)).then(|| policy::full_update_risk(self.sudo.full_update))
     }
 
     fn plan(&self, command: &str) -> Result<Plan<'_>, String> {
@@ -244,6 +253,9 @@ impl Tool for OmarchyTool {
             // Nothing will run: `call` returns the same message.
             Err(_) => return RiskDecision::read_only("omarchy (invalid arguments)"),
         };
+        if let Some(verdict) = self.update_verdict(command) {
+            return decision(verdict, "omarchy update".to_string());
+        }
         match self.plan(command) {
             Ok(Plan::Help(_)) | Ok(Plan::Describe(_)) | Err(_) => RiskDecision::read_only(format!("omarchy {command}")),
             Ok(Plan::Run { entry, args, verdict }) => decision(verdict, Self::summary(entry, &args)),
@@ -255,6 +267,11 @@ impl Tool for OmarchyTool {
             Ok(command) => command,
             Err(e) => return ToolOutput::error(e),
         };
+        match self.update_verdict(command) {
+            Some(verdict) if verdict.risk == Risk::Deny => return ToolOutput::error(format!("omarchy update was not run: {}", verdict.reason)),
+            Some(_) => return run_full_update(&self.env, self.cap, ctx).await,
+            None => {}
+        }
         let (entry, args) = match self.plan(command) {
             Err(e) => return ToolOutput::error(e),
             Ok(Plan::Help(words)) => {
@@ -384,6 +401,58 @@ impl Tool for HyprctlTool {
 // shell
 // ---------------------------------------------------------------------------------------
 
+/// How long the whole update may run. The helper keeps root open a little longer than
+/// this (`update-window` in `omakai-root`), so the update never outlasts it.
+const FULL_UPDATE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Opening and closing root is one small file written or removed.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run `omarchy update -y`, the whole update, as the user. The updater calls `sudo`
+/// itself for many different things, so the root helper first lets this user run anything
+/// as root, and takes that away again when the update ends, however it ends. The rule
+/// the helper writes also expires by itself, should this process die in between.
+async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx) -> ToolOutput {
+    if ctx.unattended {
+        return ToolOutput::error("The update was not run: nothing runs as root with nobody there. A trigger cannot update the system.");
+    }
+    if ctx.read_only {
+        return ToolOutput::error("The update was not run: this chat is read-only, and nothing runs as root from it.");
+    }
+    let (Some(sudo), Some(omarchy)) = (env.find("sudo"), env.find("omarchy")) else {
+        return ToolOutput::error("The update was not run: `sudo` or `omarchy` was not found on this machine.");
+    };
+    let window = |word: &str| {
+        let mut cmd = env.command(&sudo);
+        cmd.arg("-n").arg("--").arg(omakai_core::config::ROOT_HELPER).args(["update-window", word]);
+        cmd
+    };
+    let opened = run::run_sudo(window("open"), WINDOW_TIMEOUT, cap, &ctx.cancel).await;
+    let update = if opened.success() {
+        let mut cmd = env.command(&omarchy);
+        cmd.args(["update", "-y"]);
+        Some(run::run_sudo(cmd, FULL_UPDATE_TIMEOUT, cap, &ctx.cancel).await)
+    } else {
+        None
+    };
+    // Closed after every attempt to open, and with a token of its own: a stopped turn
+    // must still take root away again.
+    let closed = run::run_sudo(window("close"), WINDOW_TIMEOUT, cap, &CancellationToken::new()).await.success();
+    let Some(finished) = update else {
+        let (mut content, _) = opened.into_text();
+        content.push_str("\nThe update was not started: the full update is not set up on this machine. The user sets it up once, in a terminal: omakai sudo setup --full-update");
+        return ToolOutput { content, is_error: true, untrusted: false };
+    };
+    let stopped = matches!(finished.outcome, run::Outcome::TimedOut(_) | run::Outcome::Cancelled);
+    let (mut content, is_error) = finished.into_text();
+    if stopped {
+        content.push_str("\nThe update was stopped before it finished, like closing its terminal: it may be half done. Do not start it again. Tell the user to run `omarchy update` in a terminal to finish it.");
+    }
+    if !closed {
+        content.push_str("\nRoot could not be closed again for this user. It closes by itself within two and a half hours. Tell the user to close it now, in a terminal: sudo rm /etc/sudoers.d/zz-omakai-update-window");
+    }
+    ToolOutput { content, is_error, untrusted: false }
+}
+
 pub struct ShellTool {
     env: Arc<Env>,
     cap: usize,
@@ -457,7 +526,7 @@ impl Tool for ShellTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match string_arg(args, "command", "ls -la") {
-            Ok(command) => decision(policy::shell_risk_with(command, self.sudo.enabled), command.to_string()),
+            Ok(command) => decision(policy::shell_risk_with(command, self.sudo.enabled, self.sudo.full_update), command.to_string()),
             // Still Ask: the shell tool is never below it. `call` returns the error.
             Err(_) => RiskDecision::ask("shell (invalid arguments)", "the arguments could not be read"),
         }
@@ -471,9 +540,12 @@ impl Tool for ShellTool {
         if command.trim().is_empty() {
             return ToolOutput::error("empty command. Pass the bash command line in `command`.");
         }
-        let verdict = policy::shell_risk_with(command, self.sudo.enabled);
+        let verdict = policy::shell_risk_with(command, self.sudo.enabled, self.sudo.full_update);
         if verdict.risk == Risk::Deny {
             return ToolOutput::error(format!("The command was not run: {}", verdict.reason));
+        }
+        if self.sudo.enabled && self.sudo.full_update && policy::is_full_update(command) {
+            return run_full_update(&self.env, self.cap, ctx).await;
         }
         if self.sudo.enabled
             && let Ok(action) = policy::root_action(command)

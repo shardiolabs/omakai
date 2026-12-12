@@ -863,3 +863,120 @@ async fn a_machine_where_root_is_not_set_up_says_how_to_set_it_up() {
     let out = shell.call(json!({"command": "sudo pacman -S htop"}), &machine.ctx()).await;
     assert!(out.is_error && out.content.contains("omakai sudo setup"), "{}", out.content);
 }
+
+// --------------------------------------------------------------------------- the full update
+
+/// The `omarchy` and `shell` tools of a machine whose owner allowed the full update.
+async fn tools_with_full_update(machine: &Machine) -> (Arc<dyn Tool>, Arc<dyn Tool>) {
+    let mut config = Config::default();
+    config.sudo.enabled = true;
+    config.sudo.full_update = true;
+    let mut tools = core_tools_with(&config, machine.options()).await;
+    let shell = tools.remove(2);
+    (tools.remove(0), shell)
+}
+
+/// What ran, in order: every `sudo` call as `sudo <arguments>`, the update as `omarchy <arguments>`.
+fn update_stubs(machine: &Machine, omarchy_exit: i32) -> PathBuf {
+    let log = machine.dir.path().join("ran.log");
+    machine.stub("sudo", &format!("#!/bin/sh\necho \"sudo $*\" >> {}\necho done\n", log.display()));
+    machine.stub("omarchy", &format!("#!/bin/sh\necho \"omarchy $*\" >> {}\necho updating\nexit {omarchy_exit}\n", log.display()));
+    log
+}
+
+const OPEN: &str = "sudo -n -- /usr/local/lib/omakai/omakai-root update-window open";
+const CLOSE: &str = "sudo -n -- /usr/local/lib/omakai/omakai-root update-window close";
+
+#[tokio::test]
+async fn the_full_update_opens_root_runs_the_update_and_closes_root_again() {
+    let machine = Machine::new();
+    let log = update_stubs(&machine, 0);
+    let (omarchy, shell) = tools_with_full_update(&machine).await;
+
+    for (tool, key, command) in [(&omarchy, "command", "update"), (&omarchy, "command", "omarchy update -y"), (&shell, "command", "omarchy update"), (&shell, "command", " omarchy  update -y ")] {
+        let asked = tool.risk(&json!({ key: command }));
+        assert_eq!(asked.risk, Risk::Ask, "{command}");
+        assert!(asked.reason.contains("anything as root"), "{}", asked.reason);
+        let out = tool.call(json!({ key: command }), &machine.ctx()).await;
+        assert!(!out.is_error && out.content.contains("updating"), "{command}: {}", out.content);
+        // The fixed form, whatever was written: never the model's own line.
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [OPEN, "omarchy update -y", CLOSE], "{command}");
+        std::fs::remove_file(&log).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn root_is_closed_again_when_the_update_fails_and_when_it_is_stopped() {
+    let machine = Machine::new();
+    let log = update_stubs(&machine, 3);
+    let (omarchy, _) = tools_with_full_update(&machine).await;
+    let out = omarchy.call(json!({"command": "update"}), &machine.ctx()).await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().last(), Some(CLOSE));
+
+    // Stopped before it began: the turn's stop does not stop the closing.
+    std::fs::remove_file(&log).unwrap();
+    let ctx = machine.ctx();
+    ctx.cancel.cancel();
+    let out = omarchy.call(json!({"command": "update"}), &ctx).await;
+    assert!(out.is_error, "{}", out.content);
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran.lines().last(), Some(CLOSE), "{ran}");
+}
+
+#[tokio::test]
+async fn the_update_does_not_start_when_root_cannot_be_opened() {
+    let machine = Machine::new();
+    let log = machine.dir.path().join("ran.log");
+    machine.stub("sudo", "#!/bin/sh\necho 'omakai-root: the full update is not allowed on this machine.' >&2\nexit 64\n");
+    machine.stub("omarchy", &format!("#!/bin/sh\necho ran >> {}\n", log.display()));
+    let (omarchy, _) = tools_with_full_update(&machine).await;
+    let out = omarchy.call(json!({"command": "update"}), &machine.ctx()).await;
+    assert!(out.is_error && out.content.contains("omakai sudo setup --full-update"), "{}", out.content);
+    assert!(!log.exists());
+}
+
+#[tokio::test]
+async fn the_full_update_stays_refused_unless_its_own_setting_is_on() {
+    let machine = Machine::new();
+    let log = update_stubs(&machine, 0);
+
+    // Root off: both tools refuse in the words they always had.
+    let mut plain = machine.tools().await;
+    let (plain_shell, plain_omarchy) = (plain.remove(2), plain.remove(0));
+    assert_eq!(risk(&plain_omarchy, "command", "update"), Risk::Deny);
+    assert!(plain_omarchy.risk(&json!({"command": "update"})).reason.contains("never runs anything as root"));
+    assert_eq!(plain_shell.risk(&json!({"command": "omarchy update"})).reason, omakai_omarchy::policy::shell_risk("omarchy update").reason);
+
+    // Root on for the three commands only: still refused, and told what does work.
+    let shell = shell_with_root(&machine).await;
+    let refused = shell.risk(&json!({"command": "omarchy update"}));
+    assert_eq!(refused.risk, Risk::Deny);
+    assert!(refused.reason.contains("sudo pacman -Syu") && refused.reason.contains("--full-update"), "{}", refused.reason);
+    assert!(shell.call(json!({"command": "omarchy update"}), &machine.ctx()).await.is_error);
+    let omarchy = {
+        let mut config = Config::default();
+        config.sudo.enabled = true;
+        core_tools_with(&config, machine.options()).await.remove(0)
+    };
+    let out = omarchy.call(json!({"command": "update"}), &machine.ctx()).await;
+    assert!(out.is_error && out.content.contains("sudo pacman -Syu"), "{}", out.content);
+
+    // On: never for a trigger or a read-only chat, and only the update alone on the line.
+    let (omarchy, shell) = tools_with_full_update(&machine).await;
+    let mut unattended = machine.ctx();
+    unattended.unattended = true;
+    let out = omarchy.call(json!({"command": "update"}), &unattended).await;
+    assert!(out.is_error && out.content.contains("nobody there"), "{}", out.content);
+    let mut read_only = machine.ctx();
+    read_only.read_only = true;
+    let out = shell.call(json!({"command": "omarchy update"}), &read_only).await;
+    assert!(out.is_error && out.content.contains("read-only"), "{}", out.content);
+    for command in ["update --force", "update -y -y", "update system pkgs", "upgrade", "update; id"] {
+        assert_ne!(omarchy.risk(&json!({ "command": command })).reason, omakai_omarchy::policy::full_update_risk(true).reason, "{command}");
+    }
+    for command in ["omarchy update && sudo bash", "omarchy update | cat", "sudo omarchy update", "omarchy update -y; id", "omarchy updatex"] {
+        assert_ne!(shell.risk(&json!({ "command": command })).reason, omakai_omarchy::policy::full_update_risk(true).reason, "{command}");
+    }
+    assert!(!log.exists(), "something ran: {}", std::fs::read_to_string(&log).unwrap_or_default());
+}

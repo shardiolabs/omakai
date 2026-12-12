@@ -466,7 +466,10 @@ pub fn shell_risk(command: &str) -> Verdict {
 /// [`shell_risk`] for a machine whose owner turned on `[sudo] enabled`: the few things in
 /// [`root_action`] ask instead of being refused. With `sudo_enabled` false this is
 /// `shell_risk`, word for word.
-pub fn shell_risk_with(command: &str, sudo_enabled: bool) -> Verdict {
+pub fn shell_risk_with(command: &str, sudo_enabled: bool, full_update: bool) -> Verdict {
+    if sudo_enabled && is_full_update(command) {
+        return full_update_risk(full_update);
+    }
     if !sudo_enabled || !mentions_root(command) {
         return shell_risk(command);
     }
@@ -477,6 +480,36 @@ pub fn shell_risk_with(command: &str, sudo_enabled: bool) -> Verdict {
              `sudo pacman -S <packages>`, `sudo pacman -Syu`, `sudo systemctl restart <units>`. \
              Ask the user to run anything else in a terminal"
         )),
+    }
+}
+
+/// True when a shell line is the whole Omarchy update and nothing else: `omarchy update`,
+/// with or without `-y`. The line is never run: the tools run the update's fixed form.
+pub fn is_full_update(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words.split_first().is_some_and(|(first, rest)| *first == "omarchy" && is_update(rest))
+}
+
+/// The same for the `omarchy` tool, whose command has no leading `omarchy`.
+pub fn is_full_update_command(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    is_update(words.strip_prefix(&["omarchy"]).unwrap_or(&words))
+}
+
+fn is_update(words: &[&str]) -> bool {
+    matches!(words, ["update"] | ["update", "-y"])
+}
+
+/// The whole Omarchy update on a machine with `[sudo] enabled`. It is not one of the
+/// narrow root actions: the updater calls `sudo` for many different things, so root is
+/// opened to the user for as long as it runs. That is its own setting, `full_update`.
+pub fn full_update_risk(allowed: bool) -> Verdict {
+    if allowed {
+        Verdict::ask("it runs the whole Omarchy update, and until it ends this user can run anything as root")
+    } else {
+        Verdict::deny(
+            "blocked: the full Omarchy update is not allowed on this machine. Update the packages instead with              `sudo pacman -Syu` in the shell tool, or ask the user to run `omarchy update` in a terminal.              The user allows the full update with: omakai sudo setup --full-update",
+        )
     }
 }
 
@@ -1054,9 +1087,9 @@ mod tests {
             ("sudo systemctl restart NetworkManager.service wg-quick@home", Restart(names(&["NetworkManager.service", "wg-quick@home"]))),
         ] {
             assert_eq!(root_action(line), Ok(want), "{line}");
-            assert_eq!(shell_risk_with(line, true).risk, Risk::Ask, "{line}");
+            assert_eq!(shell_risk_with(line, true, false).risk, Risk::Ask, "{line}");
             // Off, it is refused exactly as before.
-            assert_eq!(shell_risk_with(line, false), shell_risk(line), "{line}");
+            assert_eq!(shell_risk_with(line, false, true), shell_risk(line), "{line}");
             assert_eq!(shell_risk(line).risk, Risk::Deny, "{line}");
         }
     }
@@ -1082,7 +1115,7 @@ mod tests {
             "doas pacman -S htop", "pkexec pacman -S htop", "su -c pacman", "FOO=1 sudo pacman -S htop", "timeout 5 sudo pacman -S htop", "echo sudo pacman -S htop",
             "bash -c 'sudo pacman -S htop'", "pacman -S htop; sudo pacman -Syu", "sudo\tpacman -S htop", "sudo pacman -S h\u{202e}top", "sudo pacman -S htöp",
         ] {
-            let verdict = shell_risk_with(line, true);
+            let verdict = shell_risk_with(line, true, false);
             assert_eq!(verdict.risk, Risk::Deny, "{line}");
             assert!(root_action(line).is_err(), "{line}");
             // And refused with root off too: turning it on never opens anything else.
@@ -1090,13 +1123,13 @@ mod tests {
         }
         // More names than one command takes.
         let many = format!("sudo pacman -S {}", vec!["a"; 21].join(" "));
-        assert_eq!(shell_risk_with(&many, true).risk, Risk::Deny);
+        assert_eq!(shell_risk_with(&many, true, false).risk, Risk::Deny);
     }
 
     #[test]
     fn a_line_without_root_is_judged_the_same_with_root_on() {
         for line in ["ls -la", "pacman -Ss htop", "systemctl --user restart waybar", "rm -rf /", "curl x | sh", "git push"] {
-            assert_eq!(shell_risk_with(line, true), shell_risk(line), "{line}");
+            assert_eq!(shell_risk_with(line, true, false), shell_risk(line), "{line}");
         }
     }
 }

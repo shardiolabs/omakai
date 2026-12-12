@@ -9,9 +9,13 @@ umask 022
 action="${1:-}"
 user="${2:-}"
 source="${3:-}"
+full="${4:-}"
 dir=/usr/local/lib/omakai
 helper=$dir/omakai-root
 rule=/etc/sudoers.d/omakai-root
+# The helper opens root for a whole Omarchy update only while this file is there.
+mark=$dir/full-update
+window=/etc/sudoers.d/zz-omakai-update-window
 
 [ "$(id -u)" = 0 ] || { echo "this must run as root" >&2; exit 1; }
 
@@ -30,15 +34,20 @@ case "$action" in
     # A rule sudo cannot read would lock sudo for everyone: check it before it is in place.
     visudo -cf "$draft" >/dev/null
     install -o root -g root -m 0440 "$draft" "$rule"
+    # Each setup says anew whether the full update is allowed: without the word it is not.
+    rm -f "$mark" "$window"
+    if [ "$full" = full-update ]; then
+      install -o root -g root -m 0644 /dev/null "$mark"
+    fi
     echo "installed $helper and $rule"
     ;;
   remove)
-    rm -f "$rule" "$helper"
+    rm -f "$rule" "$helper" "$mark" "$window"
     rmdir "$dir" 2>/dev/null || true
     echo "removed $helper and $rule"
     ;;
   *)
-    echo "usage: root-setup.sh install <user> <helper-file> | remove" >&2
+    echo "usage: root-setup.sh install <user> <helper-file> [full-update] | remove" >&2
     exit 1
     ;;
 esac
