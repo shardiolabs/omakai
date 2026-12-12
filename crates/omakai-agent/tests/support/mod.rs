@@ -18,6 +18,11 @@ pub enum Step {
     Say(&'static str),
     /// `(id, tool name, arguments text)`
     Calls(Vec<(&'static str, &'static str, &'static str)>),
+    /// Waits for `gate` before returning tool calls (for deterministic mid-turn tests).
+    CallsAfter(Arc<tokio::sync::Notify>, Vec<(&'static str, &'static str, &'static str)>),
+    /// Waits for `gate` and then does the step inside, so a test can act while the model
+    /// is still answering.
+    After(Arc<tokio::sync::Notify>, Box<Step>),
     /// Streams "partial" and then waits for the cancel token.
     Hang,
     Fail,
@@ -61,6 +66,13 @@ impl ModelClient for Model {
     ) -> anyhow::Result<ChatOutcome> {
         self.requests.lock().unwrap().push(request);
         let step = self.script.lock().unwrap().pop_front();
+        let step = match step {
+            Some(Step::After(gate, inner)) => {
+                gate.notified().await;
+                Some(*inner)
+            }
+            other => other,
+        };
         let usage = Usage { prompt_tokens: 100, cached_tokens: 90, completion_tokens: 7, ttft_ms: Some(5), total_ms: 9 };
         match step {
             Some(Step::Say(text)) => {
@@ -75,12 +87,21 @@ impl ModelClient for Model {
                     .collect();
                 Ok(ChatOutcome { message: Message::assistant("", calls), usage, finish_reason: "tool_calls".into() })
             }
+            Some(Step::CallsAfter(gate, calls)) => {
+                gate.notified().await;
+                let calls = calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() })
+                    .collect();
+                Ok(ChatOutcome { message: Message::assistant("", calls), usage, finish_reason: "tool_calls".into() })
+            }
             Some(Step::Hang) => {
                 let _ = events.send(ModelEvent::TextDelta("partial".into())).await;
                 cancel.cancelled().await;
                 anyhow::bail!("cancelled")
             }
             Some(Step::Fail) => anyhow::bail!("HTTP 500: boom"),
+            Some(Step::After(..)) => anyhow::bail!("a gated step holds a plain step, not another gate"),
             None => anyhow::bail!("the test script ran out of model replies"),
         }
     }
@@ -232,6 +253,9 @@ pub struct Opts {
     pub tool_flavour: &'static str,
     /// What the daemon would say about a Space, by name. `None`: no Spaces at all.
     pub space_context: Option<SpaceContext>,
+    /// When set, a turn waits here after it has announced its session and before its
+    /// first step, so a test can act in between.
+    pub context_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 pub type SpaceContext = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -246,6 +270,7 @@ impl Default for Opts {
             has_model: true,
             tool_flavour: "",
             space_context: None,
+            context_gate: None,
         }
     }
 }
@@ -281,6 +306,7 @@ pub fn harness_in(dir: Arc<tempfile::TempDir>, model: Arc<Model>, opts: Opts) ->
     let calendar = FakeTool::new("calendar__list_events", "List calendar events for a day", "no events");
     let context_calls = Arc::new(Mutex::new(0u32));
     let ticks = context_calls.clone();
+    let context_gate = opts.context_gate;
     let agent = Agent::new(AgentDeps {
         config: opts.config,
         store: store.clone(),
@@ -292,7 +318,11 @@ pub fn harness_in(dir: Arc<tempfile::TempDir>, model: Arc<Model>, opts: Opts) ->
         hints: None,
         context: Arc::new(move || {
             let ticks = ticks.clone();
+            let gate = context_gate.clone();
             Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 let mut n = ticks.lock().unwrap();
                 *n += 1;
                 format!("date: tick {}", *n)

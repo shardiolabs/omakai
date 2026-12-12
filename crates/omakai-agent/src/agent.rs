@@ -71,7 +71,10 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// Per session: `(tool, full_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
+    /// Per session with a running turn: the messages sent to steer that turn.
+    steers: Mutex<HashMap<String, Inbox>>,
     next_approval: AtomicU64,
+    next_turn: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
     /// Serializes all model requests across turns and read-ahead primes (single-slot local server).
@@ -86,6 +89,53 @@ struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many messages a running turn holds before it has read them.
+const MAX_WAITING_STEERS: usize = 16;
+
+/// The messages sent to steer one running turn, until that turn reads them.
+struct Inbox {
+    /// The turn they are for. A turn only ever touches its own inbox, so one that ends
+    /// late cannot take what was sent to the turn after it.
+    turn: u64,
+    /// Where that turn came from. A message from anywhere else is not for it: the turn
+    /// runs with its own origin's approval settings.
+    origin: Origin,
+    waiting: Vec<String>,
+}
+
+/// What became of a message sent to steer a running turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steer {
+    /// The running turn reads it before its next step.
+    Taken,
+    /// No turn from that origin is running in the session: send it as a prompt.
+    NoTurn,
+    /// The turn already holds as many messages as it takes.
+    Full,
+}
+
+/// Removes a turn's steering inbox when the turn is dropped or panics.
+struct SteerGuard<'a> {
+    steers: &'a Mutex<HashMap<String, Inbox>>,
+    session: String,
+    turn: u64,
+}
+
+impl Drop for SteerGuard<'_> {
+    fn drop(&mut self) {
+        close_inbox(self.steers, &self.session, self.turn);
+    }
+}
+
+/// Close a turn's inbox and hand back what it never read. Another turn's inbox is left alone.
+fn close_inbox(steers: &Mutex<HashMap<String, Inbox>>, session: &str, turn: u64) -> Vec<String> {
+    let mut map = steers.lock().unwrap_or_else(|p| p.into_inner());
+    match map.get(session) {
+        Some(inbox) if inbox.turn == turn => map.remove(session).map(|inbox| inbox.waiting).unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -121,11 +171,54 @@ impl Agent {
             core,
             specs,
             allowed: Mutex::default(),
+            steers: Mutex::default(),
             next_approval: AtomicU64::new(1),
+            next_turn: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
             prime_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Hand a follow-up message to the turn running in `session`, which reads it before
+    /// its next step. `origin` is where the message came from: only a turn started from
+    /// the same place takes it, so a channel's message never lands in a desktop turn that
+    /// resumed the channel's session. Anything but `Steer::Taken` leaves the message with
+    /// the caller.
+    pub fn steer(&self, session: &str, origin: &Origin, text: String) -> Steer {
+        let text = text.trim();
+        if text.is_empty() {
+            return Steer::NoTurn;
+        }
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(session) {
+            Some(inbox) if inbox.origin == *origin => {
+                if inbox.waiting.len() >= MAX_WAITING_STEERS {
+                    return Steer::Full;
+                }
+                inbox.waiting.push(text.to_string());
+                Steer::Taken
+            }
+            _ => Steer::NoTurn,
+        }
+    }
+
+    /// Take back the messages the running turn of `session` has not read yet. For a
+    /// caller that learns too late that they should not reach the model.
+    pub fn unsteer(&self, session: &str, origin: &Origin) -> Vec<String> {
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(session) {
+            Some(inbox) if inbox.origin == *origin => std::mem::take(&mut inbox.waiting),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The messages waiting for this turn, as the one user message they become.
+    fn waiting_steers(&self, session: &str, turn: u64) -> Option<String> {
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        map.get_mut(session)
+            .filter(|inbox| inbox.turn == turn && !inbox.waiting.is_empty())
+            .map(|inbox| std::mem::take(&mut inbox.waiting).join("\n"))
     }
 
     /// The sessions started at the desktop, or with `all` every session.
@@ -163,6 +256,30 @@ impl Agent {
         params: PromptParams,
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
+    ) -> Result<Reply> {
+        let mut inbox = None;
+        let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox).await;
+        // A message the turn accepted and never read (the model call failed, a step could
+        // not be stored) goes back to whoever sent it, so it is not lost without a word.
+        // A stop is the exception: the person asked for everything to end.
+        if let Some(guard) = inbox {
+            let unread = close_inbox(guard.steers, &guard.session, guard.turn);
+            if !unread.is_empty() && !cancel.is_cancelled() {
+                let _ = events.send(Event::SteerReturned { text: unread.join("\n") }).await;
+            }
+        }
+        result
+    }
+
+    /// The turn itself. `inbox` is set once the turn takes steering messages, so the
+    /// caller can close it on every way out.
+    async fn turn<'a>(
+        &'a self,
+        origin: Origin,
+        params: PromptParams,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+        inbox: &mut Option<SteerGuard<'a>>,
     ) -> Result<Reply> {
         let text = params.text.trim();
         if text.is_empty() {
@@ -202,6 +319,12 @@ impl Agent {
             }
             None => session.space.clone(),
         };
+        let turn_id = self.next_turn.fetch_add(1, Ordering::SeqCst);
+        self.steers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.id.clone(), Inbox { turn: turn_id, origin: origin.clone(), waiting: Vec::new() });
+        *inbox = Some(SteerGuard { steers: &self.steers, session: session.id.clone(), turn: turn_id });
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
@@ -211,7 +334,7 @@ impl Agent {
             _ => String::new(),
         };
         let user = Message::user(prompt::user_message_with(&full_context, text, &commands));
-        store.append(&session.id, &user)?;
+        let turn_start_seq = store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
 
@@ -236,14 +359,25 @@ impl Agent {
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
 
-        for step in 0..self.deps.config.agent.max_steps.max(1) {
+        let max_steps = self.deps.config.agent.max_steps.max(1);
+        for step in 0..max_steps {
             if cancel.is_cancelled() {
                 self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
                 return reply(last_text, StopReason::Cancelled);
             }
+            let is_last_step = step + 1 == max_steps;
+            if is_last_step {
+                // Nothing is read after the final step, so steering closes before it: a
+                // message sent from here on is refused and runs as the next turn. One that
+                // slipped in since the last read is handed back for the same reason.
+                let unread = close_inbox(&self.steers, &session.id, turn_id);
+                if !unread.is_empty() {
+                    let _ = events.send(Event::SteerReturned { text: unread.join("\n") }).await;
+                }
+            }
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
-            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens) {
+            if let Some(cut) = choose_cut(&history, fixed_bytes, context_tokens, turn_start_seq) {
                 store.set_cut(&session.id, cut)?;
                 let before = history.len();
                 history.retain(|(seq, _)| *seq >= cut);
@@ -358,8 +492,34 @@ impl Agent {
                 last_text = assistant.content.clone();
             }
             let calls = assistant.tool_calls.clone();
+            let answer = assistant.content.clone();
             history.push((seq, assistant));
             if calls.is_empty() {
+                // Read what arrived while the model was answering, or close the inbox, under
+                // one lock: a message is then either part of this turn or refused, never
+                // accepted by a turn that has already ended.
+                let steered = {
+                    let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+                    match map.get_mut(&session.id) {
+                        Some(inbox) if inbox.turn == turn_id && !inbox.waiting.is_empty() && !cancel.is_cancelled() => {
+                            Some(std::mem::take(&mut inbox.waiting).join("\n"))
+                        }
+                        Some(inbox) if inbox.turn == turn_id => {
+                            map.remove(&session.id);
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(text) = steered {
+                    let msg = Message::user(text.clone());
+                    let seq = store.append(&session.id, &msg)?;
+                    history.push((seq, msg));
+                    // The turn goes on, so its reply will hold only the last answer. This
+                    // one goes out with the event: a later answer may refer to it.
+                    let _ = events.send(Event::Steered { text, answer }).await;
+                    continue;
+                }
                 return reply(last_text, StopReason::Done);
             }
 
@@ -378,6 +538,16 @@ impl Agent {
                     store.mark_failed(&session.id, seq)?;
                 }
                 history.push((seq, result));
+            }
+            // Every call of the step has its result by now, so a user message fits here.
+            if !is_last_step
+                && !cancel.is_cancelled()
+                && let Some(text) = self.waiting_steers(&session.id, turn_id)
+            {
+                let msg = Message::user(text.clone());
+                let seq = store.append(&session.id, &msg)?;
+                history.push((seq, msg));
+                let _ = events.send(Event::Steered { text, answer: String::new() }).await;
             }
         }
         reply(last_text, StopReason::StepLimit)
@@ -862,8 +1032,9 @@ fn message_bytes(message: &Message) -> usize {
 
 /// Decide whether to compact. Tokens are estimated as bytes / 4. Returns the sequence
 /// number of the user message the history should now start at, or `None` to leave it.
-/// Only whole turns are dropped, oldest first; the current turn is always kept.
-fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32) -> Option<i64> {
+/// Only whole turns are dropped, oldest first; nothing from `turn_start_seq` onward
+/// (including mid-turn steers and tool results) is ever dropped.
+fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
     let context_bytes = context_tokens as f64 * 4.0;
     let sizes: Vec<usize> = history.iter().map(|(_, m)| message_bytes(m)).collect();
     let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
@@ -874,6 +1045,9 @@ fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u3
     let mut remaining = total;
     let mut best = None;
     for (i, (seq, message)) in history.iter().enumerate() {
+        if *seq > turn_start_seq {
+            break;
+        }
         if i > 0 && message.role == Role::User {
             best = Some(*seq);
             if remaining <= target {
@@ -941,25 +1115,30 @@ mod tests {
     fn no_cut_below_the_threshold() {
         let history = [turn(1, 1000), turn(3, 1000)].concat();
         // context 1000 tokens = 4000 bytes; 2.6k bytes is under the 75% line.
-        assert_eq!(choose_cut(&history, 500, 1000), None);
-        assert_eq!(choose_cut(&history, 0, 1000), None);
+        assert_eq!(choose_cut(&history, 500, 1000, 3), None);
+        assert_eq!(choose_cut(&history, 0, 1000, 3), None);
     }
 
     #[test]
     fn cut_lands_on_a_user_message_and_reaches_the_target() {
         // context 1000 tokens = 4000 bytes; compact above 3000, down to 2000.
         let history = [turn(1, 900), turn(3, 900), turn(5, 900), turn(7, 300)].concat();
-        let cut = choose_cut(&history, 400, 1000).unwrap();
+        let cut = choose_cut(&history, 400, 1000, 7).unwrap();
         assert_eq!(cut, 5, "drops the two oldest turns");
         assert_eq!(history.iter().find(|(s, _)| *s == cut).unwrap().1.role, Role::User);
     }
 
     #[test]
-    fn the_current_turn_is_never_dropped() {
+    fn the_current_turn_and_its_steers_are_never_dropped() {
         let history = [turn(1, 100), turn(3, 9000)].concat();
-        assert_eq!(choose_cut(&history, 0, 1000), Some(3));
+        assert_eq!(choose_cut(&history, 0, 1000, 3), Some(3));
         let only = turn(1, 9000);
-        assert_eq!(choose_cut(&only, 0, 1000), None);
+        assert_eq!(choose_cut(&only, 0, 1000, 1), None);
+        // Even if a short steer user message is appended at seq 5 during the turn that started at seq 3,
+        // compaction must stop at seq 3 and never cut past turn_start_seq to drop the original prompt.
+        let mut with_steer = [turn(1, 100), turn(3, 9000)].concat();
+        with_steer.push((5, Message::user("actually check tomorrow")));
+        assert_eq!(choose_cut(&with_steer, 0, 1000, 3), Some(3));
     }
 
     #[test]

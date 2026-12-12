@@ -5,7 +5,7 @@
 use crate::{Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,6 +37,20 @@ pub struct Runner {
     pub max_backoff: Duration,
 }
 
+/// What the loop keeps for a chat beside its running turn.
+#[derive(Default)]
+struct Conversation {
+    /// Commands sent while a turn runs, and anything sent after one, in the order sent.
+    queued_commands: VecDeque<String>,
+    /// Plain messages the running turn did not take: they run as the next prompt.
+    fallback_prompts: Vec<String>,
+    /// The numbered menu a bare number still answers.
+    pending_menu: Option<TextMenu>,
+    /// Whether this conversation's chat was sent a link to the live view. Only then does
+    /// an idle `stop` mean "close it".
+    live_link_sent: bool,
+}
+
 enum Note {
     Event(Event),
     Done(Result<Reply, String>),
@@ -44,6 +58,13 @@ enum Note {
 
 struct Turn {
     cancel: CancellationToken,
+    /// Session id of this turn once `Event::Session` arrives (used for live steering).
+    session: Option<String>,
+    /// Follow-up plain messages received while starting the turn before `Event::Session` arrived.
+    pending_steers: Vec<String>,
+    /// Messages the turn accepted and handed back unread. They run as the next prompt
+    /// when the turn ends well; when it fails, the person is told they were not taken up.
+    returned: Vec<String>,
     asking: Option<Approval>,
     /// Running tool calls that change what the browser shows, by call id.
     browsing: HashSet<String>,
@@ -93,6 +114,10 @@ const PREVIEW_SETTLE: Duration = Duration::from_millis(600);
 const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
 /// One refresh of the typing indicator. A service that does not answer is left alone.
 const TYPING_LIMIT: Duration = Duration::from_secs(5);
+/// Cap follow-up messages buffered while a turn is running so memory stays bounded.
+const MAX_QUEUED_MESSAGES: usize = 16;
+const QUEUE_FULL: &str = "That message was not taken up: too many are waiting. Send it again when this finishes.";
+const STILL_WORKING: &str = "Still working on your last message. Send stop to cancel it.";
 
 impl Turn {
     fn actively_working(&self) -> bool {
@@ -151,10 +176,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
-        let mut pending_menu: Option<TextMenu> = None;
-        // Whether this conversation's chat was sent a link to the live view. Only then does
-        // an idle `stop` mean "close it".
-        let mut live_link_sent = false;
+        let mut conv = Conversation::default();
         loop {
             let typing_due = turn.as_ref().filter(|t| t.actively_working()).and_then(|t| t.next_typing);
             let typing_wait = async {
@@ -165,8 +187,8 @@ impl Runner {
             };
             tokio::select! {
                 _ = stop.cancelled() => break,
-                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut live_link_sent, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut pending_menu, &mut live_link_sent, &notes_tx).await,
+                Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut conv, &mut inbox, &notes_tx).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut conv, &mut inbox, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -218,12 +240,22 @@ impl Runner {
         Ok(())
     }
 
+    /// True when a queue holding `held` messages takes one more. When it does not, the
+    /// person is told: a message is never dropped without a word.
+    async fn has_room(&self, held: usize) -> bool {
+        if held < MAX_QUEUED_MESSAGES {
+            return true;
+        }
+        let _ = self.say(QUEUE_FULL).await;
+        false
+    }
+
     async fn on_message(
         &self,
         message: Inbound,
         turn: &mut Option<Turn>,
-        pending_menu: &mut Option<TextMenu>,
-        live_link_sent: &mut bool,
+        conv: &mut Conversation,
+        inbox: &mut mpsc::Receiver<Inbound>,
         notes: &mpsc::Sender<Note>,
     ) {
         // Inline approval button taps carry the exact `approval_id` they were rendered with.
@@ -249,7 +281,7 @@ impl Runner {
             if turn.is_none()
                 && let Some(arg) = parse_spaces_command(&cmd)
             {
-                self.handle_spaces_command(arg, pending_menu).await;
+                self.handle_spaces_command(arg, &mut conv.pending_menu).await;
             }
             return;
         }
@@ -279,6 +311,9 @@ impl Runner {
                     }
                     None if matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
+                        running.pending_steers.clear();
+                        conv.queued_commands.clear();
+                        conv.fallback_prompts.clear();
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
@@ -286,18 +321,49 @@ impl Runner {
                         let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
+            } else if running.waiting_secret {
+                if matches!(word, "stop" | "cancel" | "/stop") {
+                    running.stop();
+                    running.pending_steers.clear();
+                    conv.queued_commands.clear();
+                    conv.fallback_prompts.clear();
+                    let _ = self.say("Stopping.").await;
+                } else {
+                    let _ = self
+                        .say("Waiting for a credential in the Secure Store (do not paste passwords or keys into chat). Use the link or desktop prompt, or reply stop to cancel.")
+                        .await;
+                }
             } else if matches!(word, "stop" | "cancel" | "/stop") {
                 running.stop();
+                running.pending_steers.clear();
+                conv.queued_commands.clear();
+                conv.fallback_prompts.clear();
                 let _ = self.say("Stopping.").await;
-            } else {
-                let _ = self.say("Still working on your last message. Send stop to cancel it.").await;
+            } else if is_answer_word(word) {
+                // No question is waiting, so this answers nothing, and a bare yes or no
+                // means nothing to the model either: it stays out of the turn.
+                let _ = self.say(STILL_WORKING).await;
+            } else if is_queued_command(text, word) || !conv.queued_commands.is_empty() {
+                // Commands run in order once the active turn finishes; any plain message sent
+                // after a queued command (e.g. `/new` then a new question) waits behind it.
+                if self.has_room(conv.queued_commands.len()).await {
+                    conv.queued_commands.push_back(text.to_string());
+                }
+            } else if let Some(sid) = running.session.clone() {
+                // A plain message while busy goes into the running turn. One the turn does
+                // not take runs as the next prompt.
+                if !self.host.steer(&self.name, &sid, text) && self.has_room(conv.fallback_prompts.len()).await {
+                    conv.fallback_prompts.push(text.to_string());
+                }
+            } else if self.has_room(running.pending_steers.len()).await {
+                running.pending_steers.push(text.to_string());
             }
             return;
         }
 
         // A numbered menu is answered by the very next message, soon after it was shown, or
         // not at all: a number sent later is an ordinary message again.
-        let menu = pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
+        let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
         if matches!(word, "/new" | "new") {
             self.host.revoke_artifact_links(&self.name);
@@ -305,7 +371,7 @@ impl Runner {
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
-            *live_link_sent = false;
+            conv.live_link_sent = false;
             let _ = self.say("Started a new conversation.").await;
             return;
         }
@@ -316,31 +382,63 @@ impl Runner {
             match text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| menu.choices.get(i)) {
                 Some(chosen) => {
                     let chosen = chosen.clone();
-                    Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, live_link_sent, notes)).await;
+                    Box::pin(self.on_message(Inbound::text(chosen), turn, conv, inbox, notes)).await;
                 }
                 None => {
                     let _ = self.say(&format!("Choose a number from 1 to {}, or send /spaces.", menu.choices.len())).await;
                     // Still the same menu and the same deadline: a mistyped number gets another try.
-                    *pending_menu = Some(menu);
+                    conv.pending_menu = Some(menu);
                 }
             }
             return;
         }
 
         if let Some(arg) = parse_spaces_command(text) {
-            self.handle_spaces_command(arg, pending_menu).await;
+            self.handle_spaces_command(arg, &mut conv.pending_menu).await;
             return;
         }
 
         // Nothing runs, so `stop` can only mean the live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
-        if self.previews && *live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
+        if self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
             self.host.browser_session_ended(&self.name);
-            *live_link_sent = false;
+            conv.live_link_sent = false;
             let _ = self.say("Closed the live browser view.").await;
             return;
         }
 
+        // If the person sent several short messages back to back before the turn began,
+        // combine consecutive plain messages so the model sees the full thought at once.
+        let mut combined = text.to_string();
+        let mut deferred_control: Option<Inbound> = None;
+        while let Ok(next) = inbox.try_recv() {
+            if next.approval_reply.is_some() {
+                continue;
+            }
+            let next_text = next.text.trim();
+            if next_text.is_empty() {
+                continue;
+            }
+            let next_word = next_text.to_lowercase();
+            let next_word = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            if is_control_word(next_word) || next_text.starts_with('/') {
+                deferred_control = Some(next);
+                break;
+            }
+            combined.push('\n');
+            combined.push_str(next_text);
+        }
+
+        self.start_turn(&combined, turn, conv, notes);
+        if let Some(ctrl) = deferred_control {
+            Box::pin(self.on_message(ctrl, turn, conv, inbox, notes)).await;
+        }
+    }
+
+    fn start_turn(&self, text: &str, turn: &mut Option<Turn>, conv: &mut Conversation, notes: &mpsc::Sender<Note>) {
+        // A numbered menu is answered by the very next message or not at all, and a turn
+        // started from the queue never went through the place that forgets it.
+        conv.pending_menu = None;
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
         let session = self.session();
@@ -350,7 +448,7 @@ impl Runner {
         if self.previews {
             if session.is_none() {
                 self.host.browser_session_ended(&self.name);
-                *live_link_sent = false;
+                conv.live_link_sent = false;
             }
             self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
         }
@@ -383,6 +481,8 @@ impl Runner {
                             | Event::SecretResolved { .. }
                             | Event::ToolStarted { .. }
                             | Event::ToolFinished { .. }
+                            | Event::Steered { .. }
+                            | Event::SteerReturned { .. }
                     ) {
                         let _ = notes.send(Note::Event(event)).await;
                     }
@@ -398,6 +498,9 @@ impl Runner {
         });
         let mut running = Turn {
             cancel,
+            session: None,
+            pending_steers: Vec::new(),
+            returned: Vec::new(),
             asking: None,
             browsing: HashSet::new(),
             close_live_calls: HashSet::new(),
@@ -420,16 +523,57 @@ impl Runner {
         &self,
         note: Note,
         turn: &mut Option<Turn>,
-        live_link_sent: &mut bool,
+        conv: &mut Conversation,
         inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
     ) {
         match note {
-            Note::Event(Event::Session { session }) => self.remember(&session),
+            Note::Event(Event::Session { session }) => {
+                self.remember(&session);
+                if let Some(running) = turn {
+                    running.session = Some(session.clone());
+                    // These were accepted when they arrived, so they are kept whatever the
+                    // queue holds: at most as many again as the cap.
+                    for msg in std::mem::take(&mut running.pending_steers) {
+                        if !self.host.steer(&self.name, &session, &msg) {
+                            conv.fallback_prompts.push(msg);
+                        }
+                    }
+                }
+            }
+            Note::Event(Event::Steered { answer, .. }) => {
+                // The turn goes on after an answer, and its reply will hold only the last
+                // one. This one is sent now: the next may refer to it.
+                let answer = answer.trim();
+                if !answer.is_empty() {
+                    if let Some(running) = turn {
+                        running.drop_typing();
+                    }
+                    let _ = self.say(answer).await;
+                    if let Some(running) = turn {
+                        self.ping_working(running);
+                    }
+                }
+            }
+            Note::Event(Event::SteerReturned { text }) => {
+                if let Some(running) = turn {
+                    running.returned.push(text);
+                }
+            }
             Note::Event(Event::SecretRequested { request }) => {
                 // A read-only channel changes nothing, so it is never handed a way to store a
                 // secret (the tool refuses there before it asks; this holds even if it did not).
                 let url = if self.read_only { None } else { self.host.secret_entry_url(&self.name, &request) };
+                // A message that crossed this request on its way may be the secret itself,
+                // typed into the chat. The tool is still waiting for the secret, and a turn
+                // reads its messages only after its tools finish, so what was handed over
+                // is still unread: take it back before the model can see it.
+                let mut withdrawn = false;
                 if let Some(running) = turn {
+                    withdrawn = !std::mem::take(&mut running.pending_steers).is_empty();
+                    if let Some(session) = &running.session {
+                        withdrawn |= !self.host.unsteer(&self.name, session).is_empty();
+                    }
                     running.waiting_secret = true;
                     running.drop_typing();
                     if url.is_some() {
@@ -446,6 +590,11 @@ impl Runner {
                         let _ = self.channel.send_secret_card(&request, None).await;
                     }
                     Err(e) => tracing::warn!(channel = %self.name, "could not send secret prompt: {e}"),
+                }
+                if withdrawn {
+                    let _ = self
+                        .say("What you sent just before this was not passed on, in case it was a secret. Send it again afterwards if it was not.")
+                        .await;
                 }
             }
             Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
@@ -508,9 +657,15 @@ impl Runner {
                     let mut cancelled = false;
                     let mut dropped = 0usize;
                     while let Ok(stale) = inbox.try_recv() {
-                        let w = stale.text.trim().to_ascii_lowercase();
-                        if matches!(w.as_str(), "stop" | "cancel" | "/stop") {
+                        let trimmed = stale.text.trim();
+                        let w = trimmed.to_ascii_lowercase();
+                        let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+                        if matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
+                        } else if is_queued_command(trimmed, w_clean) {
+                            if self.has_room(conv.queued_commands.len()).await {
+                                conv.queued_commands.push_back(trimmed.to_string());
+                            }
                         } else if !w.is_empty() {
                             dropped += 1;
                         }
@@ -585,7 +740,7 @@ impl Runner {
                     turn.preview_due = true;
                     return;
                 }
-                *live_link_sent |= turn.sent_live_link().await;
+                conv.live_link_sent |= turn.sent_live_link().await;
                 turn.last_preview = Some(Instant::now());
                 turn.preview_due = false;
                 turn.picture = Some(self.show_page(PREVIEW_SETTLE));
@@ -597,14 +752,18 @@ impl Runner {
                 if self.previews {
                     if was_cancelled {
                         self.host.browser_session_ended(&self.name);
-                        *live_link_sent = false;
+                        conv.live_link_sent = false;
                         self.host.set_browser_activity("Stopped");
                     } else {
                         self.host.browser_turn_ended(&self.name);
                         self.host.set_browser_activity("Completed");
                     }
                 }
+                let mut leftover_steers = Vec::new();
+                let mut returned = Vec::new();
                 if let Some(mut done) = turn.take() {
+                    leftover_steers = std::mem::take(&mut done.pending_steers);
+                    returned = std::mem::take(&mut done.returned);
                     for id in &done.pending_secrets {
                         self.host.revoke_secret_url(id);
                     }
@@ -622,15 +781,19 @@ impl Runner {
                         if done.preview_due && !self.host.browser_has_live_viewer(&self.name) {
                             sent |= self.show_page(Duration::ZERO).await.unwrap_or(false);
                         }
-                        *live_link_sent |= sent;
+                        conv.live_link_sent |= sent;
                     }
                     // A turn that failed keeps its live view, and the link an earlier
                     // picture of it carried.
                     if !was_cancelled {
-                        *live_link_sent |= done.sent_live_link().await;
+                        conv.live_link_sent |= done.sent_live_link().await;
                     }
                 }
                 let ok_turn = result.is_ok();
+                let stopped_cancelled = matches!(
+                    &result,
+                    Ok(Reply::Turn { stopped: omakai_proto::StopReason::Cancelled, .. })
+                );
                 match result {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
@@ -644,8 +807,71 @@ impl Runner {
                 }
                 if self.previews && close_live && ok_turn && !was_cancelled {
                     self.host.browser_session_ended(&self.name);
-                    *live_link_sent = false;
+                    conv.live_link_sent = false;
                 }
+                if was_cancelled || stopped_cancelled {
+                    // A stop ends everything that was waiting; "Stopping." said so.
+                    conv.queued_commands.clear();
+                    conv.fallback_prompts.clear();
+                } else if !ok_turn {
+                    // Whatever failed would most likely fail again, so nothing more is run.
+                    let waiting = !returned.is_empty() || !leftover_steers.is_empty() || !conv.fallback_prompts.is_empty() || !conv.queued_commands.is_empty();
+                    conv.queued_commands.clear();
+                    conv.fallback_prompts.clear();
+                    if waiting {
+                        let _ = self.say("What you sent while that was running was not taken up. Send it again.").await;
+                    }
+                } else {
+                    // The turn accepted these before the ones it refused, so they go first.
+                    returned.append(&mut conv.fallback_prompts);
+                    returned.extend(leftover_steers);
+                    conv.fallback_prompts = returned;
+                    if !conv.fallback_prompts.is_empty() {
+                        let follow_up = std::mem::take(&mut conv.fallback_prompts).join("\n");
+                        self.start_turn(&follow_up, turn, conv, notes);
+                    } else {
+                        self.drain_queued_commands(turn, conv, inbox, notes).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run queued slash commands (and any follow-up prompts queued behind them) in FIFO order
+    /// until the queue empties or a turn starts.
+    async fn drain_queued_commands(
+        &self,
+        turn: &mut Option<Turn>,
+        conv: &mut Conversation,
+        inbox: &mut mpsc::Receiver<Inbound>,
+        notes: &mpsc::Sender<Note>,
+    ) {
+        while turn.is_none() {
+            let Some(next) = conv.queued_commands.pop_front() else {
+                break;
+            };
+            let word = next.trim().to_lowercase();
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            // A number sent behind a queued `/spaces` picks from the menu that command has
+            // just shown; it is not a prompt.
+            let menu_choice = conv.pending_menu.is_some() && next.trim().bytes().all(|b| b.is_ascii_digit());
+            if is_queued_command(&next, word) || menu_choice {
+                Box::pin(self.on_message(Inbound::text(next), turn, conv, inbox, notes)).await;
+            } else {
+                // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
+                let mut combined = next;
+                while let Some(front) = conv.queued_commands.front() {
+                    let w = front.trim().to_lowercase();
+                    let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+                    if is_queued_command(front, w) {
+                        break;
+                    }
+                    if let Some(more) = conv.queued_commands.pop_front() {
+                        combined.push('\n');
+                        combined.push_str(&more);
+                    }
+                }
+                self.start_turn(&combined, turn, conv, notes);
             }
         }
     }
@@ -882,6 +1108,19 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+fn is_control_word(word: &str) -> bool {
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+}
+
+/// A word that answers an approval question.
+fn is_answer_word(word: &str) -> bool {
+    matches!(word, "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+}
+
+fn is_queued_command(text: &str, word: &str) -> bool {
+    text.trim_start().starts_with('/') || word == "new"
 }
 
 /// How long after a numbered menu a bare number is still read as a choice from it.

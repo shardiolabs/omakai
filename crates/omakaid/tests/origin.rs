@@ -161,6 +161,20 @@ impl Client {
         let rest = line.trim_end().strip_prefix("{\"id\":0,").and_then(|l| l.strip_suffix('}')).expect("a request line starts with its id").to_string();
         self.raw(&rest).await
     }
+    /// Send a call the daemon is expected to refuse, and return the code and the message.
+    async fn refused(&mut self, call: Call) -> (String, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write.write_all(omakai_proto::encode(&Request { id, call }).as_bytes()).await.unwrap();
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(20), self.lines.next_line()).await.expect("timed out waiting for a frame").unwrap().unwrap();
+            match serde_json::from_str(&line).unwrap() {
+                Frame::Error { id: got, error } if got == id => return (error.code, error.message),
+                Frame::Result { id: got, result } if got == id => panic!("the daemon accepted it: {result:?}"),
+                _ => {}
+            }
+        }
+    }
     /// Run a turn and return its session.
     async fn turn(&mut self, params: PromptParams) -> String {
         let Reply::Turn { session, .. } = self.call(Call::Prompt(params)).await else { panic!("expected a turn reply") };
@@ -254,6 +268,15 @@ async fn the_daemon_decides_where_a_session_came_from() {
         [pair(&from_chat, "channel:telegram"), pair(&trigger, "trigger"), pair(&forged, "desktop"), pair(&mine, "desktop")]
     );
     assert_eq!(client.list(1, false).await, [pair(&forged, "desktop")]);
+
+    // A message for a running turn is refused when none is running, in words that say what
+    // to do with it. The channel's session is no different: a socket message is the
+    // desktop's, and no desktop turn runs there.
+    for session in [&mine, &from_chat] {
+        let (code, message) = client.refused(Call::Steer { session: session.clone(), text: "one more thing".into() }).await;
+        assert_eq!(code, "not_found");
+        assert!(message.contains("no running turn") && message.contains("Send it as a new message"), "{message}");
+    }
 
     assert_eq!(client.call(Call::Shutdown).await, Reply::Ok);
     serving.await.unwrap().unwrap();

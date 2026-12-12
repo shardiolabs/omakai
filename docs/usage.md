@@ -4,7 +4,7 @@
 
 **Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval and sleep switches, and your triggers.
 
-**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
+**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. `Enter` while an answer is running adds what you typed to it: the model reads it before its next step, and a message that came too late for that runs as the next one. A command typed meanwhile waits and runs when the answer ends, as does anything typed after it; `/help`, `/status`, `/doctor`, `/cancel` and `/quit` run at once. `/cancel` while an answer is running stops this session's answer only, and drops what was waiting. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
 
 ## Slash commands
 

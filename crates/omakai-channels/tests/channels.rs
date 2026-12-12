@@ -83,6 +83,16 @@ struct Daemon {
     secret_url: Mutex<Option<String>>,
     /// Secret request ids revoked by the runner.
     revoked_secrets: Mutex<Vec<String>>,
+    /// When true, `Host::steer` accepts mid-turn steers and records them in `steers`.
+    accept_steers: Mutex<bool>,
+    /// `(session, text)` pairs received via `Host::steer`.
+    steers: Mutex<Vec<(String, String)>>,
+    /// The channel each steer was sent for.
+    steer_channels: Mutex<Vec<String>>,
+    /// A steer was accepted: a turn that waits for one goes on.
+    steered: Notify,
+    /// What the runner took back with `Host::unsteer`.
+    withdrawn: Mutex<Vec<String>>,
     /// Spaces returned by `Host::list_spaces` during tests.
     spaces: Mutex<Vec<omakai_channels::SpaceSummary>>,
     /// Artifacts per space returned by `Host::list_space_artifacts`.
@@ -163,6 +173,26 @@ impl Host for Daemon {
             let _ = events.send(Event::SecretResolved { request_id: "sec-1".into(), submitted: true, saved: true }).await;
             return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done });
         }
+        // The model had finished an answer when a message steered the turn, so it went on.
+        if params.text == "two answers" {
+            let _ = events.send(Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() }).await;
+            return Ok(Reply::Turn { session, text: "Tomorrow it is still nord.".into(), stopped: StopReason::Done });
+        }
+        // The turn accepted a message and handed it back unread, then ended well or failed.
+        if params.text.starts_with("hand back") {
+            let _ = events.send(Event::SteerReturned { text: "the late one".into() }).await;
+            if params.text.ends_with("and fail") {
+                return Err("The model call failed.".into());
+            }
+        }
+        // A tool asks for a secret just after a message was handed to the turn.
+        if params.text == "secret after a message" {
+            self.steered.notified().await;
+            let request = SecretRequest { id: "s2".into(), session: session.clone(), name: "shop".into(), kind: "login".into(), origin: None, username: None, env_var: None, prompt: "Sign in to shop.example".into() };
+            let _ = events.send(Event::SecretRequested { request }).await;
+            let _ = events.send(Event::SecretResolved { request_id: "s2".into(), submitted: false, saved: false }).await;
+            return Ok(Reply::Turn { session, text: "No credential.".into(), stopped: StopReason::Done });
+        }
         let mut text = format!("echo: {}", params.text);
         // "secret": a tool asks for one and waits for it, then the work takes a while.
         if params.text == "secret" {
@@ -191,6 +221,24 @@ impl Host for Daemon {
         self.answers.lock().unwrap().push((approval_id.to_string(), decision));
         self.answered.notify_one();
         true
+    }
+
+    fn steer(&self, channel: &str, session: &str, text: &str) -> bool {
+        if !*self.accept_steers.lock().unwrap() {
+            return false;
+        }
+        self.steer_channels.lock().unwrap().push(channel.to_string());
+        self.steers.lock().unwrap().push((session.to_string(), text.to_string()));
+        self.steered.notify_one();
+        true
+    }
+
+    fn unsteer(&self, _channel: &str, session: &str) -> Vec<String> {
+        let mut steers = self.steers.lock().unwrap();
+        let taken: Vec<String> = steers.iter().filter(|(s, _)| s == session).map(|(_, text)| text.clone()).collect();
+        steers.retain(|(s, _)| s != session);
+        self.withdrawn.lock().unwrap().extend(taken.clone());
+        taken
     }
 
     async fn browser_preview(&self) -> Option<Preview> {
@@ -515,16 +563,179 @@ async fn no_denies_the_approval() {
 }
 
 #[tokio::test]
-async fn a_second_message_waits_and_stop_cancels() {
+async fn a_second_message_is_queued_and_stop_cancels_both() {
     let mut s = start(false);
     s.say("wait");
+    // Let the first turn start before sending a follow-up and then `stop`.
+    tokio::time::sleep(Duration::from_millis(40)).await;
     s.say("are you there?");
-    assert!(s.next().await.contains("Still working"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
     s.say("stop");
     assert_eq!(s.next().await, "Stopping.");
     assert_eq!(s.next().await, "Stopped.");
     assert!(*s.daemon.cancelled.lock().unwrap());
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn multiple_messages_during_a_turn_are_appended_and_processed_next() {
+    let mut s = start(false);
+    // "browse first" sleeps briefly while the turn runs so follow-up messages arrive mid-turn.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("That is not the event");
+    s.say("Do you see Nike holiday challenge?");
+
+    // Wait for the first turn's preview/answer, then the combined follow-up answer.
+    let mut replies = Vec::new();
+    for _ in 0..8 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") {
+            replies.push(msg);
+            if replies.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            "echo: browse first".to_string(),
+            "echo: That is not the event\nDo you see Nike holiday challenge?".to_string(),
+        ]
+    );
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "That is not the event\nDo you see Nike holiday challenge?");
+    assert_eq!(prompts[1].session.as_deref(), Some("s1"));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn plain_messages_steer_live_while_commands_queue_behind_the_turn() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    // "browse first" stays active briefly while follow-ups arrive.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Plain messages steer the active turn immediately.
+    s.say("Look for 13 Fernando Nona");
+    s.say("Schedule only");
+    // Slash commands queue until the turn finishes, and anything sent after `/new` waits behind it.
+    s.say("/new");
+    s.say("fresh topic");
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if msg.starts_with("echo: ") || msg == "Started a new conversation." {
+            seen.push(msg);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "echo: browse first".to_string(),
+            "Started a new conversation.".to_string(),
+            "echo: fresh topic".to_string(),
+        ]
+    );
+    assert_eq!(
+        *s.daemon.steers.lock().unwrap(),
+        [
+            ("s1".to_string(), "Look for 13 Fernando Nona".to_string()),
+            ("s1".to_string(), "Schedule only".to_string()),
+        ]
+    );
+    assert_eq!(*s.daemon.steer_channels.lock().unwrap(), ["test", "test"], "a steer names the channel it is from");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].text, "fresh topic");
+    assert_eq!(prompts[1].session, None, "/new cleared the session before running fresh topic");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn every_answer_of_a_steered_turn_reaches_the_chat() {
+    let mut s = start(false);
+    s.say("two answers");
+    // The second answer refers to the first, so the first must not stay behind.
+    assert_eq!(s.next().await, "It is nord.");
+    assert_eq!(s.next().await, "Tomorrow it is still nord.");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_the_turn_hands_back_runs_next_or_is_reported() {
+    let mut s = start(false);
+    s.say("hand back");
+    assert_eq!(s.next().await, "echo: hand back");
+    assert_eq!(s.next().await, "echo: the late one", "it ran as the next prompt");
+
+    // After a failure nothing more is run, and the person is told what was not taken up.
+    s.say("hand back and fail");
+    assert!(s.next().await.starts_with("That did not work"));
+    let told = s.next().await;
+    assert!(told.contains("was not taken up") && told.contains("Send it again"), "{told}");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_past_the_queue_limit_is_reported_not_dropped() {
+    let mut s = start(false);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // The turn takes no steers here, so each message waits to run next: sixteen fit.
+    for n in 0..17 {
+        s.say(&format!("message {n}"));
+    }
+    let told = s.next().await;
+    assert!(told.contains("not taken up: too many are waiting") && told.contains("Send it again"), "{told}");
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_bare_yes_with_no_question_waiting_stays_out_of_the_turn() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for word in ["yes", "No.", "always"] {
+        s.say(word);
+        assert!(s.next().await.contains("Still working"), "{word}");
+    }
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "a bare answer means nothing to the model");
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "nor does it run as the next prompt");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_message_that_crossed_a_secret_request_is_taken_back() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("secret after a message");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Sent before the request was known here: it may be the secret itself.
+    s.say("hunter2");
+    assert!(s.next().await.contains("needs a secret"));
+    let told = s.next().await;
+    assert!(told.contains("was not passed on") && !told.contains("hunter2"), "{told}");
+    assert_eq!(s.next().await, "No credential.");
+    assert_eq!(*s.daemon.withdrawn.lock().unwrap(), ["hunter2"]);
+    assert!(s.daemon.steers.lock().unwrap().is_empty());
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 1, "and it does not run as a prompt either");
+    s.stop.cancel();
 }
 
 #[tokio::test]
@@ -1574,6 +1785,10 @@ async fn the_typing_mark_rests_while_a_secret_is_waited_for() {
     t.say("secret");
     assert!(t.next().await.contains("needs a secret"));
     let resting = t.pings();
+    // Typing in chat while waiting for a secret must never steer the turn or forward text to the model.
+    t.say("my-super-secret-password");
+    assert!(t.next().await.contains("Secure Store"));
+    assert!(t.daemon.steers.lock().unwrap().is_empty(), "must never steer while waiting for a secret");
     tokio::time::sleep(HOURS).await;
     assert_eq!(t.pings(), resting);
 
@@ -2167,4 +2382,69 @@ async fn artifact_links_end_with_a_fresh_conversation_and_with_the_channel() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the links were not ended when the channel stopped");
+}
+
+#[tokio::test]
+async fn spaces_and_a_menu_number_sent_while_a_turn_runs_wait_and_are_never_steered() {
+    let mut s = start(false);
+    one_space(&s);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    // The turn stays busy for a while, so what follows arrives while it runs.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/spaces");
+    s.say("1");
+    s.say("what is in there?");
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if !msg.starts_with("[picture") {
+            seen.push(msg);
+            if seen.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen[0], "echo: browse first");
+    assert!(seen[1].contains("1. research (1 artifact)"), "the menu came after the turn: {}", seen[1]);
+    assert!(seen[2].contains("note.md (v1)"), "the number chose from that menu: {}", seen[2]);
+    assert_eq!(seen[3], "echo: what is in there?");
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "neither the command nor the number went into the turn");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["browse first", "what is in there?"]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_turn_started_from_the_queue_forgets_the_menu_before_it() {
+    let mut s = start(false);
+    one_space(&s);
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    s.say("stop");
+    assert_eq!(s.next().await, "Stopping.");
+    assert_eq!(s.next().await, "Stopped.");
+
+    // `/spaces` and a message behind it wait for the turn; the message then starts a turn
+    // by itself, and a number sent after that is a message, not a choice from the old menu.
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/spaces");
+    s.say("tell me more");
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let msg = s.next().await;
+        if !msg.starts_with("[picture") {
+            seen.push(msg);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert!(seen[1].contains("1. research (1 artifact)"), "{seen:?}");
+    assert_eq!(seen[2], "echo: tell me more");
+    s.say("1");
+    assert_eq!(s.next().await, "echo: 1");
+    s.stop.cancel();
 }

@@ -48,6 +48,16 @@ These work for every kind of channel:
 
 A conversation left alone for four hours starts fresh by itself. Text messages and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
+You can write again while Omakai is still working on a request:
+
+- A plain message is added to the request that is running, and the model reads it before its next step. If it had just finished an answer, that answer is sent and the work goes on, so one request may bring more than one answer.
+- A command such as `/new` or `/spaces` waits until the request ends, and so does anything sent after it, including a number that picks from the `/spaces` list. They then run in the order they were sent. A menu button tapped meanwhile does nothing; tap it again afterwards.
+- `stop` cancels the request and drops what was waiting.
+- A bare `yes` or `no` with no question waiting is not passed on; the chat says Omakai is still working.
+- While a secret is being asked for, nothing typed in the chat is passed on, and a message sent just before the request is taken back, in case it was the secret.
+
+A message that came too late to be added runs as the next request. When a message is not taken up at all (more than sixteen are waiting, or the request failed), the chat says so and you can send it again.
+
 Answers are shown in the chat app's own formatting: bold, code and links as the app writes them, and a table as one short block per row, since a phone has no room for columns. A table whose rows do not match its header is sent as it was written, so nothing is left out.
 
 A question about a change is never reformatted. It shows the command exactly as it will run, character for character, so what you allow is what you read.
