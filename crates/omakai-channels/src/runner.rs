@@ -48,6 +48,9 @@ struct Turn {
     session: Option<String>,
     /// Follow-up plain messages received while starting the turn before `Event::Session` arrived.
     pending_steers: Vec<String>,
+    /// Messages the turn accepted and handed back unread. They run as the next prompt
+    /// when the turn ends well; when it fails, the person is told they were not taken up.
+    returned: Vec<String>,
     asking: Option<Approval>,
     /// Running tool calls that change what the browser shows, by call id.
     browsing: HashSet<String>,
@@ -93,6 +96,8 @@ const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
 const TYPING_LIMIT: Duration = Duration::from_secs(5);
 /// Cap follow-up messages buffered while a turn is running so memory stays bounded.
 const MAX_QUEUED_MESSAGES: usize = 16;
+const QUEUE_FULL: &str = "That message was not taken up: too many are waiting. Send it again when this finishes.";
+const STILL_WORKING: &str = "Still working on your last message. Send stop to cancel it.";
 
 impl Turn {
     fn actively_working(&self) -> bool {
@@ -205,6 +210,16 @@ impl Runner {
         Ok(())
     }
 
+    /// True when a queue holding `held` messages takes one more. When it does not, the
+    /// person is told: a message is never dropped without a word.
+    async fn has_room(&self, held: usize) -> bool {
+        if held < MAX_QUEUED_MESSAGES {
+            return true;
+        }
+        let _ = self.say(QUEUE_FULL).await;
+        false
+    }
+
     async fn on_message(
         &self,
         message: Inbound,
@@ -285,21 +300,24 @@ impl Runner {
                 queued_commands.clear();
                 fallback_prompts.clear();
                 let _ = self.say("Stopping.").await;
+            } else if is_answer_word(word) {
+                // No question is waiting, so this answers nothing, and a bare yes or no
+                // means nothing to the model either: it stays out of the turn.
+                let _ = self.say(STILL_WORKING).await;
             } else if is_queued_command(text, word) || !queued_commands.is_empty() {
                 // Commands run in order once the active turn finishes; any plain message sent
                 // after a queued command (e.g. `/new` then a new question) waits behind it.
-                if queued_commands.len() < MAX_QUEUED_MESSAGES {
+                if self.has_room(queued_commands.len()).await {
                     queued_commands.push_back(text.to_string());
                 }
-            } else {
-                // Plain follow-up message while busy: steer the active turn live.
-                if let Some(ref sid) = running.session {
-                    if !self.host.steer(sid, text) && fallback_prompts.len() < MAX_QUEUED_MESSAGES {
-                        fallback_prompts.push(text.to_string());
-                    }
-                } else if running.pending_steers.len() < MAX_QUEUED_MESSAGES {
-                    running.pending_steers.push(text.to_string());
+            } else if let Some(sid) = running.session.clone() {
+                // A plain message while busy goes into the running turn. One the turn does
+                // not take runs as the next prompt.
+                if !self.host.steer(&self.name, &sid, text) && self.has_room(fallback_prompts.len()).await {
+                    fallback_prompts.push(text.to_string());
                 }
+            } else if self.has_room(running.pending_steers.len()).await {
+                running.pending_steers.push(text.to_string());
             }
             return;
         }
@@ -375,6 +393,8 @@ impl Runner {
                             | Event::SecretResolved { .. }
                             | Event::ToolStarted { .. }
                             | Event::ToolFinished { .. }
+                            | Event::Steered { .. }
+                            | Event::SteerReturned { .. }
                     ) {
                         let _ = notes.send(Note::Event(event)).await;
                     }
@@ -392,6 +412,7 @@ impl Runner {
             cancel,
             session: None,
             pending_steers: Vec::new(),
+            returned: Vec::new(),
             asking: None,
             browsing: HashSet::new(),
             last_preview: None,
@@ -422,18 +443,48 @@ impl Runner {
                 self.remember(&session);
                 if let Some(running) = turn {
                     running.session = Some(session.clone());
+                    // These were accepted when they arrived, so they are kept whatever the
+                    // queue holds: at most as many again as the cap.
                     for msg in std::mem::take(&mut running.pending_steers) {
-                        if !self.host.steer(&session, &msg) && fallback_prompts.len() < MAX_QUEUED_MESSAGES {
+                        if !self.host.steer(&self.name, &session, &msg) {
                             fallback_prompts.push(msg);
                         }
                     }
+                }
+            }
+            Note::Event(Event::Steered { answer, .. }) => {
+                // The turn goes on after an answer, and its reply will hold only the last
+                // one. This one is sent now: the next may refer to it.
+                let answer = answer.trim();
+                if !answer.is_empty() {
+                    if let Some(running) = turn {
+                        running.drop_typing();
+                    }
+                    let _ = self.say(answer).await;
+                    if let Some(running) = turn {
+                        self.ping_working(running);
+                    }
+                }
+            }
+            Note::Event(Event::SteerReturned { text }) => {
+                if let Some(running) = turn {
+                    running.returned.push(text);
                 }
             }
             Note::Event(Event::SecretRequested { request }) => {
                 // A read-only channel changes nothing, so it is never handed a way to store a
                 // secret (the tool refuses there before it asks; this holds even if it did not).
                 let url = if self.read_only { None } else { self.host.secret_entry_url(&self.name, &request) };
+                // A message that crossed this request on its way may be the secret itself,
+                // typed into the chat. The tool is still waiting for the secret, and a turn
+                // reads its messages only after its tools finish, so what was handed over
+                // is still unread: take it back before the model can see it.
+                let mut withdrawn = false;
                 if let Some(running) = turn {
+                    withdrawn = !std::mem::take(&mut running.pending_steers).is_empty();
+                    if let Some(session) = &running.session {
+                        withdrawn |= !self.host.unsteer(&self.name, session).is_empty();
+                    }
                     running.waiting_secret = true;
                     running.drop_typing();
                     if url.is_some() {
@@ -450,6 +501,11 @@ impl Runner {
                         let _ = self.channel.send_secret_card(&request, None).await;
                     }
                     Err(e) => tracing::warn!(channel = %self.name, "could not send secret prompt: {e}"),
+                }
+                if withdrawn {
+                    let _ = self
+                        .say("What you sent just before this was not passed on, in case it was a secret. Send it again afterwards if it was not.")
+                        .await;
                 }
             }
             Note::Event(Event::SecretResolved { request_id, submitted, saved }) => {
@@ -518,7 +574,7 @@ impl Runner {
                         if matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
                         } else if is_queued_command(trimmed, w_clean) {
-                            if queued_commands.len() < MAX_QUEUED_MESSAGES {
+                            if self.has_room(queued_commands.len()).await {
                                 queued_commands.push_back(trimmed.to_string());
                             }
                         } else if !w.is_empty() {
@@ -598,8 +654,10 @@ impl Runner {
                     self.host.set_browser_activity("Completed");
                 }
                 let mut leftover_steers = Vec::new();
+                let mut returned = Vec::new();
                 if let Some(mut done) = turn.take() {
                     leftover_steers = std::mem::take(&mut done.pending_steers);
+                    returned = std::mem::take(&mut done.returned);
                     for id in &done.pending_secrets {
                         self.host.revoke_secret_url(id);
                     }
@@ -634,15 +692,23 @@ impl Runner {
                         let _ = self.say(&format!("That did not work: {why}")).await;
                     }
                 }
-                if was_cancelled || stopped_cancelled || !ok_turn {
+                if was_cancelled || stopped_cancelled {
+                    // A stop ends everything that was waiting; "Stopping." said so.
                     queued_commands.clear();
                     fallback_prompts.clear();
-                } else {
-                    for msg in leftover_steers {
-                        if fallback_prompts.len() < MAX_QUEUED_MESSAGES {
-                            fallback_prompts.push(msg);
-                        }
+                } else if !ok_turn {
+                    // Whatever failed would most likely fail again, so nothing more is run.
+                    let waiting = !returned.is_empty() || !leftover_steers.is_empty() || !fallback_prompts.is_empty() || !queued_commands.is_empty();
+                    queued_commands.clear();
+                    fallback_prompts.clear();
+                    if waiting {
+                        let _ = self.say("What you sent while that was running was not taken up. Send it again.").await;
                     }
+                } else {
+                    // The turn accepted these before the ones it refused, so they go first.
+                    returned.append(fallback_prompts);
+                    returned.extend(leftover_steers);
+                    *fallback_prompts = returned;
                     if !fallback_prompts.is_empty() {
                         let follow_up = std::mem::take(fallback_prompts).join("\n");
                         self.start_turn(&follow_up, turn, notes);
@@ -817,6 +883,11 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 
 fn is_control_word(word: &str) -> bool {
     matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+}
+
+/// A word that answers an approval question.
+fn is_answer_word(word: &str) -> bool {
+    matches!(word, "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 fn is_queued_command(text: &str, word: &str) -> bool {

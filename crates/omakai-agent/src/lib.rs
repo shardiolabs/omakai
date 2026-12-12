@@ -13,6 +13,6 @@ mod meta;
 mod prompt;
 mod store;
 
-pub use agent::{Agent, AgentDeps};
+pub use agent::{Agent, AgentDeps, Steer};
 pub use prompt::{INSTRUCTIONS, system_prompt};
 pub use store::{Origin, SessionRecord, Store};

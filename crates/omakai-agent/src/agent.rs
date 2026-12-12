@@ -71,9 +71,10 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// Per session: `(tool, full_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// Per active turn session: follow-up messages sent while the turn is running to steer it.
-    steers: Mutex<HashMap<String, Vec<String>>>,
+    /// Per session with a running turn: the messages sent to steer that turn.
+    steers: Mutex<HashMap<String, Inbox>>,
     next_approval: AtomicU64,
+    next_turn: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
     /// Serializes all model requests across turns and read-ahead primes (single-slot local server).
@@ -91,15 +92,50 @@ impl Drop for Running<'_> {
     }
 }
 
-/// Removes a session's active steering inbox when its turn ends or panics.
+/// How many messages a running turn holds before it has read them.
+const MAX_WAITING_STEERS: usize = 16;
+
+/// The messages sent to steer one running turn, until that turn reads them.
+struct Inbox {
+    /// The turn they are for. A turn only ever touches its own inbox, so one that ends
+    /// late cannot take what was sent to the turn after it.
+    turn: u64,
+    /// Where that turn came from. A message from anywhere else is not for it: the turn
+    /// runs with its own origin's approval settings.
+    origin: Origin,
+    waiting: Vec<String>,
+}
+
+/// What became of a message sent to steer a running turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steer {
+    /// The running turn reads it before its next step.
+    Taken,
+    /// No turn from that origin is running in the session: send it as a prompt.
+    NoTurn,
+    /// The turn already holds as many messages as it takes.
+    Full,
+}
+
+/// Removes a turn's steering inbox when the turn is dropped or panics.
 struct SteerGuard<'a> {
-    steers: &'a Mutex<HashMap<String, Vec<String>>>,
+    steers: &'a Mutex<HashMap<String, Inbox>>,
     session: String,
+    turn: u64,
 }
 
 impl Drop for SteerGuard<'_> {
     fn drop(&mut self) {
-        self.steers.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.session);
+        close_inbox(self.steers, &self.session, self.turn);
+    }
+}
+
+/// Close a turn's inbox and hand back what it never read. Another turn's inbox is left alone.
+fn close_inbox(steers: &Mutex<HashMap<String, Inbox>>, session: &str, turn: u64) -> Vec<String> {
+    let mut map = steers.lock().unwrap_or_else(|p| p.into_inner());
+    match map.get(session) {
+        Some(inbox) if inbox.turn == turn => map.remove(session).map(|inbox| inbox.waiting).unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -137,32 +173,55 @@ impl Agent {
             allowed: Mutex::default(),
             steers: Mutex::default(),
             next_approval: AtomicU64::new(1),
+            next_turn: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
             prime_calls: AtomicU64::new(0),
         }
     }
 
-    /// The sessions started at the desktop, or with `all` every session.
-    /// Steer a running turn for `session` with a follow-up user message. Returns `true` if
-    /// `session` currently has an active turn that will incorporate `text` before its next step,
-    /// or `false` if no turn is active (in which case the caller should start a normal turn).
-    pub fn steer(&self, session: &str, text: String) -> bool {
+    /// Hand a follow-up message to the turn running in `session`, which reads it before
+    /// its next step. `origin` is where the message came from: only a turn started from
+    /// the same place takes it, so a channel's message never lands in a desktop turn that
+    /// resumed the channel's session. Anything but `Steer::Taken` leaves the message with
+    /// the caller.
+    pub fn steer(&self, session: &str, origin: &Origin, text: String) -> Steer {
         let text = text.trim();
         if text.is_empty() {
-            return false;
+            return Steer::NoTurn;
         }
         let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(queue) = map.get_mut(session) else {
-            return false;
-        };
-        if queue.len() >= 16 {
-            return false;
+        match map.get_mut(session) {
+            Some(inbox) if inbox.origin == *origin => {
+                if inbox.waiting.len() >= MAX_WAITING_STEERS {
+                    return Steer::Full;
+                }
+                inbox.waiting.push(text.to_string());
+                Steer::Taken
+            }
+            _ => Steer::NoTurn,
         }
-        queue.push(text.to_string());
-        true
     }
 
+    /// Take back the messages the running turn of `session` has not read yet. For a
+    /// caller that learns too late that they should not reach the model.
+    pub fn unsteer(&self, session: &str, origin: &Origin) -> Vec<String> {
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(session) {
+            Some(inbox) if inbox.origin == *origin => std::mem::take(&mut inbox.waiting),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The messages waiting for this turn, as the one user message they become.
+    fn waiting_steers(&self, session: &str, turn: u64) -> Option<String> {
+        let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
+        map.get_mut(session)
+            .filter(|inbox| inbox.turn == turn && !inbox.waiting.is_empty())
+            .map(|inbox| std::mem::take(&mut inbox.waiting).join("\n"))
+    }
+
+    /// The sessions started at the desktop, or with `all` every session.
     pub fn sessions(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         self.deps.store.list(limit, all)
     }
@@ -197,6 +256,30 @@ impl Agent {
         params: PromptParams,
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
+    ) -> Result<Reply> {
+        let mut inbox = None;
+        let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox).await;
+        // A message the turn accepted and never read (the model call failed, a step could
+        // not be stored) goes back to whoever sent it, so it is not lost without a word.
+        // A stop is the exception: the person asked for everything to end.
+        if let Some(guard) = inbox {
+            let unread = close_inbox(guard.steers, &guard.session, guard.turn);
+            if !unread.is_empty() && !cancel.is_cancelled() {
+                let _ = events.send(Event::SteerReturned { text: unread.join("\n") }).await;
+            }
+        }
+        result
+    }
+
+    /// The turn itself. `inbox` is set once the turn takes steering messages, so the
+    /// caller can close it on every way out.
+    async fn turn<'a>(
+        &'a self,
+        origin: Origin,
+        params: PromptParams,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+        inbox: &mut Option<SteerGuard<'a>>,
     ) -> Result<Reply> {
         let text = params.text.trim();
         if text.is_empty() {
@@ -236,8 +319,12 @@ impl Agent {
             }
             None => session.space.clone(),
         };
-        self.steers.lock().unwrap_or_else(|p| p.into_inner()).insert(session.id.clone(), Vec::new());
-        let _steer_guard = SteerGuard { steers: &self.steers, session: session.id.clone() };
+        let turn_id = self.next_turn.fetch_add(1, Ordering::SeqCst);
+        self.steers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.id.clone(), Inbox { turn: turn_id, origin: origin.clone(), waiting: Vec::new() });
+        *inbox = Some(SteerGuard { steers: &self.steers, session: session.id.clone(), turn: turn_id });
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
@@ -280,9 +367,13 @@ impl Agent {
             }
             let is_last_step = step + 1 == max_steps;
             if is_last_step {
-                // Close live steering before the final step so any message arriving during it
-                // gets `not_found` and runs as the next turn instead of being stranded on StepLimit.
-                self.steers.lock().unwrap_or_else(|p| p.into_inner()).remove(&session.id);
+                // Nothing is read after the final step, so steering closes before it: a
+                // message sent from here on is refused and runs as the next turn. One that
+                // slipped in since the last read is handed back for the same reason.
+                let unread = close_inbox(&self.steers, &session.id, turn_id);
+                if !unread.is_empty() {
+                    let _ = events.send(Event::SteerReturned { text: unread.join("\n") }).await;
+                }
             }
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
@@ -401,26 +492,32 @@ impl Agent {
                 last_text = assistant.content.clone();
             }
             let calls = assistant.tool_calls.clone();
+            let answer = assistant.content.clone();
             history.push((seq, assistant));
             if calls.is_empty() {
-                // Atomically check for any steering message that arrived while the model was
-                // answering; if none, unregister the inbox under the same lock so a concurrent
-                // `steer()` never races a completed turn.
+                // Read what arrived while the model was answering, or close the inbox, under
+                // one lock: a message is then either part of this turn or refused, never
+                // accepted by a turn that has already ended.
                 let steered = {
                     let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
                     match map.get_mut(&session.id) {
-                        Some(q) if !q.is_empty() && !cancel.is_cancelled() => Some(std::mem::take(q).join("\n")),
-                        _ => {
+                        Some(inbox) if inbox.turn == turn_id && !inbox.waiting.is_empty() && !cancel.is_cancelled() => {
+                            Some(std::mem::take(&mut inbox.waiting).join("\n"))
+                        }
+                        Some(inbox) if inbox.turn == turn_id => {
                             map.remove(&session.id);
                             None
                         }
+                        _ => None,
                     }
                 };
                 if let Some(text) = steered {
                     let msg = Message::user(text.clone());
                     let seq = store.append(&session.id, &msg)?;
                     history.push((seq, msg));
-                    let _ = events.send(Event::Steered { text }).await;
+                    // The turn goes on, so its reply will hold only the last answer. This
+                    // one goes out with the event: a later answer may refer to it.
+                    let _ = events.send(Event::Steered { text, answer }).await;
                     continue;
                 }
                 return reply(last_text, StopReason::Done);
@@ -442,19 +539,15 @@ impl Agent {
                 }
                 history.push((seq, result));
             }
-            if !is_last_step && !cancel.is_cancelled() {
-                let steered = {
-                    let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
-                    map.get_mut(&session.id)
-                        .filter(|q| !q.is_empty())
-                        .map(|q| std::mem::take(q).join("\n"))
-                };
-                if let Some(text) = steered {
-                    let msg = Message::user(text.clone());
-                    let seq = store.append(&session.id, &msg)?;
-                    history.push((seq, msg));
-                    let _ = events.send(Event::Steered { text }).await;
-                }
+            // Every call of the step has its result by now, so a user message fits here.
+            if !is_last_step
+                && !cancel.is_cancelled()
+                && let Some(text) = self.waiting_steers(&session.id, turn_id)
+            {
+                let msg = Message::user(text.clone());
+                let seq = store.append(&session.id, &msg)?;
+                history.push((seq, msg));
+                let _ = events.send(Event::Steered { text, answer: String::new() }).await;
             }
         }
         reply(last_text, StopReason::StepLimit)

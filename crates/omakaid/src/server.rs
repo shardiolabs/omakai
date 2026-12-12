@@ -1,6 +1,6 @@
 use crate::hub::Hub;
 use anyhow::{Context, Result};
-use omakai_agent::{Agent, Origin};
+use omakai_agent::{Agent, Origin, Steer};
 use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchProgress};
 use omakai_mcp::McpHost;
 use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request};
@@ -64,8 +64,16 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 
-    fn steer(&self, session: &str, text: &str) -> bool {
-        self.0.upgrade().is_some_and(|d| d.parts.agent.steer(session, text.to_string()))
+    fn steer(&self, channel: &str, session: &str, text: &str) -> bool {
+        // Only a turn this channel started takes its messages: one the desktop runs in the
+        // same session has the desktop's approval settings.
+        let origin = Origin::Channel(channel.to_string());
+        self.0.upgrade().is_some_and(|d| d.parts.agent.steer(session, &origin, text.to_string()) == Steer::Taken)
+    }
+
+    fn unsteer(&self, channel: &str, session: &str) -> Vec<String> {
+        let origin = Origin::Channel(channel.to_string());
+        self.0.upgrade().map(|d| d.parts.agent.unsteer(session, &origin)).unwrap_or_default()
     }
 
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
@@ -323,13 +331,19 @@ impl Daemon {
                 }
             }
 
-            Call::Steer { session, text } => {
-                if p.agent.steer(&session, text) {
-                    Ok(Reply::Ok)
-                } else {
-                    Err(Failure::new("not_found", format!("Session {session} has no running turn.")))
-                }
-            }
+            // A message from the socket is the desktop's, so it only reaches a turn the
+            // desktop started: never a channel's or a trigger's, which run under other rules.
+            Call::Steer { session, text } => match p.agent.steer(&session, &Origin::Desktop, text) {
+                Steer::Taken => Ok(Reply::Ok),
+                Steer::NoTurn => Err(Failure::new(
+                    "not_found",
+                    format!("Session {session} has no running turn to add this to. Send it as a new message."),
+                )),
+                Steer::Full => Err(Failure::new(
+                    "busy",
+                    format!("Session {session} has too many messages waiting for its running turn. Send it again when the turn finishes."),
+                )),
+            },
 
             Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),

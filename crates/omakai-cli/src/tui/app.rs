@@ -150,6 +150,8 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
 /// Most rows the command menu takes above the input.
 pub const MENU_ROWS: usize = 8;
 const SCROLL_STEP: usize = 8;
+/// How many commands and messages wait behind a running turn at most.
+const MAX_QUEUED: usize = 16;
 /// How long a new approval ignores the keyboard. None in tests, which press at once.
 const APPROVAL_GRACE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 0 } else { 800 });
 
@@ -250,7 +252,6 @@ pub struct PanelRequest {
 
 #[derive(Debug, Clone)]
 struct PendingSteer {
-    turn_id: u64,
     session: Option<String>,
     text: String,
 }
@@ -331,12 +332,9 @@ pub struct App {
     pending_steers: Vec<String>,
     /// True once `Event::Session` confirmed the daemon accepted this client's active turn.
     turn_confirmed: bool,
-    /// In-flight `Call::Steer` request ids bound to their turn/session, so a `not_found` race
-    /// when that turn finishes falls back to starting a follow-up turn without crossing `/new` or cancel.
+    /// `Call::Steer` requests not yet answered, with the session each was for. One the
+    /// daemon does not take runs as the next prompt of that session, and never in another.
     steer_reqs: std::collections::HashMap<u64, PendingSteer>,
-    /// The most recently completed (non-cancelled) turn `(turn_id, session)` so a steer that
-    /// raced `Reply::Turn` can still be retried as the next turn.
-    last_completed_turn: Option<(u64, Option<String>)>,
     /// Plain messages whose live steer raced turn completion and should run next.
     fallback_prompts: Vec<String>,
     /// Slash commands (and any prompts submitted after them) queued while a turn is running.
@@ -859,7 +857,6 @@ impl App {
     fn cancel_turn(&mut self) -> Vec<Request> {
         self.pending_steers.clear();
         self.steer_reqs.clear();
-        self.last_completed_turn = None;
         self.fallback_prompts.clear();
         self.queued_commands.clear();
         self.waiting_cli = false;
@@ -876,7 +873,6 @@ impl App {
         self.scroll = 0;
         self.streamed = false;
         self.turn_confirmed = false;
-        self.last_completed_turn = None;
         if append_user {
             self.entries.push(Entry::User(text.clone()));
         }
@@ -930,6 +926,35 @@ impl App {
         out
     }
 
+    /// Keep `text` to run after what is waiting, and say so with `note`. When too many
+    /// are waiting it stays in the input, so nothing typed is lost without a word.
+    fn queue(&mut self, text: String, note: String) {
+        self.scroll = 0;
+        if self.queued_commands.len() < MAX_QUEUED {
+            self.input.clear();
+            self.queued_commands.push_back(text);
+            self.notice(note);
+        } else {
+            self.input = text;
+            self.notice("Not queued: too many are waiting. Send it again when this turn finishes.");
+        }
+    }
+
+    /// The daemon did not take a message meant for the running turn: that turn had ended,
+    /// or holds as many as it takes. It runs as the next prompt of the same conversation,
+    /// behind whatever is running by now.
+    fn steer_not_taken(&mut self, pending: PendingSteer) -> Vec<Request> {
+        if self.session != pending.session {
+            self.notice(format!("Not sent, because the conversation changed first: {}", pending.text));
+            return vec![];
+        }
+        if self.busy() || self.waiting_cli {
+            self.fallback_prompts.push(pending.text);
+            return vec![];
+        }
+        self.start_prompt(pending.text, false)
+    }
+
     fn submit(&mut self) -> Vec<Request> {
         let text = self.input.trim().to_string();
         if text.is_empty() {
@@ -944,11 +969,8 @@ impl App {
                 let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "help" | "status" | "doctor" | "artifacts")
                     || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
                 if (self.busy() || self.waiting_cli) && !immediate {
-                    if self.queued_commands.len() < 16 {
-                        self.queued_commands.push_back(text.clone());
-                        self.notice(format!("Queued {text} for when this turn finishes."));
-                        self.scroll = 0;
-                    }
+                    let note = format!("Queued {text} for when this turn finishes.");
+                    self.queue(text, note);
                     return vec![];
                 }
                 return self.slash(command.trim());
@@ -960,12 +982,7 @@ impl App {
             }
         }
         if self.waiting_cli {
-            self.input.clear();
-            self.scroll = 0;
-            if self.queued_commands.len() < 16 {
-                self.queued_commands.push_back(text);
-                self.notice("Queued message for after the pending command.");
-            }
+            self.queue(text, "Queued message for after the pending command.".into());
             return vec![];
         }
         if self.busy() {
@@ -974,24 +991,19 @@ impl App {
             // If a slash command (like `/new`) is already queued ahead, keep ordering by
             // queueing this follow-up behind it instead of steering the old turn.
             if !self.queued_commands.is_empty() {
-                if self.queued_commands.len() < 16 {
-                    self.queued_commands.push_back(text);
-                    self.notice("Queued message for after the pending command.");
-                }
+                self.queue(text, "Queued message for after the pending command.".into());
                 return vec![];
             }
             self.entries.push(Entry::User(text.clone()));
             if self.turn_confirmed
                 && let Some(session) = self.session.clone()
-                && let Some(turn_id) = self.turn
             {
                 let req = self.request(Call::Steer { session: session.clone(), text: text.clone() });
-                self.steer_reqs.insert(req.id, PendingSteer { turn_id, session: Some(session), text });
+                self.steer_reqs.insert(req.id, PendingSteer { session: Some(session), text });
                 return vec![req];
             }
-            if self.pending_steers.len() < 16 {
-                self.pending_steers.push(text);
-            }
+            // Held only until the daemon names the session, which is a moment: no limit.
+            self.pending_steers.push(text);
             return vec![];
         }
         self.input.clear();
@@ -1214,7 +1226,6 @@ impl App {
             "new" => {
                 self.session = None;
                 self.steer_reqs.clear();
-                self.last_completed_turn = None;
                 self.entries.clear();
                 self.approvals.clear();
                 self.cache = None;
@@ -1304,19 +1315,9 @@ impl App {
             Frame::Result { id, result } => return self.on_reply(id, result),
             Frame::Error { id, error } => {
                 if let Some(pending) = self.steer_reqs.remove(&id) {
-                    if error.code == "not_found" || error.code == "bad_request" {
-                        let same_active = self.turn == Some(pending.turn_id) && self.session == pending.session;
-                        let same_completed = self.last_completed_turn.as_ref()
-                            == Some(&(pending.turn_id, pending.session.clone()))
-                            && self.session == pending.session;
-                        if same_active {
-                            self.fallback_prompts.push(pending.text);
-                            return vec![];
-                        }
-                        if same_completed && !self.busy() && !self.waiting_cli {
-                            return self.start_prompt(pending.text, false);
-                        }
-                        return vec![];
+                    // No running turn, a full one, or a daemon from before steering.
+                    if matches!(error.code.as_str(), "not_found" | "busy" | "bad_request") {
+                        return self.steer_not_taken(pending);
                     }
                     self.entries.push(Entry::Error(error.message));
                     return vec![];
@@ -1347,13 +1348,23 @@ impl App {
                         return vec![];
                     }
                 }
+                let mut waiting = false;
                 if self.turn == Some(id) {
                     self.end_turn();
+                    // Whatever failed would most likely fail again, so nothing more is run.
+                    waiting = !(self.pending_steers.is_empty()
+                        && self.fallback_prompts.is_empty()
+                        && self.queued_commands.is_empty()
+                        && self.steer_reqs.is_empty());
                     self.pending_steers.clear();
                     self.fallback_prompts.clear();
                     self.queued_commands.clear();
+                    self.steer_reqs.clear();
                 }
                 self.entries.push(Entry::Error(error.message));
+                if waiting {
+                    self.notice("What you sent while that was running was not taken up. Send it again.");
+                }
             }
         }
         vec![]
@@ -1364,7 +1375,6 @@ impl App {
         self.end_turn();
         self.pending_steers.clear();
         self.steer_reqs.clear();
-        self.last_completed_turn = None;
         self.fallback_prompts.clear();
         self.queued_commands.clear();
         self.waiting_cli = false;
@@ -1431,17 +1441,14 @@ impl App {
         match event {
             Event::Session { session } => {
                 self.session = Some(session.clone());
-                if let Some(turn_id) = self.turn {
+                if self.turn.is_some() {
                     self.turn_confirmed = true;
                     let pending = std::mem::take(&mut self.pending_steers);
                     if !pending.is_empty() {
                         let mut out = Vec::with_capacity(pending.len());
                         for text in pending {
                             let req = self.request(Call::Steer { session: session.clone(), text: text.clone() });
-                            self.steer_reqs.insert(
-                                req.id,
-                                PendingSteer { turn_id, session: Some(session.clone()), text },
-                            );
+                            self.steer_reqs.insert(req.id, PendingSteer { session: Some(session.clone()), text });
                             out.push(req);
                         }
                         return out;
@@ -1451,6 +1458,8 @@ impl App {
             Event::Steered { .. } => {
                 self.streamed = false;
             }
+            // The turn accepted it and never read it: it runs when the turn ends.
+            Event::SteerReturned { text } => self.fallback_prompts.push(text),
             Event::TextDelta { text } => {
                 self.streamed = true;
                 match self.entries.last_mut() {
@@ -1533,24 +1542,21 @@ impl App {
                     self.entries.push(Entry::Assistant(text));
                 }
                 self.end_turn();
-                self.session = Some(session.clone());
+                self.session = Some(session);
                 match stopped {
                     StopReason::Done => {
-                        self.last_completed_turn = Some((id, Some(session)));
                         let leftover = std::mem::take(&mut self.pending_steers);
                         self.fallback_prompts.extend(leftover);
                         return self.drain_queued();
                     }
                     StopReason::Cancelled => {
                         self.steer_reqs.clear();
-                        self.last_completed_turn = None;
                         self.pending_steers.clear();
                         self.fallback_prompts.clear();
                         self.queued_commands.clear();
                         self.notice("Stopped.");
                     }
                     StopReason::StepLimit => {
-                        self.last_completed_turn = Some((id, Some(session)));
                         self.notice("Stopped at the step limit. Send a message to continue.");
                         return self.drain_queued();
                     }
@@ -3086,5 +3092,78 @@ mod tests {
         let resumed = app.on_command_output("Yolo is off.".into());
         assert_eq!(resumed.len(), 1);
         assert!(matches!(resumed[0].call, Call::Prompt(ref p) if p.text == "after yolo"));
+    }
+
+    #[test]
+    fn a_steer_refused_after_the_next_turn_began_runs_after_that_turn() {
+        let (mut app, id) = running();
+        let steer = type_text(&mut app, "one more thing");
+        assert!(matches!(steer[0].call, Call::Steer { .. }));
+        // A command and a message behind it are queued, so the next turn starts by itself.
+        assert!(type_text(&mut app, "/yolo off").is_empty());
+        assert!(type_text(&mut app, "after the command").is_empty());
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let next = app.on_command_output("Yolo is off.".into());
+        let Call::Prompt(p) = &next[0].call else { panic!("{:?}", next[0].call) };
+        assert_eq!(p.text, "after the command");
+
+        // Only now the daemon says the steer found no running turn. It is not dropped: it
+        // waits for the turn that is running by now, and never goes into it.
+        let refused = app.on_frame(Frame::Error {
+            id: steer[0].id,
+            error: ErrorBody { code: "not_found".into(), message: "Session s1 has no running turn to add this to.".into() },
+        });
+        assert!(refused.is_empty());
+        let after = app.on_frame(Frame::Result {
+            id: next[0].id,
+            result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done },
+        });
+        let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
+        assert_eq!((p.text.as_str(), p.session.as_deref()), ("one more thing", Some("s1")));
+    }
+
+    #[test]
+    fn a_steer_refused_because_the_turn_is_full_runs_next() {
+        let (mut app, id) = running();
+        let steer = type_text(&mut app, "one more thing");
+        let refused = app.on_frame(Frame::Error {
+            id: steer[0].id,
+            error: ErrorBody { code: "busy".into(), message: "Session s1 has too many messages waiting.".into() },
+        });
+        assert!(refused.is_empty());
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Error(_))), "it will run, so it is not an error");
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        assert!(matches!(&after[0].call, Call::Prompt(p) if p.text == "one more thing"));
+    }
+
+    #[test]
+    fn a_message_the_turn_hands_back_runs_next_and_a_failed_turn_says_what_was_lost() {
+        let (mut app, id) = running();
+        app.on_frame(Frame::Event { id, event: Event::SteerReturned { text: "too late".into() } });
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
+        assert_eq!(p.text, "too late");
+
+        // The turn that failed runs nothing more, and says so.
+        let id = after[0].id;
+        app.on_frame(Frame::Event { id, event: Event::SteerReturned { text: "again too late".into() } });
+        let failed = app.on_frame(Frame::Error { id, error: ErrorBody { code: "internal".into(), message: "The model call failed.".into() } });
+        assert!(failed.is_empty());
+        let shown: Vec<&Entry> = app.entries.iter().rev().take(2).collect();
+        assert!(matches!(shown[1], Entry::Error(m) if m.contains("model call failed")), "{shown:?}");
+        assert!(matches!(shown[0], Entry::Notice(m) if m.contains("was not taken up") && m.contains("Send it again")), "{shown:?}");
+    }
+
+    #[test]
+    fn a_command_past_the_queue_limit_stays_in_the_input() {
+        let (mut app, _) = running();
+        for _ in 0..MAX_QUEUED {
+            assert!(type_text(&mut app, "/yolo off").is_empty());
+            assert_eq!(app.input, "");
+        }
+        assert!(type_text(&mut app, "/yolo on").is_empty());
+        assert_eq!(app.input, "/yolo on", "what did not fit is still there to send");
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(m)) if m.contains("too many are waiting")));
+        assert_eq!(app.queued_commands.len(), MAX_QUEUED);
     }
 }
