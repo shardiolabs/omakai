@@ -114,6 +114,43 @@ fn adopt_channel_sessions(store: &omakai_agent::Store) {
     }
 }
 
+/// Adapter connecting `omakai-browser`'s origin-checked `browser__fill_login` tool
+/// to the daemon's local credential vault without adding a crate dependency between them.
+struct VaultLoginProvider(Arc<omakai_vault::Vault>);
+
+#[async_trait::async_trait]
+impl omakai_browser::LoginProvider for VaultLoginProvider {
+    fn check_login(
+        &self,
+        session: Option<&str>,
+        entry: &str,
+        target_url: &str,
+    ) -> std::result::Result<omakai_browser::LoginMeta, String> {
+        let (origin, username, revision) = self
+            .0
+            .check_login_for_origin(session, entry, target_url)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(omakai_browser::LoginMeta { origin, username, revision })
+    }
+
+    async fn resolve_login(
+        &self,
+        session: &str,
+        entry: &str,
+        target_url: &str,
+    ) -> std::result::Result<omakai_browser::ResolvedLogin, String> {
+        let (meta, password, revision) = self
+            .0
+            .login_for_origin_in_session(session, entry, target_url)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let origin = meta
+            .origin
+            .ok_or_else(|| format!("vault login `{entry}` has no bound origin"))?;
+        Ok(omakai_browser::ResolvedLogin { origin, username: meta.username, password, revision })
+    }
+}
+
 pub struct Built {
     pub daemon: Arc<Daemon>,
     pub mcp: Arc<omakai_mcp::McpHost>,
@@ -135,7 +172,12 @@ pub async fn build(config: Config) -> Result<Built> {
     let hub = Hub::new(&config);
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
-    let browser = omakai_browser::BrowserHost::new(&config);
+    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
+    let login_provider = config
+        .vault
+        .enabled
+        .then(|| Arc::new(VaultLoginProvider(vault_store.clone())) as Arc<dyn omakai_browser::LoginProvider>);
+    let browser = omakai_browser::BrowserHost::new_with_logins(&config, login_provider);
     browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config(&config)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
@@ -150,7 +192,6 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
-    let vault_store = Arc::new(omakai_vault::Vault::default_paths());
     let vault = omakai_vault::VaultHost::with_vault_and_requester(&config, vault_store.clone(), Some(hub.clone()));
     if config.vault.enabled {
         let hub_for_secret = hub.clone();

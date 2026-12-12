@@ -206,6 +206,19 @@ impl CdpClient {
         self.takeover.load(Ordering::Acquire)
     }
 
+    /// True when the configured CDP endpoint is on loopback (`127.0.0.1`, `[::1]`, or `localhost`).
+    /// `browser__fill_login` refuses non-loopback CDP endpoints because `ws://` is unencrypted.
+    pub(crate) fn is_loopback_cdp(&self) -> bool {
+        reqwest::Url::parse(self.config.cdp_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn active_tab_id(&self) -> Option<String> {
+        self.active_target.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// Hand the browser to the person in the live viewer. Returns once no tool call is in
     /// the middle of acting on the page, so the agent and the person never drive it at the
     /// same time; false (and nothing changed) when a call does not finish within `wait`.

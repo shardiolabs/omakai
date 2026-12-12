@@ -22,6 +22,40 @@ use omakai_core::{Config, Tool, ToolProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Metadata returned when checking whether a vault `login` entry may be filled on a page
+/// (used at approval time without ever reading the secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginMeta {
+    pub origin: String,
+    pub username: Option<String>,
+    pub revision: u64,
+}
+
+/// Resolved login credentials returned only after live origin verification inside `call()`.
+/// Never logged, returned to the model, or stored in session history.
+#[derive(Clone)]
+pub struct ResolvedLogin {
+    pub origin: String,
+    pub username: Option<String>,
+    pub password: String,
+    pub revision: u64,
+}
+
+/// Bridge from `omakai-browser` to an origin-bound credential vault without adding a crate cycle.
+///
+/// `target_url` is the address of a web page. An error from either method is shown to the
+/// model, so it names the entry and the origin it is bound to and never repeats `target_url`.
+#[async_trait]
+pub trait LoginProvider: Send + Sync {
+    /// Verify `entry` exists, is a `login` entry, and its bound origin exactly matches
+    /// `target_url`'s canonical origin (`scheme://host[:port]`). Never reads the secret.
+    fn check_login(&self, session: Option<&str>, entry: &str, target_url: &str) -> Result<LoginMeta, String>;
+
+    /// Load username and password ONLY when `entry` is a `login` entry still bound to
+    /// `target_url`'s exact canonical origin.
+    async fn resolve_login(&self, session: &str, entry: &str, target_url: &str) -> Result<ResolvedLogin, String>;
+}
+
 pub struct BrowserHost {
     enabled: bool,
     vault_enabled: bool,
@@ -35,14 +69,26 @@ pub struct BrowserHost {
 
 impl BrowserHost {
     pub fn new(config: &Config) -> Arc<Self> {
+        Self::new_with_logins(config, None)
+    }
+
+    pub fn new_with_logins(config: &Config, logins: Option<Arc<dyn LoginProvider>>) -> Arc<Self> {
         let profile = omakai_proto::paths::state_dir().join("browser-profile");
-        Self::with_profile(config, profile)
+        Self::with_profile_and_logins(config, profile, logins)
     }
 
     pub fn with_profile(config: &Config, profile_dir: PathBuf) -> Arc<Self> {
+        Self::with_profile_and_logins(config, profile_dir, None)
+    }
+
+    pub fn with_profile_and_logins(
+        config: &Config,
+        profile_dir: PathBuf,
+        logins: Option<Arc<dyn LoginProvider>>,
+    ) -> Arc<Self> {
         let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
-        let tools = if config.browser.enabled { tools::all_tools(cdp.clone()) } else { vec![] };
+        let tools = if config.browser.enabled { tools::all_tools(cdp.clone(), logins) } else { vec![] };
         let live = if config.browser.enabled || config.vault.enabled || config.spaces.remote_view {
             LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone())
         } else {
