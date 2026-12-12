@@ -112,6 +112,32 @@ impl SkillSource for FilteredSkills {
         }
         self.inner.approval_policy(name)
     }
+
+    fn untrusted(&self, name: &str) -> bool {
+        self.inner.untrusted(name)
+    }
+
+    fn refusal(&self, name: &str) -> Option<String> {
+        // Only a skill that says it is disabled: one that must read as missing is left
+        // to `load_skill`'s answer for an unknown name, so the two cannot be told apart.
+        self.hidden(name).filter(|h| h.says_disabled).map(Hidden::refusal)
+    }
+}
+
+/// The sources of deferred tools, in the order they are searched: the MCP servers, then
+/// Omakai's own (`built_in`: the browser, the vault, the self tools; `spaces` when its
+/// tools are on). The MCP host goes through `Shadowed` with every built-in source, so no
+/// server's tool can take the name of a built-in one, whatever the order here.
+fn deferred_tools(
+    mcp: Arc<dyn omakai_core::ToolProvider>,
+    built_in: Vec<Arc<dyn omakai_core::ToolProvider>>,
+    spaces: Option<Arc<dyn omakai_core::ToolProvider>>,
+) -> Vec<Arc<dyn omakai_core::ToolProvider>> {
+    let mut own = built_in;
+    own.extend(spaces);
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![Arc::new(self_tools::Shadowed::new(mcp, own.clone()))];
+    deferred.extend(own);
+    deferred
 }
 
 /// After an update from a version that kept no origins, every session reads as the
@@ -308,7 +334,15 @@ pub async fn build(config: Config) -> Result<Built> {
     };
     let artifacts_url = artifact_server.as_ref().map(|s| s.base_url());
     hub.set_artifacts_url(artifacts_url.clone());
-    let spaces_host = omakai_spaces::SpacesHost::new_with_base_url(spaces.clone(), artifacts_url);
+    let spaces_host = {
+        // The Space a session is bound to, so a question about an artifact names it.
+        let store = store.clone();
+        omakai_spaces::SpacesHost::new_for_sessions(
+            spaces.clone(),
+            artifacts_url,
+            Arc::new(move |session: &str| store.session(session).ok().flatten().and_then(|s| s.space)),
+        )
+    };
     let keeper = {
         let model_config = config.model.clone();
         let config = config.clone();
@@ -326,18 +360,13 @@ pub async fn build(config: Config) -> Result<Built> {
     );
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
-    // An MCP server's tools pass through `Shadowed`, so none of them can take the name of
-    // one of Omakai's own management tools.
-    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![
-        Arc::new(self_tools::Shadowed::new(mcp.clone(), self_tools.clone())),
-        browser.clone(),
-        vault,
-        Arc::new(self_tools.clone()),
-    ];
-    if config.spaces.tools {
-        deferred.push(spaces_host);
-    }
+    let deferred = deferred_tools(
+        mcp.clone(),
+        vec![browser.clone(), vault, Arc::new(self_tools.clone())],
+        config.spaces.tools.then_some(spaces_host as Arc<dyn omakai_core::ToolProvider>),
+    );
     let spaces_for_ctx = spaces.clone();
+    let spaces_for_taint = spaces.clone();
     let judge = Arc::new(omakai_model::CapyctlDecisionJudge::from_config(&config.approvals.decision, &config.capyctl));
     let agent = Arc::new(
         omakai_agent::Agent::new(omakai_agent::AgentDeps {
@@ -354,7 +383,10 @@ pub async fn build(config: Config) -> Result<Built> {
                 spaces_for_ctx.context_block(name).unwrap_or_default()
             })),
         })
-        .with_judge(judge),
+        .with_judge(judge)
+        // Instructions a tool wrote into a Space are text the model worded: a turn that
+        // is given them starts as one that read untrusted content.
+        .with_space_untrusted(Arc::new(move |name: &str| spaces_for_taint.instructions_from_tool(name))),
     );
 
     let daemon = Daemon::new(Parts {
@@ -592,6 +624,36 @@ mod tests {
         assert!(filtered.load(ROOT_SKILL).unwrap_err().to_string().contains("No skill named"));
         config.sudo.enabled = true;
         assert!(hidden_skills(&config).is_empty());
+    }
+
+    #[tokio::test]
+    async fn load_skill_says_about_a_hidden_skill_what_the_skill_tools_say() {
+        use omakai_core::{CancellationToken, ToolCtx};
+        // The vault and Spaces are off and say so; root is off and reads as not there.
+        let config = Config::default();
+        let hidden = hidden_skills(&config);
+        let refusal = |name: &str| hidden.iter().find(|h| h.name == name).map(Hidden::refusal).unwrap();
+        let tool = omakai_skills::load_skill_tool(Arc::new(FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) }));
+        let ctx = ToolCtx::new("s", std::path::PathBuf::from("/"), CancellationToken::new());
+        let load = |name: &'static str| {
+            let (tool, ctx) = (tool.clone(), ctx.clone());
+            async move { tool.call(serde_json::json!({ "name": name }), &ctx).await }
+        };
+
+        for name in [VAULT_SKILL, SPACES_SKILL] {
+            let out = load(name).await;
+            assert!(out.is_error);
+            assert_eq!(out.content, refusal(name), "{name}");
+            assert!(out.content.contains("is disabled"), "{}", out.content);
+        }
+
+        // Word for word what a name that was never a skill gets, apart from the name.
+        let root = load(ROOT_SKILL).await;
+        let never = load("never-installed").await;
+        assert!(root.is_error && never.is_error);
+        assert_eq!(root.content.replace(ROOT_SKILL, "never-installed"), never.content);
+        assert!(root.content.starts_with(&format!("No skill named '{ROOT_SKILL}'.")), "{}", root.content);
+        assert!(!root.content.contains("disabled") && !root.content.contains("sudo"), "{}", root.content);
     }
 
     #[cfg(unix)]

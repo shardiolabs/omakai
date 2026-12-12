@@ -12,6 +12,36 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
 
+/// How long one frame may wait to be written to a client that is not reading (a chat
+/// suspended with ctrl-z, `omakai ask` piped to a pager nobody scrolls). After that the
+/// client counts as gone: its turns are cancelled as for a closed connection, so a turn
+/// cannot sit on the model while channels and triggers wait behind it.
+const CLIENT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Write frames to a client until the channel closes or the client is gone. A client
+/// that takes longer than `stall` to accept one frame is treated as disconnected:
+/// `gone` is cancelled and the receiver is dropped, so every later send to this client
+/// fails at once and nothing waits on it again. No frame is dropped for a client that
+/// reads, however slowly: approvals, tool events and the final reply all arrive.
+async fn write_frames<W: tokio::io::AsyncWrite + Unpin>(
+    mut frames: mpsc::Receiver<Frame>,
+    mut write: W,
+    stall: std::time::Duration,
+    gone: CancellationToken,
+) {
+    while let Some(frame) = frames.recv().await {
+        match tokio::time::timeout(stall, write.write_all(omakai_proto::encode(&frame).as_bytes())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                tracing::warn!("a client did not read for {} s; treating it as disconnected", stall.as_secs());
+                break;
+            }
+        }
+    }
+    gone.cancel();
+}
+
 pub struct Parts {
     pub config: Config,
     pub hub: Arc<Hub>,
@@ -264,20 +294,24 @@ impl Daemon {
     }
 
     async fn connection(self: Arc<Self>, stream: UnixStream) {
-        let (read, mut write) = stream.into_split();
-        let (out, mut frames) = mpsc::channel::<Frame>(256);
-        let writer = tokio::spawn(async move {
-            while let Some(frame) = frames.recv().await {
-                if write.write_all(omakai_proto::encode(&frame).as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let (read, write) = stream.into_split();
+        let (out, frames) = mpsc::channel::<Frame>(256);
+        // Cancelled when nothing more can be written to this client.
+        let gone = CancellationToken::new();
+        let writer = tokio::spawn(write_frames(frames, write, CLIENT_STALL_TIMEOUT, gone.clone()));
 
         // Turns started on this connection stop when it closes or the daemon shuts down.
         let closed = self.shutdown_token.child_token();
         let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                },
+                // A client that stopped reading is not listened to either.
+                _ = gone.cancelled() => break,
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -520,14 +554,17 @@ impl Daemon {
 
             Call::SkillsList => Ok(skills_reply(&p.config, p.skills.list_all())),
             Call::SkillShow { name } => {
+                refuse_hidden_skill(&p.config, &name)?;
                 let skill = p.skills.show(&name).map_err(|e| Failure::new("not_found", format!("{e:#}")))?;
                 Ok(Reply::Skill { skill })
             }
             Call::SkillSetEnabled { name, enabled } => {
+                refuse_hidden_skill(&p.config, &name)?;
                 let skills = p.skills.set_enabled(&name, enabled).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
                 Ok(skills_reply(&p.config, skills))
             }
             Call::SkillRemove { name } => {
+                refuse_hidden_skill(&p.config, &name)?;
                 let skills = p.skills.remove(&name).map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
                 Ok(skills_reply(&p.config, skills))
             }
@@ -637,7 +674,10 @@ impl Daemon {
             {
                 p.browser.live_browser_used_by(browser_owner.as_deref());
             }
-            // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
+            // A closed client is handled by `closed`. A client that stopped reading holds
+            // this send for at most `CLIENT_STALL_TIMEOUT`: its writer then gives up, every
+            // send fails at once and `closed` cancels the turn. Meanwhile the agent keeps
+            // streamed text in its own buffer and does not hold the model for a reader.
             let _ = out.send(Frame::Event { id, event }).await;
         }
 
@@ -661,6 +701,16 @@ impl Daemon {
             Ok(Err(e)) => Err(Failure::new("turn_failed", format!("{e:#}"))),
             Err(e) => Err(Failure::new("internal", format!("the turn crashed: {e}"))),
         }
+    }
+}
+
+/// A skill that belongs to a feature turned off in the configuration is answered about in
+/// the one wording the model's tools use (`Hidden::refusal`), so `omakai skill show` and
+/// the chat cannot say something else about it than `skill__show` does.
+fn refuse_hidden_skill(config: &Config, name: &str) -> Result<(), Failure> {
+    match crate::hidden_skills(config).into_iter().find(|h| h.name == name.trim()) {
+        Some(hidden) => Err(Failure::new("not_found", hidden.refusal())),
+        None => Ok(()),
     }
 }
 
@@ -711,4 +761,96 @@ async fn bind(socket: &Path) -> Result<(UnixListener, std::fs::File)> {
     let listener = UnixListener::bind(socket).with_context(|| format!("cannot bind {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok((listener, lock_file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omakai_proto::Event;
+    use std::time::Duration;
+
+    fn delta(id: u64) -> Frame {
+        Frame::Event { id, event: Event::TextDelta { text: "x".repeat(4096) } }
+    }
+
+    /// A client that connected and never reads: a chat suspended in its terminal.
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_treated_as_gone() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (_read, write) = ours.into_split();
+        let (out, frames) = mpsc::channel::<Frame>(256);
+        let gone = CancellationToken::new();
+        let writer = tokio::spawn(write_frames(frames, write, Duration::from_millis(200), gone.clone()));
+
+        // Far more than a socket holds. The sender here stands for a turn's events: it
+        // must come back from every send, not wait on the reader for good.
+        let sending = tokio::spawn(async move {
+            let mut refused = 0;
+            for id in 0..4096 {
+                if out.send(delta(id)).await.is_err() {
+                    refused += 1;
+                }
+            }
+            refused
+        });
+        let refused = tokio::time::timeout(Duration::from_secs(20), sending)
+            .await
+            .expect("sends to a client that never reads must not wait for it")
+            .unwrap();
+        assert!(refused > 0, "once the client counts as gone, sends to it fail at once");
+        // The same token ends the connection, which cancels its turns as a disconnect does.
+        assert!(gone.is_cancelled());
+        writer.await.unwrap();
+        drop(theirs);
+    }
+
+    /// A client that reads, however slowly, loses nothing: every frame arrives in order.
+    #[tokio::test]
+    async fn a_slow_client_gets_every_frame() {
+        use tokio::io::AsyncReadExt;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (_read, write) = ours.into_split();
+        let (out, frames) = mpsc::channel::<Frame>(4);
+        let gone = CancellationToken::new();
+        let writer = tokio::spawn(write_frames(frames, write, Duration::from_secs(5), gone.clone()));
+        let sending = tokio::spawn(async move {
+            for id in 0..300 {
+                out.send(delta(id)).await.unwrap();
+            }
+        });
+        let mut received = Vec::new();
+        let mut buf = vec![0u8; 8192];
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            match theirs.read(&mut buf).await.unwrap() {
+                0 => break,
+                n => received.extend_from_slice(&buf[..n]),
+            }
+        }
+        sending.await.unwrap();
+        writer.await.unwrap();
+        let ids: Vec<u64> = String::from_utf8(received)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, (0..300).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn the_socket_answers_about_a_hidden_skill_in_the_one_wording() {
+        // The vault and Spaces are off by default and say so; root reads as not there.
+        let config = Config::default();
+        for hidden in crate::hidden_skills(&config) {
+            let failure = refuse_hidden_skill(&config, hidden.name).expect_err("a hidden skill is refused");
+            assert_eq!(failure.code, "not_found");
+            assert_eq!(failure.message, hidden.refusal());
+        }
+        let root = refuse_hidden_skill(&config, crate::ROOT_SKILL).expect_err("root is hidden by default");
+        assert_eq!(
+            root.message,
+            format!("No skill named '{}'. Run `omakai skill list` to see the installed skills.", crate::ROOT_SKILL)
+        );
+        assert!(refuse_hidden_skill(&config, "omarchy-themes").is_ok());
+    }
 }
