@@ -9,7 +9,7 @@ mod presets;
 mod tokens;
 mod tool;
 
-pub use config::{McpFile, ServerEntry, Target};
+pub use config::{McpFile, RESERVED_NAMES, ServerEntry, Target, is_reserved_name};
 pub use presets::{Auth, Preset, PresetOptions, catalog, find_preset, key_storage};
 pub use host::{HostOptions, McpHost, ReconnectPolicy};
 pub use tokens::{
