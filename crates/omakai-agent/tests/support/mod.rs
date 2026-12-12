@@ -26,6 +26,8 @@ pub enum Step {
     /// Streams "partial" and then waits for the cancel token.
     Hang,
     Fail,
+    /// Fails as llama.cpp does when the model's tool call ends before its arguments do.
+    CutOff,
 }
 
 #[derive(Default)]
@@ -101,6 +103,7 @@ impl ModelClient for Model {
                 anyhow::bail!("cancelled")
             }
             Some(Step::Fail) => anyhow::bail!("HTTP 500: boom"),
+            Some(Step::CutOff) => anyhow::bail!("the model endpoint reported an error mid-stream: Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error at line 1, column 670: syntax error while parsing value - invalid string: missing closing quote"),
             Some(Step::After(..)) => anyhow::bail!("a gated step holds a plain step, not another gate"),
             None => anyhow::bail!("the test script ran out of model replies"),
         }
