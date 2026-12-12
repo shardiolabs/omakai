@@ -155,6 +155,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "shipped".into(),
             provider: "capyctl".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
         RecipeInfo {
@@ -165,6 +166,7 @@ fn recipes() -> Vec<RecipeInfo> {
             source: "community".into(),
             provider: "omarchy".into(),
             recommended: false,
+            optional: false,
             ..Default::default()
         },
     ]

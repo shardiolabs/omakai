@@ -250,6 +250,7 @@ impl Provider for Endpoints {
                     source: "user".into(),
                     provider: self.id().into(),
                     recommended: false,
+                    optional: false,
                     ..Default::default()
                 }
             })

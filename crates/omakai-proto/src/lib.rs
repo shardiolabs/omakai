@@ -559,6 +559,9 @@ pub struct RecipeInfo {
     /// The model Omakai suggests for this machine when none was chosen: at most one row.
     #[serde(default)]
     pub recommended: bool,
+    /// A recipe its author marked as never to be suggested or started unasked.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
