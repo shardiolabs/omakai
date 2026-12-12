@@ -194,7 +194,8 @@ enum Plan<'a> {
     /// `<route> --help`: answered from the catalog; the binary is never run, because
     /// only the `omarchy` dispatcher understands `--help`, not every script.
     Describe(&'a CommandEntry),
-    Run { entry: &'a CommandEntry, args: Vec<String>, verdict: Verdict },
+    /// `root`: the command needs sudo, and runs because its owner turned on `[sudo] all`.
+    Run { entry: &'a CommandEntry, args: Vec<String>, verdict: Verdict, root: bool },
 }
 
 impl OmarchyTool {
@@ -206,7 +207,12 @@ impl OmarchyTool {
     /// the full update, refused with what works instead where they did not. With root
     /// off this is `None` and the catalog's verdict stands, in its old words.
     fn update_verdict(&self, command: &str) -> Option<Verdict> {
-        (self.sudo.enabled && policy::is_full_update_command(command)).then(|| policy::full_update_risk(self.sudo.full_update))
+        (self.sudo.enabled && policy::is_full_update_command(command)).then(|| policy::full_update_risk(self.sudo.full_update || self.sudo.all))
+    }
+
+    /// True where the owner let every command use `sudo`.
+    fn all_root(&self) -> bool {
+        self.sudo.enabled && self.sudo.all
     }
 
     fn plan(&self, command: &str) -> Result<Plan<'_>, String> {
@@ -241,8 +247,21 @@ impl OmarchyTool {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             return Ok(Plan::Describe(entry));
         }
-        let verdict = run_verdict(catalog, entry, &args, 0);
-        Ok(Plan::Run { entry, args, verdict })
+        let mut verdict = run_verdict(catalog, entry, &args, 0);
+        let mut root = false;
+        // Refused only for needing root, on a machine where root is open: it asks instead.
+        // What is refused for what it does stays refused, and the arguments are still screened.
+        if self.all_root() && entry.risk().risk == Risk::Deny {
+            let as_root = policy::omarchy_route_risk_as_root(&entry.bare_routes(), entry.requires_sudo, entry.hidden);
+            if as_root.risk == Risk::Ask {
+                root = true;
+                verdict = match policy::shell_deny_reason_as_root(&args.join(" ")) {
+                    Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
+                    None => as_root,
+                };
+            }
+        }
+        Ok(Plan::Run { entry, args, verdict, root })
     }
 
     fn summary(entry: &CommandEntry, args: &[String]) -> String {
@@ -286,7 +305,7 @@ impl Tool for OmarchyTool {
         }
         match self.plan(command) {
             Ok(Plan::Help(_)) | Ok(Plan::Describe(_)) | Err(_) => RiskDecision::read_only(format!("omarchy {command}")),
-            Ok(Plan::Run { entry, args, verdict }) => decision(verdict, Self::summary(entry, &args)),
+            Ok(Plan::Run { entry, args, verdict, .. }) => decision(verdict, Self::summary(entry, &args)),
         }
     }
 
@@ -297,10 +316,10 @@ impl Tool for OmarchyTool {
         };
         match self.update_verdict(command) {
             Some(verdict) if verdict.risk == Risk::Deny => return ToolOutput::error(format!("omarchy update was not run: {}", verdict.reason)),
-            Some(_) => return run_full_update(&self.env, self.cap, ctx).await,
+            Some(_) => return run_full_update(&self.env, self.cap, ctx, !self.sudo.all).await,
             None => {}
         }
-        let (entry, args) = match self.plan(command) {
+        let (entry, args, root) = match self.plan(command) {
             Err(e) => return ToolOutput::error(e),
             Ok(Plan::Help(words)) => {
                 return match &self.catalog {
@@ -315,11 +334,14 @@ impl Tool for OmarchyTool {
                 };
             }
             // The agent loop checks `risk` first; this is the second lock on the same door.
-            Ok(Plan::Run { entry, args, verdict }) if verdict.risk == Risk::Deny => {
+            Ok(Plan::Run { entry, args, verdict, .. }) if verdict.risk == Risk::Deny => {
                 return ToolOutput::error(format!("{} was not run: {}", Self::summary(entry, &args), verdict.reason));
             }
-            Ok(Plan::Run { entry, args, .. }) => (entry, args),
+            Ok(Plan::Run { entry, args, root, .. }) => (entry, args, root),
         };
+        if root && let Some(refusal) = no_root_here(ctx) {
+            return refusal;
+        }
         let Some(binary) = self.env.find(&entry.binary) else {
             return ToolOutput::error(format!(
                 "{} is listed by Omarchy but {} is not installed on this machine.",
@@ -335,8 +357,36 @@ impl Tool for OmarchyTool {
         if bare_route(entry) == "launch" || bare_route(entry).starts_with("launch ") {
             return finish(run::launch(cmd, self.env.launch_grace(), self.cap).await);
         }
+        if root {
+            return finish_root(run::run_sudo(cmd, Duration::from_secs(self.sudo.timeout_secs), self.cap, &ctx.cancel).await);
+        }
         finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await)
     }
+}
+
+/// Nothing runs as root for a trigger or from a read-only chat, whatever is turned on.
+fn no_root_here(ctx: &ToolCtx) -> Option<ToolOutput> {
+    if ctx.unattended {
+        return Some(ToolOutput::error("The command was not run: nothing runs as root with nobody there. A trigger cannot use sudo."));
+    }
+    if ctx.read_only {
+        return Some(ToolOutput::error("The command was not run: this chat is read-only, and nothing runs as root from it."));
+    }
+    None
+}
+
+/// The result of a command that used `sudo` as it was written, with what to do when sudo
+/// would have had to ask for a password.
+fn finish_root(finished: run::Finished) -> ToolOutput {
+    let still_running = matches!(finished.outcome, run::Outcome::TimedOut(_) | run::Outcome::Cancelled);
+    let asked = !finished.success() && ["a password is required", "a terminal is required", "is not in the sudoers", "is not allowed to"].iter().any(|s| finished.output.contains(s));
+    let (mut content, is_error) = finished.into_text();
+    if asked {
+        content.push_str("\nsudo asked for a password, so root is not set up for Omakai on this machine. The user sets it up once, in a terminal: omakai sudo setup --all");
+    } else if still_running {
+        content.push_str("\nWhat was started as root cannot be stopped from here: it may still be running. Do not start it again.");
+    }
+    ToolOutput { content, is_error, untrusted: false }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -439,7 +489,7 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// itself for many different things, so the root helper first lets this user run anything
 /// as root, and takes that away again when the update ends, however it ends. The rule
 /// the helper writes also expires by itself, should this process die in between.
-async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx) -> ToolOutput {
+async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx, window: bool) -> ToolOutput {
     if ctx.unattended {
         return ToolOutput::error("The update was not run: nothing runs as root with nobody there. A trigger cannot update the system.");
     }
@@ -449,6 +499,13 @@ async fn run_full_update(env: &Env, cap: usize, ctx: &ToolCtx) -> ToolOutput {
     let (Some(sudo), Some(omarchy)) = (env.find("sudo"), env.find("omarchy")) else {
         return ToolOutput::error("The update was not run: `sudo` or `omarchy` was not found on this machine.");
     };
+    if !window {
+        // Root is open to this user at all times here (`[sudo] all`): there is nothing to
+        // open first and nothing to close after.
+        let mut cmd = env.command(&omarchy);
+        cmd.args(["update", "-y"]);
+        return finish_root(run::run_sudo(cmd, FULL_UPDATE_TIMEOUT, cap, &ctx.cancel).await);
+    }
     let window = |word: &str| {
         let mut cmd = env.command(&sudo);
         cmd.arg("-n").arg("--").arg(omakai_core::config::ROOT_HELPER).args(["update-window", word]);
@@ -524,6 +581,33 @@ impl ShellTool {
         ToolOutput { content, is_error, untrusted: false }
     }
 
+    /// The verdict on a command line, by what this machine's owner allowed as root.
+    fn verdict(&self, command: &str) -> Verdict {
+        if self.sudo.enabled && self.sudo.all {
+            if policy::is_full_update(command) {
+                return policy::full_update_risk(true);
+            }
+            return policy::shell_risk_all(command);
+        }
+        policy::shell_risk_with(command, self.sudo.enabled, self.sudo.full_update)
+    }
+
+    /// Run a line that uses `sudo` as it is written, where the owner turned on `[sudo] all`.
+    /// It gets no sandbox and may gain privileges, which is the point; `sudo` finds no
+    /// terminal, so it fails at once where it would have to ask for a password.
+    async fn run_with_sudo(&self, command: &str, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = no_root_here(ctx) {
+            return refusal;
+        }
+        let bash = self.env.find("bash").unwrap_or_else(|| "/bin/bash".into());
+        let mut cmd = self.env.command(&bash);
+        cmd.arg("-lc").arg(command);
+        if let Some(cwd) = cwd_of(ctx) {
+            cmd.current_dir(cwd);
+        }
+        finish_root(run::run_sudo(cmd, Duration::from_secs(self.sudo.timeout_secs), self.cap, &ctx.cancel).await)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -536,12 +620,20 @@ impl Tool for ShellTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "shell".into(),
-            description: "Run a bash command on the user's computer and return its output. Use it for files, git, \
-                          system information and anything the other tools do not cover. For this desktop's settings, \
-                          hardware, network, sound or apps, search the omarchy tool first (`help <word>`): there is \
-                          usually a command, and `omarchy help` does not exist in the shell. Every command is shown \
-                          to the user for approval first. No sudo. Stops after 60 seconds."
-                .into(),
+            // The words every machine gets, with one sentence swapped where its owner opened
+            // root: a model told "No sudo" does not try it.
+            description: {
+                let text = "Run a bash command on the user's computer and return its output. Use it for files, git, \
+                            system information and anything the other tools do not cover. For this desktop's settings, \
+                            hardware, network, sound or apps, search the omarchy tool first (`help <word>`): there is \
+                            usually a command, and `omarchy help` does not exist in the shell. Every command is shown \
+                            to the user for approval first. No sudo. Stops after 60 seconds.";
+                if self.sudo.enabled && self.sudo.all {
+                    text.replace("No sudo. Stops after 60 seconds.", "`sudo` works and needs no password. Stops after 60 seconds, later with sudo.")
+                } else {
+                    text.to_string()
+                }
+            },
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -554,7 +646,7 @@ impl Tool for ShellTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match string_arg(args, "command", "ls -la") {
-            Ok(command) => decision(policy::shell_risk_with(command, self.sudo.enabled, self.sudo.full_update), command.to_string()),
+            Ok(command) => decision(self.verdict(command), command.to_string()),
             // Still Ask: the shell tool is never below it. `call` returns the error.
             Err(_) => RiskDecision::ask("shell (invalid arguments)", "the arguments could not be read"),
         }
@@ -568,12 +660,16 @@ impl Tool for ShellTool {
         if command.trim().is_empty() {
             return ToolOutput::error("empty command. Pass the bash command line in `command`.");
         }
-        let verdict = policy::shell_risk_with(command, self.sudo.enabled, self.sudo.full_update);
+        let verdict = self.verdict(command);
         if verdict.risk == Risk::Deny {
             return ToolOutput::error(format!("The command was not run: {}", verdict.reason));
         }
-        if self.sudo.enabled && self.sudo.full_update && policy::is_full_update(command) {
-            return run_full_update(&self.env, self.cap, ctx).await;
+        let all = self.sudo.enabled && self.sudo.all;
+        if self.sudo.enabled && (self.sudo.full_update || all) && policy::is_full_update(command) {
+            return run_full_update(&self.env, self.cap, ctx, !all).await;
+        }
+        if all && policy::mentions_root(command) {
+            return self.run_with_sudo(command, ctx).await;
         }
         if self.sudo.enabled
             && let Ok(action) = policy::root_action(command)

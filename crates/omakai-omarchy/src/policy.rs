@@ -496,6 +496,29 @@ pub fn shell_risk_with(command: &str, sudo_enabled: bool, full_update: bool) -> 
     }
 }
 
+/// The `shell` tool on a machine whose owner turned on `[sudo] all`: a command with `sudo`
+/// runs as it is written. It is asked about like any shell command, never handed to the
+/// decision model of `auto` mode, and what is refused without `sudo` is refused with it.
+pub fn shell_risk_all(command: &str) -> Verdict {
+    if !mentions_root(command) {
+        return shell_risk(command);
+    }
+    match shell_deny_reason_as_root(command) {
+        Some(why) => Verdict::deny(format!("blocked: {why}")),
+        None => Verdict::ask_no_auto("it runs as root: sudo can change anything on this machine"),
+    }
+}
+
+/// An Omarchy command that is refused only because it needs root, on a machine whose owner
+/// turned on `[sudo] all`: it asks instead. A destructive one stays refused.
+pub fn omarchy_route_risk_as_root(routes: &[&str], requires_sudo: bool, hidden: bool) -> Verdict {
+    let in_terminal = omarchy_route_risk_in_terminal(routes, requires_sudo, hidden);
+    if in_terminal.risk != Risk::Ask {
+        return in_terminal;
+    }
+    Verdict::ask_no_auto("it runs as root: this Omarchy command uses sudo")
+}
+
 /// True when a shell line is the whole Omarchy update and nothing else: `omarchy update`,
 /// with or without `-y`. The line is never run: the tools run the update's fixed form.
 pub fn is_full_update(command: &str) -> bool {
@@ -573,7 +596,7 @@ fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::
     later.then_some(RUNS_LATER)
 }
 
-fn mentions_root(command: &str) -> bool {
+pub fn mentions_root(command: &str) -> bool {
     segments(command).iter().any(|seg| seg.mentions(&["sudo", "doas", "pkexec"]) || seg.runs("su"))
 }
 
@@ -666,6 +689,8 @@ const INTERPRETERS: &[&str] = &["python", "python3", "perl", "ruby", "node"];
 /// Words that run the command that follows them.
 const WRAPPERS: &[&str] = &[
     "env", "nohup", "time", "exec", "command", "builtin", "nice", "setsid", "xargs", "timeout", "stdbuf",
+    // What runs as root is still screened: `sudo rm -rf /` is an `rm`.
+    "sudo",
     "then", "do", "else", "if", "while", "until", "!",
 ];
 
@@ -755,6 +780,11 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
         "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
         "nice" => matches!(flag, "-n" | "--adjustment"),
         "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
+        "sudo" => matches!(
+            flag,
+            "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from" | "-D" | "--chdir" | "-h" | "--host" | "-p" | "--prompt" | "-R" | "--chroot" | "-r" | "--role"
+                | "-t" | "--type" | "-T" | "--command-timeout" | "-U" | "--other-user"
+        ),
         "stdbuf" => matches!(flag, "-i" | "--input" | "-o" | "--output" | "-e" | "--error"),
         // Exclude `--max-lines` (GNU xargs takes an optional attached `--max-lines[=N]`, so the next word is the command).
         "xargs" => matches!(flag, "-n" | "--max-args" | "-P" | "--max-procs" | "-I" | "-L" | "-d" | "--delimiter" | "-E"),
@@ -812,11 +842,26 @@ pub fn shell_commands(command: &str) -> Vec<Vec<String>> {
 /// The small list of things the shell tool refuses outright. Each rule names one way to
 /// lose data, lose the machine, or run code nobody has read. Everything else is `Ask`.
 pub fn shell_deny_reason(command: &str) -> Option<String> {
+    deny_reason(command, false)
+}
+
+/// [`shell_deny_reason`] for a machine whose owner turned on `[sudo] all`: `sudo` is not a
+/// reason to refuse, and everything else is screened as before, seen through the `sudo`.
+pub fn shell_deny_reason_as_root(command: &str) -> Option<String> {
+    deny_reason(command, true)
+}
+
+fn deny_reason(command: &str, sudo_allowed: bool) -> Option<String> {
     let segs = segments(command);
 
-    // 1. Root. The daemon has no terminal for a password prompt, and root is out of bounds.
+    // 1. Root. The daemon has no terminal for a password prompt, and root is out of bounds
+    //    unless the owner opened it. Then only `sudo` is: it is the one set up to need no password.
     for seg in &segs {
-        if seg.mentions(&["sudo", "doas", "pkexec"]) || seg.runs("su") {
+        if sudo_allowed {
+            if seg.mentions(&["doas", "pkexec"]) || seg.runs("su") {
+                return Some("it uses doas, pkexec or su, which would wait for a password nobody can type. Use `sudo`".into());
+            }
+        } else if seg.mentions(&["sudo", "doas", "pkexec"]) || seg.runs("su") {
             return Some("it uses sudo, doas, pkexec or su. Omakai never runs anything as root; ask the user to run it in a terminal".into());
         }
     }

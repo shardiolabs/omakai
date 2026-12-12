@@ -58,7 +58,9 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.spaces.tools {
         hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
     }
-    if !config.sudo.enabled {
+    // With all of root open the skill's "only these three" is untrue; the instructions say
+    // what holds there instead.
+    if !config.sudo.enabled || config.sudo.all {
         // Reads as a skill that does not exist: the model is not told root could be had.
         hidden.push(Hidden { name: ROOT_SKILL, says_disabled: false });
     }

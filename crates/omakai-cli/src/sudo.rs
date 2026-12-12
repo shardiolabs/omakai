@@ -21,7 +21,7 @@ const WHAT: &str = "install packages (sudo pacman -S), update the system (sudo p
 pub fn run(action: Option<SudoCmd>) -> Result<()> {
     match action {
         None | Some(SudoCmd::Status) => status(),
-        Some(SudoCmd::Setup { full_update }) => setup(full_update),
+        Some(SudoCmd::Setup { full_update, all }) => setup(full_update, all),
         Some(SudoCmd::Remove) => remove(),
     }
 }
@@ -35,6 +35,7 @@ fn status() -> Result<()> {
     let sudo = Config::load().map(|c| c.sudo).unwrap_or_default();
     let enabled = sudo.enabled;
     match (enabled, rule_works()) {
+        (true, true) if sudo.all => say("Root is on, all of it: Omakai can run any command with sudo, and your user has root without a password. What it refuses outright is still refused. Turn it off with: omakai sudo remove"),
         (true, true) if sudo.full_update => say(&format!("Root is on: Omakai can {WHAT}. The full update is on too: it can run `omarchy update`, and while one runs your user can run anything as root. Turn it all off with: omakai sudo remove")),
         (true, true) => say(&format!("Root is on: Omakai can {WHAT}. Nothing else runs as root. Turn it off with: omakai sudo remove")),
         (true, false) => say("Root is on in config.toml, but sudo does not let Omakai run its helper, so those commands fail. Set it up with: omakai sudo setup"),
@@ -76,58 +77,118 @@ fn as_root(args: &[&str]) -> Result<()> {
     }
 }
 
-fn setup(full_update: bool) -> Result<()> {
+/// What `setup` turns on beyond the three commands.
+#[derive(Clone, Copy, PartialEq)]
+enum More {
+    Nothing,
+    FullUpdate,
+    All,
+}
+
+impl More {
+    /// The word `root-setup.sh` takes, and the line `config.toml` needs.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Nothing => None,
+            Self::FullUpdate => Some("full-update"),
+            Self::All => Some("all"),
+        }
+    }
+
+    fn key(self) -> Option<&'static str> {
+        match self {
+            Self::Nothing => None,
+            Self::FullUpdate => Some("full_update"),
+            Self::All => Some("all"),
+        }
+    }
+
+    fn is_on(self, config: &Config) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::FullUpdate => config.sudo.full_update,
+            Self::All => config.sudo.all,
+        }
+    }
+}
+
+fn setup(full_update: bool, all: bool) -> Result<()> {
+    let more = if all { More::All } else if full_update { More::FullUpdate } else { More::Nothing };
     let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
     if user.is_empty() || user == "root" {
         return Err(Usage("Run `omakai sudo setup` as the user Omakai runs for, not as root.".into()).into());
     }
-    say(&format!("This lets Omakai {WHAT} as root, and nothing else."));
-    say(&format!("It installs {ROOT_HELPER} and a sudoers rule that lets {user} run it without a password."));
-    say(&format!("Any program running as {user} can then do those three things without a password, not only Omakai."));
-    if full_update {
+    match more {
+        More::All => {
+            say("This lets Omakai run any command with sudo, as the model writes it, and Omarchy commands that need root.");
+            say(&format!("It adds a sudoers rule that lets {user} run anything as root without a password, always, for every program running as {user}, not only Omakai."));
+            say("With yolo on, such commands run without asking you, also from a channel. What Omakai refuses outright (erasing a disk, deleting the system, powering off) stays refused.");
+        }
+        _ => {
+            say(&format!("This lets Omakai {WHAT} as root, and nothing else."));
+            say(&format!("It installs {ROOT_HELPER} and a sudoers rule that lets {user} run it without a password."));
+            say(&format!("Any program running as {user} can then do those three things without a password, not only Omakai."));
+        }
+    }
+    if more == More::FullUpdate {
         say("With --full-update, Omakai can also run `omarchy update`, the whole update. The updater needs root for many different things, so while one runs, for at most 2 hours 15 minutes, sudo asks for no password at all.");
         say(&format!("Any program running as {user} can start that. On this machine {user} is then as good as root."));
     }
     say("sudo asks for your password now.");
-    match full_update {
-        true => as_root(&["install", &user, "full-update"])?,
-        false => as_root(&["install", &user])?,
+    match more.word() {
+        Some(word) => as_root(&["install", &user, word])?,
+        None => as_root(&["install", &user])?,
     }
     if !rule_works() {
         return Err(anyhow!("the helper was installed, but sudo still asks for a password to run it. Look at /etc/sudoers.d/omakai-root, or undo with: omakai sudo remove"));
     }
     let path = Config::path();
-    match (turn_on(&path, full_update)?, full_update) {
+    match (turn_on(&path, more)?, more.key()) {
         (true, _) => say("Root is set up and turned on in config.toml. Start using it with: omakai daemon restart"),
-        (false, false) => say(&format!("Root is set up. Turn it on: under `[sudo]` in {} set `enabled = true`, then: omakai daemon restart", path.display())),
-        (false, true) => say(&format!("Root is set up. Turn it on: under `[sudo]` in {} set `enabled = true` and `full_update = true`, then: omakai daemon restart", path.display())),
+        (false, None) => say(&format!("Root is set up. Turn it on: under `[sudo]` in {} set `enabled = true`, then: omakai daemon restart", path.display())),
+        (false, Some(key)) => say(&format!("Root is set up. Turn it on: under `[sudo]` in {} set `enabled = true` and `{key} = true`, then: omakai daemon restart", path.display())),
     }
     Ok(())
 }
 
-/// Add `[sudo] enabled = true` to a config file that has no `[sudo]` table yet, and
-/// `full_update = true` with it when that was asked for. A file that already has the
-/// table is the user's to edit: returns false and changes nothing, unless it already
-/// says what was asked.
-fn turn_on(path: &Path, full_update: bool) -> Result<bool> {
+/// Turn root on in a config file: `[sudo] enabled = true`, and the line for `more`. A file
+/// with no `[sudo]` table gets one. A table that already says `enabled = true` gets the
+/// one missing line, right under its heading. Any other table is the user's to edit:
+/// returns false and changes nothing.
+fn turn_on(path: &Path, more: More) -> Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let config: Config = toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))?;
-    if config.sudo.enabled && (config.sudo.full_update || !full_update) {
+    if config.sudo.enabled && more.is_on(&config) {
         return Ok(true);
     }
-    if text.lines().any(|l| l.trim_start().starts_with("[sudo]")) {
-        return Ok(false);
-    }
+    let heading = text.lines().position(|l| l.trim() == "[sudo]");
+    let has_table = text.lines().any(|l| l.trim_start().starts_with("[sudo]"));
+    let new = match (heading, more.key()) {
+        // On already, and the line for `more` is not written anywhere in the file.
+        (Some(at), Some(key)) if config.sudo.enabled && !text.lines().any(|l| l.trim_start().starts_with(key)) => {
+            let mut lines: Vec<&str> = text.lines().collect();
+            let line = format!("{key} = true");
+            lines.insert(at + 1, &line);
+            let mut joined = lines.join("\n");
+            joined.push('\n');
+            joined
+        }
+        _ if has_table => return Ok(false),
+        (_, key) => {
+            let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
+            let line = key.map(|k| format!("{k} = true\n")).unwrap_or_default();
+            format!("{text}{gap}# Omakai may run commands as root: see `omakai sudo`.\n[sudo]\nenabled = true\n{line}")
+        }
+    };
+    // Never leave a file the daemon cannot read.
+    toml::from_str::<Config>(&new).with_context(|| format!("the change would break {}", path.display()))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
-    let more = if full_update { "full_update = true\n" } else { "" };
-    let new = format!("{text}{gap}# Omakai may install packages, update the system and restart services as root.\n[sudo]\nenabled = true\n{more}");
     std::fs::write(path, new).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(true)
 }
@@ -148,20 +209,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         // No file yet.
-        assert!(turn_on(&path, false).unwrap());
+        assert!(turn_on(&path, More::Nothing).unwrap());
         assert!(Config::load_from(&path).unwrap().sudo.enabled);
         // Again: nothing is added twice.
         let before = std::fs::read_to_string(&path).unwrap();
-        assert!(turn_on(&path, false).unwrap());
+        assert!(turn_on(&path, More::Nothing).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         // Other settings stay, with or without a final newline.
         std::fs::write(&path, "[agent]\nmax_steps = 9").unwrap();
-        assert!(turn_on(&path, false).unwrap());
+        assert!(turn_on(&path, More::Nothing).unwrap());
         let config = Config::load_from(&path).unwrap();
         assert!(config.sudo.enabled && config.agent.max_steps == 9);
         // A table the user wrote, turned off, is theirs.
         std::fs::write(&path, "[sudo]\nenabled = false\n").unwrap();
-        assert!(!turn_on(&path, false).unwrap());
+        assert!(!turn_on(&path, More::Nothing).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[sudo]\nenabled = false\n");
     }
 
@@ -169,20 +230,30 @@ mod tests {
     fn the_full_update_is_turned_on_only_when_asked_and_never_in_a_table_the_user_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert!(turn_on(&path, true).unwrap());
+        assert!(turn_on(&path, More::FullUpdate).unwrap());
         let sudo = Config::load_from(&path).unwrap().sudo;
         assert!(sudo.enabled && sudo.full_update);
         // Asking again changes nothing; asking for less does not take it away either.
         let before = std::fs::read_to_string(&path).unwrap();
-        assert!(turn_on(&path, true).unwrap() && turn_on(&path, false).unwrap());
+        assert!(turn_on(&path, More::FullUpdate).unwrap() && turn_on(&path, More::Nothing).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        // Root on without the full update: the table is the user's, so they are told to add the line.
-        std::fs::write(&path, "[sudo]\nenabled = true\n").unwrap();
-        assert!(!turn_on(&path, true).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[sudo]\nenabled = true\n");
+        // Root on without the full update: the one missing line goes under the heading, and the rest stays.
+        std::fs::write(&path, "[agent]\nmax_steps = 9\n\n[sudo]\nenabled = true\ntimeout_secs = 60\n").unwrap();
+        assert!(turn_on(&path, More::FullUpdate).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[agent]\nmax_steps = 9\n\n[sudo]\nfull_update = true\nenabled = true\ntimeout_secs = 60\n");
+        // The same for all of root, beside what is there.
+        assert!(turn_on(&path, More::All).unwrap());
+        let sudo = Config::load_from(&path).unwrap().sudo;
+        assert!(sudo.enabled && sudo.full_update && sudo.all && sudo.timeout_secs == 60);
+        // A table turned off, or one that says `all = false`, is the user's.
+        for theirs in ["[sudo]\nenabled = false\n", "[sudo]\nenabled = true\nall = false\n"] {
+            std::fs::write(&path, theirs).unwrap();
+            assert!(!turn_on(&path, More::All).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        }
         // Plain setup never turns it on.
         std::fs::remove_file(&path).unwrap();
-        assert!(turn_on(&path, false).unwrap());
+        assert!(turn_on(&path, More::Nothing).unwrap());
         assert!(!Config::load_from(&path).unwrap().sudo.full_update);
     }
 
