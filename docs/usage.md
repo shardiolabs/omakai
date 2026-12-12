@@ -103,6 +103,7 @@ You are always asked yourself, never the decision model, about:
 - anything that always asks even with yolo on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, an MCP tool set to `always_ask`
 - every change once the conversation has read a web page or MCP output
 - anything run as root
+- a change to Omakai itself made through its own tools (a trigger, a skill, an MCP server, an allowed site, the model's sleep setting), sending a file or picture to a chat, and filling a saved login into a page
 - a command that names Omakai itself or its files (`omakai mode`, `omakai mcp`, `omakai skill`, its settings, state and skills directories), that schedules something (`crontab`, `at`, `systemctl --user enable`), or that touches a shell startup file, `~/.ssh` or `~/.config/systemd`
 
 What Omakai refuses outright stays refused. Triggers and read-only channels never use the decision model. You can give it rules of your own: see [a skill as the rules for auto mode](skills.md#a-skill-as-the-rules-for-auto-mode).

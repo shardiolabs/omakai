@@ -2188,6 +2188,36 @@ async fn a_chat_message_never_makes_its_channel_ask_less() {
 }
 
 #[tokio::test]
+async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_way() {
+    // A yolo channel whose daemon would take any message into the running turn.
+    let (mut s, saved) = start_in_mode(true, false, false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("browse first");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    s.say("/mode ask");
+    s.say("/mode yolo");
+    s.say("after");
+
+    let mut replies = Vec::new();
+    while replies.len() < 4 {
+        replies.push(s.next().await);
+    }
+    assert_eq!(replies[0], "echo: browse first");
+    assert!(replies[1].contains("Mode set to ask"), "{replies:?}");
+    assert!(replies[2].contains("Not changed"), "{replies:?}");
+    assert_eq!(replies[3], "echo: after");
+
+    // Neither command, nor the message behind them, was handed to the model as text.
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "{:?}", s.daemon.steers.lock().unwrap());
+    let prompts = s.daemon.prompts.lock().unwrap();
+    let asked: Vec<(String, Option<Asking>)> = prompts.iter().map(|p| (p.text.clone(), p.asking)).collect();
+    // The turn that was running kept the mode it began with; the one from the queue asks.
+    assert_eq!(asked, [("browse first".to_string(), Some(Asking::Never)), ("after".to_string(), Some(Asking::Ask))]);
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    s.stop.cancel();
+}
+
+#[tokio::test]
 async fn mode_ask_from_the_chat_is_written_to_the_channel_file_and_nothing_looser_is() {
     use omakai_channels::Manager;
     use omakai_channels::store::ChannelFile;

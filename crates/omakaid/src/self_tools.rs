@@ -43,6 +43,15 @@ const TRIGGER_RUN_MARGIN: Duration = Duration::from_secs(60);
 /// The limit of a trigger that does not set one, as in `crates/omakai-cli/src/triggers.rs`.
 const TRIGGER_DEFAULT_TIMEOUT_SECS: u64 = 600;
 
+/// An `Ask` from a tool that changes Omakai itself. These tools decide what runs later
+/// and who is asked about it (a trigger, a skill, an MCP server, an allowed site), so in
+/// `auto` mode the question goes to the person and never to the decision model. Every
+/// plain `Ask` in this file is made here; the ones that always ask are kept from the
+/// model by `always_ask` already.
+fn ask_person(summary: impl Into<String>, reason: impl Into<String>) -> RiskDecision {
+    RiskDecision::ask(summary, reason).no_auto()
+}
+
 /// Shared daemon handles used by the `omakai__*` / `model__*` / `mcp__*` / `skill__*` /
 /// `trigger__*` / `channel__*` / `site__*` deferred tools.
 #[derive(Clone)]
@@ -494,7 +503,7 @@ impl Tool for ModelKeepTool {
             None => RiskDecision::read_only("model keep"),
             Some("always" | "smart") => {
                 let mode = args.get("mode").and_then(Value::as_str).unwrap_or("");
-                RiskDecision::ask(
+                ask_person(
                     format!("model keep {mode}"),
                     "it changes whether the local model stays loaded or sleeps while unused",
                 )
@@ -646,7 +655,7 @@ impl Tool for McpSetEnabledTool {
         if !valid_server_name(name) {
             return RiskDecision::deny(format!("mcp {verb}"), "missing or invalid MCP server `name`");
         }
-        RiskDecision::ask(
+        ask_person(
             format!("mcp {verb} {name}"),
             if self.enable {
                 "it connects the MCP server and exposes its tools"
@@ -1309,7 +1318,7 @@ impl Tool for SiteRemoveTool {
         if site.is_empty() || site.len() > 255 || site.chars().any(char::is_whitespace) {
             return RiskDecision::deny("site remove", "missing or invalid `site` host");
         }
-        RiskDecision::ask(
+        ask_person(
             format!("site remove {site}"),
             "it revokes the remembered browser permission for this site",
         )
@@ -1523,7 +1532,7 @@ impl Tool for SkillWriteTool {
                 format!("{what}, replacing whatever is in the user skill directory `{name}`"),
                 why,
             ),
-            None => RiskDecision::ask(what, why),
+            None => ask_person(what, why),
         }
     }
 
@@ -1584,7 +1593,7 @@ impl Tool for SkillSetEnabledTool {
         if let Some(refusal) = hidden_skill(&self.deps, name) {
             return RiskDecision::deny(format!("skill {verb} {name}"), refusal);
         }
-        RiskDecision::ask(
+        ask_person(
             format!("skill {verb} {name}"),
             if self.enable {
                 "it re-enables this skill for future conversations"
@@ -1682,7 +1691,7 @@ impl Tool for SkillReloadTool {
 
     // Not a look: it changes which skills the daemon offers from then on.
     fn risk(&self, _args: &Value) -> RiskDecision {
-        RiskDecision::ask("skill reload", "it replaces the skills the daemon has loaded with what is on disk now")
+        ask_person("skill reload", "it replaces the skills the daemon has loaded with what is on disk now")
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -2285,7 +2294,7 @@ impl Tool for TriggerToggleTool {
         if !valid_trigger_name(name) {
             return RiskDecision::deny(format!("trigger {verb}"), "missing or invalid trigger `name`");
         }
-        RiskDecision::ask(
+        ask_person(
             format!("trigger {verb} {name}"),
             if self.enable { "it resumes this scheduled trigger" } else { "it pauses this scheduled trigger" },
         )
@@ -2716,6 +2725,31 @@ mod tests {
             assert_eq!(decision.risk, Risk::Ask, "{name}: {}", decision.reason);
             assert_eq!(decision.always_ask, *always, "{name}");
             assert!(!decision.summary.is_empty() && !decision.reason.is_empty(), "{name}");
+            // Auto mode's decision model is never the one asked about a tool that changes
+            // Omakai itself or sends something out of the machine.
+            assert!(!decision.auto_judgeable, "{name} must be kept for the person in auto mode");
+        }
+        // Each of them by name, so that dropping one from `changing_calls` is noticed here.
+        for name in [
+            "trigger__add",
+            "trigger__remove",
+            "trigger__run",
+            "trigger__enable",
+            "trigger__disable",
+            "mcp__enable",
+            "mcp__disable",
+            "mcp__remove",
+            "skill__write",
+            "skill__remove",
+            "skill__enable",
+            "skill__disable",
+            "skill__reload",
+            "model__keep",
+            "site__remove",
+            "channel__send_file",
+            "channel__send_image",
+        ] {
+            assert!(changing.iter().any(|(n, ..)| *n == name), "{name} is not checked above");
         }
         // Whatever is not in that list only looks, so a tool added later must be put in one or the other.
         let looks = [
