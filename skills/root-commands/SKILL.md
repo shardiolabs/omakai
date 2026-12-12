@@ -5,7 +5,7 @@ description: Install packages, update the system or restart a service as root wi
 
 # Commands as root
 
-This machine's owner lets you run three things as root. They work in `shell`, without a password, and only when written exactly like this, alone on the line.
+This machine's owner lets you run a few things as root, without a password, and only when written exactly like this, alone on the line.
 
 ## Install a package
 
@@ -15,8 +15,10 @@ This machine's owner lets you run three things as root. They work in `shell`, wi
 
 ## Update the whole system
 
-- `shell: sudo pacman -Syu`
-- It can take many minutes. Say so before you start it, and report what it printed at the end.
+- Try the full update first, with snapshot, migrations and AUR packages: `omarchy: update`
+- If it answers that the full update is not allowed, update the packages only: `shell: sudo pacman -Syu`
+- Either can take many minutes. Say so before you start it, and report what it printed at the end.
+- After the full update, tell the user if the output says a reboot is needed. Do not reboot.
 
 ## Restart a system service
 

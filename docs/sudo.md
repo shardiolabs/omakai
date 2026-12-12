@@ -1,6 +1,6 @@
 # Commands as root
 
-Omakai runs nothing as root unless you turn this on. Turned on, it can do three things as root, and only these:
+Omakai runs nothing as root unless you turn this on. Turned on, it can do three things as root, and only these, unless you also allow [the full update](#the-full-update):
 
 | You ask for | Omakai runs |
 |---|---|
@@ -45,10 +45,43 @@ omakai sudo remove    remove the program and the rule (asks for your password)
 - **A root command cannot be stopped.** Once `pacman` is running as root, `stop` in a chat or Esc in the terminal ends the turn but not the command. It runs for at most `timeout_secs` as far as Omakai waits, then Omakai reports it as still running.
 - `pacman` runs with `--noconfirm`: it does not ask which provider or whether to replace a package, it takes the default.
 
+## The full update
+
+`sudo pacman -Syu` updates the packages from the repositories. `omarchy update` does more: a snapshot first, the keyring, Omarchy's migrations, AUR packages, a check that the machine still boots. It cannot be made one of the three, because the updater runs as you and calls `sudo` itself for some twenty different things, and it runs your `post-update` hook and AUR builds while it does.
+
+You can allow it as well. It is a separate choice with a larger cost:
+
+```
+omakai sudo setup --full-update
+omakai daemon restart
+```
+
+```toml
+[sudo]
+enabled = true
+full_update = true
+```
+
+Then asking for an update, at the desktop or from a channel, runs `omarchy update -y`:
+
+1. The root program writes `/etc/sudoers.d/zz-omakai-update-window`: your user may run anything as root without a password. The rule carries its own end, 2 hours 15 minutes later, after which sudo ignores it.
+2. Omakai runs the update as you and waits for up to 2 hours.
+3. The root program removes the rule, whether the update worked, failed or was stopped.
+
+What this means:
+
+- **While an update runs, your user is root.** Every program running as you can use `sudo` without a password until the rule is removed, not only the updater.
+- **Any program running as you can start that**, by calling the root program, without Omakai and without being asked. On a machine with the full update allowed, your user account is as good as root. Allow it only where that is acceptable: a laptop only you use, not a shared machine.
+- It follows yolo like the other root commands, never runs from a trigger or a read-only channel, and is asked about with those words: "until it ends this user can run anything as root".
+- Stopping the turn stops the update like closing its terminal would: packages can be left half updated. Run `omarchy update` in a terminal to finish.
+- The update does not reboot. When it says a reboot is needed, that is yours to do.
+- Running `omakai sudo setup` again without `--full-update` takes the permission away; so does `omakai sudo remove`.
+
 ## Settings
 
 ```toml
 [sudo]
 enabled = false      # let the shell tool run the three root commands
-timeout_secs = 1800  # how long Omakai waits for one of them
+full_update = false  # also let `omarchy update` run; needs `omakai sudo setup --full-update`
+timeout_secs = 1800  # how long Omakai waits for one of the three; the full update gets 2 hours
 ```

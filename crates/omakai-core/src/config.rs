@@ -437,13 +437,17 @@ pub struct SudoConfig {
     /// Let the `shell` tool install packages, update the system and restart services as
     /// root, through the helper `omakai sudo setup` installs. Nothing else runs as root.
     pub enabled: bool,
+    /// Also let `omarchy update` run: the whole update, which needs root for many
+    /// different things. While it runs, this user can run anything as root. Needs
+    /// `enabled`, and `omakai sudo setup --full-update` on the machine.
+    pub full_update: bool,
     /// Seconds one root command may run. A system update takes far longer than a shell command.
     pub timeout_secs: u64,
 }
 
 impl Default for SudoConfig {
     fn default() -> Self {
-        Self { enabled: false, timeout_secs: 1800 }
+        Self { enabled: false, full_update: false, timeout_secs: 1800 }
     }
 }
 

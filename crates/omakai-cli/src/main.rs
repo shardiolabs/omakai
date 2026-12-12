@@ -384,7 +384,11 @@ pub enum SudoCmd {
     /// Say whether Omakai may run anything as root
     Status,
     /// Install the root helper and its sudoers rule, and turn root on (asks for your password)
-    Setup,
+    Setup {
+        /// Also allow `omarchy update`, the whole update. While one runs, your user can run anything as root
+        #[arg(long)]
+        full_update: bool,
+    },
     /// Remove the root helper and its sudoers rule (asks for your password)
     Remove,
 }

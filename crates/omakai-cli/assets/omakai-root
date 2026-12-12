@@ -10,6 +10,12 @@
 #   omakai-root restart <unit>...      systemctl restart
 #   omakai-root check                  prints "ok"
 #
+# Only on a machine where `omakai sudo setup --full-update` left its mark, two more:
+#
+#   omakai-root update-window open     lets the calling user run anything as root, for
+#                                      one Omarchy update: at most 2 hours 15 minutes
+#   omakai-root update-window close    takes that away again
+#
 # A name holds letters, digits and @._+:- only and does not start with - or . so it can
 # never be an option or a path.
 set -eu
@@ -59,6 +65,38 @@ case "$verb" in
       esac
     done
     exec systemctl restart -- "$@"
+    ;;
+  update-window)
+    [ "$#" -eq 1 ] || die "update-window takes one word: open or close"
+    window=/etc/sudoers.d/zz-omakai-update-window
+    case "$1" in
+      open)
+        [ -f /usr/local/lib/omakai/full-update ] || die "the full update is not allowed on this machine. Allow it with: omakai sudo setup --full-update"
+        user="${SUDO_USER:-}"
+        case "$user" in
+          '' | root | -* | *[!a-z0-9_.-]*) die "cannot tell which user asked" ;;
+        esac
+        id "$user" >/dev/null 2>&1 || die "there is no user $user"
+        # The rule carries its own end, so a crash between open and close cannot leave
+        # root open: sudo ignores it after this time.
+        until=$(date -u -d '+135 minutes' +%Y%m%d%H%M%SZ) || die "cannot work out the time"
+        umask 077
+        draft=$(mktemp)
+        trap 'rm -f "$draft"' EXIT
+        printf '# Written by omakai-root for one Omarchy update. sudo ignores it after the time below.\n%s ALL=(ALL:ALL) NOTAFTER=%s NOPASSWD: ALL\n' "$user" "$until" >"$draft"
+        # A rule sudo cannot read would lock sudo for everyone: check it before it is in place.
+        visudo -cf "$draft" >/dev/null || die "sudo did not accept the rule"
+        install -o root -g root -m 0440 "$draft" "$window"
+        echo "open until $until"
+        ;;
+      close)
+        rm -f "$window"
+        echo closed
+        ;;
+      *)
+        die "update-window takes one word: open or close"
+        ;;
+    esac
     ;;
   *)
     die "unknown action. Use: install <package>..., update, restart <unit>..., check"
