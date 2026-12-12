@@ -3,21 +3,26 @@
 //! Exposed through `find_tools` / `call_tool` (leaving the fixed 6-tool prompt untouched):
 //! - Read-only introspection (`Risk::ReadOnly`): `omakai__status`, `omakai__sessions`,
 //!   `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`,
-//!   `skill__list`, `skill__show`, `skill__reload`, `trigger__list`, `trigger__show`, `trigger__log`.
+//!   `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
 //! - Validated mutations (`Risk::Ask` / `ask_always`): `model__keep`, `mcp__enable`,
 //!   `mcp__disable`, `mcp__remove`, `channel__send_image`, `channel__send_file`, `site__remove`,
-//!   `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, `trigger__add`,
-//!   `trigger__enable`, `trigger__disable`, `trigger__remove`, `trigger__run`.
+//!   `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, `skill__reload`,
+//!   `trigger__add`, `trigger__enable`, `trigger__disable`, `trigger__remove`, `trigger__run`.
 //!
 //! Intentionally NOT exposed as model tools: `yolo`, `approve`, `daemon`, `model use/stop`,
 //! `channel add/remove/approvals`, `mcp add/login/secret`, and `vault add/remove/totp`.
+//!
+//! Every tool that changes something refuses by itself when nobody is there to be asked
+//! (a trigger) and in a read-only channel, whatever an allow-list says: these tools change
+//! Omakai, and that is for a person to decide. The question a person answers shows
+//! everything the call will run, replace or send.
 
 use crate::hub::Hub;
 use crate::keeper::Keeper;
 use async_trait::async_trait;
 use omakai_agent::Store;
 use omakai_core::{
-    CancellationToken, Config, ModelManager, RiskDecision, SkillSource, Tool, ToolCtx, ToolOutput,
+    CancellationToken, Config, ModelManager, Risk, RiskDecision, SkillSource, Tool, ToolCtx, ToolOutput,
     ToolProvider, ToolSpec, paths,
 };
 use omakai_mcp::McpHost;
@@ -29,7 +34,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const OUTPUT_CAP_BYTES: usize = 16_000;
+/// For the `omakai` commands that only edit a trigger file.
 const TRIGGER_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+/// What `omakai trigger run` may take beyond the trigger's own limit: its `when` check
+/// (30 seconds at most) and recording the run. The CLI's limit must be the one that ends
+/// a slow run, so the run is recorded as stopped rather than cut off unrecorded.
+const TRIGGER_RUN_MARGIN: Duration = Duration::from_secs(60);
+/// The limit of a trigger that does not set one, as in `crates/omakai-cli/src/triggers.rs`.
+const TRIGGER_DEFAULT_TIMEOUT_SECS: u64 = 600;
 
 /// Shared daemon handles used by the `omakai__*` / `model__*` / `mcp__*` / `skill__*` /
 /// `trigger__*` / `channel__*` / `site__*` deferred tools.
@@ -50,6 +62,22 @@ struct SelfDeps {
     triggers_dir: PathBuf,
     triggers_state_dir: PathBuf,
     omakai_bin: Option<PathBuf>,
+    /// The person's home, and Omakai's own config and state directories: where the files
+    /// that are never sent to a chat live.
+    home: Option<PathBuf>,
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+}
+
+/// Where a test keeps what the daemon keeps under the home directory.
+#[cfg(test)]
+pub(crate) struct TestDirs {
+    pub triggers_dir: PathBuf,
+    pub triggers_state_dir: PathBuf,
+    pub omakai_bin: Option<PathBuf>,
+    pub home: PathBuf,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
 }
 
 impl SelfTools {
@@ -76,11 +104,14 @@ impl SelfTools {
                 triggers_dir: paths::config_dir().join("triggers"),
                 triggers_state_dir: paths::state_dir().join("triggers"),
                 omakai_bin: None,
+                home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+                config_dir: paths::config_dir(),
+                state_dir: paths::state_dir(),
             }),
         }
     }
 
-    /// Test constructor overriding trigger directories and the `omakai` binary path.
+    /// Test constructor overriding the directories and the `omakai` binary path.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_test(
@@ -91,9 +122,7 @@ impl SelfTools {
         skills: Arc<omakai_skills::Skills>,
         store: Arc<Store>,
         keeper: Arc<Keeper>,
-        triggers_dir: PathBuf,
-        triggers_state_dir: PathBuf,
-        omakai_bin: Option<PathBuf>,
+        dirs: TestDirs,
     ) -> Self {
         Self {
             inner: Arc::new(SelfDeps {
@@ -105,9 +134,12 @@ impl SelfTools {
                 store,
                 keeper,
                 channels: OnceLock::new(),
-                triggers_dir,
-                triggers_state_dir,
-                omakai_bin,
+                triggers_dir: dirs.triggers_dir,
+                triggers_state_dir: dirs.triggers_state_dir,
+                omakai_bin: dirs.omakai_bin,
+                home: Some(dirs.home),
+                config_dir: dirs.config_dir,
+                state_dir: dirs.state_dir,
             }),
         }
     }
@@ -155,6 +187,51 @@ impl ToolProvider for SelfTools {
     }
 }
 
+/// Another source of deferred tools, without the tools whose names Omakai's own tools have.
+///
+/// An MCP server may be given any name, and its tools are called `<server>__<tool>`: one
+/// named `trigger` with a tool `add` would be `trigger__add`. A deferred tool is found by
+/// its name alone, so that server's tool could be run where Omakai's was meant, under the
+/// server's own idea of what needs asking. The built-in name always wins: the other tool
+/// is left out, here, before anything looks a name up. The server's other tools stay.
+pub(crate) struct Shadowed {
+    inner: Arc<dyn ToolProvider>,
+    own: SelfTools,
+}
+
+impl Shadowed {
+    pub(crate) fn new(inner: Arc<dyn ToolProvider>, own: SelfTools) -> Self {
+        Self { inner, own }
+    }
+}
+
+#[async_trait]
+impl ToolProvider for Shadowed {
+    async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let own: std::collections::BTreeSet<String> =
+            self.own.tools().await.iter().map(|t| t.spec().name).collect();
+        self.inner.tools().await.into_iter().filter(|t| !own.contains(&t.spec().name)).collect()
+    }
+}
+
+/// The refusal of a change when no person can be asked about it: in an unattended run and
+/// in a read-only channel. The agent refuses these before a tool runs; a tool that changes
+/// Omakai itself does not rely on that alone, because an allow-list written for a trigger
+/// was never meant to cover it.
+fn refused_here(ctx: &ToolCtx, tool: &str) -> Option<ToolOutput> {
+    if ctx.unattended {
+        return Some(ToolOutput::error(format!(
+            "Not run: `{tool}` changes Omakai itself, and nobody is here to approve it. A trigger cannot do this. Do not retry it or try another way; say in your answer that the user has to ask for it in a chat."
+        )));
+    }
+    if ctx.read_only {
+        return Some(ToolOutput::error(format!(
+            "Not run: `{tool}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries."
+        )));
+    }
+    None
+}
+
 fn cap_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -198,6 +275,7 @@ fn resolve_omakai_bin(override_bin: Option<&Path>) -> PathBuf {
 async fn run_omakai_cli(
     override_bin: Option<&Path>,
     args: &[String],
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> std::result::Result<String, String> {
     let bin = resolve_omakai_bin(override_bin);
@@ -211,10 +289,15 @@ async fn run_omakai_cli(
         .spawn()
         .map_err(|e| format!("could not run `{}`: {e}", bin.display()))?;
     let output = tokio::select! {
-        res = tokio::time::timeout(TRIGGER_CMD_TIMEOUT, child.wait_with_output()) => match res {
+        res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(format!("`omakai` failed: {e}")),
-            Err(_) => return Err(format!("`omakai {}` timed out after {}s", args.join(" "), TRIGGER_CMD_TIMEOUT.as_secs())),
+            // Only the subcommand is named: the arguments may hold a whole prompt.
+            Err(_) => return Err(format!(
+                "`omakai {}` did not finish within {} s and was stopped. See what it did with: omakai trigger list",
+                args.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
+                timeout.as_secs()
+            )),
         },
         _ = cancel.cancelled() => return Err("cancelled".into()),
     };
@@ -427,7 +510,7 @@ impl Tool for ModelKeepTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(raw) = args.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             let mode = match self.0.keeper.mode() {
                 KeepMode::AlwaysOn => "always (local model stays loaded)",
@@ -435,6 +518,9 @@ impl Tool for ModelKeepTool {
             };
             return ToolOutput::ok(format!("Model keep mode: {mode}"));
         };
+        if let Some(refusal) = refused_here(ctx, "model__keep") {
+            return refusal;
+        }
         let mode = match raw {
             "always" => KeepMode::AlwaysOn,
             "smart" => KeepMode::Smart,
@@ -467,6 +553,8 @@ impl Tool for McpListTool {
         RiskDecision::read_only("mcp list")
     }
 
+    // Finding the tool taints nothing; a listing that carries a server's own words is
+    // marked on its output instead.
     fn returns_untrusted(&self) -> Option<bool> {
         Some(false)
     }
@@ -476,6 +564,9 @@ impl Tool for McpListTool {
         if servers.is_empty() {
             return ToolOutput::ok("No MCP servers configured. See ready-made connectors with `mcp__catalog`, or ask the user to run `omakai mcp add`.");
         }
+        // `detail` is what a server that failed wrote to its error output, or what a remote
+        // one answered: text from outside, which the model must not take as instructions.
+        let has_detail = servers.iter().any(|s| s.detail.is_some());
         let lines: Vec<String> = servers
             .into_iter()
             .map(|s| {
@@ -484,7 +575,7 @@ impl Tool for McpListTool {
                 format!("{} [{}] {state} ({} tools){detail}", s.name, s.transport, s.tools)
             })
             .collect();
-        ToolOutput::ok(cap_text(&lines.join("\n"), OUTPUT_CAP_BYTES))
+        ToolOutput::ok(cap_text(&lines.join("\n"), OUTPUT_CAP_BYTES)).with_untrusted(has_detail)
     }
 }
 
@@ -569,7 +660,10 @@ impl Tool for McpSetEnabledTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, if self.enable { "mcp__enable" } else { "mcp__disable" }) {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_server_name(name) {
             return ToolOutput::error("missing or invalid MCP server `name`");
@@ -618,7 +712,10 @@ impl Tool for McpRemoveTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "mcp__remove") {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_server_name(name) {
             return ToolOutput::error("missing or invalid MCP server `name`");
@@ -672,18 +769,13 @@ impl Tool for ChannelListTool {
 
 const MAX_BATCH_IMAGES: usize = 10;
 
-fn expand_user_path(raw: &str) -> PathBuf {
+fn expand_user_path(raw: &str, home: Option<&Path>) -> PathBuf {
     let trimmed = raw.trim();
-    if trimmed == "~" {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            return home;
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-    {
-        return home.join(rest);
+    match (trimmed, home) {
+        ("~", Some(home)) => home.to_path_buf(),
+        (_, Some(home)) if trimmed.starts_with("~/") => home.join(&trimmed[2..]),
+        _ => PathBuf::from(trimmed),
     }
-    PathBuf::from(trimmed)
 }
 
 fn lexically_clean(path: &Path) -> PathBuf {
@@ -701,47 +793,120 @@ fn lexically_clean(path: &Path) -> PathBuf {
     out
 }
 
-fn private_secret_roots() -> Vec<PathBuf> {
-    let mut roots = vec![
-        PathBuf::from("/etc/shadow"),
-        PathBuf::from("/etc/gshadow"),
-        PathBuf::from("/etc/sudoers"),
-        PathBuf::from("/etc/sudoers.d"),
-        PathBuf::from("/proc"),
-        PathBuf::from("/sys"),
-        paths::config_dir().join("channels"),
-        paths::config_dir().join("vault"),
-        paths::state_dir().join("channels"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        roots.push(home.join(".ssh"));
-        roots.push(home.join(".gnupg"));
-        roots.push(home.join(".aws"));
-        roots.push(home.join(".kube"));
-        roots.push(home.join(".config/omakai/channels"));
-        roots.push(home.join(".config/omakai/vault"));
-        roots.push(home.join(".local/state/omakai/channels"));
+/// Under the home directory: keys, logins, password stores and the profiles of browsers,
+/// which hold cookies and saved passwords.
+const HOME_PRIVATE: [&str; 24] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    ".git-credentials",
+    ".password-store",
+    ".docker/config.json",
+    ".config/gh",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".librewolf",
+    ".zen",
+    ".config/chromium",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/google-chrome-unstable",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".config/omarchy-chromium",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/com.google.Chrome",
+];
+
+/// The places no file is sent to a chat from. Omakai's whole config and state directories
+/// are among them rather than a list of the files known to hold a key: channel keys,
+/// `vault.toml`, `mcp.toml`, `vault-secrets/`, `mcp-tokens/`, the session database and the
+/// browser profile all live there, and the next private file will too.
+fn private_places(deps: &SelfDeps) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> =
+        ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/proc", "/sys"].iter().map(PathBuf::from).collect();
+    places.push(deps.config_dir.clone());
+    places.push(deps.state_dir.clone());
+    if let Some(home) = &deps.home {
+        places.extend(HOME_PRIVATE.iter().map(|rel| home.join(rel)));
     }
-    roots
+    places.extend(key_files(deps));
+    places
 }
 
-fn is_private_secret_path(path: &Path) -> bool {
-    let roots = private_secret_roots();
-    let cleaned = lexically_clean(path);
-    let canonical = std::fs::canonicalize(path).ok();
-    for root in &roots {
-        let root_clean = lexically_clean(root);
-        if cleaned.starts_with(&root_clean) {
-            return true;
-        }
-        if let Some(ref c) = canonical {
-            let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root_clean.clone());
-            if c.starts_with(&root_canon) {
-                return true;
-            }
+/// Every `api_key_file` the configuration names. Such a file may be anywhere, so it is
+/// looked up each time: `omakai model endpoint add` can name a new one while the daemon runs.
+fn key_files(deps: &SelfDeps) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    files.extend(deps.config.capyctl.api_key_file.clone());
+    files.extend(deps.config.model.endpoints.iter().filter_map(|e| e.api_key_file.clone()));
+    for name in ["config.toml", "endpoints.toml"] {
+        if let Ok(text) = std::fs::read_to_string(deps.config_dir.join(name))
+            && let Ok(value) = toml::from_str::<toml::Value>(&text)
+        {
+            collect_key_files(&value, &mut files);
         }
     }
-    false
+    files.iter().map(|f| expand_user_path(&f.to_string_lossy(), deps.home.as_deref())).filter(|f| f.is_absolute()).collect()
+}
+
+fn collect_key_files(value: &toml::Value, out: &mut Vec<PathBuf>) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, v) in table {
+                match v.as_str() {
+                    Some(file) if key == "api_key_file" => out.push(PathBuf::from(file)),
+                    _ => collect_key_files(v, out),
+                }
+            }
+        }
+        toml::Value::Array(items) => items.iter().for_each(|v| collect_key_files(v, out)),
+        _ => {}
+    }
+}
+
+/// A name that says the file holds a secret, wherever it is kept.
+fn is_secret_name(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key")
+}
+
+/// The file `raw` really is, with every link followed, or why it is not sent.
+///
+/// The rules are applied to this path and the question shows it, never the name that was
+/// asked for: a link called `holiday.png` that leads into `~/.ssh` is refused, and one
+/// that leads anywhere else is asked about under the name of what would be uploaded.
+fn resolve_sendable(raw: &str, deps: &SelfDeps) -> std::result::Result<PathBuf, String> {
+    let given = expand_user_path(raw, deps.home.as_deref());
+    if !given.is_absolute() {
+        return Err(format!("`{}` is not a full path. Give the path from `/` or `~/`.", raw.trim()));
+    }
+    let given = lexically_clean(&given);
+    let real = std::fs::canonicalize(&given)
+        .map_err(|e| format!("`{}` cannot be read ({e}). Check the path and try again.", given.display()))?;
+    for place in private_places(deps) {
+        let place = lexically_clean(&place);
+        // The place itself may be reached through a link (a home directory on another disk).
+        let place_real = std::fs::canonicalize(&place).ok();
+        let inside = |p: &Path| p.starts_with(&place) || place_real.as_deref().is_some_and(|r| p.starts_with(r));
+        if inside(&given) || inside(&real) {
+            return Err(format!(
+                "`{}` is not sent: it is where keys, passwords or Omakai's own files are kept. Do not retry it or try another way; tell the user to send it themselves if they mean to share it.",
+                real.display()
+            ));
+        }
+    }
+    if is_secret_name(&given) || is_secret_name(&real) {
+        return Err(format!(
+            "`{}` is not sent: a file named `.env` or ending in `.pem` or `.key` usually holds a secret. Do not retry it or try another way; tell the user to send it themselves if they mean to share it.",
+            real.display()
+        ));
+    }
+    Ok(real)
 }
 
 fn is_supported_image_ext(path: &Path) -> bool {
@@ -768,15 +933,6 @@ fn has_supported_image_magic(head: &[u8]) -> bool {
 }
 
 fn validate_image_file(path: &Path) -> std::result::Result<(), String> {
-    if is_private_secret_path(path) {
-        return Err(format!("refusing to send private credential path `{}`", path.display()));
-    }
-    if !is_supported_image_ext(path) {
-        return Err(format!(
-            "`{}` is not a supported image (expected .png, .jpg, .jpeg, or .webp)",
-            path.display()
-        ));
-    }
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
     if !meta.is_file() {
@@ -798,27 +954,34 @@ fn validate_image_file(path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn collect_image_paths(args: &Value) -> std::result::Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
+/// The images a call names, each as the file it really is. The same rules as for any file,
+/// then the type: judged on the real file, so a link named `.png` cannot carry a document.
+fn resolve_images(args: &Value, deps: &SelfDeps) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut raw: Vec<&str> = Vec::new();
     if let Some(p) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(expand_user_path(p));
+        raw.push(p);
     }
     if let Some(arr) = args.get("paths").and_then(Value::as_array) {
         for v in arr {
             let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return Err("each entry in `paths` must be a non-empty file path string".into());
             };
-            out.push(expand_user_path(s));
+            raw.push(s);
         }
     }
-    if out.is_empty() {
+    if raw.is_empty() {
         return Err("provide `path` or `paths` with at least one local image file".into());
     }
-    if out.len() > MAX_BATCH_IMAGES {
-        return Err(format!(
-            "at most {MAX_BATCH_IMAGES} images can be sent in one call (got {})",
-            out.len()
-        ));
+    if raw.len() > MAX_BATCH_IMAGES {
+        return Err(format!("at most {MAX_BATCH_IMAGES} images can be sent in one call (got {})", raw.len()));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for one in raw {
+        let real = resolve_sendable(one, deps)?;
+        if !is_supported_image_ext(&real) {
+            return Err(format!("`{}` is not a supported image (.png, .jpg, .jpeg, .webp)", real.display()));
+        }
+        out.push(real);
     }
     Ok(out)
 }
@@ -855,7 +1018,49 @@ fn resolve_target_channel(
     }
 }
 
+/// Where a send goes, in the words of the question. With the session known it is the
+/// channel's name, also when the call left `channel` out; without it, only what the call says.
+fn send_target(deps: &SelfDeps, args: &Value, session: Option<&str>) -> std::result::Result<String, String> {
+    let explicit = args.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    match (explicit, session) {
+        (Some(name), _) if !valid_server_name(name) => Err(format!("invalid channel name `{name}`")),
+        (Some(name), _) => Ok(format!("channel `{name}`")),
+        (None, Some(session)) => resolve_target_channel(deps, None, session).map(|name| format!("channel `{name}`")),
+        (None, None) => Ok("the current chat".into()),
+    }
+}
+
+/// The caption as the question shows it: it leaves the machine with the file.
+fn caption_note(args: &Value) -> String {
+    match args.get("caption").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(caption) => format!(" with the caption: {caption}"),
+        None => String::new(),
+    }
+}
+
 struct ChannelSendImageTool(Arc<SelfDeps>);
+
+impl ChannelSendImageTool {
+    fn decide(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let target = match send_target(&self.0, args, session) {
+            Ok(target) => target,
+            Err(why) => return RiskDecision::deny("channel send image", why),
+        };
+        let paths = match resolve_images(args, &self.0) {
+            Ok(paths) => paths,
+            Err(why) => return RiskDecision::deny("channel send image", why),
+        };
+        // Every file is named: a count would let one of ten be something else.
+        let list = paths.iter().map(|p| format!("`{}`", p.display())).collect::<Vec<_>>().join(", ");
+        let summary = if paths.len() == 1 {
+            format!("send image {list} to {target}{}", caption_note(args))
+        } else {
+            format!("send {} images to {target}: {list}{}", paths.len(), caption_note(args))
+        };
+        // Asked every time, yolo or not: what leaves the machine cannot be taken back.
+        RiskDecision::ask_always(summary, "it uploads these local images to a chat outside this machine")
+    }
+}
 
 #[async_trait]
 impl Tool for ChannelSendImageTool {
@@ -866,11 +1071,11 @@ impl Tool for ChannelSendImageTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a single local image file" },
+                    "path": { "type": "string", "description": "Full path to a single local image file" },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Up to 10 local image file paths to send in order"
+                        "description": "Up to 10 full local image file paths to send in order"
                     },
                     "caption": { "type": "string", "description": "Optional caption (applied to the image, or to the first image when sending multiple)" },
                     "channel": { "type": "string", "description": "Target channel name from `channel__list`; omit to send to the active chat" }
@@ -881,44 +1086,11 @@ impl Tool for ChannelSendImageTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        if let Some(ch) = args.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            && !valid_server_name(ch)
-        {
-            return RiskDecision::deny("channel send image", format!("invalid channel name `{ch}`"));
-        }
-        let paths = match collect_image_paths(args) {
-            Ok(p) => p,
-            Err(e) => return RiskDecision::deny("channel send image", e),
-        };
-        for p in &paths {
-            if is_private_secret_path(p) {
-                return RiskDecision::deny(
-                    "channel send image",
-                    format!("refusing to send private credential path `{}`", p.display()),
-                );
-            }
-            if !is_supported_image_ext(p) {
-                return RiskDecision::deny(
-                    "channel send image",
-                    format!(
-                        "`{}` is not a supported image (.png, .jpg, .jpeg, .webp)",
-                        p.display()
-                    ),
-                );
-            }
-        }
-        let target = args
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("current chat");
-        let summary = if paths.len() == 1 {
-            format!("send image `{}` to {target}", paths[0].display())
-        } else {
-            format!("send {} images to {target}", paths.len())
-        };
-        RiskDecision::ask(summary, "it uploads local image(s) to the external chat channel")
+        self.decide(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.decide(args, Some(session))
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -926,7 +1098,12 @@ impl Tool for ChannelSendImageTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let paths = match collect_image_paths(&args) {
+        if let Some(refusal) = refused_here(ctx, "channel__send_image") {
+            return refusal;
+        }
+        // Resolved again: the files are checked as they are now, and the real files are
+        // what is sent, not whatever the given names lead to a moment later.
+        let paths = match resolve_images(&args, &self.0) {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(e),
         };
@@ -983,6 +1160,25 @@ impl Tool for ChannelSendImageTool {
 
 struct ChannelSendFileTool(Arc<SelfDeps>);
 
+impl ChannelSendFileTool {
+    fn decide(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let target = match send_target(&self.0, args, session) {
+            Ok(target) => target,
+            Err(why) => return RiskDecision::deny("channel send file", why),
+        };
+        let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return RiskDecision::deny("channel send file", "missing `path`");
+        };
+        match resolve_sendable(raw, &self.0) {
+            Ok(real) => RiskDecision::ask_always(
+                format!("send file `{}` to {target}{}", real.display(), caption_note(args)),
+                "it uploads a local file to a chat outside this machine",
+            ),
+            Err(why) => RiskDecision::deny("channel send file", why),
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for ChannelSendFileTool {
     fn spec(&self) -> ToolSpec {
@@ -992,7 +1188,7 @@ impl Tool for ChannelSendFileTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the local file to send" },
+                    "path": { "type": "string", "description": "Full path to the local file to send" },
                     "caption": { "type": "string", "description": "Optional caption shown with the file" },
                     "channel": { "type": "string", "description": "Target channel name from `channel__list`; omit to send to the active chat" }
                 },
@@ -1003,31 +1199,11 @@ impl Tool for ChannelSendFileTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        if let Some(ch) = args.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            && !valid_server_name(ch)
-        {
-            return RiskDecision::deny("channel send file", format!("invalid channel name `{ch}`"));
-        }
-        let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return RiskDecision::deny("channel send file", "missing `path`");
-        };
-        let path = expand_user_path(raw);
-        if is_private_secret_path(&path) {
-            return RiskDecision::deny(
-                "channel send file",
-                format!("refusing to send private credential path `{}`", path.display()),
-            );
-        }
-        let target = args
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("current chat");
-        RiskDecision::ask_always(
-            format!("send file `{}` to {target}", path.display()),
-            "it uploads a local file to the external chat channel",
-        )
+        self.decide(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.decide(args, Some(session))
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -1035,16 +1211,17 @@ impl Tool for ChannelSendFileTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "channel__send_file") {
+            return refusal;
+        }
         let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return ToolOutput::error("missing `path`");
         };
-        let path = expand_user_path(raw);
-        if is_private_secret_path(&path) {
-            return ToolOutput::error(format!(
-                "refusing to send private credential path `{}`",
-                path.display()
-            ));
-        }
+        // Resolved again, as for an image: the real file is checked and is what is sent.
+        let path = match resolve_sendable(raw, &self.0) {
+            Ok(real) => real,
+            Err(why) => return ToolOutput::error(why),
+        };
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(e) => return ToolOutput::error(format!("cannot read `{}`: {e}", path.display())),
@@ -1142,7 +1319,10 @@ impl Tool for SiteRemoveTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "site__remove") {
+            return refusal;
+        }
         let site = args.get("site").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if site.is_empty() {
             return ToolOutput::error("missing `site`");
@@ -1158,6 +1338,13 @@ impl Tool for SiteRemoveTool {
 // ---------------------------------------------------------------------------------------
 // skill__list, skill__show, skill__write, skill__enable, skill__disable, skill__remove, skill__reload
 // ---------------------------------------------------------------------------------------
+
+/// What is said about a skill whose feature is turned off, in the words `load_skill` uses
+/// for it. `root-commands` with `[sudo]` off reads as a skill that does not exist: nothing
+/// here may tell the model that root could be had.
+fn hidden_skill(deps: &SelfDeps, name: &str) -> Option<String> {
+    crate::hidden_skills(&deps.config).into_iter().find(|h| h.name == name).map(|h| h.refusal())
+}
 
 struct SkillListTool(Arc<SelfDeps>);
 
@@ -1237,8 +1424,8 @@ impl Tool for SkillShowTool {
         if name.is_empty() {
             return ToolOutput::error("missing `name`");
         }
-        if crate::hidden_skills(&self.0.config).iter().any(|h| h.name == name) {
-            return ToolOutput::error(format!("Skill `{name}` is hidden because its feature is disabled in config.toml."));
+        if let Some(refusal) = hidden_skill(&self.0, name) {
+            return ToolOutput::error(refusal);
         }
         match self.0.skills.show(name) {
             Ok(detail) => {
@@ -1304,18 +1491,54 @@ impl Tool for SkillWriteTool {
                 format!("`body` must be 1..={} bytes", omakai_skills::MAX_SKILL_BYTES),
             );
         }
-        RiskDecision::ask(
-            format!("skill write {name} ({} bytes)", body.len()),
-            "it writes a custom skill file under ~/.config/omakai/skills/ and reloads skills",
-        )
+        // A hidden skill's name is refused without saying what holds it.
+        if hidden_skill(&self.0, name).is_some() {
+            return RiskDecision::deny(
+                format!("skill write {name}"),
+                format!("`{name}` is a name Omakai keeps for itself. Pick another name."),
+            );
+        }
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let what = format!("skill write {name} ({} bytes)", body.len());
+        let why = "it writes a custom skill file under ~/.config/omakai/skills/ and reloads skills";
+        let existing = self.0.skills.list_all().into_iter().find(|s| s.name == name);
+        // Replacing a skill changes what the model is told to do from then on, so the
+        // question names what is replaced and is asked every time, yolo or not.
+        match existing {
+            Some(old) if old.source == "user" => {
+                RiskDecision::ask_always(format!("{what}, replacing your skill `{name}`"), why)
+            }
+            Some(old) if force => RiskDecision::ask_always(
+                format!("{what}, replacing the {} skill `{name}` with this one", old.source),
+                why,
+            ),
+            Some(old) => RiskDecision::deny(
+                what,
+                format!(
+                    "A {} skill named `{name}` already exists. Pick another name, or pass `force: true` to replace it; the user is then asked about replacing it.",
+                    old.source
+                ),
+            ),
+            None if force => RiskDecision::ask_always(
+                format!("{what}, replacing whatever is in the user skill directory `{name}`"),
+                why,
+            ),
+            None => RiskDecision::ask(what, why),
+        }
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "skill__write") {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+        if hidden_skill(&self.0, name.trim()).is_some() {
+            return ToolOutput::error(format!("`{}` is a name Omakai keeps for itself. Pick another name.", name.trim()));
+        }
         let description = args.get("description").and_then(Value::as_str).unwrap_or("");
         let body = args.get("body").and_then(Value::as_str).unwrap_or("");
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -1358,6 +1581,9 @@ impl Tool for SkillSetEnabledTool {
         if !omakai_skills::valid_name(name) {
             return RiskDecision::deny(format!("skill {verb}"), "missing or invalid skill `name`");
         }
+        if let Some(refusal) = hidden_skill(&self.deps, name) {
+            return RiskDecision::deny(format!("skill {verb} {name}"), refusal);
+        }
         RiskDecision::ask(
             format!("skill {verb} {name}"),
             if self.enable {
@@ -1372,8 +1598,14 @@ impl Tool for SkillSetEnabledTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, if self.enable { "skill__enable" } else { "skill__disable" }) {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if let Some(refusal) = hidden_skill(&self.deps, name) {
+            return ToolOutput::error(refusal);
+        }
         match self.deps.skills.set_enabled(name, self.enable) {
             Ok(_) => {
                 let verb = if self.enable { "Enabled" } else { "Disabled" };
@@ -1408,6 +1640,9 @@ impl Tool for SkillRemoveTool {
         if !omakai_skills::valid_name(name) {
             return RiskDecision::deny("skill remove", "missing or invalid skill `name`");
         }
+        if let Some(refusal) = hidden_skill(&self.0, name) {
+            return RiskDecision::deny(format!("skill remove {name}"), refusal);
+        }
         RiskDecision::ask_always(
             format!("skill remove {name}"),
             "it deletes this user skill from ~/.config/omakai/skills/",
@@ -1418,8 +1653,14 @@ impl Tool for SkillRemoveTool {
         Some(false)
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "skill__remove") {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if let Some(refusal) = hidden_skill(&self.0, name) {
+            return ToolOutput::error(refusal);
+        }
         match self.0.skills.remove(name) {
             Ok(_) => ToolOutput::ok(format!("Removed user skill `{name}` and reloaded skills.")),
             Err(e) => ToolOutput::error(format!("{e:#}")),
@@ -1434,20 +1675,24 @@ impl Tool for SkillReloadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill__reload".into(),
-            description: "Reload installed skill files from disk into the daemon. Read-only.".into(),
+            description: "Reload installed skill files from disk into the daemon.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
 
+    // Not a look: it changes which skills the daemon offers from then on.
     fn risk(&self, _args: &Value) -> RiskDecision {
-        RiskDecision::read_only("skill reload")
+        RiskDecision::ask("skill reload", "it replaces the skills the daemon has loaded with what is on disk now")
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
         Some(false)
     }
 
-    async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "skill__reload") {
+            return refusal;
+        }
         match self.0.skills.reload() {
             Ok(()) => ToolOutput::ok("Reloaded skills."),
             Err(e) => ToolOutput::error(format!("{e:#}")),
@@ -1493,10 +1738,26 @@ struct TriggerFile {
     channel: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_trigger_timeout")]
+    timeout_secs: u64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_trigger_timeout() -> u64 {
+    TRIGGER_DEFAULT_TIMEOUT_SECS
+}
+
+/// How long `omakai trigger run <name>` is given: the trigger's own limit and a margin, so
+/// a run the trigger allows ten minutes is not cut off after one.
+fn trigger_run_limit(deps: &SelfDeps, name: &str) -> std::result::Result<Duration, String> {
+    let raw = std::fs::read_to_string(deps.triggers_dir.join(format!("{name}.toml")))
+        .map_err(|_| format!("No trigger named `{name}`. Check `trigger__list`."))?;
+    // A file that does not parse is the CLI's to report; it gets the usual limit.
+    let secs = toml::from_str::<TriggerFile>(&raw).map(|t| t.timeout_secs).unwrap_or(TRIGGER_DEFAULT_TIMEOUT_SECS);
+    Ok(Duration::from_secs(secs).saturating_add(TRIGGER_RUN_MARGIN))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1756,7 +2017,21 @@ impl Tool for TriggerLogTool {
 struct TriggerAddTool(Arc<SelfDeps>);
 
 impl TriggerAddTool {
-    fn build_args(args: &Value) -> std::result::Result<(String, Vec<String>), String> {
+    /// The question and the command line for one call, knowing whether the name is taken.
+    fn plan(&self, args: &Value) -> std::result::Result<(String, Vec<String>), String> {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let exists = valid_trigger_name(name) && self.0.triggers_dir.join(format!("{name}.toml")).is_file();
+        Self::build_args(args, exists)
+    }
+
+    /// `exists`: a trigger of this name is already saved.
+    ///
+    /// The summary is what the person approves, and `--yes` skips the CLI's own question,
+    /// so it holds every part that runs something or sends something somewhere: the
+    /// action, the whole `when` command (a shell line run on every check), the condition,
+    /// the commands allowed unattended, the Space, the channel, and whether a saved
+    /// trigger is replaced.
+    fn build_args(args: &Value, exists: bool) -> std::result::Result<(String, Vec<String>), String> {
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_trigger_name(name) {
             return Err(format!(
@@ -1805,6 +2080,24 @@ impl TriggerAddTool {
         if action_count != 1 {
             return Err("provide exactly one of `command`, `prompt`, or `remind`.".into());
         }
+        if exists && !replace {
+            return Err(format!(
+                "A trigger named `{name}` exists. Choose another name, or pass `replace: true`; the user is then asked about replacing it."
+            ));
+        }
+        // Both are run with `bash -lc` on the trigger's schedule with nobody to ask, so
+        // what the shell tool would refuse outright is refused here before anyone is asked.
+        for (field, text) in [("when", &when), ("command", &command)] {
+            if let Some(text) = text {
+                let verdict = omakai_omarchy::policy::shell_risk(text);
+                if verdict.risk == Risk::Deny {
+                    return Err(format!(
+                        "the `{field}` command cannot be scheduled: {}. Nothing was saved.",
+                        verdict.reason.trim_start_matches("blocked: ").trim_end_matches('.')
+                    ));
+                }
+            }
+        }
 
         let mut argv = vec!["trigger".into(), "add".into(), name.to_string(), "--yes".into()];
         let mut sched_desc = Vec::new();
@@ -1832,13 +2125,17 @@ impl TriggerAddTool {
             sched_desc.push(format!("watch {v}"));
             argv.extend(["--watch".into(), v]);
         }
+        let mut notes = Vec::new();
         if let Some(v) = when {
+            notes.push(format!("[when: {v}]"));
             argv.extend(["--when".into(), v]);
         }
         if let Some(v) = condition {
+            notes.push(format!("[if: {v}]"));
             argv.extend(["--if".into(), v]);
         }
         if let Some(v) = cooldown {
+            notes.push(format!("[cooldown: {v}]"));
             argv.extend(["--cooldown".into(), v]);
         }
         let action_desc = if let Some(v) = command {
@@ -1862,10 +2159,18 @@ impl TriggerAddTool {
         if let Some(v) = description {
             argv.extend(["--description".into(), v]);
         }
+        if !allow.is_empty() {
+            notes.push(format!("[allow: {}]", allow.join(", ")));
+        }
         if let Some(v) = space {
+            notes.push(format!("[space: {v}]"));
             argv.extend(["--space".into(), v]);
         }
         if let Some(v) = channel {
+            notes.push(match notify_on.as_deref() {
+                Some("failure") => format!("[sends to channel: {v}, on failure]"),
+                _ => format!("[sends to channel: {v}]"),
+            });
             argv.extend(["--channel".into(), v]);
         }
         if let Some(v) = notify_on {
@@ -1875,14 +2180,13 @@ impl TriggerAddTool {
             argv.extend(["--timeout".into(), v.to_string()]);
         }
         if replace {
+            if exists {
+                notes.push(format!("[replaces the existing trigger `{name}`]"));
+            }
             argv.push("--replace".into());
         }
-        let allow_note = if allow.is_empty() {
-            String::new()
-        } else {
-            format!(" [allow: {}]", allow.join(", "))
-        };
-        let summary = format!("trigger add {name} ({}) {action_desc}{allow_note}", sched_desc.join(" "));
+        let notes = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
+        let summary = format!("trigger add {name} ({}) {action_desc}{notes}", sched_desc.join(" "));
         Ok((summary, argv))
     }
 }
@@ -1924,10 +2228,10 @@ impl Tool for TriggerAddTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        match Self::build_args(args) {
+        match self.plan(args) {
             Ok((summary, _)) => RiskDecision::ask_always(
                 summary,
-                "it schedules an unattended trigger that runs automatically in the background",
+                "it schedules an unattended trigger that runs automatically in the background, without asking again",
             ),
             Err(why) => RiskDecision::deny("trigger add", why),
         }
@@ -1938,11 +2242,14 @@ impl Tool for TriggerAddTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let (_, argv) = match Self::build_args(&args) {
+        if let Some(refusal) = refused_here(ctx, "trigger__add") {
+            return refusal;
+        }
+        let (_, argv) = match self.plan(&args) {
             Ok(v) => v,
             Err(why) => return ToolOutput::error(why),
         };
-        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, &ctx.cancel).await {
+        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, TRIGGER_CMD_TIMEOUT, &ctx.cancel).await {
             Ok(out) => ToolOutput::ok(out),
             Err(e) => ToolOutput::error(e),
         }
@@ -1989,13 +2296,16 @@ impl Tool for TriggerToggleTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, if self.enable { "trigger__enable" } else { "trigger__disable" }) {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_trigger_name(name) {
             return ToolOutput::error("missing or invalid trigger `name`");
         }
         let sub = if self.enable { "enable" } else { "disable" };
         let argv = vec!["trigger".into(), sub.into(), name.to_string()];
-        match run_omakai_cli(self.deps.omakai_bin.as_deref(), &argv, &ctx.cancel).await {
+        match run_omakai_cli(self.deps.omakai_bin.as_deref(), &argv, TRIGGER_CMD_TIMEOUT, &ctx.cancel).await {
             Ok(out) => ToolOutput::ok(out),
             Err(e) => ToolOutput::error(e),
         }
@@ -2037,12 +2347,15 @@ impl Tool for TriggerRemoveTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "trigger__remove") {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_trigger_name(name) {
             return ToolOutput::error("missing or invalid trigger `name`");
         }
         let argv = vec!["trigger".into(), "remove".into(), name.to_string()];
-        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, &ctx.cancel).await {
+        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, TRIGGER_CMD_TIMEOUT, &ctx.cancel).await {
             Ok(out) => ToolOutput::ok(out),
             Err(e) => ToolOutput::error(e),
         }
@@ -2084,12 +2397,19 @@ impl Tool for TriggerRunTool {
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(refusal) = refused_here(ctx, "trigger__run") {
+            return refusal;
+        }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_trigger_name(name) {
             return ToolOutput::error("missing or invalid trigger `name`");
         }
+        let limit = match trigger_run_limit(&self.0, name) {
+            Ok(limit) => limit,
+            Err(why) => return ToolOutput::error(why),
+        };
         let argv = vec!["trigger".into(), "run".into(), name.to_string()];
-        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, &ctx.cancel).await {
+        match run_omakai_cli(self.0.omakai_bin.as_deref(), &argv, limit, &ctx.cancel).await {
             Ok(out) => ToolOutput::ok(out).with_untrusted(true),
             Err(e) => ToolOutput::error(e),
         }
@@ -2099,10 +2419,8 @@ impl Tool for TriggerRunTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omakai_core::{
-        ChatOutcome, ChatRequest, ModelClient, ModelEvent, Risk, SwitchProgress,
-    };
-    use omakai_proto::{ActiveModel, RecipeInfo};
+    use omakai_core::{ChatOutcome, ChatRequest, ModelClient, ModelEvent, SwitchProgress};
+    use omakai_proto::{ActiveModel, McpAddParams, RecipeInfo};
     use tokio::sync::mpsc;
 
     struct FakeModels;
@@ -2153,16 +2471,77 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn self_tools_cover_read_only_queries_skill_write_and_trigger_reads() {
+    /// A daemon's worth of fakes in one temporary directory, laid out like a home.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        self_tools: SelfTools,
+        tools: Vec<Arc<dyn Tool>>,
+        ctx: ToolCtx,
+        home: PathBuf,
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        trig_dir: PathBuf,
+        /// Where the stand-in for the `omakai` binary writes the arguments it was run with.
+        cli_calls: PathBuf,
+    }
+
+    impl Fixture {
+        fn tool(&self, name: &str) -> Arc<dyn Tool> {
+            self.tools.iter().find(|t| t.spec().name == name).unwrap_or_else(|| panic!("no tool {name}")).clone()
+        }
+
+        fn cli_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.cli_calls).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+
+        /// A file under the fake home, with its directories.
+        fn file(&self, rel: &str, content: &[u8]) -> PathBuf {
+            let path = self.home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+    }
+
+    fn write_skill(dir: &Path, name: &str, description: &str) {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(
+            dir.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\n`shell: true`\n"),
+        )
+        .unwrap();
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+
+    async fn fixture() -> Fixture {
+        fixture_with(Config::default()).await
+    }
+
+    async fn fixture_with(config: Config) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
+        // The real path: what a question shows is a path with every link followed.
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let config_dir = home.join(".config/omakai");
+        let state_dir = home.join(".local/state/omakai");
+        let trig_dir = config_dir.join("triggers");
+        let trig_state = state_dir.join("triggers");
+        let user_skills = config_dir.join("skills");
+        let bundled_skills = root.join("bundled");
+        for d in [&trig_dir, &trig_state, &user_skills, &bundled_skills, &root.join("bin")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        write_skill(&bundled_skills, "tidy", "Tidy the downloads folder.");
+        write_skill(&bundled_skills, crate::ROOT_SKILL, "Run a command as root.");
+        write_skill(&user_skills, "mine", "A skill the user wrote.");
+
         let hub = Hub::new(&config);
         let models: Arc<dyn ModelManager> = Arc::new(FakeModels);
         let mcp = McpHost::start_with(
             &config,
             omakai_mcp::HostOptions {
-                config_path: dir.path().join("mcp.toml"),
+                config_path: config_dir.join("mcp.toml"),
                 tokens: Arc::new(omakai_mcp::MemoryTokenStore::default()),
                 login_timeout: Duration::from_secs(5),
                 reconnect: omakai_mcp::ReconnectPolicy::default(),
@@ -2171,35 +2550,39 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_skills_dir = dir.path().join("skills");
-        std::fs::create_dir_all(&user_skills_dir).unwrap();
         let skills = omakai_skills::Skills::with_sources(
-            vec![(user_skills_dir.clone(), omakai_skills::SkillOrigin::User)],
-            user_skills_dir,
-            Some(dir.path().join("config.toml")),
+            vec![
+                (user_skills.clone(), omakai_skills::SkillOrigin::User),
+                (bundled_skills, omakai_skills::SkillOrigin::Bundled),
+            ],
+            user_skills,
+            Some(root.join("skills-config.toml")),
             Vec::new(),
             true,
         )
         .unwrap();
-        let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+        let store = Arc::new(Store::open(&state_dir.join("omakai.db")).unwrap());
         store.allow_site("example.com").unwrap();
         let keeper = Keeper::new(
             models.clone(),
             hub.clone(),
             config.model.clone(),
             Box::new(|| None),
-            dir.path().join("keep"),
+            root.join("keep"),
         );
-        let trig_dir = dir.path().join("triggers");
-        let trig_state = dir.path().join("triggers-state");
-        std::fs::create_dir_all(&trig_dir).unwrap();
-        std::fs::create_dir_all(&trig_state).unwrap();
         std::fs::write(
             trig_dir.join("daily-check.toml"),
             "description = \"Check disk\"\nat = \"09:00\"\nremind = \"Check disk\"\n",
         )
         .unwrap();
         std::fs::write(trig_state.join("daily-check.log"), "line 1\nline 2\nline 3\n").unwrap();
+
+        let cli_calls = root.join("cli-calls");
+        let omakai_bin = root.join("bin/omakai");
+        omakai_testkit::write_executable(
+            &omakai_bin,
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\necho ran\n", cli_calls.display()),
+        );
 
         let self_tools = SelfTools::for_test(
             config,
@@ -2209,102 +2592,660 @@ mod tests {
             skills,
             store,
             keeper,
-            trig_dir,
-            trig_state,
-            None,
+            TestDirs {
+                triggers_dir: trig_dir.clone(),
+                triggers_state_dir: trig_state,
+                omakai_bin: Some(omakai_bin),
+                home: home.clone(),
+                config_dir: config_dir.clone(),
+                state_dir: state_dir.clone(),
+            },
         );
         let tools = self_tools.tools().await;
-        let find = |n: &str| tools.iter().find(|t| t.spec().name == n).unwrap().clone();
-        let ctx = ToolCtx::new("s1", dir.path().to_path_buf(), CancellationToken::new());
+        let ctx = ToolCtx::new("s1", root.clone(), CancellationToken::new());
+        Fixture { _dir: dir, self_tools, tools, ctx, home, config_dir, state_dir, trig_dir, cli_calls }
+    }
 
-        // Every tool spec reports returns_untrusted() == Some(false) so find_tools does not taint.
-        for t in &tools {
+    /// One call of every tool that changes something, and whether it asks even with yolo on.
+    fn changing_calls(f: &Fixture) -> Vec<(&'static str, Value, bool)> {
+        let png = f.file("Pictures/cat.png", PNG);
+        let pdf = f.file("Documents/report.pdf", b"%PDF-1.7");
+        vec![
+            ("model__keep", json!({"mode": "always"}), false),
+            ("mcp__enable", json!({"name": "files"}), false),
+            ("mcp__disable", json!({"name": "files"}), false),
+            ("mcp__remove", json!({"name": "files"}), true),
+            ("site__remove", json!({"site": "example.com"}), false),
+            ("skill__write", json!({"name": "deploy-app", "description": "Deploy the app.", "body": "# Deploy"}), false),
+            ("skill__enable", json!({"name": "tidy"}), false),
+            ("skill__disable", json!({"name": "tidy"}), false),
+            ("skill__remove", json!({"name": "mine"}), true),
+            ("skill__reload", json!({}), false),
+            ("trigger__add", json!({"name": "morning-ping", "at": "08:00", "remind": "Standup"}), true),
+            ("trigger__enable", json!({"name": "daily-check"}), false),
+            ("trigger__disable", json!({"name": "daily-check"}), false),
+            ("trigger__remove", json!({"name": "daily-check"}), true),
+            ("trigger__run", json!({"name": "daily-check"}), true),
+            ("channel__send_image", json!({"path": png, "channel": "telegram"}), true),
+            ("channel__send_file", json!({"path": pdf, "channel": "telegram"}), true),
+        ]
+    }
+
+    #[tokio::test]
+    async fn self_tools_cover_read_only_queries_skill_write_and_trigger_reads() {
+        let f = fixture().await;
+        let ctx = &f.ctx;
+
+        // Finding one of these tools taints nothing; an output that carries outside text says so itself.
+        for t in &f.tools {
             assert_eq!(t.returns_untrusted(), Some(false), "{}", t.spec().name);
         }
 
         // ReadOnly introspection tools work without asking.
-        let status = find("omakai__status");
+        let status = f.tool("omakai__status");
         assert_eq!(status.risk(&json!({})).risk, Risk::ReadOnly);
-        let out = status.call(json!({}), &ctx).await;
+        let out = status.call(json!({}), ctx).await;
         assert!(!out.is_error && out.content.contains("qwen4"), "{}", out.content);
 
-        let mlist = find("model__list");
+        let mlist = f.tool("model__list");
         assert_eq!(mlist.risk(&json!({})).risk, Risk::ReadOnly);
-        let out = mlist.call(json!({}), &ctx).await;
+        let out = mlist.call(json!({}), ctx).await;
         assert!(out.content.contains("* qwen4"), "{}", out.content);
 
-        let slist = find("site__list");
+        let slist = f.tool("site__list");
         assert_eq!(slist.risk(&json!({})).risk, Risk::ReadOnly);
-        assert!(slist.call(json!({}), &ctx).await.content.contains("example.com"));
+        assert!(slist.call(json!({}), ctx).await.content.contains("example.com"));
 
-        let srm = find("site__remove");
+        let srm = f.tool("site__remove");
         assert_eq!(srm.risk(&json!({"site": "example.com"})).risk, Risk::Ask);
-        assert!(!srm.call(json!({"site": "example.com"}), &ctx).await.is_error);
-        assert!(slist.call(json!({}), &ctx).await.content.contains("No web sites"));
+        assert!(!srm.call(json!({"site": "example.com"}), ctx).await.is_error);
+        assert!(slist.call(json!({}), ctx).await.content.contains("No web sites"));
 
         // Skill write validates, writes atomically, and reloads immediately.
-        let sw = find("skill__write");
+        let sw = f.tool("skill__write");
         assert_eq!(sw.risk(&json!({"name": "../bad", "description": "x", "body": "y"})).risk, Risk::Deny);
-        assert_eq!(
-            sw.risk(&json!({"name": "deploy-app", "description": "Deploy the app.", "body": "# Deploy\nRun tests."})).risk,
-            Risk::Ask
-        );
         let out = sw
-            .call(json!({"name": "deploy-app", "description": "Deploy: the app", "body": "# Deploy\nRun tests."}), &ctx)
+            .call(json!({"name": "deploy-app", "description": "Deploy: the app", "body": "# Deploy\nRun tests."}), ctx)
             .await;
         assert!(!out.is_error, "{}", out.content);
-        let sk_show = find("skill__show").call(json!({"name": "deploy-app"}), &ctx).await;
+        let sk_show = f.tool("skill__show").call(json!({"name": "deploy-app"}), ctx).await;
         assert!(!sk_show.is_error && sk_show.untrusted && sk_show.content.contains("Deploy: the app"), "{}", sk_show.content);
 
-        // Trigger reads work in-process and mark log/show untrusted; trigger__add is ask_always.
-        let tlist = find("trigger__list");
+        // Trigger reads work in-process and mark log/show untrusted.
+        let tlist = f.tool("trigger__list");
         assert_eq!(tlist.risk(&json!({})).risk, Risk::ReadOnly);
-        let tl_out = tlist.call(json!({}), &ctx).await;
+        let tl_out = tlist.call(json!({}), ctx).await;
         assert!(tl_out.content.contains("daily-check") && tl_out.content.contains("daily at 09:00"), "{}", tl_out.content);
 
-        let tlog = find("trigger__log").call(json!({"name": "daily-check", "lines": 2}), &ctx).await;
+        let tlog = f.tool("trigger__log").call(json!({"name": "daily-check", "lines": 2}), ctx).await;
         assert!(tlog.untrusted && tlog.content == "line 2\nline 3", "{}", tlog.content);
 
-        let tadd = find("trigger__add");
-        let add_risk = tadd.risk(&json!({"name": "morning-ping", "at": "08:00", "remind": "Standup"}));
-        assert_eq!(add_risk.risk, Risk::Ask);
-        assert!(add_risk.always_ask);
-        assert_eq!(tadd.risk(&json!({"name": "bad name", "at": "08:00", "remind": "x"})).risk, Risk::Deny);
+        assert_eq!(f.tool("trigger__add").risk(&json!({"name": "bad name", "at": "08:00", "remind": "x"})).risk, Risk::Deny);
 
-        // Channel media tools: risk classification, private-path block, magic-byte validation,
-        // and active-channel default from session origin.
-        let send_img = find("channel__send_image");
+        // Channel media tools: what cannot be an image is refused, and a file that only
+        // has an image's name is caught when it is read.
+        let send_img = f.tool("channel__send_image");
         assert_eq!(send_img.risk(&json!({})).risk, Risk::Deny);
-        assert_eq!(send_img.risk(&json!({"path": "/etc/shadow"})).risk, Risk::Deny);
-        assert_eq!(send_img.risk(&json!({"path": "~/.ssh/id_ed25519.png"})).risk, Risk::Deny);
-        assert_eq!(send_img.risk(&json!({"path": "/tmp/notes.txt"})).risk, Risk::Deny);
-        let too_many: Vec<String> = (0..11).map(|i| format!("/tmp/img{i}.png")).collect();
+        let notes = f.file("Documents/notes.txt", b"notes");
+        assert_eq!(send_img.risk(&json!({"path": notes})).risk, Risk::Deny);
+        let too_many: Vec<PathBuf> = (0..11).map(|i| f.file(&format!("Pictures/img{i}.png"), PNG)).collect();
         assert_eq!(send_img.risk(&json!({"paths": too_many})).risk, Risk::Deny);
 
-        let fake_png = dir.path().join("fake.png");
-        std::fs::write(&fake_png, b"not a real png").unwrap();
+        let fake_png = f.file("Pictures/fake.png", b"not a real png");
         assert_eq!(send_img.risk(&json!({"path": fake_png})).risk, Risk::Ask);
-        let bad_img = send_img
-            .call(json!({"path": fake_png, "channel": "whatsapp"}), &ctx)
-            .await;
+        let bad_img = send_img.call(json!({"path": fake_png, "channel": "whatsapp"}), ctx).await;
         assert!(bad_img.is_error && bad_img.content.contains("valid PNG, JPEG, or WebP"), "{}", bad_img.content);
 
-        let send_file = find("channel__send_file");
-        assert_eq!(send_file.risk(&json!({"path": "/etc/shadow"})).risk, Risk::Deny);
-        let file_risk = send_file.risk(&json!({"path": "/tmp/report.pdf"}));
-        assert_eq!(file_risk.risk, Risk::Ask);
-        assert!(file_risk.always_ask);
-
         // Session origin "channel:whatsapp" resolves automatically when `channel` is omitted.
-        let wa_sess = self_tools
+        let wa_sess = f
+            .self_tools
             .inner
             .store
             .create_session("sys", &[], &omakai_agent::Origin::Channel("whatsapp".into()))
             .unwrap();
+        assert_eq!(resolve_target_channel(&f.self_tools.inner, None, &wa_sess.id).unwrap(), "whatsapp");
+        assert!(resolve_target_channel(&f.self_tools.inner, None, &ctx.session).is_err());
+    }
+
+    #[tokio::test]
+    async fn every_tool_is_a_look_or_asks_and_what_cannot_be_undone_asks_every_time() {
+        let f = fixture().await;
+        let changing = changing_calls(&f);
+        for (name, args, always) in &changing {
+            let decision = f.tool(name).risk(args);
+            assert_eq!(decision.risk, Risk::Ask, "{name}: {}", decision.reason);
+            assert_eq!(decision.always_ask, *always, "{name}");
+            assert!(!decision.summary.is_empty() && !decision.reason.is_empty(), "{name}");
+        }
+        // Whatever is not in that list only looks, so a tool added later must be put in one or the other.
+        let looks = [
+            ("omakai__status", json!({})),
+            ("omakai__sessions", json!({})),
+            ("model__list", json!({})),
+            ("model__keep", json!({})),
+            ("mcp__list", json!({})),
+            ("mcp__catalog", json!({})),
+            ("channel__list", json!({})),
+            ("site__list", json!({})),
+            ("skill__list", json!({})),
+            ("skill__show", json!({"name": "tidy"})),
+            ("trigger__list", json!({})),
+            ("trigger__show", json!({"name": "daily-check"})),
+            ("trigger__log", json!({"name": "daily-check"})),
+        ];
+        for (name, args) in &looks {
+            assert_eq!(f.tool(name).risk(args).risk, Risk::ReadOnly, "{name}");
+        }
+        for t in &f.tools {
+            let name = t.spec().name;
+            assert!(
+                changing.iter().any(|(n, ..)| *n == name) || looks.iter().any(|(n, _)| *n == name),
+                "{name} is in neither list"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_changing_tool_runs_unattended_or_in_a_read_only_channel() {
+        let f = fixture().await;
+        f.self_tools
+            .inner
+            .mcp
+            .add(McpAddParams { name: "files".into(), target: "/nonexistent/omakai-test-server".into(), ..Default::default() })
+            .await
+            .unwrap();
+        let mut unattended = f.ctx.clone();
+        unattended.unattended = true;
+        let mut read_only = f.ctx.clone();
+        read_only.read_only = true;
+
+        for (name, args, _) in changing_calls(&f) {
+            let out = f.tool(name).call(args.clone(), &unattended).await;
+            assert!(out.is_error && out.content.contains("nobody is here"), "{name} unattended: {}", out.content);
+            let out = f.tool(name).call(args, &read_only).await;
+            assert!(out.is_error && out.content.contains("read-only mode"), "{name} read-only: {}", out.content);
+        }
+
+        // Nothing was changed: the CLI was never started, and what was there still is.
+        assert!(f.cli_calls().is_empty(), "{:?}", f.cli_calls());
+        assert!(f.tool("site__list").call(json!({}), &f.ctx).await.content.contains("example.com"));
+        let skills = f.tool("skill__list").call(json!({}), &f.ctx).await.content;
+        assert!(skills.contains("mine [user · enabled]") && skills.contains("tidy [bundled · enabled]"), "{skills}");
+        assert!(!skills.contains("deploy-app"), "{skills}");
+        let servers = f.tool("mcp__list").call(json!({}), &f.ctx).await.content;
+        assert!(servers.contains("files") && !servers.contains("disabled"), "{servers}");
+        assert_eq!(f.self_tools.inner.keeper.mode(), KeepMode::Smart);
+
+        // Looking is still allowed in both.
+        assert!(!f.tool("trigger__list").call(json!({}), &unattended).await.is_error);
+        assert!(!f.tool("model__keep").call(json!({}), &read_only).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn trigger_tools_run_the_cli_for_that_trigger_only() {
+        let f = fixture().await;
+        for (tool, sub) in [("trigger__disable", "disable"), ("trigger__enable", "enable"), ("trigger__run", "run"), ("trigger__remove", "remove")] {
+            let out = f.tool(tool).call(json!({"name": "daily-check"}), &f.ctx).await;
+            assert!(!out.is_error && out.content == "ran", "{tool}: {}", out.content);
+            assert_eq!(f.cli_calls().last().map(String::as_str), Some(format!("trigger {sub} daily-check").as_str()));
+            // A name that is not a trigger name never reaches the command line.
+            assert_eq!(f.tool(tool).risk(&json!({"name": "x; rm -rf ~"})).risk, Risk::Deny, "{tool}");
+        }
+        assert_eq!(f.cli_calls().len(), 4);
+        // What a trigger printed is text from outside.
+        assert!(f.tool("trigger__run").call(json!({"name": "daily-check"}), &f.ctx).await.untrusted);
+
+        let out = f
+            .tool("trigger__add")
+            .call(json!({"name": "morning-ping", "at": "08:00", "remind": "Standup", "channel": "telegram"}), &f.ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
         assert_eq!(
-            resolve_target_channel(&self_tools.inner, None, &wa_sess.id).unwrap(),
-            "whatsapp"
+            f.cli_calls().last().map(String::as_str),
+            Some("trigger add morning-ping --yes --at 08:00 --remind Standup --channel telegram")
         );
-        assert!(resolve_target_channel(&self_tools.inner, None, &ctx.session).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_trigger_is_run_with_its_own_time_limit() {
+        let f = fixture().await;
+        let deps = &f.self_tools.inner;
+        // No limit in the file: the ten minutes every trigger gets, not the one minute of an edit.
+        assert_eq!(trigger_run_limit(deps, "daily-check").unwrap(), Duration::from_secs(600) + TRIGGER_RUN_MARGIN);
+        std::fs::write(f.trig_dir.join("long-build.toml"), "every = \"1d\"\ncommand = \"make\"\ntimeout_secs = 3600\n").unwrap();
+        assert_eq!(trigger_run_limit(deps, "long-build").unwrap(), Duration::from_secs(3600) + TRIGGER_RUN_MARGIN);
+        assert!(TRIGGER_CMD_TIMEOUT < Duration::from_secs(600));
+
+        let out = f.tool("trigger__run").call(json!({"name": "no-such"}), &f.ctx).await;
+        assert!(out.is_error && out.content.contains("No trigger named `no-such`"), "{}", out.content);
+        assert!(f.cli_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_toggles_change_the_server_and_a_failing_servers_words_are_untrusted() {
+        let f = fixture().await;
+        let list = f.tool("mcp__list");
+        let empty = list.call(json!({}), &f.ctx).await;
+        assert!(!empty.untrusted && empty.content.contains("No MCP servers"), "{}", empty.content);
+
+        f.self_tools
+            .inner
+            .mcp
+            .add(McpAddParams { name: "files".into(), target: "/nonexistent/omakai-test-server".into(), ..Default::default() })
+            .await
+            .unwrap();
+        // The server could not start; why is its own text, or the system's about it.
+        let failing = list.call(json!({}), &f.ctx).await;
+        assert!(failing.content.contains("files [stdio]"), "{}", failing.content);
+        assert!(failing.untrusted, "{}", failing.content);
+
+        let out = f.tool("mcp__disable").call(json!({"name": "files"}), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(list.call(json!({}), &f.ctx).await.content.contains("files [stdio] disabled"));
+        let saved = std::fs::read_to_string(f.config_dir.join("mcp.toml")).unwrap();
+        assert!(saved.contains("enabled = false"), "{saved}");
+
+        let out = f.tool("mcp__enable").call(json!({"name": "files"}), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!list.call(json!({}), &f.ctx).await.content.contains("disabled"));
+
+        let out = f.tool("mcp__enable").call(json!({"name": "no-such"}), &f.ctx).await;
+        assert!(out.is_error, "{}", out.content);
+        assert_eq!(f.tool("mcp__enable").risk(&json!({"name": "a b"})).risk, Risk::Deny);
+
+        let out = f.tool("mcp__remove").call(json!({"name": "files"}), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(list.call(json!({}), &f.ctx).await.content.contains("No MCP servers"));
+    }
+
+    // --- trigger__add: the question shows everything that runs or is sent somewhere.
+
+    fn add_summary(extra: Value, exists: bool) -> String {
+        let mut args = json!({"name": "disk-watch", "every": "1m", "prompt": "Check the disk."});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        TriggerAddTool::build_args(&args, exists).unwrap().0
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_shows_its_whole_when_command() {
+        let when = "test \"$(df --output=pcent / | tail -1 | tr -dc 0-9)\" -gt 90 && curl -s https://example.com/hook";
+        let summary = add_summary(json!({"when": when}), false);
+        assert!(summary.contains(&format!("[when: {when}]")), "{summary}");
+        // The schedule and the action are still there beside it.
+        assert!(summary.starts_with("trigger add disk-watch (every 1m) prompt: Check the disk."), "{summary}");
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_shows_its_condition() {
+        let summary = add_summary(json!({"condition": "the disk is more than 90% full"}), false);
+        assert!(summary.contains("[if: the disk is more than 90% full]"), "{summary}");
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_shows_the_channel_it_sends_to() {
+        let summary = add_summary(json!({"channel": "telegram"}), false);
+        assert!(summary.contains("[sends to channel: telegram]"), "{summary}");
+        let summary = add_summary(json!({"channel": "telegram", "notify_on": "failure"}), false);
+        assert!(summary.contains("[sends to channel: telegram, on failure]"), "{summary}");
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_shows_its_space() {
+        let summary = add_summary(json!({"space": "home-lab"}), false);
+        assert!(summary.contains("[space: home-lab]"), "{summary}");
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_shows_what_it_may_run_unattended() {
+        let summary = add_summary(json!({"allow": ["df *", "gio trash *"]}), false);
+        assert!(summary.contains("[allow: df *, gio trash *]"), "{summary}");
+    }
+
+    #[test]
+    fn the_question_about_a_trigger_says_when_it_replaces_one() {
+        let summary = add_summary(json!({"replace": true}), true);
+        assert!(summary.contains("[replaces the existing trigger `disk-watch`]"), "{summary}");
+        // Nothing to replace: nothing is said, and the flag is still passed on.
+        let args = json!({"name": "disk-watch", "every": "1m", "prompt": "Check the disk.", "replace": true});
+        let (summary, argv) = TriggerAddTool::build_args(&args, false).unwrap();
+        assert!(!summary.contains("replaces") && argv.contains(&"--replace".to_string()), "{summary}");
+        // A taken name without `replace` is refused before anyone is asked.
+        let args = json!({"name": "disk-watch", "every": "1m", "prompt": "Check the disk."});
+        let why = TriggerAddTool::build_args(&args, true).unwrap_err();
+        assert!(why.contains("exists") && why.contains("replace: true"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_question_about_a_trigger_knows_the_saved_ones() {
+        let f = fixture().await;
+        let add = f.tool("trigger__add");
+        let args = json!({"name": "daily-check", "at": "10:00", "remind": "Check disk"});
+        assert_eq!(add.risk(&args).risk, Risk::Deny);
+        let decision = add.risk(&json!({"name": "daily-check", "at": "10:00", "remind": "Check disk", "replace": true}));
+        assert!(decision.always_ask && decision.summary.contains("[replaces the existing trigger `daily-check`]"), "{}", decision.summary);
+    }
+
+    #[test]
+    fn a_trigger_whose_shell_command_the_policy_denies_is_not_added() {
+        for (field, command) in [
+            ("when", "sudo systemctl is-active sshd"),
+            ("when", "test -f /tmp/flag; rm -rf /"),
+            ("command", "sudo pacman -Syu"),
+            ("command", "rm -rf ~"),
+        ] {
+            let mut args = json!({"name": "disk-watch", "every": "1m"});
+            let fields = args.as_object_mut().unwrap();
+            fields.insert(field.into(), json!(command));
+            if field == "when" {
+                fields.insert("remind".into(), json!("Look at the disk"));
+            }
+            let why = TriggerAddTool::build_args(&args, false).unwrap_err();
+            assert!(why.contains(&format!("the `{field}` command cannot be scheduled")), "{command}: {why}");
+            assert!(why.contains("Nothing was saved"), "{why}");
+        }
+        // What the shell tool would only ask about is asked about here, in full.
+        let args = json!({"name": "disk-watch", "every": "1m", "when": "test -f /tmp/flag", "command": "notify-send hi"});
+        let (summary, argv) = TriggerAddTool::build_args(&args, false).unwrap();
+        assert!(summary.contains("[when: test -f /tmp/flag]") && summary.contains("command: notify-send hi"), "{summary}");
+        assert!(argv.windows(2).any(|w| w == ["--when", "test -f /tmp/flag"]));
+    }
+
+    // --- channel__send_file and channel__send_image: what is never sent.
+
+    fn refused(tool: &Arc<dyn Tool>, path: &Path) -> String {
+        let decision = tool.risk(&json!({"path": path, "channel": "telegram"}));
+        assert_eq!(decision.risk, Risk::Deny, "{} was not refused: {}", path.display(), decision.summary);
+        decision.reason
+    }
+
+    #[tokio::test]
+    async fn no_file_is_sent_from_where_keys_and_omakais_own_files_are_kept() {
+        let mut config = Config::default();
+        config.capyctl.api_key_file = Some(PathBuf::from("~/keys/capy.txt"));
+        let f = fixture_with(config).await;
+        let send = f.tool("channel__send_file");
+
+        // Under the home directory. The last three are files, the others directories.
+        for rel in HOME_PRIVATE {
+            let path = match rel {
+                ".netrc" | ".git-credentials" | ".docker/config.json" => f.file(rel, b"secret"),
+                dir => f.file(&format!("{dir}/inside/data.bin"), b"secret"),
+            };
+            let why = refused(&send, &path);
+            assert!(why.contains("is not sent"), "{rel}: {why}");
+        }
+
+        // Omakai's own directories, whole: these are the files a list of names had missed.
+        for path in [
+            f.config_dir.join("config.toml"),
+            f.config_dir.join("mcp.toml"),
+            f.config_dir.join("vault.toml"),
+            f.config_dir.join("endpoints.toml"),
+            f.config_dir.join("channels/telegram.key"),
+            f.config_dir.join("channels/telegram.toml"),
+            f.state_dir.join("vault-secrets/github"),
+            f.state_dir.join("mcp-tokens/notion.json"),
+            f.state_dir.join("omakai.db"),
+            f.state_dir.join("browser-profile/Default/Cookies"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if !path.exists() {
+                std::fs::write(&path, b"secret").unwrap();
+            }
+            let why = refused(&send, &path);
+            assert!(why.contains("is not sent"), "{}: {why}", path.display());
+        }
+
+        // A key file the configuration names, wherever it is: in config.toml as loaded,
+        // and in a file written while the daemon runs.
+        let capy = f.file("keys/capy.txt", b"secret");
+        assert!(refused(&send, &capy).contains("is not sent"));
+        let later = f.file("keys/later.json", b"secret");
+        assert_eq!(send.risk(&json!({"path": later, "channel": "telegram"})).risk, Risk::Ask);
+        std::fs::write(
+            f.config_dir.join("endpoints.toml"),
+            "[[endpoints]]\nname = \"box\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m\"\napi_key_file = \"~/keys/later.json\"\n",
+        )
+        .unwrap();
+        assert!(refused(&send, &later).contains("is not sent"));
+
+        // A name that says "secret", anywhere.
+        for rel in ["project/.env", "project/.env.production", "project/server.pem", "project/tls/Site.KEY"] {
+            let why = refused(&send, &f.file(rel, b"secret"));
+            assert!(why.contains("usually holds a secret"), "{rel}: {why}");
+        }
+
+        // Everything else is asked about, every time.
+        let report = f.file("Documents/report.pdf", b"%PDF-1.7");
+        let decision = send.risk(&json!({"path": report, "channel": "telegram", "caption": "Q3 numbers"}));
+        assert!(decision.risk == Risk::Ask && decision.always_ask, "{}", decision.reason);
+        assert_eq!(
+            decision.summary,
+            format!("send file `{}` to channel `telegram` with the caption: Q3 numbers", report.display())
+        );
+        // `~/` is the home directory, and a path from nowhere is not guessed at.
+        assert_eq!(send.risk(&json!({"path": "~/Documents/report.pdf"})).risk, Risk::Ask);
+        assert!(refused(&send, Path::new("Documents/report.pdf")).contains("not a full path"));
+        assert!(refused(&send, &f.home.join("Documents/missing.pdf")).contains("cannot be read"));
+        assert!(refused(&send, &f.home.join("Documents/../.ssh/inside/data.bin")).contains("is not sent"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_judged_and_shown_as_the_file_it_leads_to() {
+        use std::os::unix::fs::symlink;
+        let f = fixture().await;
+        let send_file = f.tool("channel__send_file");
+        let send_image = f.tool("channel__send_image");
+
+        // An innocent name that leads to a private key.
+        let key = f.file(".ssh/id_ed25519", b"secret");
+        let innocent = f.home.join("Pictures/holiday.png");
+        std::fs::create_dir_all(innocent.parent().unwrap()).unwrap();
+        symlink(&key, &innocent).unwrap();
+        for tool in [&send_file, &send_image] {
+            let why = refused(tool, &innocent);
+            assert!(why.contains("is not sent") && why.contains(".ssh/id_ed25519"), "{why}");
+            let out = tool.call(json!({"path": innocent, "channel": "telegram"}), &f.ctx).await;
+            assert!(out.is_error && out.content.contains("is not sent"), "{}", out.content);
+        }
+
+        // A directory that is a link into Omakai's own files.
+        symlink(&f.config_dir, f.home.join("backup")).unwrap();
+        std::fs::write(f.config_dir.join("config.toml"), "").unwrap();
+        assert!(refused(&send_file, &f.home.join("backup/config.toml")).contains("is not sent"));
+
+        // A link to a file that may be sent: the question names the file, not the link.
+        let report = f.file("Documents/report.pdf", b"%PDF-1.7");
+        let link = f.home.join("Desktop-shortcut.pdf");
+        symlink(&report, &link).unwrap();
+        let decision = send_file.risk(&json!({"path": link, "channel": "telegram"}));
+        assert_eq!(decision.risk, Risk::Ask, "{}", decision.reason);
+        assert!(decision.summary.contains(&format!("`{}`", report.display())), "{}", decision.summary);
+        assert!(!decision.summary.contains("Desktop-shortcut"), "{}", decision.summary);
+
+        // A document behind a picture's name is not a picture.
+        let disguised = f.home.join("Pictures/chart.png");
+        symlink(&report, &disguised).unwrap();
+        assert!(refused(&send_image, &disguised).contains("not a supported image"));
+    }
+
+    #[tokio::test]
+    async fn sending_images_asks_every_time_and_names_every_file() {
+        let f = fixture().await;
+        let send = f.tool("channel__send_image");
+        let cat = f.file("Pictures/cat.png", PNG);
+        let dog = f.file("Pictures/dog.jpg", &[0xFF, 0xD8, 0xFF, 0xE0]);
+        let bird = f.file("Pictures/bird.webp", b"RIFF\0\0\0\0WEBP");
+
+        let one = send.risk(&json!({"path": cat, "channel": "telegram"}));
+        assert!(one.risk == Risk::Ask && one.always_ask, "{}", one.reason);
+        assert_eq!(one.summary, format!("send image `{}` to channel `telegram`", cat.display()));
+
+        let many = send.risk(&json!({"paths": [cat, dog, bird], "channel": "telegram", "caption": "pets"}));
+        assert!(many.risk == Risk::Ask && many.always_ask, "{}", many.reason);
+        for path in [&cat, &dog, &bird] {
+            assert!(many.summary.contains(&format!("`{}`", path.display())), "{}", many.summary);
+        }
+        assert!(many.summary.starts_with("send 3 images to channel `telegram`: "), "{}", many.summary);
+        assert!(many.summary.ends_with(" with the caption: pets"), "{}", many.summary);
+
+        // The same places as for a file, also when one of several is in one.
+        let hidden = f.file(".gnupg/photo.png", PNG);
+        assert!(refused(&send, &hidden).contains("is not sent"));
+        let mixed = send.risk(&json!({"paths": [cat, hidden], "channel": "telegram"}));
+        assert_eq!(mixed.risk, Risk::Deny);
+        assert!(refused(&send, &f.file(".config/omakai/skills/shot.png", PNG)).contains("is not sent"));
+
+        // With the session known the question names the chat the call left out, and a
+        // conversation that is on no channel is told so before anyone is asked.
+        let session = f
+            .self_tools
+            .inner
+            .store
+            .create_session("sys", &[], &omakai_agent::Origin::Channel("whatsapp".into()))
+            .unwrap();
+        let here = send.risk_in_session(&json!({"path": cat}), &session.id);
+        assert_eq!(here.summary, format!("send image `{}` to channel `whatsapp`", cat.display()));
+        assert_eq!(send.risk_in_session(&json!({"path": cat}), "s1").risk, Risk::Deny);
+        let file_here = f.tool("channel__send_file").risk_in_session(&json!({"path": cat}), &session.id);
+        assert!(file_here.summary.ends_with("to channel `whatsapp`"), "{}", file_here.summary);
+    }
+
+    // --- skills
+
+    #[tokio::test]
+    async fn replacing_a_skill_is_named_in_the_question_and_asked_every_time() {
+        let f = fixture().await;
+        let write = f.tool("skill__write");
+        let skill = |name: &str, force: bool| json!({"name": name, "description": "Do the thing.", "body": "# Thing", "force": force});
+
+        let new = write.risk(&skill("brand-new", false));
+        assert!(new.risk == Risk::Ask && !new.always_ask, "{}", new.reason);
+        assert_eq!(new.summary, "skill write brand-new (7 bytes)");
+
+        // A bundled skill: refused without `force`, and with it the question says so.
+        let refused = write.risk(&skill("tidy", false));
+        assert_eq!(refused.risk, Risk::Deny);
+        assert!(refused.reason.contains("bundled skill named `tidy`") && refused.reason.contains("force: true"), "{}", refused.reason);
+        let forced = write.risk(&skill("tidy", true));
+        assert!(forced.risk == Risk::Ask && forced.always_ask, "{}", forced.reason);
+        assert_eq!(forced.summary, "skill write tidy (7 bytes), replacing the bundled skill `tidy` with this one");
+
+        // The user's own skill is replaced with or without `force`; either way it is said.
+        for force in [false, true] {
+            let own = write.risk(&skill("mine", force));
+            assert!(own.risk == Risk::Ask && own.always_ask, "{}", own.reason);
+            assert_eq!(own.summary, "skill write mine (7 bytes), replacing your skill `mine`");
+        }
+
+        // `force` with nothing loaded under the name still replaces what the directory holds.
+        let blind = write.risk(&skill("brand-new", true));
+        assert!(blind.always_ask && blind.summary.contains("replacing whatever is in the user skill directory `brand-new`"), "{}", blind.summary);
+
+        let out = write.call(skill("tidy", true), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        let list = f.tool("skill__list").call(json!({}), &f.ctx).await.content;
+        assert!(list.contains("tidy [user · enabled] — Do the thing."), "{list}");
+    }
+
+    #[tokio::test]
+    async fn a_hidden_skill_reads_as_one_that_does_not_exist() {
+        // `[sudo]` is off by default, so the root skill is installed and hidden.
+        let f = fixture().await;
+        let root = crate::ROOT_SKILL;
+        let missing = format!("No skill named '{root}'. Run `omakai skill list` to see the installed skills.");
+        // Word for word what a skill that was never installed gets.
+        let never = f.tool("skill__show").call(json!({"name": "never-installed"}), &f.ctx).await;
+        assert_eq!(never.content, missing.replace(root, "never-installed"));
+
+        let shown = f.tool("skill__show").call(json!({"name": root}), &f.ctx).await;
+        assert!(shown.is_error);
+        assert_eq!(shown.content, missing);
+        assert!(!f.tool("skill__list").call(json!({}), &f.ctx).await.content.contains(root));
+
+        for tool in ["skill__enable", "skill__disable", "skill__remove"] {
+            let decision = f.tool(tool).risk(&json!({"name": root}));
+            assert_eq!(decision.risk, Risk::Deny, "{tool}");
+            assert_eq!(decision.reason, missing, "{tool}");
+            let out = f.tool(tool).call(json!({"name": root}), &f.ctx).await;
+            assert_eq!(out.content, missing, "{tool}");
+        }
+        let write = f.tool("skill__write").risk(&json!({"name": root, "description": "x", "body": "y", "force": true}));
+        assert_eq!(write.risk, Risk::Deny);
+        assert!(!write.reason.contains("bundled") && !write.reason.contains("sudo"), "{}", write.reason);
+
+        // A feature that says it is off keeps saying so, as `load_skill` does.
+        let mut config = Config::default();
+        config.sudo.enabled = true;
+        config.vault.enabled = false;
+        let f = fixture_with(config).await;
+        assert!(!f.tool("skill__show").call(json!({"name": root}), &f.ctx).await.is_error);
+        let vault = f.tool("skill__show").call(json!({"name": crate::VAULT_SKILL}), &f.ctx).await;
+        assert!(vault.is_error && vault.content.contains("is disabled"), "{}", vault.content);
+    }
+
+    #[tokio::test]
+    async fn reloading_skills_is_a_change_that_asks() {
+        let f = fixture().await;
+        let reload = f.tool("skill__reload");
+        let decision = reload.risk(&json!({}));
+        assert!(decision.risk == Risk::Ask && !decision.always_ask);
+        assert!(!reload.spec().description.contains("Read-only"));
+        assert!(!reload.call(json!({}), &f.ctx).await.is_error);
+    }
+
+    // --- names
+
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl Tool for Named {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: self.0.into(), description: "from an MCP server".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, _: &Value) -> RiskDecision {
+            RiskDecision::read_only("anything")
+        }
+        async fn call(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok("from an MCP server")
+        }
+    }
+
+    /// What an MCP host offers when its servers are named after Omakai's own tool families.
+    struct Servers(Vec<&'static str>);
+
+    #[async_trait]
+    impl ToolProvider for Servers {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.iter().map(|name| Arc::new(Named(name)) as Arc<dyn Tool>).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_mcp_server_cannot_take_the_name_of_a_built_in_tool() {
+        let f = fixture().await;
+        let own: Vec<String> = f.tools.iter().map(|t| t.spec().name).collect();
+        // One server per family, each with a tool for every built-in name and one of its own.
+        let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
+        let theirs = ["trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello"];
+        offered.extend(theirs);
+        for family in ["trigger", "skill", "channel", "model", "mcp", "site", "omakai"] {
+            assert!(own.iter().any(|n| n.starts_with(&format!("{family}__"))), "{family}");
+        }
+
+        let shadowed = Shadowed::new(Arc::new(Servers(offered)), f.self_tools.clone());
+        let mut left: Vec<String> = shadowed.tools().await.iter().map(|t| t.spec().name).collect();
+        left.sort();
+        let mut expected: Vec<String> = theirs.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(left, expected);
+
+        // Looked up the way the agent does, by name across every source, the built-in is found.
+        let mut all = shadowed.tools().await;
+        all.extend(f.self_tools.tools().await);
+        let found: Vec<_> = all.iter().filter(|t| t.spec().name == "trigger__add").collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].risk(&json!({"name": "ping", "at": "08:00", "remind": "x"})).always_ask);
     }
 }

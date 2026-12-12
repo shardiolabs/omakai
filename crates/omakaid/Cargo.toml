@@ -30,3 +30,4 @@ tracing-subscriber.workspace = true
 # A paused clock, so a test of an approval that waits a day takes no time.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+omakai-testkit.workspace = true

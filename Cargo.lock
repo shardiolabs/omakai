@@ -1862,6 +1862,7 @@ dependencies = [
  "omakai-proto",
  "omakai-skills",
  "omakai-spaces",
+ "omakai-testkit",
  "omakai-vault",
  "serde",
  "serde_json",

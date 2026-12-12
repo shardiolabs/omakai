@@ -32,6 +32,19 @@ pub(crate) struct Hidden {
     says_disabled: bool,
 }
 
+impl Hidden {
+    /// What anything that is asked for this skill by name answers, so `load_skill` and
+    /// the skill tools cannot disagree about whether it exists.
+    pub(crate) fn refusal(&self) -> String {
+        let name = self.name;
+        if self.says_disabled {
+            format!("Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid.")
+        } else {
+            format!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.")
+        }
+    }
+}
+
 /// The skills that belong to a feature this configuration has turned off. The model's
 /// skill source and `omakai skill list` both leave these out, so the two cannot disagree.
 pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
@@ -73,12 +86,7 @@ impl SkillSource for FilteredSkills {
 
     fn load(&self, name: &str) -> Result<String> {
         if let Some(hidden) = self.hidden(name) {
-            if hidden.says_disabled {
-                anyhow::bail!(
-                    "Skill `{name}` is disabled. Enable it in ~/.config/omakai/config.toml and restart omakaid."
-                );
-            }
-            anyhow::bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            anyhow::bail!(hidden.refusal());
         }
         self.inner.load(name)
     }
@@ -264,8 +272,14 @@ pub async fn build(config: Config) -> Result<Built> {
     );
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
-    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> =
-        vec![mcp.clone(), browser.clone(), vault, Arc::new(self_tools.clone())];
+    // An MCP server's tools pass through `Shadowed`, so none of them can take the name of
+    // one of Omakai's own management tools.
+    let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![
+        Arc::new(self_tools::Shadowed::new(mcp.clone(), self_tools.clone())),
+        browser.clone(),
+        vault,
+        Arc::new(self_tools.clone()),
+    ];
     if config.spaces.tools {
         deferred.push(spaces_host);
     }
