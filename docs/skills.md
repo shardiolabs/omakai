@@ -70,6 +70,10 @@ Just say so:
 
 Omakai writes `~/.config/omakai/skills/publish-blog/SKILL.md` and uses it in new chats.
 
+Before it writes, it asks, every time and also with yolo on. The question shows the skill's name, its whole description and its body, and says when it replaces a skill you have. Read it: a skill is instructions that later chats follow.
+
+A body of up to 1,500 characters is shown whole. A longer one is cut there, and the question says how many characters are not shown. A skill written that way was approved without being read in full, so loading it counts as reading text from outside: for the rest of that session, changes are asked about even with yolo on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)). Once you have read the file, delete `.not-shown-in-full` in the skill's folder (`~/.config/omakai/skills/<name>/`) and it is trusted like any skill you wrote. Skills you write or install yourself, and the ones that ship with Omakai, never have this effect.
+
 ## Write one by hand
 
 ```
@@ -112,7 +116,7 @@ In [auto mode](usage.md#auto-mode) a decision model answers some approval questi
 policy_skill = "house-rules"
 ```
 
-Only that skill is used, and only because you named it there. A skill the assistant loads during a request, a skill someone else wrote, and a skill that happens to be called `auto-approval` are never passed to the decision model, whatever they say.
+Only that skill is used, and only because you named it there. Omakai cannot write or remove that skill from a chat: edit `~/.config/omakai/skills/<name>/SKILL.md` yourself. A skill the assistant loads during a request, a skill someone else wrote, and a skill that happens to be called `auto-approval` are never passed to the decision model, whatever they say.
 
 The rules are the skill's `approval_policy:` line when it has one, otherwise its body:
 

@@ -1566,7 +1566,7 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
     let mut refused = false;
     let reply = client
         .call_with(Call::Prompt(params), |event| match event {
-            Event::ToolStarted { summary, .. } => log.push_str(&format!("· {summary}\n")),
+            Event::ToolStarted { summary, .. } => log.push_str(&format!("· {}\n", render::one_line(&summary))),
             Event::ToolFinished { ok: false, preview, .. } => {
                 refused |= preview.contains("not approved for this unattended run");
                 log.push_str(&format!("  failed: {}\n", preview.lines().next().unwrap_or_default()));

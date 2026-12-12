@@ -31,4 +31,17 @@ pub trait SkillSource: Send + Sync {
     fn approval_policy(&self, _name: &str) -> Option<String> {
         None
     }
+    /// Whether `name` holds text the person never saw: a skill a tool wrote with a body
+    /// longer than the question about it showed. Loading one taints the session, as
+    /// reading any stored text does. A skill that ships with Omakai, and one the person
+    /// wrote, installed or approved after seeing all of it, is theirs and is not.
+    fn untrusted(&self, _name: &str) -> bool {
+        false
+    }
+    /// What to answer instead of loading `name`, when the skill belongs to a feature that
+    /// is turned off and the answer should say so. `None` for every other name, so a
+    /// skill that must read as missing is answered like any unknown name.
+    fn refusal(&self, _name: &str) -> Option<String> {
+        None
+    }
 }

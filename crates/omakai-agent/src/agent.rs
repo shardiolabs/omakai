@@ -49,6 +49,9 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Callback returning the compact context block for an active Space.
 pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
+/// Callback telling whether a Space's context block holds text the person did not write.
+pub type SpaceUntrustedFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 fn is_valid_space_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 48
@@ -80,6 +83,8 @@ pub struct Agent {
     deps: AgentDeps,
     /// Optional decision model judge used in `auto` approval mode.
     judge: Option<Arc<dyn ApprovalJudge>>,
+    /// Whether the active Space's context holds text a tool wrote; see [`Agent::with_space_untrusted`].
+    space_untrusted: Option<SpaceUntrustedFn>,
     /// Core tools by name, with the specs captured once at construction.
     core: Vec<(String, Arc<dyn Tool>)>,
     /// Tool specs for new sessions: the core tools, then `find_tools` and `call_tool`.
@@ -185,6 +190,7 @@ impl Agent {
         Self {
             deps,
             judge: None,
+            space_untrusted: None,
             core,
             specs,
             allowed: Mutex::default(),
@@ -200,6 +206,15 @@ impl Agent {
     /// Attach a decision-model [`ApprovalJudge`] for `auto` approval mode.
     pub fn with_judge(mut self, judge: Arc<dyn ApprovalJudge>) -> Self {
         self.judge = Some(judge);
+        self
+    }
+
+    /// Say which Spaces carry instructions a tool wrote. The context block of such a Space
+    /// goes into the turn's user message like any other, so the turn counts as having read
+    /// untrusted content from its start: an earlier session that had read a page may have
+    /// worded those instructions, and they must not steer a clean session unasked.
+    pub fn with_space_untrusted(mut self, check: SpaceUntrustedFn) -> Self {
+        self.space_untrusted = Some(check);
         self
     }
 
@@ -380,6 +395,11 @@ impl Agent {
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
         };
+        if let (Some(space), Some(untrusted)) = (turn.space.as_deref(), &self.space_untrusted)
+            && untrusted(space)
+        {
+            self.mark_tainted(&turn);
+        }
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
 

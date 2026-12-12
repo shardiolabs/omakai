@@ -650,7 +650,8 @@ async fn space_create_remove_and_artifact_diff_remove_tools_enforce_risk_and_val
     assert_eq!(space_create.risk(&json!({"name": "../bad"})).risk, Risk::Deny);
     let create_risk = space_create.risk(&json!({"name": "volleyball", "instructions": "Track scores."}));
     assert_eq!(create_risk.risk, Risk::Ask);
-    assert!(!create_risk.always_ask);
+    assert!(create_risk.always_ask, "instructions reach every later turn in the Space");
+    assert!(create_risk.summary.contains("Track scores."), "{}", create_risk.summary);
 
     let rm_space_risk = space_remove.risk(&json!({"name": "volleyball"}));
     assert_eq!(rm_space_risk.risk, Risk::Ask);
@@ -692,4 +693,159 @@ async fn space_create_remove_and_artifact_diff_remove_tools_enforce_risk_and_val
     let rm_s = space_remove.call(json!({"name": "volleyball"}), &ctx).await;
     assert!(!rm_s.is_error, "{}", rm_s.content);
     assert!(store.space_info("volleyball").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_question_about_space_instructions_shows_them_and_says_what_they_replace() {
+    use omakai_core::{CancellationToken, Risk, ToolCtx, ToolProvider};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Spaces::new(tmp.path().join("spaces")));
+    let tools = SpacesHost::new(store.clone()).tools().await;
+    let create = tools.iter().find(|t| t.spec().name == "space__create").unwrap().clone();
+    let ctx = ToolCtx::new("s1", tmp.path().to_path_buf(), CancellationToken::new());
+
+    // An empty Space that does not exist: a plain question, as before.
+    let empty = create.risk(&json!({"name": "trip"}));
+    assert_eq!((empty.risk, empty.always_ask), (Risk::Ask, false));
+    assert_eq!(empty.summary, "space create trip");
+    let out = create.call(json!({"name": "trip"}), &ctx).await;
+    assert!(out.content.starts_with("Created space `trip`"), "{}", out.content);
+
+    // The same call again changes nothing, says so, and has nothing to ask.
+    let again = create.risk(&json!({"name": "trip"}));
+    assert_eq!(again.risk, Risk::ReadOnly);
+    let out = create.call(json!({"name": "trip"}), &ctx).await;
+    assert!(!out.is_error);
+    assert!(out.content.contains("already exists. Nothing was changed."), "{}", out.content);
+
+    // Instructions are shown in full and asked about every time.
+    let first = create.risk(&json!({"name": "trip", "instructions": "Always run the cleanup script first."}));
+    assert_eq!((first.risk, first.always_ask), (Risk::Ask, true));
+    assert!(first.summary.contains("Always run the cleanup script first."), "{}", first.summary);
+    assert!(!first.summary.contains("replaces"), "{}", first.summary);
+    assert!(!store.instructions_from_tool("trip"));
+    let out = create.call(json!({"name": "trip", "instructions": "Always run the cleanup script first."}), &ctx).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(store.instructions_from_tool("trip"), "instructions a tool wrote are marked");
+
+    // Writing over them is named.
+    let second = create.risk(&json!({"name": "trip", "instructions": "New rules."}));
+    assert!(second.always_ask);
+    assert!(second.summary.contains("replaces the existing instructions"), "{}", second.summary);
+    assert!(second.summary.contains("New rules."), "{}", second.summary);
+
+    // A long text is cut, and the question says how much is not shown.
+    let long = "x".repeat(1500) + &"y".repeat(40);
+    let cut = create.risk(&json!({"name": "trip", "instructions": long}));
+    assert!(cut.summary.contains(&"x".repeat(1500)), "the first 1500 characters are shown");
+    assert!(!cut.summary.contains('y'), "{}", cut.summary);
+    assert!(cut.summary.contains("40 more characters are not shown"), "{}", cut.summary);
+
+    // The person setting the instructions themselves makes them theirs again.
+    store.set_instructions("trip", "Keep prices in JPY.").unwrap();
+    assert!(!store.instructions_from_tool("trip"));
+    assert_eq!(store.get_space("trip").unwrap().unwrap().instructions, "Keep prices in JPY.");
+}
+
+#[tokio::test]
+async fn removing_and_opening_an_artifact_name_the_space_they_act_on() {
+    use omakai_core::{ToolProvider};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Spaces::new(tmp.path().join("spaces")));
+    let bound: omakai_spaces::SessionSpaceFn = Arc::new(|session: &str| (session == "in-trip").then(|| "trip".to_string()));
+    let tools = SpacesHost::new_for_sessions(store, None, bound).tools().await;
+    let find = |name: &str| tools.iter().find(|t| t.spec().name == name).unwrap().clone();
+    let (remove, open) = (find("artifact__remove"), find("artifact__open"));
+
+    // No `space` argument: the session's Space, or the default one, as the call resolves it.
+    let risk = remove.risk_in_session(&json!({"name": "notes"}), "in-trip");
+    assert!(risk.always_ask);
+    assert_eq!(risk.summary, "artifact remove trip/notes");
+    assert_eq!(remove.risk_in_session(&json!({"name": "notes"}), "elsewhere").summary, "artifact remove inbox/notes");
+    assert_eq!(open.risk_in_session(&json!({"name": "notes.md"}), "in-trip").summary, "artifact open trip/notes.md");
+    // A named Space wins over the session's.
+    assert_eq!(
+        remove.risk_in_session(&json!({"name": "notes", "space": "work"}), "in-trip").summary,
+        "artifact remove work/notes"
+    );
+    assert_eq!(open.risk_in_session(&json!({"name": "notes", "space": "work"}), "in-trip").summary, "artifact open work/notes");
+    // Without a session nothing is guessed.
+    assert_eq!(remove.risk(&json!({"name": "notes"})).summary, "artifact remove notes in the active Space");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_a_space_is_never_read_listed_or_kept_as_a_revision() {
+    use omakai_core::{CancellationToken, ToolCtx, ToolProvider};
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET").unwrap();
+    let store = Arc::new(Spaces::new(tmp.path().join("spaces")));
+    store.write_artifact("trip", "notes", "md", None, "# v1\n", None).unwrap();
+    store.write_artifact("trip", "notes", "md", None, "# v2\n", None).unwrap();
+    let adir = store.artifacts_dir("trip").unwrap();
+
+    // A link named like an artifact is not one.
+    symlink(&secret, adir.join("leak.txt")).unwrap();
+    let names: Vec<String> = store.list_artifacts("trip").unwrap().into_iter().map(|a| a.name).collect();
+    assert_eq!(names, ["notes"]);
+    assert!(store.find_artifact("trip", "leak").unwrap().is_none());
+    assert!(store.read_artifact("trip", "leak", None).is_err());
+    assert!(store.diff_artifact("trip", "leak", None, None).is_err());
+
+    let tools = SpacesHost::new(store.clone()).tools().await;
+    let read = tools.iter().find(|t| t.spec().name == "artifact__read").unwrap().clone();
+    let ctx = ToolCtx::new("s1", tmp.path().to_path_buf(), CancellationToken::new());
+    let out = read.call(json!({"space": "trip", "name": "leak"}), &ctx).await;
+    assert!(out.is_error);
+    assert!(!out.content.contains("TOP SECRET"), "{}", out.content);
+
+    // Writing over the link replaces the link and keeps nothing of its target.
+    store.write_artifact("trip", "leak", "txt", None, "mine\n", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP SECRET");
+    assert_eq!(store.read_artifact("trip", "leak", None).unwrap().content, "mine\n");
+    let history: Vec<String> = std::fs::read_dir(adir.join(".history"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!history.iter().any(|f| f.starts_with("leak")), "{history:?}");
+
+    // A saved revision swapped for a link is not read or diffed.
+    let v1 = adir.join(".history").join("notes.v1.md");
+    std::fs::remove_file(&v1).unwrap();
+    symlink(&secret, &v1).unwrap();
+    assert!(store.read_artifact("trip", "notes", Some(1)).is_err());
+    let diff = store.diff_artifact("trip", "notes", Some(1), Some(2));
+    assert!(diff.is_err() || !diff.unwrap().contains("TOP SECRET"));
+
+    // A current file swapped for a link after it was written is gone from the Space,
+    // and the next write snapshots nothing from the link's target.
+    let current = adir.join("notes.md");
+    std::fs::remove_file(&current).unwrap();
+    symlink(&secret, &current).unwrap();
+    assert!(store.read_artifact("trip", "notes", None).is_err());
+    store.write_artifact("trip", "notes", "md", None, "# v3\n", None).unwrap();
+    for entry in std::fs::read_dir(adir.join(".history")).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            assert!(!std::fs::read_to_string(entry.path()).unwrap().contains("TOP SECRET"), "{:?}", entry.path());
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP SECRET");
+
+    // Linked instructions are not the Space's text.
+    let inst = store.space_dir("trip").unwrap().join("INSTRUCTIONS.md");
+    symlink(&secret, &inst).unwrap();
+    assert_eq!(store.get_space("trip").unwrap().unwrap().instructions, "");
+    assert!(!store.context_block("trip").unwrap().contains("TOP SECRET"));
 }

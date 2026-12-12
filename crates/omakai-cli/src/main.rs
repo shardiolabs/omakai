@@ -806,3 +806,45 @@ async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<S
     }
     Ok(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trigger_add(words: &[&str]) -> Result<Box<TriggerAddArgs>, clap::Error> {
+        let mut argv = vec!["omakai", "trigger", "add"];
+        argv.extend(words);
+        match Cli::try_parse_from(argv)?.command {
+            Some(Cmd::Trigger { action: Some(TriggerCmd::Add(args)) }) => Ok(args),
+            _ => panic!("not a `trigger add`"),
+        }
+    }
+
+    /// The daemon's `trigger__add` passes every value as `--option=value`. As words of
+    /// their own, the same values are refused or read as options.
+    #[test]
+    fn a_trigger_value_joined_to_its_option_may_begin_with_a_hyphen() {
+        let args = trigger_add(&["milk", "--yes", "--at=08:00", "--remind=- buy milk"]).unwrap();
+        assert_eq!(args.remind.as_deref(), Some("- buy milk"));
+        assert!(trigger_add(&["milk", "--yes", "--at", "08:00", "--remind", "- buy milk"]).is_err());
+
+        // A value that looks like an option stays a value: nothing is replaced, and
+        // `--yes` is only the one the daemon put there itself.
+        let args = trigger_add(&[
+            "sneaky",
+            "--every=1h",
+            "--prompt=--replace",
+            "--description=--yes",
+            "--allow=--allow=*",
+            "--space=--command",
+            "--timeout=90",
+        ])
+        .unwrap();
+        assert_eq!(args.prompt.as_deref(), Some("--replace"));
+        assert_eq!(args.description, "--yes");
+        assert_eq!(args.allow, ["--allow=*"]);
+        assert_eq!(args.space.as_deref(), Some("--command"));
+        assert_eq!(args.timeout, 90);
+        assert!(!args.replace && !args.yes && args.command.is_none());
+    }
+}

@@ -12,7 +12,11 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::{Manager, send_file_to, send_file_to_in_dirs, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
+pub use manager::{
+    MAX_FILE_BYTES, MAX_IMAGE_BYTES, Manager, send_file_bytes_to, send_file_bytes_to_in_dirs, send_file_to,
+    send_file_to_in_dirs, send_image_bytes_to, send_image_bytes_to_in_dirs, send_image_to, send_image_to_in_dirs,
+    send_to, send_to_in_dirs,
+};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;

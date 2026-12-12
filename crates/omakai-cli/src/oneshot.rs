@@ -9,6 +9,9 @@ use tokio::sync::mpsc;
 use crate::client::{Client, DaemonError, LOST, unexpected};
 use crate::render::{self, DIM, RESET};
 
+/// The most a note about a running step takes of a line.
+const NOTE_COLUMNS: usize = 200;
+
 pub struct Turn {
     pub text: String,
     pub session: Option<String>,
@@ -311,7 +314,8 @@ impl Output {
             }
             Event::ToolStarted { tool, summary, .. } => {
                 let what = if summary.starts_with(tool.as_str()) { summary } else { format!("{tool} {summary}") };
-                self.note(&format!("· {what}"));
+                // One clipped line: the whole of a long summary belongs in the question.
+                self.note(&format!("· {}", render::truncate(&render::one_line(&what), NOTE_COLUMNS)));
             }
             Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
             Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),

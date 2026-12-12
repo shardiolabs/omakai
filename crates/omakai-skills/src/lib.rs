@@ -14,7 +14,7 @@ mod tool;
 
 pub use frontmatter::{NAME_RULE, valid_name};
 pub use scaffold::scaffold;
-pub use source::{SkillOrigin, Skills, search_dirs, search_sources};
+pub use source::{SkillOrigin, Skills, UNSEEN_MARK, search_dirs, search_sources};
 pub use tool::{MAX_SKILL_BYTES, load_skill_tool};
 
 use omakai_core::SkillMeta;

@@ -1021,3 +1021,91 @@ fn approval_policy_in_frontmatter_is_read_without_changing_index_text() {
     );
     assert_eq!(skills.approval_policy("missing"), None);
 }
+
+// ---------- trust ----------
+
+#[tokio::test]
+async fn only_a_skill_written_without_being_shown_in_full_taints_when_loaded() {
+    let t = TempDir::new().unwrap();
+    let user = t.path().join("user");
+    let bundled = t.path().join("bundled");
+    write_skill(&user, "helper", &simple("helper", "Mine", "My own steps.\n"));
+    write_skill(&bundled, "themes", &simple("themes", "Manage themes", "Theme body.\n"));
+    let skills = Skills::with_sources(
+        vec![(user.clone(), omakai_skills::SkillOrigin::User), (bundled, omakai_skills::SkillOrigin::Bundled)],
+        user.clone(),
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    let tool = load_skill_tool(skills.clone());
+    let untrusted = |name: &'static str| {
+        let tool = tool.clone();
+        async move {
+            let out = tool.call(json!({ "name": name }), &ctx()).await;
+            assert!(!out.is_error, "{}", out.content);
+            out.untrusted
+        }
+    };
+
+    // The person's own skill and a bundled one are theirs, as before.
+    assert!(!untrusted("helper").await, "a hand-written skill must not taint");
+    assert!(!untrusted("themes").await, "a bundled skill must not taint");
+
+    // Written by a tool after a question that showed all of it: still theirs.
+    skills.write_user_as("seen", "Seen", "Short body.", false, true).unwrap();
+    assert!(!user.join("seen").join(omakai_skills::UNSEEN_MARK).exists());
+    assert!(!untrusted("seen").await);
+
+    // Written with part of the body not shown: marked, and loading it taints.
+    skills.write_user_as("unseen", "Unseen", "Long body.", false, false).unwrap();
+    let mark = user.join("unseen").join(omakai_skills::UNSEEN_MARK);
+    assert!(mark.is_file());
+    assert!(untrusted("unseen").await);
+    // The mark is not a companion file of the skill.
+    assert!(skills.show("unseen").unwrap().files.is_empty());
+
+    // Changing the file by hand keeps the mark: nobody knows it was read.
+    write_skill(&user, "unseen", &simple("unseen", "Unseen", "Edited by hand.\n"));
+    skills.reload().unwrap();
+    assert!(untrusted("unseen").await);
+
+    // Writing it again through the tool follows the new text, either way.
+    skills.write_user_as("unseen", "Unseen", "Short now.", false, true).unwrap();
+    assert!(!mark.exists());
+    assert!(!untrusted("unseen").await);
+    skills.write_user_as("unseen", "Unseen", "Long again.", false, false).unwrap();
+    assert!(untrusted("unseen").await);
+
+    // Deleting the mark is how the person says they read it; it holds at once.
+    fs::remove_file(&mark).unwrap();
+    assert!(!untrusted("unseen").await);
+}
+
+#[tokio::test]
+async fn load_skill_answers_with_the_sources_own_refusal() {
+    struct Off;
+    impl SkillSource for Off {
+        fn index(&self) -> Vec<SkillMeta> {
+            vec![SkillMeta { name: "themes".into(), description: "Themes".into(), path: PathBuf::from("/x/SKILL.md") }]
+        }
+        fn load(&self, _name: &str) -> anyhow::Result<String> {
+            Ok("body".into())
+        }
+        fn reload(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn refusal(&self, name: &str) -> Option<String> {
+            (name == "vault").then(|| "Skill `vault` is disabled. Enable it in the configuration.".to_string())
+        }
+    }
+    let tool = load_skill_tool(Arc::new(Off));
+    for asked in ["vault", "Vault", "skills/vault/SKILL.md"] {
+        let out = tool.call(json!({ "name": asked }), &ctx()).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "Skill `vault` is disabled. Enable it in the configuration.", "{asked}");
+    }
+    let out = tool.call(json!({ "name": "nothing" }), &ctx()).await;
+    assert!(out.content.starts_with("No skill named 'nothing'."), "{}", out.content);
+}
