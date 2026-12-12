@@ -33,6 +33,10 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 
+## Built-in management tools
+
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it uses built-in deferred tools (`omakai__*`, `model__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) reached through `find_tools` and `call_tool` rather than running `omakai` in the shell. Read-only queries (`omakai__status`, `model__list`, `skill__list`, `trigger__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`) run without asking; validated changes (`skill__write`, `trigger__add`, `model__keep`, `site__remove`, toggling or removing skills/triggers/MCP servers) ask for approval first. Actions that stop the answering model or change approval policy (`omakai model use`, `omakai daemon restart`, `omakai yolo`, `omakai channel add/approvals`, `omakai mcp add/login/secret`) stay user-only.
+
 ## Approvals
 
 Omakai sorts every action into one of three kinds:

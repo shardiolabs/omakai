@@ -1,6 +1,6 @@
 # omakaid
 
-The daemon: wiring (`src/lib.rs`, `src/main.rs`), the socket server (`src/server.rs`), the status hub and approvals (`src/hub.rs`) and the model keeper that sleeps and wakes the model (`src/keeper.rs`).
+The daemon: wiring (`src/lib.rs`, `src/main.rs`), the socket server (`src/server.rs`), the status hub and approvals (`src/hub.rs`), the model keeper (`src/keeper.rs`), and the deferred Omakai self-management tools (`src/self_tools.rs`).
 
 - One daemon per user, on a unix socket in the runtime directory. It must start and answer `status` with no model, no Omarchy and no network; a missing piece becomes a state the clients show, not a failure to start.
 - The server decides what a client may ask for. Fields that lower a safeguard (`asking`) are set here from where the request came from, never taken from the request.

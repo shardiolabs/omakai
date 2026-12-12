@@ -5,83 +5,64 @@ description: Schedule things Omakai does by itself ("every 3 days clean my downl
 
 # Triggers: things done on a schedule
 
-Code is a tool call written `tool: argument`. Replace `<...>` with real values.
+A trigger runs automatically in the background with nobody watching. Prefer the native `trigger__*` deferred tools instead of shelling out to `omakai trigger ...`.
 
-A trigger runs by itself every so often, with nobody watching. There are two kinds:
+## Discover the tools
 
-| Kind | Use it when | What runs |
-|---|---|---|
-| Command | The job is the same every time (clean a folder, back up, sync) | One fixed shell command. No model. Prefer this. |
-| Prompt | The job needs judgment each time (summarise, decide, report) | A request to you, in a new chat |
+Search once before calling a trigger tool:
 
-## See what exists
+- `find_tools: {"query": "trigger list show log add remove"}`
+
+This returns `trigger__list`, `trigger__show`, `trigger__log`, `trigger__add`, `trigger__enable`, `trigger__disable`, `trigger__remove`, and `trigger__run`.
+
+## Inspect existing triggers (read-only)
 
 ```
-shell: omakai trigger list
-shell: omakai trigger show <name>
-shell: omakai trigger log <name>
+call_tool: {"name": "trigger__list", "arguments": {}}
+call_tool: {"name": "trigger__show", "arguments": {"name": "<name>"}}
+call_tool: {"name": "trigger__log", "arguments": {"name": "<name>", "lines": 40}}
 ```
+
+## Choose the schedule and action
+
+Schedules (pick one):
+- `every`: fixed interval (`1m`, `30m`, `12h`, `3d`, `1w`).
+- `at` (+ optional `days`): local 24h time like `"09:00"` with `"daily"`, `"weekdays"`, `"weekends"`, or `"mon,wed,fri"`. Pair with `"once": true` for a one-time alarm.
+- `in_duration`: one-shot delay from now (`"45m"`, `"2h"`).
+- `watch`: full or `~/` path of a file or folder; fires when its content changes.
+
+Actions (pick one):
+- `remind`: plain notification, no shell or model (best for simple reminders).
+- `command`: fixed bash command, no model (prefer this for deterministic jobs). Print one short summary line at the end.
+- `prompt`: unattended Omakai prompt (only read-only tools work unless `allow` lists the exact command patterns). Pair with `space` to attach a Space, `condition` to notify only when a condition holds, or `when` for a cheap shell pre-check (exit 0 proceeds; non-zero skips silently).
+
+Delivery: pass `channel` (`"telegram"` or `"whatsapp"`) to send results to a chat, plus optional `notify_on` (`"always"` or `"failure"`) and `cooldown` (`"15m"`, `"1h"`).
 
 ## Add a command trigger
 
-1. Work out the exact command. It must not ask questions, and it should print one last line saying what it did: that line becomes the notification.
-2. Move files to the trash with `gio trash`. Never use `rm` in a trigger: a wrong rule must be undoable.
-3. Preview first. Run a version that only lists what would be touched, and show the user that list.
-4. Tell the user the command and how often it will run. Add it only after they agree.
+1. Move files with `gio trash`, never `rm`.
+2. Preview first with a read-only listing and show the user what would be touched:
+   - `shell: find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -printf "%A+  %p\n" | sort | head -40`
+3. Confirm the schedule and action with the user, then add:
+   - `call_tool: {"name": "trigger__add", "arguments": {"name": "clean-downloads", "every": "3d", "description": "Trash Downloads not opened for 5 days", "command": "n=$(find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 | wc -l); find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -print0 | xargs -0 -r gio trash; echo \"moved $n items to trash\""}}`
 
-```
-shell: omakai trigger add <name> --every <interval> --description '<what it is for>' --command '<command>' --yes
-```
+## Add a prompt or reminder trigger
 
-- `<name>`: lowercase words joined by hyphens, like `clean-downloads`.
-- `<interval>`: a number and a unit. `30m`, `12h`, `3d`, `1w`.
-- Put the command in single quotes, and use only double quotes inside it.
-- The first run is one interval from now. To run it at once: `shell: omakai trigger run <name>`.
+- Daily conditional check sent to WhatsApp:
+  - `call_tool: {"name": "trigger__add", "arguments": {"name": "morning-tasks", "at": "09:00", "days": "weekdays", "prompt": "Check my tasks and list any assigned to me.", "condition": "at least one task is assigned to me", "channel": "whatsapp"}}`
+- One-shot reminder:
+  - `call_tool: {"name": "trigger__add", "arguments": {"name": "tea-timer", "in_duration": "10m", "remind": "Tea is ready"}}`
+- For `prompt` triggers that make changes, pass the smallest `allow` patterns needed (e.g. `["gio trash *"]`, never `["*"]`), and tell the user those patterns first.
 
-### Example: clean Downloads, keep what was opened lately
+## Pause, resume, edit, run, remove
 
-"Every 3 days clean my Downloads, keep files opened in the last 5 days." 5 days is 7200 minutes.
-
-Preview (only lists):
-
-```
-shell: find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -printf "%A+  %p\n" | sort | head -40
-```
-
-Add:
-
-```
-shell: omakai trigger add clean-downloads --every 3d --description 'Trash Downloads not opened for 5 days' --command 'n=$(find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 | wc -l); find ~/Downloads -mindepth 1 -maxdepth 1 -amin +7200 -print0 | xargs -0 -r gio trash; echo "moved $n items from Downloads to the trash"' --yes
-```
-
-Change the folder and the number of minutes (days x 1440) to fit. "Not changed for N days" is `-mmin` instead of `-amin`. Linux updates "last opened" about once a day, so do not promise more precision than a day.
-
-## Add a prompt trigger
-
-Nobody can approve anything during the run. Commands that only read still work. A command that changes something works only if a pattern given with `--allow` covers it; `*` stands for anything.
-
-```
-shell: omakai trigger add <name> --every <interval> --prompt '<the request, written so it needs no questions>' --allow '<command pattern>' --yes
-```
-
-- Give the smallest set of patterns that does the job: `--allow 'gio trash *'`, not `--allow '*'`.
-- A pattern covers one command only: `*` never matches `;`, `&&`, `|`, `>` or `$(...)`. In the request, tell yourself to run one command at a time.
-- Repeat `--allow` for more patterns. With none, the run can only look and report.
-- Tell the user exactly which patterns you are giving it, before adding.
-
-## Change, pause, remove
-
-| Goal | Call |
-|---|---|
-| Run now | `shell: omakai trigger run <name>` |
-| Pause | `shell: omakai trigger disable <name>` |
-| Resume | `shell: omakai trigger enable <name>` |
-| Change it | the `add` command again with `--replace` |
-| Delete | `shell: omakai trigger remove <name>` |
+- Run now: `call_tool: {"name": "trigger__run", "arguments": {"name": "<name>"}}`
+- Pause / resume: `trigger__disable` / `trigger__enable`
+- Edit: call `trigger__add` again with `"replace": true`
+- Delete: `call_tool: {"name": "trigger__remove", "arguments": {"name": "<name>"}}`
 
 ## Rules
 
-- Never add, change or remove a trigger the user did not ask for.
-- Before adding: show the command (or the request and its allowed patterns) and the interval, and get a yes.
-- After adding: run `omakai trigger list` and tell the user the name, the interval and when it first runs.
-- If a run failed, read `omakai trigger log <name>` before guessing why.
+- Never add, change, or remove a trigger the user did not ask for.
+- Before adding, clearly state the schedule, action, and any `allow` patterns.
+- If a run failed, check `trigger__log` before guessing why.

@@ -5,98 +5,56 @@ description: Create, edit or remove a custom skill ("teach yourself", "remember 
 
 # Create a custom skill
 
-Code is a tool call written `tool: argument`. Replace `<...>` with real values.
+A skill is a short instruction file stored at `~/.config/omakai/skills/<name>/SKILL.md`. In every chat you see only its name and one-line description until you call `load_skill`.
 
-A skill is one file of instructions for you: `~/.config/omakai/skills/<name>/SKILL.md`. In every chat you see only its name and description. You read the rest with `load_skill` when the description fits the request. So the description decides whether the skill is ever used.
+Never write skills with `shell` heredocs or `rm -r`. Use the deferred `skill__*` tools below — they validate front matter and size limits and reload skills automatically.
 
-## 1. Get the facts
+## Discover the tools
 
-Before writing, you need:
+Search once before calling a skill tool:
 
-- What the skill is for, in the user's words.
-- The exact commands or steps. If the user explained them in this chat, use those. If you ran commands in this chat that worked, use those.
-- What to check first, and what to tell the user at the end.
+- `find_tools: {"query": "skill list show write remove"}`
 
-Missing a command or a path? Ask one short question. Do not invent commands.
+This returns `skill__list`, `skill__show`, `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, and `skill__reload`.
 
-## 2. Pick the name
+## 1. Gather the facts
 
-Lowercase words joined by hyphens: `deploy-blog`, `backup-photos`. One job per skill. See what exists first:
+Before writing, make sure you know:
 
-```
-shell: omakai skill list
-```
+- What the skill is for, in the user's own words.
+- The exact commands or tool calls (use commands that already worked in this chat; do not invent flags).
+- What to check first and what to report at the end.
 
-Same name as a bundled skill replaces it for this user. Do that only when the user asks to change that skill.
+If a path or command is missing, ask one short question.
 
-## 3. Write the file
+## 2. Check existing skills and pick a name
 
-One command writes it. The line `SKILL_END` must stay alone on the last line, and `'SKILL_END'` keeps its quotes so nothing in the text is changed by the shell.
+- `call_tool: {"name": "skill__list", "arguments": {}}`
 
-```
-shell: mkdir -p ~/.config/omakai/skills/<name> && cat > ~/.config/omakai/skills/<name>/SKILL.md <<'SKILL_END'
----
-name: <name>
-description: <what it does and the words a user would say to ask for it>
----
+Use lowercase words joined by hyphens (`deploy-blog`, `backup-photos`). One job per skill. Only override a bundled skill name (`force: true`) when the user explicitly asks to customize that bundled skill.
 
-# <Title>
+## 3. Write or update the skill
 
-## Look first
-
-<commands that only read, to see the current state>
-
-## Do it
-
-1. <step, with the exact command>
-2. <step>
-
-## Then
-
-<what to check, and what to tell the user>
-SKILL_END
-```
-
-Rules for a skill that works:
-
-- The first line is `---`. Then `name:` (the same as the folder), `description:`, and `---` again.
-- Description: one line, under 160 characters, no line breaks. Say when to use it, with the user's own words ("deploy", "publish my blog").
-- Body: short imperative steps, under 1,000 words. You will read it with little context, so say everything needed.
-- Write each command as a tool call on its own line: `shell: ls ~/Downloads`, `omarchy: theme set nord`, `hyprctl: -j clients`.
-- Put real paths and names in. `<...>` only for what changes each time.
-- Never put passwords, tokens or keys in a skill. Name the place they live instead (a file path, an environment variable).
-- Say what must never be done, when something is risky.
-
-## 4. Load it and check
+`skill__write` validates the name, description (<= 160 chars, one line), and body (<= 6,000 bytes), writes `~/.config/omakai/skills/<name>/SKILL.md` atomically, and reloads skills in one step:
 
 ```
-shell: omakai skill reload
-shell: omakai skill list
+call_tool: {"name": "skill__write", "arguments": {"name": "deploy-blog", "description": "Build and deploy the user's personal blog (deploy blog, publish site).", "body": "# Deploy blog\n\n## Look first\n- `shell: git -C ~/blog status -s`\n\n## Do it\n1. `shell: cd ~/blog && ./deploy.sh`\n\n## Then\nConfirm the site returned HTTP 200 and report the commit hash."}}
 ```
 
-The new name must be in the list with its description. Not there? The top of the file is wrong: read it and fix it.
+Rules for a skill that works well on a small model:
 
-```
-shell: head -5 ~/.config/omakai/skills/<name>/SKILL.md
-```
+- Description: one line, under 160 characters, naming the exact phrases the user would say.
+- Body: concise imperative steps, under 1,000 words (<= 6,000 bytes), without front matter (`skill__write` adds the YAML header automatically).
+- Write each command as `tool: argument` (`shell: ls ~/Downloads`, `omarchy: theme set nord`, `hyprctl: -j clients`, or `call_tool: ...`).
+- Never put passwords, tokens, or API keys in a skill. Point to a vault entry or file path instead.
+- Tell the user the skill name, saved path, and that new chats will see it in their skill list.
 
-Then tell the user: the skill's name, the file path, and that it is used in a new chat (this chat still has the old list).
+## 4. Inspect, edit, toggle, or remove
 
-## Edit a skill
-
-Read it, then write the whole file again with the command of step 3, then reload.
-
-```
-shell: cat ~/.config/omakai/skills/<name>/SKILL.md
-```
-
-Only skills in `~/.config/omakai/skills/` are the user's. To change a bundled skill, write a new file with the same name there; leave the bundled one alone.
-
-## Remove a skill
-
-Only when the user asks, and only from `~/.config/omakai/skills/`:
-
-```
-shell: rm -r ~/.config/omakai/skills/<name>
-shell: omakai skill reload
-```
+- Read an existing skill before editing: `call_tool: {"name": "skill__show", "arguments": {"name": "<name>"}}`
+- Edit by calling `skill__write` again with the updated body.
+- Disable or re-enable any skill:
+  - `call_tool: {"name": "skill__disable", "arguments": {"name": "<name>"}}`
+  - `call_tool: {"name": "skill__enable", "arguments": {"name": "<name>"}}`
+- Remove a custom user skill (only when the user asks):
+  - `call_tool: {"name": "skill__remove", "arguments": {"name": "<name>"}}`
