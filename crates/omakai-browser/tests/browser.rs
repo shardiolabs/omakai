@@ -37,6 +37,8 @@ struct MockState {
     history_prev_url: Option<String>,
     refs_truncated: bool,
     text_truncated: bool,
+    /// What the page answers to the next login fill script, in place of success.
+    fill_login_result: Option<Value>,
 }
 
 struct MockCdp {
@@ -80,6 +82,7 @@ impl MockCdp {
             history_prev_url: None,
             refs_truncated: false,
             text_truncated: false,
+            fill_login_result: None,
         }));
 
         let st = state.clone();
@@ -257,6 +260,19 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                         "refsTruncated": st.refs_truncated,
                                         "text": page_text,
                                         "textTruncated": st.text_truncated
+                                    }
+                                }
+                            })
+                        } else if expr.contains("filledUsername") && st.fill_login_result.is_some() {
+                            json!({ "result": { "value": st.fill_login_result.take() } })
+                        } else if expr.contains("filledUsername") {
+                            json!({
+                                "result": {
+                                    "value": {
+                                        "ok": true,
+                                        "filledUsername": expr.contains("filledUsername = true"),
+                                        "filledPassword": expr.contains("filledPassword = true"),
+                                        "submitted": expr.contains("submitted = true")
                                     }
                                 }
                             })
@@ -1422,6 +1438,499 @@ async fn tab_already_on_devtools_endpoint_is_not_read_or_driven() {
     // The tab can still be closed.
     let out = find_tool(&host, "browser__history").await.call(json!({ "action": "close" }), &ctx()).await;
     assert!(!out.is_error, "{}", out.content);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_is_hidden_without_provider_enforces_origin_and_never_leaks_secret() {
+    use omakai_browser::{LoginMeta, LoginProvider, ResolvedLogin};
+
+    struct FakeLogins;
+    #[async_trait::async_trait]
+    impl LoginProvider for FakeLogins {
+        fn check_login(&self, _session: Option<&str>, entry: &str, target_url: &str) -> Result<LoginMeta, String> {
+            if entry != "otto" {
+                return Err(format!("no vault login `{entry}`"));
+            }
+            if !target_url.starts_with("https://ottoevent.example/") {
+                return Err("refused: bound to https://ottoevent.example".into());
+            }
+            Ok(LoginMeta {
+                origin: "https://ottoevent.example".into(),
+                username: Some("player@example.com".into()),
+                revision: 1,
+            })
+        }
+
+        async fn resolve_login(&self, _session: &str, entry: &str, target_url: &str) -> Result<ResolvedLogin, String> {
+            let meta = self.check_login(None, entry, target_url)?;
+            Ok(ResolvedLogin {
+                origin: meta.origin,
+                username: meta.username,
+                password: "SUPER_SECRET_PASSWORD_999".into(),
+                revision: meta.revision,
+            })
+        }
+    }
+
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = enabled_config(&mock.base_url);
+
+    // Without a LoginProvider (vault off), browser__fill_login is not exposed at all.
+    let plain_host = BrowserHost::with_profile(&config, dir.path().join("plain"));
+    assert!(
+        !plain_host.tools().await.iter().any(|t| t.spec().name == "browser__fill_login"),
+        "browser__fill_login must be omitted when vault is disabled"
+    );
+
+    // With a LoginProvider, browser__fill_login is exposed and strictly origin-checked.
+    let host = BrowserHost::with_profile_and_logins(
+        &config,
+        dir.path().join("vaulted"),
+        Some(Arc::new(FakeLogins)),
+    );
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let fill_login = find_tool(&host, "browser__fill_login").await;
+
+    // Set active page to https://ottoevent.example/login with email, password, and Sign In button.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].url = "https://ottoevent.example/login".into();
+        st.snapshot_refs = Some(vec![
+            json!({ "ref": 1, "tag": "input", "type": "email", "role": "", "label": "Email", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 2, "tag": "input", "type": "password", "role": "", "label": "Password", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 3, "tag": "button", "type": "submit", "role": "", "label": "Sign In", "href": "", "guarded": true, "action": "https://ottoevent.example/login" }),
+            json!({ "ref": 4, "tag": "input", "type": "password", "role": "", "label": "Phish", "href": "", "guarded": true, "action": "https://evil.example/steal" }),
+            json!({ "ref": 5, "tag": "a", "type": "", "role": "", "label": "Sign In", "href": "https://ottoevent.example/next", "guarded": false, "action": "" }),
+        ]);
+    }
+    let snap = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+
+    // Non-password ref as password_ref is denied.
+    let bad_pw = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 1 }), "s1");
+    assert_eq!(bad_pw.risk, Risk::Deny);
+
+    // Link ref as submit_ref is denied before asking.
+    let bad_sub = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 2, "submit_ref": 5 }), "s1");
+    assert_eq!(bad_sub.risk, Risk::Deny);
+    assert!(bad_sub.reason.contains("button or submit input"), "{}", bad_sub.reason);
+
+    // Non-loopback CDP endpoint is refused for browser__fill_login.
+    let remote_cfg = enabled_config("http://192.0.2.10:9222");
+    let remote_host = BrowserHost::with_profile_and_logins(&remote_cfg, dir.path().join("remote"), Some(Arc::new(FakeLogins)));
+    let remote_fill = find_tool(&remote_host, "browser__fill_login").await;
+    let remote_dec = remote_fill.risk_in_session(&json!({ "entry": "otto", "password_ref": 2 }), "s1");
+    assert_eq!(remote_dec.risk, Risk::Deny);
+    assert!(remote_dec.reason.contains("loopback"), "{}", remote_dec.reason);
+
+    // Cross-origin form action is denied before asking.
+    let cross_form = fill_login.risk_in_session(&json!({ "entry": "otto", "password_ref": 4 }), "s1");
+    assert_eq!(cross_form.risk, Risk::Deny);
+    assert!(cross_form.reason.contains("different origin"), "{}", cross_form.reason);
+
+    // Valid call always asks (no site grant) and names entry, username, and origin.
+    let good_args = json!({ "entry": "otto", "username_ref": 1, "password_ref": 2, "submit_ref": 3 });
+    let decision = fill_login.risk_in_session(&good_args, "s1");
+    assert_eq!(decision.risk, Risk::Ask);
+    assert!(decision.always_ask);
+    assert!(decision.site.is_none(), "vault login fill must never be covered by site grants");
+    assert!(decision.summary.contains("otto") && decision.summary.contains("https://ottoevent.example"));
+
+    // Read-only channel and unattended turns are refused in call().
+    let mut ro_ctx = ctx();
+    ro_ctx.read_only = true;
+    assert!(fill_login.call(good_args.clone(), &ro_ctx).await.is_error);
+
+    // Executing succeeds, sends script to CDP isolated world, and NEVER leaks the password in tool output.
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let out = fill_login.call(good_args, &ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("otto") && out.content.contains("https://ottoevent.example"), "{}", out.content);
+    assert!(!out.content.contains("SUPER_SECRET_PASSWORD_999"), "password leaked into tool output!");
+    assert!(
+        mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("contextId").and_then(Value::as_i64) == Some(42)
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("SUPER_SECRET_PASSWORD_999"))),
+        "password must be injected inside the isolated world"
+    );
+
+    // Two-step login step 1 (username_ref only, no password_ref): succeeds without injecting password.
+    let snap2 = snapshot.call(json!({}), &ctx()).await;
+    assert!(!snap2.is_error, "{}", snap2.content);
+    let step1_args = json!({ "entry": "otto", "username_ref": 1, "submit_ref": 3 });
+    let step1_risk = fill_login.risk_in_session(&step1_args, "s1");
+    assert_eq!(step1_risk.risk, Risk::Ask);
+    assert!(step1_risk.always_ask && step1_risk.site.is_none());
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let step1_out = fill_login.call(step1_args, &ctx()).await;
+    assert!(!step1_out.is_error && step1_out.content.contains("username"), "{}", step1_out.content);
+    assert!(
+        !mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("SUPER_SECRET_PASSWORD_999"))),
+        "step 1 username-only fill must not load or inject the password"
+    );
+
+    mock.stop().await;
+}
+
+const LOGIN_PASSWORD: &str = "SUPER_SECRET_PASSWORD_999";
+
+/// A vault with one login, `otto`, whose account, revision and bound origin a test can change
+/// between the approval question and the call. Its refusal repeats the page's address, as a
+/// careless provider might.
+struct ScriptedLogins {
+    origin: Mutex<String>,
+    username: Mutex<Option<String>>,
+    revision: Mutex<u64>,
+}
+
+impl ScriptedLogins {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            origin: Mutex::new("https://ottoevent.example".into()),
+            username: Mutex::new(Some("player@example.com".into())),
+            revision: Mutex::new(1),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl omakai_browser::LoginProvider for ScriptedLogins {
+    fn check_login(
+        &self,
+        _session: Option<&str>,
+        entry: &str,
+        target_url: &str,
+    ) -> Result<omakai_browser::LoginMeta, String> {
+        if entry != "otto" {
+            return Err(format!("no vault login `{entry}`"));
+        }
+        let origin = self.origin.lock().unwrap().clone();
+        if !target_url.starts_with(&format!("{origin}/")) {
+            return Err(format!("refused: vault login `{entry}` is bound to `{origin}`, not `{target_url}`"));
+        }
+        Ok(omakai_browser::LoginMeta {
+            origin,
+            username: self.username.lock().unwrap().clone(),
+            revision: *self.revision.lock().unwrap(),
+        })
+    }
+
+    async fn resolve_login(
+        &self,
+        _session: &str,
+        entry: &str,
+        target_url: &str,
+    ) -> Result<omakai_browser::ResolvedLogin, String> {
+        let meta = self.check_login(None, entry, target_url)?;
+        let secret = LOGIN_PASSWORD.to_string();
+        Ok(omakai_browser::ResolvedLogin {
+            origin: meta.origin,
+            username: meta.username,
+            password: secret,
+            revision: meta.revision,
+        })
+    }
+}
+
+/// Put the first tab on a login page at `url` (email #1, password #2, button #3) and read it.
+async fn open_login_page(mock: &MockCdp, host: &BrowserHost, url: &str) {
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].url = url.into();
+        st.snapshot_refs = Some(vec![
+            json!({ "ref": 1, "tag": "input", "type": "email", "role": "", "label": "Email", "href": "", "guarded": true, "action": url }),
+            json!({ "ref": 2, "tag": "input", "type": "password", "role": "", "label": "Password", "href": "", "guarded": true, "action": url }),
+            json!({ "ref": 3, "tag": "button", "type": "submit", "role": "", "label": "Sign In", "href": "", "guarded": true, "action": url }),
+        ]);
+    }
+    let snap = find_tool(host, "browser__snapshot").await.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().cdp_calls.clear();
+}
+
+/// True when the password was put into a script sent to the page since the calls were cleared.
+fn password_reached_page(mock: &MockCdp) -> bool {
+    mock.state.lock().unwrap().cdp_calls.iter().any(|(m, p)| {
+        m == "Runtime.evaluate" && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains(LOGIN_PASSWORD))
+    })
+}
+
+fn session_ctx(session: &str) -> ToolCtx {
+    ToolCtx::new(session, PathBuf::from("/"), CancellationToken::new())
+}
+
+/// Fills without submitting, so the snapshot stays and several calls can follow one another.
+fn fill_args() -> Value {
+    json!({ "entry": "otto", "username_ref": 1, "password_ref": 2, "submit": false })
+}
+
+async fn login_host(mock: &MockCdp, dir: &tempfile::TempDir, logins: Arc<ScriptedLogins>) -> Arc<BrowserHost> {
+    BrowserHost::with_profile_and_logins(&enabled_config(&mock.base_url), dir.path().join("profile"), Some(logins))
+}
+
+#[tokio::test]
+async fn fill_login_checks_each_session_against_its_own_approval() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let logins = ScriptedLogins::new();
+    let host = login_host(&mock, &dir, logins.clone()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+    open_login_page(&mock, &host, "https://ottoevent.example/login").await;
+
+    // Two sessions share the browser. Both are asked before either runs.
+    assert_eq!(fill.risk_in_session(&fill_args(), "session-a").risk, Risk::Ask);
+    assert_eq!(fill.risk_in_session(&fill_args(), "session-b").risk, Risk::Ask);
+
+    // The first is still checked against its own question, not the second's.
+    let a = fill.call(fill_args(), &session_ctx("session-a")).await;
+    assert!(!a.is_error, "{}", a.content);
+
+    // The second still has its record: the entry was saved again since it was asked, so it is refused.
+    *logins.revision.lock().unwrap() = 2;
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let b = fill.call(fill_args(), &session_ctx("session-b")).await;
+    assert!(b.is_error && b.content.contains("changed after approval"), "{}", b.content);
+    assert!(!password_reached_page(&mock), "a refused fill must not reach the page");
+
+    // One answer covers one fill, for either session.
+    for session in ["session-a", "session-b"] {
+        let again = fill.call(fill_args(), &session_ctx(session)).await;
+        assert!(again.is_error && again.content.contains("no approval is on record"), "{}", again.content);
+    }
+    assert!(!password_reached_page(&mock));
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_without_an_approval_on_record_is_refused() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = login_host(&mock, &dir, ScriptedLogins::new()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+    open_login_page(&mock, &host, "https://ottoevent.example/login").await;
+
+    // Never asked about at all.
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("call browser__fill_login again"), "{}", out.content);
+
+    // Asked in another session, or with no session: neither is a record for this one.
+    assert_eq!(fill.risk_in_session(&fill_args(), "someone-else").risk, Risk::Ask);
+    assert_eq!(fill.risk(&fill_args()).risk, Risk::Ask);
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("no approval is on record"), "{}", out.content);
+
+    // A question that ended in a refusal removes the record of the one before it.
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    assert_eq!(fill.risk_in_session(&json!({ "entry": "otto", "password_ref": 1 }), "s1").risk, Risk::Deny);
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("no approval is on record"), "{}", out.content);
+
+    assert!(!password_reached_page(&mock));
+
+    // The records are bounded. The oldest question is dropped, and its fill is then refused
+    // rather than run unchecked.
+    for i in 0..=256 {
+        assert_eq!(fill.risk_in_session(&fill_args(), &format!("bulk-{i}")).risk, Risk::Ask);
+    }
+    let oldest = fill.call(fill_args(), &session_ctx("bulk-0")).await;
+    assert!(oldest.is_error && oldest.content.contains("no approval is on record"), "{}", oldest.content);
+    let newest = fill.call(fill_args(), &session_ctx("bulk-256")).await;
+    assert!(!newest.is_error, "{}", newest.content);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_is_refused_when_anything_shown_at_approval_changed() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let logins = ScriptedLogins::new();
+    let host = login_host(&mock, &dir, logins.clone()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+    let page = "https://ottoevent.example/login";
+
+    // The page moved on after the question (same origin, another address).
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    mock.state.lock().unwrap().tabs[0].url = "https://ottoevent.example/other".into();
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("Page URL changed since approval"), "{}", out.content);
+    assert!(!password_reached_page(&mock));
+
+    // The page left for another site that shows the same form.
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    mock.state.lock().unwrap().tabs[0].url = "https://ottoevent.example.evil.test/login".into();
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("Page URL changed since approval"), "{}", out.content);
+    assert!(!password_reached_page(&mock));
+
+    // The account changed.
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    *logins.username.lock().unwrap() = Some("someone-else@example.com".into());
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("vault login entry changed after approval"), "{}", out.content);
+    assert!(!password_reached_page(&mock));
+
+    // The entry was saved again (same account, new revision), for the password and for the
+    // username-only step.
+    for args in [fill_args(), json!({ "entry": "otto", "username_ref": 1, "submit": false })] {
+        open_login_page(&mock, &host, page).await;
+        assert_eq!(fill.risk_in_session(&args, "s1").risk, Risk::Ask);
+        *logins.revision.lock().unwrap() += 1;
+        let out = fill.call(args, &ctx()).await;
+        assert!(out.is_error && out.content.contains("vault login entry changed after approval"), "{}", out.content);
+        assert!(!password_reached_page(&mock));
+    }
+
+    // The entry was bound to another origin.
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    *logins.origin.lock().unwrap() = "https://elsewhere.example".into();
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("cannot be used on the current page"), "{}", out.content);
+    assert!(!password_reached_page(&mock));
+    *logins.origin.lock().unwrap() = "https://ottoevent.example".into();
+
+    // Another entry than the one asked about.
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    let mut other = fill_args();
+    other["entry"] = json!("other");
+    let out = fill.call(other, &ctx()).await;
+    assert!(out.is_error && out.content.contains("changed after approval"), "{}", out.content);
+
+    // Another tab became the active one, showing the same form at the same address.
+    open_login_page(&mock, &host, page).await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+    mock.state.lock().unwrap().tabs.push(MockTab { id: "TAB-2".into(), title: "Twin".into(), url: page.into() });
+    let tabs = find_tool(&host, "browser__tabs").await.call(json!({}), &ctx()).await;
+    assert!(!tabs.is_error, "{}", tabs.content);
+    let switched =
+        find_tool(&host, "browser__history").await.call(json!({ "action": "switch", "tab_id": "TAB-2" }), &ctx()).await;
+    assert!(!switched.is_error, "{}", switched.content);
+    let snap = find_tool(&host, "browser__snapshot").await.call(json!({}), &ctx()).await;
+    assert!(!snap.is_error, "{}", snap.content);
+    mock.state.lock().unwrap().cdp_calls.clear();
+    let out = fill.call(fill_args(), &ctx()).await;
+    assert!(out.is_error && out.content.contains("active tab, page URL, or login entry changed"), "{}", out.content);
+    assert!(!password_reached_page(&mock));
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_is_refused_on_any_origin_but_the_bound_one() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = login_host(&mock, &dir, ScriptedLogins::new()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+
+    for (page, page_only) in [
+        ("https://login.ottoevent.example/login", "login.ottoevent"), // subdomain
+        ("https://ottoevent.example.evil.test/login", "evil.test"),   // look-alike host
+        ("https://ottoevent-example.test/login", "ottoevent-example"), // look-alike host
+        ("https://ottoevent.example:8443/login", "8443"),             // another port
+        ("http://ottoevent.example/login", "http://"),                // http instead of https
+    ] {
+        open_login_page(&mock, &host, page).await;
+        for args in [fill_args(), json!({ "entry": "otto", "username_ref": 1 })] {
+            let decision = fill.risk_in_session(&args, "s1");
+            assert_eq!(decision.risk, Risk::Deny, "{page}: {}", decision.reason);
+            // The provider's message repeated the page's address; the model is not shown it.
+            for text in [&decision.reason, &decision.summary] {
+                assert!(!text.contains(page_only), "{page}: the page's address is in the refusal: {text}");
+            }
+            let out = fill.call(args, &ctx()).await;
+            assert!(out.is_error, "{page}: {}", out.content);
+            assert!(!out.content.contains(page_only), "{page}: {}", out.content);
+        }
+        assert!(!password_reached_page(&mock), "{page}");
+    }
+
+    // The bound origin itself is asked about.
+    open_login_page(&mock, &host, "https://ottoevent.example/login").await;
+    assert_eq!(fill.risk_in_session(&fill_args(), "s1").risk, Risk::Ask);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_never_runs_unattended_or_from_a_read_only_channel() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = login_host(&mock, &dir, ScriptedLogins::new()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+    open_login_page(&mock, &host, "https://ottoevent.example/login").await;
+
+    // Even with an approval on record: the agent refuses these turns before `call()`, and
+    // `call()` does not rely on that.
+    let decision = fill.risk_in_session(&fill_args(), "s1");
+    assert!(decision.risk == Risk::Ask && decision.always_ask && decision.site.is_none());
+
+    let mut unattended = ctx();
+    unattended.unattended = true;
+    let out = fill.call(fill_args(), &unattended).await;
+    assert!(out.is_error && out.content.contains("unattended"), "{}", out.content);
+
+    let mut read_only = ctx();
+    read_only.read_only = true;
+    let out = fill.call(fill_args(), &read_only).await;
+    assert!(out.is_error && out.content.contains("read-only"), "{}", out.content);
+
+    let mut both = ctx();
+    both.unattended = true;
+    both.read_only = true;
+    assert!(fill.call(fill_args(), &both).await.is_error);
+
+    assert!(!password_reached_page(&mock));
+    assert!(mock.state.lock().unwrap().cdp_calls.is_empty(), "a refused turn must not touch the browser");
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn fill_login_treats_a_refusal_from_the_page_script_as_failure() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = login_host(&mock, &dir, ScriptedLogins::new()).await;
+    let fill = find_tool(&host, "browser__fill_login").await;
+    let args = json!({ "entry": "otto", "username_ref": 1, "password_ref": 2, "submit_ref": 3 });
+
+    for (answer, expected) in [
+        // The script found the live origin different from the bound one.
+        (
+            json!({ "ok": false, "error": "Refused: live page origin does not match the vault login's bound origin." }),
+            "live page origin does not match",
+        ),
+        (
+            json!({ "ok": false, "error": "Refused: the login form uses HTTP GET, which would put what is typed into the page address." }),
+            "HTTP GET",
+        ),
+        // Anything that is not a plain `ok: true` is a failure too, whatever else it claims.
+        (json!({ "ok": false, "submitted": true, "filledPassword": true }), "could not be filled"),
+        (json!({ "submitted": true, "filledPassword": true }), "could not be filled"),
+        (json!({ "ok": "true", "submitted": true }), "could not be filled"),
+        (json!(null), "could not be filled"),
+    ] {
+        open_login_page(&mock, &host, "https://ottoevent.example/login").await;
+        assert_eq!(fill.risk_in_session(&args, "s1").risk, Risk::Ask);
+        mock.state.lock().unwrap().fill_login_result = Some(answer.clone());
+        let out = fill.call(args.clone(), &ctx()).await;
+        assert!(out.is_error, "{answer}: {}", out.content);
+        assert!(out.content.contains(expected), "{answer}: {}", out.content);
+        assert!(!out.content.contains("submitted") && !out.content.contains("Filled"), "{answer}: {}", out.content);
+        assert!(!out.content.contains(LOGIN_PASSWORD));
+        // A failed fill used up its approval: trying again asks again.
+        let again = fill.call(args.clone(), &ctx()).await;
+        assert!(again.is_error && again.content.contains("no approval is on record"), "{}", again.content);
+    }
 
     mock.stop().await;
 }

@@ -33,6 +33,20 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 
+## Built-in management tools
+
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
+
+- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+- **Changing** asks first: `model__keep`, `site__remove`, `skill__write`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
+- **Asked every time, even with yolo on:** `trigger__add`, `trigger__run`, removing a skill, a trigger or an MCP server, replacing a skill that already exists, and `channel__send_image` and `channel__send_file`.
+
+The question shows everything the call will do. For a trigger that is its schedule, its action, its whole `when` command, its condition, the commands it may run unattended, its Space, the channel it sends to, and whether it replaces a trigger you already have. A trigger whose `when` or `command` the shell rules refuse (anything as root, for example) is not added. For a file or an image it is the full path of the file that will be uploaded, with links followed, and the chat it goes to.
+
+Some files are never sent to a chat: anything in Omakai's own config and state directories, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, keyrings, browser profiles, a key file named in the configuration, and any file named `.env` or ending in `.pem` or `.key`. Send those yourself if you mean to.
+
+None of the changing tools runs from a trigger or from a read-only channel. Actions that stop the answering model or change what is asked (`omakai model use`, `omakai daemon restart`, `omakai yolo`, `omakai channel add/approvals`, `omakai mcp add/login/secret`) stay yours to run.
+
 ## Approvals
 
 Omakai sorts every action into one of three kinds:

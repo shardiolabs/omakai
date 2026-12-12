@@ -930,4 +930,231 @@ async fn vault_request_for_login_does_not_suggest_vault_exec() {
     assert!(!ephem.is_error, "{}", ephem.content);
     assert!(!ephem.content.contains("You can now use `vault__exec`"), "{}", ephem.content);
     assert!(ephem.content.contains("cannot be used with `vault__exec`"), "{}", ephem.content);
+    assert!(ephem.content.contains("browser__fill_login"), "{}", ephem.content);
+}
+
+#[tokio::test]
+async fn login_for_origin_in_session_enforces_kind_and_exact_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new()));
+    vault
+        .add(
+            "portal",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://portal.example.com".into()),
+                username: Some("alice@example.com".into()),
+                env_var: None,
+                description: "Portal login".into(),
+            },
+            "super-secret-pw",
+        )
+        .await
+        .unwrap();
+    vault
+        .add(
+            "api",
+            VaultEntry {
+                kind: VaultKind::ApiKey,
+                origin: Some("https://portal.example.com".into()),
+                username: None,
+                env_var: Some("API_KEY".into()),
+                description: "API key".into(),
+            },
+            "key-value",
+        )
+        .await
+        .unwrap();
+    vault
+        .set_ephemeral(
+            "sess-a",
+            "temp-login",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://temp.example.com".into()),
+                username: Some("bob@example.com".into()),
+                env_var: None,
+                description: "Temp login".into(),
+            },
+            "temp-secret-pw".into(),
+        )
+        .unwrap();
+
+    // Saved login works on matching origin (any path) and refuses subdomain/different origin.
+    let (origin, user, rev) = vault
+        .check_login_for_origin(Some("sess-a"), "portal", "https://portal.example.com/login")
+        .unwrap();
+    assert_eq!(origin, "https://portal.example.com");
+    assert_eq!(user.as_deref(), Some("alice@example.com"));
+    assert_eq!(rev, 1);
+    let (meta, pw, rev2) = vault
+        .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
+        .await
+        .unwrap();
+    assert_eq!(meta.username.as_deref(), Some("alice@example.com"));
+    assert_eq!(pw, "super-secret-pw");
+    assert_eq!(rev2, rev);
+
+    assert!(vault.check_login_for_origin(Some("sess-a"), "portal", "https://evil.portal.example.com/login").is_err());
+    assert!(vault.login_for_origin_in_session("sess-a", "portal", "https://evil.portal.example.com/login").await.is_err());
+
+    // Non-login entry on the same origin is refused.
+    assert!(vault.check_login_for_origin(Some("sess-a"), "api", "https://portal.example.com/login").is_err());
+    assert!(vault.login_for_origin_in_session("sess-a", "api", "https://portal.example.com/login").await.is_err());
+
+    // Session-only login works in its own session and is invisible in another session.
+    let (_, ephem_pw, ephem_rev) = vault
+        .login_for_origin_in_session("sess-a", "temp-login", "https://temp.example.com/signin")
+        .await
+        .unwrap();
+    assert_eq!(ephem_pw, "temp-secret-pw");
+    assert!(ephem_rev >= (1 << 63));
+    assert!(vault.login_for_origin_in_session("sess-b", "temp-login", "https://temp.example.com/signin").await.is_err());
+}
+
+#[tokio::test]
+async fn secret_revision_envelope_refuses_mismatched_origin_or_concurrent_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let vault = Vault::new(dir.path().join("vault.toml"), secrets.clone());
+    vault
+        .add(
+            "portal",
+            VaultEntry {
+                kind: VaultKind::Login,
+                origin: Some("https://portal.example.com".into()),
+                username: Some("alice@example.com".into()),
+                env_var: None,
+                description: String::new(),
+            },
+            "pw-v1",
+        )
+        .await
+        .unwrap();
+    // Another writer saved the secret twice for a different origin; this vault's `vault.toml`
+    // still holds revision 1 for the first origin.
+    let other = Vault::new(dir.path().join("other.toml"), secrets.clone());
+    for password in ["pw-other", "pw-v2"] {
+        other
+            .add(
+                "portal",
+                VaultEntry {
+                    kind: VaultKind::Login,
+                    origin: Some("https://other.example.com".into()),
+                    username: None,
+                    env_var: None,
+                    description: String::new(),
+                },
+                password,
+            )
+            .await
+            .unwrap();
+    }
+    let err = vault
+        .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("updated concurrently"), "{err:#}");
+}
+
+fn login_entry(origin: &str) -> VaultEntry {
+    VaultEntry {
+        kind: VaultKind::Login,
+        origin: Some(origin.into()),
+        username: Some("alice@example.com".into()),
+        env_var: None,
+        description: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn secret_written_without_an_envelope_by_an_older_version_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let meta = dir.path().join("vault.toml");
+    // What an older version left behind: no `revisions` table, the bare secret in the store.
+    std::fs::write(
+        &meta,
+        "[entries.portal]\nkind = \"login\"\norigin = \"https://portal.example.com\"\nusername = \"alice@example.com\"\n\n[entries.gh]\nkind = \"token\"\nenv_var = \"GH_TOKEN\"\n",
+    )
+    .unwrap();
+    secrets.save("portal", "old-pw").await.unwrap();
+    // A bare secret may start like an envelope; it is still the secret.
+    secrets.save("gh", "omakai-vault-v1:not-hex").await.unwrap();
+    let vault = Vault::new(meta.clone(), secrets.clone());
+
+    let (_, user, rev) = vault.check_login_for_origin(Some("s"), "portal", "https://portal.example.com/login").unwrap();
+    assert_eq!((user.as_deref(), rev), (Some("alice@example.com"), 0));
+    let (_, pw, _) = vault.login_for_origin_in_session("s", "portal", "https://portal.example.com/login").await.unwrap();
+    assert_eq!(pw, "old-pw");
+    assert_eq!(vault.secret_for_env("gh").await.unwrap().1, "omakai-vault-v1:not-hex");
+    assert!(vault.has_secret_in_session("s", "portal").await);
+
+    // Saving the entry again moves it to the new format; the other entry is left as it was.
+    vault.add("portal", login_entry("https://portal.example.com"), "new-pw").await.unwrap();
+    let (_, pw, rev) = vault.login_for_origin_in_session("s", "portal", "https://portal.example.com/login").await.unwrap();
+    assert_eq!((pw.as_str(), rev), ("new-pw", 1));
+    assert!(secrets.load("portal").await.unwrap().unwrap().starts_with("omakai-vault-v1:"));
+    assert_eq!(vault.secret_for_env("gh").await.unwrap().1, "omakai-vault-v1:not-hex");
+
+    // An entry that has a revision must have an envelope: a bare value is not taken for its secret.
+    secrets.save("portal", "bare").await.unwrap();
+    let err = vault.login_for_origin_in_session("s", "portal", "https://portal.example.com/login").await.unwrap_err();
+    assert!(err.to_string().contains("omakai vault add portal"), "{err:#}");
+}
+
+#[tokio::test]
+async fn stored_secret_is_printable_ascii_and_round_trips_through_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(FileSecretStore::new(dir.path().join("secrets")));
+    let vault = Vault::new(dir.path().join("vault.toml"), files.clone());
+    // Everything a keyring could mangle: control characters, the old separators, quotes,
+    // a newline at the end, and text outside ASCII.
+    let secret = "p\u{1e}a\u{1f}s s\t\"w'\\ö日本\u{0}rd\r\n";
+    vault.add("portal", login_entry("https://portal.example.com"), secret).await.unwrap();
+
+    let stored = files.load("portal").await.unwrap().unwrap();
+    assert!(stored.bytes().all(|b| b.is_ascii_graphic()), "stored value must be printable ASCII");
+    assert!(!stored.contains("portal.example.com"), "the envelope is encoded as a whole");
+
+    let (_, pw, rev) = vault.login_for_origin_in_session("s", "portal", "https://portal.example.com/").await.unwrap();
+    assert_eq!((pw.as_str(), rev), (secret, 1));
+
+    // A keyring that ends the value with a newline changes nothing.
+    files.save("portal", &format!("{stored}\n")).await.unwrap();
+    let (_, pw, _) = vault.login_for_origin_in_session("s", "portal", "https://portal.example.com/").await.unwrap();
+    assert_eq!(pw, secret);
+}
+
+#[tokio::test]
+async fn login_is_refused_on_any_other_origin_without_repeating_the_page_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new()));
+    vault.add("portal", login_entry("https://portal.example.com"), "pw").await.unwrap();
+    vault.set_ephemeral("s", "temp", login_entry("https://portal.example.com"), "pw".into()).unwrap();
+
+    for page in [
+        "https://login.portal.example.com/",       // subdomain
+        "https://example.com/",                     // parent domain
+        "https://portal.example.com.evil.test/",    // look-alike host
+        "https://portal-example.com/",              // look-alike host
+        "https://portal.example.com:8443/",         // another port
+        "http://portal.example.com/",               // http instead of https
+        "https://portal.example.com@evil.test/",    // the origin as userinfo
+        "ftp://portal.example.com/",
+        "not a url",
+    ] {
+        for entry in ["portal", "temp"] {
+            let checked = vault.check_login_for_origin(Some("s"), entry, page).unwrap_err().to_string();
+            let loaded = vault.login_for_origin_in_session("s", entry, page).await.unwrap_err().to_string();
+            for message in [checked, loaded] {
+                assert!(message.contains("bound to `https://portal.example.com`"), "{page}: {message}");
+                for part in ["evil.test", "login.portal", "portal-example", "8443", "http://", "ftp", "not a url"] {
+                    assert!(!message.contains(part), "{page}: the page's address is in the refusal: {message}");
+                }
+            }
+        }
+    }
+    // The default port written out is the same origin.
+    assert!(vault.check_login_for_origin(Some("s"), "portal", "https://PORTAL.example.com:443/a?b#c").is_ok());
 }
