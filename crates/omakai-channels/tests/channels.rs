@@ -705,6 +705,25 @@ async fn a_message_past_the_queue_limit_is_reported_not_dropped() {
 }
 
 #[tokio::test]
+async fn what_is_sent_after_stop_runs_once_the_stopped_turn_is_gone() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Both arrive before the stopped turn has ended: the second is for afterwards.
+    s.say("stop");
+    s.say("do this instead");
+    assert_eq!(s.next().await, "Stopping.");
+    // Whatever the stopped turn last said is not sent as an answer: only that it ended.
+    assert_eq!(s.next().await, "Stopped.");
+    assert_eq!(s.next().await, "echo: do this instead");
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "a stopped turn takes nothing more");
+    let prompts: Vec<String> = s.daemon.prompts.lock().unwrap().iter().map(|p| p.text.clone()).collect();
+    assert_eq!(prompts, ["wait", "do this instead"]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
 async fn a_bare_yes_with_no_question_waiting_stays_out_of_the_turn() {
     let mut s = start(false);
     *s.daemon.accept_steers.lock().unwrap() = true;
@@ -1771,7 +1790,10 @@ async fn the_typing_mark_rests_while_an_approval_waits_however_long() {
     for prompt_fails in [false, true] {
         let mut t = Typing::start(None, prompt_fails);
         t.say("change it slowly");
-        if !prompt_fails {
+        if prompt_fails {
+            // The chat is told a question waits that it cannot be shown.
+            assert!(t.next().await.contains("Answer it on the computer"));
+        } else {
             assert!(t.next().await.contains("Allow this?"));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -59,6 +59,9 @@ struct Conversation {
     /// when the loop began. A flag and not a mode, so a chat message has nothing to set
     /// that could make the channel ask less.
     asks_again: bool,
+    /// What was sent after `stop`, while the stopped turn was still ending. It runs once
+    /// the turn is gone: a stop clears what waited before it, not what was said after it.
+    after_stop: VecDeque<String>,
 }
 
 enum Note {
@@ -419,7 +422,14 @@ impl Runner {
                 running.pending_steers.clear();
                 conv.queued_commands.clear();
                 conv.fallback_prompts.clear();
+                conv.after_stop.clear();
                 let _ = self.say("Stopping.").await;
+            } else if running.cancel.is_cancelled() {
+                // The turn was told to stop and has not ended yet. It takes nothing more,
+                // and its queues are cleared when it ends: this is kept for after that.
+                if self.has_room(conv.after_stop.len()).await {
+                    conv.after_stop.push_back(text.to_string());
+                }
             } else if is_answer_word(word) {
                 // No question is waiting, so this answers nothing, and a bare yes or no
                 // means nothing to the model either: it stays out of the turn.
@@ -732,13 +742,31 @@ impl Runner {
                         approval.summary, approval.reason
                     ),
                 };
-                let sent = match self.channel.send_approval(&approval.id, &prompt).await {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        tracing::warn!(channel = %self.name, "could not send approval prompt: {e}");
-                        Err(e)
+                let mut sent = self.channel.send_approval(&approval.id, &prompt).await.map_err(|e| {
+                    tracing::warn!(channel = %self.name, "could not send approval prompt: {e}");
+                });
+                // A long command makes a question the service refuses whole. It is sent
+                // again in parts, each as the question is (unconverted, with its way to
+                // answer), so the person reads all of it: cut short, it would ask about a
+                // command nobody saw.
+                let parts = split_message(&prompt, self.channel.max_len());
+                if sent.is_err() && parts.len() > 1 {
+                    sent = Ok(());
+                    for part in &parts {
+                        if let Err(e) = self.channel.send_approval(&approval.id, part).await {
+                            tracing::warn!(channel = %self.name, "could not send approval prompt in parts: {e}");
+                            sent = Err(());
+                            break;
+                        }
                     }
-                };
+                }
+                if sent.is_err() {
+                    // Without this the chat saw nothing, a "yes" was answered "Still
+                    // working", and the turn waited for good.
+                    let _ = self
+                        .say("A step needs your answer, and the question could not be sent here. Answer it on the computer, or send stop to cancel.")
+                        .await;
+                }
                 if sent.is_ok() {
                     // Drain any messages queued before the prompt finished sending (including while
                     // rate-paced) so an earlier "yes" cannot approve a command the user never saw,
@@ -884,6 +912,14 @@ impl Runner {
                     Ok(Reply::Turn { stopped: omakai_proto::StopReason::Cancelled, .. })
                 );
                 match result {
+                    // A stopped turn has no answer: what it holds is the last thing the
+                    // model said before the stop, which the chat was already sent or which
+                    // was never meant as one. The chat is told the turn is gone, whether
+                    // it or the computer stopped it.
+                    Ok(Reply::Turn { session, .. }) if was_cancelled || stopped_cancelled => {
+                        self.remember(&session);
+                        let _ = self.say("Stopped.").await;
+                    }
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
                         let text = text.trim();
@@ -899,9 +935,11 @@ impl Runner {
                     conv.live_link_sent = false;
                 }
                 if was_cancelled || stopped_cancelled {
-                    // A stop ends everything that was waiting; "Stopping." said so.
-                    conv.queued_commands.clear();
+                    // A stop ends everything that was waiting; "Stopping." said so. What
+                    // was sent after the stop was meant for afterwards, and runs now.
                     conv.fallback_prompts.clear();
+                    conv.queued_commands = std::mem::take(&mut conv.after_stop);
+                    self.drain_queued_commands(turn, conv, inbox, notes).await;
                 } else if !ok_turn {
                     // Whatever failed would most likely fail again, so nothing more is run.
                     let waiting = !returned.is_empty() || !leftover_steers.is_empty() || !conv.fallback_prompts.is_empty() || !conv.queued_commands.is_empty();
