@@ -15,6 +15,7 @@ Browser tools (`browser__*`) are deferred behind `find_tools` and `call_tool`, s
 | `browser__type` | Always ask | Enter text into an input/textarea, optionally submitting |
 | `browser__press` | Always ask | Scroll (`down`, `up`, `top`, `bottom`) or press a key (`Enter`, `Tab`, `Escape`, ...) |
 | `browser__history` | Always ask | Go `back`, `forward`, `reload`, or `switch` / `close` a tab |
+| `browser__close_live` | Ask | Close the live view of a channel conversation once the browser task is finished (see [Channels](channels.md)) |
 
 Navigation to non-web schemes (`file://`, `javascript:`, `data:`, `chrome://`, etc.), URLs with embedded credentials (`user@host`), and the browser's own CDP port is always refused, under any spelling of this machine's address (`localhost`, names under `.localhost`, loopback and `0.0.0.0` addresses). The same check runs on the address a tab ends up on after a redirect, click, form submit, key press, reload or history step: if that is the CDP port, the tool reports an error, returns nothing from the page and moves the tab to `about:blank`. A tab found on that address is not read, clicked or typed into; it can only be left or closed. Every click/type verifies the live page URL (and cached `ref` tag, label, and link target) in an isolated world right before acting; every press/history action verifies the live page host right before acting. Uncached refs, bare selectors without a known page, and key/history actions without a known page are refused.
 

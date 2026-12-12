@@ -49,7 +49,6 @@ The snapshot lists elements as `[1] a "Docs" -> https://...`, `[2] input[search]
 - Go back, forward, or reload: `call_tool: browser__history {"action": "back"}`
 - Switch to a tab: `call_tool: browser__history {"action": "switch", "tab_id": "<id>"}`
 - Close a tab: `call_tool: browser__history {"action": "close", "tab_id": "<id>"}`
-- Close the live viewer once the browser task is completely done: `call_tool: browser__close_live {}` (skip this if the user still needs to take control, solve a CAPTCHA, or guide a next step)
 
 ## Rules
 

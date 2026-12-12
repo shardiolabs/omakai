@@ -847,5 +847,98 @@ async fn another_conversation_using_the_browser_closes_previous_idle_live_link()
     live.server.close_other_sessions(None);
     assert_eq!(live.get(&url_b).await, 403, "desktop browser activity must close idle channel links");
 
+    // A channel in the middle of a turn keeps its link whoever else uses the browser.
+    let (_cancel_c, url_c) = live.turn("whatsapp", true);
+    live.server.close_other_sessions(None);
+    live.server.close_other_sessions(Some("telegram"));
+    assert_eq!(live.get(&url_c).await, 200, "a running turn's link is not closed by another conversation");
+
+    live.server.shutdown().await;
+}
+
+#[test]
+fn a_new_turn_gives_a_link_more_time_but_never_past_its_maximum_age() {
+    let made = Instant::now();
+    assert_eq!(extended_expiry(made, made), made + TOKEN_TTL);
+    let an_hour_in = made + Duration::from_secs(60 * 60);
+    assert_eq!(extended_expiry(made, an_hour_in), an_hour_in + TOKEN_TTL);
+    let near_the_end = made + LINK_MAX_AGE - Duration::from_secs(60);
+    assert_eq!(extended_expiry(made, near_the_end), made + LINK_MAX_AGE);
+    assert_eq!(extended_expiry(made, made + LINK_MAX_AGE * 2), made + LINK_MAX_AGE);
+}
+
+#[tokio::test]
+async fn a_link_kept_open_by_chatting_still_ends_at_its_maximum_age() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    let made = lock(&live.server.shared.turns)[0].link.as_ref().unwrap().created_at;
+    let expiry = |live: &Live| lock(&live.server.shared.turns)[0].link.as_ref().map(|l| l.expires_at);
+
+    // The owner writes every ten minutes, all day: each turn finds the link still open.
+    let every = Duration::from_secs(10 * 60);
+    let mut at = made + every;
+    while at < made + LINK_MAX_AGE {
+        live.server.turn_ended("phone");
+        live.server.turn_started_at("phone", CancellationToken::new(), true, at);
+        assert_eq!(live.server.viewer_url("phone").as_deref(), Some(url.as_str()));
+        assert!(expiry(&live).unwrap() <= made + LINK_MAX_AGE, "no turn moves the link past its maximum age");
+        at += every;
+    }
+    assert_eq!(expiry(&live), Some(made + LINK_MAX_AGE));
+
+    // The first turn after that ends the session; the next picture carries a new link.
+    live.server.turn_ended("phone");
+    live.server.turn_started_at("phone", CancellationToken::new(), true, made + LINK_MAX_AGE);
+    assert_eq!(live.get(&url).await, 403, "the old link is dead");
+    let fresh = live.server.viewer_url("phone").unwrap();
+    assert_ne!(fresh, url);
+    assert_eq!(live.get(&fresh).await, 200);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_an_idle_view_from_the_page_clears_the_last_frame() {
+    let live = start();
+    let (_cancel, url) = live.turn("phone", true);
+    live.server.turn_ended("phone");
+    let shot = Preview { title: "Example Domain".into(), host: "example.org".into(), jpeg: vec![0xff, 0xd8, 0xff] };
+    live.server.shared.frames_tx.send_modify(|f| f.preview = Some(shot));
+
+    assert_eq!(live.post(&format!("{url}/stop"), json!({})).await, 200);
+    assert!(live.server.shared.frames_rx.borrow().preview.is_none(), "the next conversation must not open on this page");
+    assert_eq!(live.get(&url).await, 403);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn turns_and_the_control_watchdog_never_wait_on_each_other() {
+    let live = start();
+    let shared = live.server.shared.clone();
+    let server = live.server.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let watchdog = {
+        let (shared, done) = (shared.clone(), done_tx.clone());
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                *lock(&shared.control) = Some(Control { owner: "phone".into(), seen: Instant::now(), acted: false });
+                shared.expire_control(CONTROL_IDLE);
+            }
+            let _ = done.send(());
+        })
+    };
+    let turns = std::thread::spawn(move || {
+        for n in 0..20_000 {
+            let owner = if n % 2 == 0 { "phone" } else { "tablet" };
+            server.turn_started(owner, CancellationToken::new(), true);
+            server.turn_ended(owner);
+            server.close_other_sessions(None);
+        }
+        let _ = done_tx.send(());
+    });
+    for _ in 0..2 {
+        done_rx.recv_timeout(Duration::from_secs(30)).expect("both loops finish: no path holds one lock while waiting for the other");
+    }
+    watchdog.join().unwrap();
+    turns.join().unwrap();
     live.server.shutdown().await;
 }

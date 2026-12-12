@@ -69,6 +69,8 @@ struct Daemon {
     live_viewer_active: Mutex<bool>,
     /// The channel turns the live view was told about, as they began and ended.
     live_turns: Mutex<Vec<String>>,
+    /// A live view is open for the channel: a turn began and its session was not ended.
+    live_open: Mutex<bool>,
     /// Channel names whose live-view conversation sessions were explicitly ended.
     ended_sessions: Mutex<Vec<String>>,
     /// Secret entry URL offered for `vault__request` during tests.
@@ -193,6 +195,7 @@ impl Host for Daemon {
 
     fn browser_turn_started(&self, channel: &str, _cancel: CancellationToken, may_control: bool) {
         self.live_turns.lock().unwrap().push(format!("started {channel} control={may_control}"));
+        *self.live_open.lock().unwrap() = true;
     }
 
     fn browser_turn_ended(&self, channel: &str) {
@@ -201,13 +204,15 @@ impl Host for Daemon {
 
     fn browser_session_ended(&self, channel: &str) {
         self.ended_sessions.lock().unwrap().push(channel.to_string());
+        *self.live_open.lock().unwrap() = false;
     }
 
-    fn browser_live_url(&self, channel: &str) -> Option<String> {
-        // As the daemon does: a link only while a turn of that channel runs.
-        let turns = self.live_turns.lock().unwrap();
-        let running = turns.last().is_some_and(|last| last.starts_with(&format!("started {channel} ")));
-        (*self.offer_live.lock().unwrap() && running).then(|| format!("https://box.example/s/turn{}", turns.len()))
+    fn browser_live_url(&self, _channel: &str) -> Option<String> {
+        // As the daemon does: one link from the conversation's first turn until its live
+        // view is ended, between turns too.
+        let open = *self.live_open.lock().unwrap();
+        let ended = self.ended_sessions.lock().unwrap().len();
+        (*self.offer_live.lock().unwrap() && open).then(|| format!("https://box.example/s/view{ended}"))
     }
 
     fn browser_has_live_viewer(&self, _channel: &str) -> bool {
@@ -312,25 +317,54 @@ async fn a_page_the_agent_changes_is_shown_and_the_last_one_before_the_answer() 
 }
 
 #[tokio::test]
-async fn the_link_to_the_live_view_is_for_the_running_turn_only() {
+async fn the_live_link_rides_on_every_picture_until_the_page_is_opened() {
     let mut s = start(false);
     *s.daemon.offer_live.lock().unwrap() = true;
     s.say("browse on");
-    // When a live browser session is active, the chat gets one preview card carrying the live
-    // link and skips further static page snapshots while that live session stays open.
-    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/turn1>");
+    // Nobody opened the link, so the chat keeps getting pictures, each carrying it: the
+    // page the agent opened, and the page its click led to just before the answer.
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/view1>");
+    assert_eq!(s.next().await, "[picture, 3 bytes] Example Domain\nexample.org <https://box.example/s/view1>");
     assert_eq!(s.next().await, "echo: browse on");
-    assert_eq!(*s.daemon.pictures.lock().unwrap(), 1, "only the initial preview card with the live link");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 2);
     assert_eq!(*s.daemon.live_turns.lock().unwrap(), ["started test control=true", "ended test"]);
     // A turn that never opens a page still ends its live view turn.
     s.say("hello");
     assert_eq!(s.next().await, "echo: hello");
     assert_eq!(s.daemon.live_turns.lock().unwrap().len(), 4);
+    // A later turn of the same conversation is shown too.
+    s.say("browse");
+    assert!(s.next().await.starts_with("[picture, 3 bytes]"));
+    assert!(s.next().await.starts_with("[picture, 3 bytes]"));
+    assert_eq!(s.next().await, "echo: browse");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 4);
     // Sending /new ends the conversation's live browser session immediately.
     s.say("/new");
     assert_eq!(s.next().await, "Started a new conversation.");
     assert!(s.daemon.ended_sessions.lock().unwrap().iter().any(|c| c == "test"));
     s.stop.cancel();
+}
+
+#[tokio::test]
+async fn an_idle_stop_or_cancel_goes_to_the_model_when_no_live_link_was_sent() {
+    // Live view on, but this conversation never browsed: no link reached the chat.
+    let mut s = start(false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("hello");
+    assert_eq!(s.next().await, "echo: hello");
+    let ended = s.daemon.ended_sessions.lock().unwrap().len();
+    s.say("cancel");
+    assert_eq!(s.next().await, "echo: cancel", "an answer to the model's question is passed on");
+    s.say("stop");
+    assert_eq!(s.next().await, "echo: stop");
+    assert_eq!(s.daemon.ended_sessions.lock().unwrap().len(), ended, "no live view was closed");
+
+    // The same on a channel that shows no pictures at all.
+    let mut plain = start_with(false, false);
+    plain.say("cancel");
+    assert_eq!(plain.next().await, "echo: cancel");
+    s.stop.cancel();
+    plain.stop.cancel();
 }
 
 #[tokio::test]
@@ -1807,10 +1841,13 @@ async fn skips_chat_snapshots_while_live_viewer_is_active() {
 async fn idle_stop_closes_open_live_browser_view_without_starting_a_turn() {
     let mut s = start_with(false, true);
     *s.daemon.offer_live.lock().unwrap() = true;
-    *s.daemon.live_viewer_active.lock().unwrap() = true;
 
+    // The chat is sent the link on a picture, and the person opens it.
     s.say("browse");
+    assert!(s.next().await.ends_with("<https://box.example/s/view1>"));
+    assert!(s.next().await.ends_with("<https://box.example/s/view1>"));
     assert_eq!(s.next().await, "echo: browse");
+    *s.daemon.live_viewer_active.lock().unwrap() = true;
     let before = s.daemon.ended_sessions.lock().unwrap().len();
     let turns_before = s.daemon.prompts.lock().unwrap().len();
 
@@ -1819,6 +1856,9 @@ async fn idle_stop_closes_open_live_browser_view_without_starting_a_turn() {
     assert_eq!(s.next().await, "Closed the live browser view.");
     assert_eq!(s.daemon.ended_sessions.lock().unwrap().len(), before + 1);
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), turns_before);
+    // The link is gone, so the next `stop` is a message like any other.
+    s.say("stop");
+    assert_eq!(s.next().await, "echo: stop");
     s.stop.cancel();
 }
 
