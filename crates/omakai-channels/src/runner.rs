@@ -76,10 +76,11 @@ struct Turn {
 
 /// The browser tools after which the page may look different. Reading a page changes
 /// nothing, so it sends no picture.
-const PAGE_CHANGING: [&str; 5] = [
+const PAGE_CHANGING: [&str; 6] = [
     "browser__navigate",
     "browser__click",
     "browser__type",
+    "browser__fill_login",
     "browser__press",
     "browser__history",
 ];
@@ -919,6 +920,7 @@ fn browser_activity_label(tool: &str, summary: &str) -> String {
         }
         "browser__click" => "Clicking on page...".into(),
         "browser__type" => "Typing on page...".into(),
+        "browser__fill_login" => "Signing in...".into(),
         "browser__press" => {
             if summary.contains("scroll") {
                 "Scrolling page...".into()
