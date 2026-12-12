@@ -70,9 +70,9 @@ Just say so:
 
 Omakai writes `~/.config/omakai/skills/publish-blog/SKILL.md` and uses it in new chats.
 
-Before it writes, it asks, every time and also with yolo on. The question shows the skill's name, its whole description and its body (the first 1,500 characters of a long one, with the number left out), and says when it replaces a skill you have. Read it: a skill is instructions that later chats follow.
+Before it writes, it asks, every time and also with yolo on. The question shows the skill's name, its whole description and its body, and says when it replaces a skill you have. Read it: a skill is instructions that later chats follow.
 
-Only the skills that ship with Omakai are taken on trust. Loading any other skill (your own, one from `~/.agents/skills`, an installed one, Omarchy's) counts as reading text from outside: for the rest of that session, changes are asked about even with yolo on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)).
+A body of up to 1,500 characters is shown whole. A longer one is cut there, and the question says how many characters are not shown. A skill written that way was approved without being read in full, so loading it counts as reading text from outside: for the rest of that session, changes are asked about even with yolo on, the same as after MCP output (see `ask_after_untrusted` in [configuration](configuration.md)). Once you have read the file, delete `.not-shown-in-full` in the skill's folder (`~/.config/omakai/skills/<name>/`) and it is trusted like any skill you wrote. Skills you write or install yourself, and the ones that ship with Omakai, never have this effect.
 
 ## Write one by hand
 

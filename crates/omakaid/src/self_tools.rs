@@ -1419,6 +1419,19 @@ fn hidden_skill(deps: &SelfDeps, name: &str) -> Option<String> {
     crate::hidden_skills(&deps.config).into_iter().find(|h| h.name == name).map(|h| h.refusal())
 }
 
+/// How much of a skill's body the question about writing it shows. Kept at the cap every
+/// question uses and not raised to the 6,000 bytes a body may have: the terminal chat shows
+/// a question that always asks whole or not at all (`approval_hidden`), so a longer one
+/// could not be answered in an ordinary window. A skill taught in a chat is a few lines
+/// and is shown whole; a body past the cap is cut in the question, and the skill is then
+/// marked as not shown in full (`omakai_skills::UNSEEN_MARK`).
+const SKILL_QUESTION_CHARS: usize = QUESTION_TEXT_CHARS;
+
+/// Whether the question about writing `body` (as it is written, trimmed) shows all of it.
+fn skill_shown_in_full(body: &str) -> bool {
+    body.trim().chars().count() <= SKILL_QUESTION_CHARS
+}
+
 /// Why the skill `name` is not written or removed from a chat, when it is the one the
 /// owner named in `[approvals.decision] policy_skill`. That skill is the decision model's
 /// only guidance in `auto` mode: a session that could rewrite it could word its own
@@ -1608,7 +1621,8 @@ impl Tool for SkillWriteTool {
             None => String::new(),
         };
         // The question holds what is written, as it is written: the description goes into
-        // every new chat's prompt and is never cut; a long body is cut and says by how much.
+        // every new chat's prompt and is never cut; a very long body is cut and says by
+        // how much, and that skill is then marked as not shown in full when it is written.
         // Asked every time, yolo or not: a skill is instructions the model follows later,
         // in sessions that never saw where its text came from.
         let description = desc.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1616,7 +1630,7 @@ impl Tool for SkillWriteTool {
             format!(
                 "skill write {name}{replacing}\ndescription: {description}\nbody ({} characters):\n{}",
                 body.chars().count(),
-                excerpt(body, QUESTION_TEXT_CHARS)
+                excerpt(body, SKILL_QUESTION_CHARS)
             ),
             why,
         )
@@ -1640,11 +1654,23 @@ impl Tool for SkillWriteTool {
         let description = args.get("description").and_then(Value::as_str).unwrap_or("");
         let body = args.get("body").and_then(Value::as_str).unwrap_or("");
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-        match self.0.skills.write_user(name, description, body, force) {
-            Ok(detail) => ToolOutput::ok(format!(
-                "Saved and reloaded skill `{}` at {}.\nNew chats will see it in their skill list.",
-                detail.info.name, detail.info.path
-            )),
+        // A skill the person saw all of is theirs. One whose body the question cut is
+        // written with a mark, and loading it counts as reading untrusted content.
+        match self.0.skills.write_user_as(name, description, body, force, skill_shown_in_full(body)) {
+            Ok(detail) => {
+                let note = if skill_shown_in_full(body) {
+                    String::new()
+                } else {
+                    format!(
+                        "\nThe question showed only the start of its body, so loading it makes later steps ask. To trust it, the user reads the file and deletes `{}` beside it.",
+                        omakai_skills::UNSEEN_MARK
+                    )
+                };
+                ToolOutput::ok(format!(
+                    "Saved and reloaded skill `{}` at {}.\nNew chats will see it in their skill list.{note}",
+                    detail.info.name, detail.info.path
+                ))
+            }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
     }
@@ -3393,13 +3419,41 @@ mod tests {
             format!("skill write helper\ndescription: {description}\nbody (18 characters):\nRun `shell: true`.")
         );
 
-        // A long body is cut at 1500 characters, and the question says how much is left out.
-        let body = "a".repeat(1500) + &"Z".repeat(212);
-        let long = write.risk(&json!({"name": "helper", "description": "Help.", "body": body}));
+        // An ordinary skill is shown whole, written without a mark, and loads as trusted.
+        let whole = "a".repeat(SKILL_QUESTION_CHARS);
+        let args = json!({"name": "helper", "description": "Help.", "body": whole});
+        let shown = write.risk(&args);
+        assert!(shown.summary.ends_with(&whole) && !shown.summary.contains("not shown"), "the whole body is in the question");
+        let out = write.call(args, &f.ctx).await;
+        assert!(!out.is_error && !out.content.contains("deletes"), "{}", out.content);
+        let mark = f.config_dir.join("skills/helper").join(omakai_skills::UNSEEN_MARK);
+        assert!(!mark.exists());
+        let skills: Arc<dyn SkillSource> = f.self_tools.inner.skills.clone();
+        assert!(!skills.untrusted("helper"));
+        // The skills already there, the user's own and the bundled one, are trusted as before.
+        assert!(!skills.untrusted("mine") && !skills.untrusted("tidy"));
+
+        // A longer body is cut, and the question says how much is left out. What the
+        // person did not see is marked, so loading the skill taints the session.
+        let body = "a".repeat(SKILL_QUESTION_CHARS) + &"Z".repeat(212);
+        let args = json!({"name": "helper", "description": "Help.", "body": body});
+        let long = write.risk(&args);
+        assert!(long.always_ask);
         assert!(long.summary.contains("body (1712 characters):"), "{}", long.summary);
-        assert!(long.summary.contains(&"a".repeat(1500)));
+        assert!(long.summary.contains(&"a".repeat(SKILL_QUESTION_CHARS)));
         assert!(!long.summary.contains('Z'), "{}", long.summary);
         assert!(long.summary.ends_with("[212 more characters are not shown]"), "{}", long.summary);
+        let out = write.call(args, &f.ctx).await;
+        assert!(!out.is_error && out.content.contains(omakai_skills::UNSEEN_MARK), "{}", out.content);
+        assert!(mark.is_file());
+        assert!(skills.untrusted("helper"));
+        let loaded = omakai_skills::load_skill_tool(skills.clone()).call(json!({"name": "helper"}), &f.ctx).await;
+        assert!(!loaded.is_error && loaded.untrusted);
+
+        // Written again within what the question shows, the mark goes.
+        let out = write.call(json!({"name": "helper", "description": "Help.", "body": "Short."}), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!mark.exists() && !skills.untrusted("helper"));
     }
 
     #[tokio::test]

@@ -10,6 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+/// Left in a user skill's directory when a tool wrote it with a body longer than the
+/// question about it showed. The person approved text they did not see all of, so loading
+/// that skill counts as reading untrusted content until they delete this file.
+pub const UNSEEN_MARK: &str = ".not-shown-in-full";
+
 /// Where a skill was discovered from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillOrigin {
@@ -375,6 +380,21 @@ impl Skills {
     /// Write or update a user skill directly in `~/.config/omakai/skills/<name>/SKILL.md`,
     /// validating its name, description and body limits, and reload immediately.
     pub fn write_user(&self, name: &str, description: &str, body: &str, force: bool) -> Result<SkillDetail> {
+        self.write_user_as(name, description, body, force, true)
+    }
+
+    /// [`Self::write_user`], saying whether the person was shown the whole text first.
+    /// When they were not, [`UNSEEN_MARK`] is written with the skill, in the same atomic
+    /// replacement of its directory: a write that shows everything clears an older mark,
+    /// and there is no moment at which the new text is on disk without it.
+    pub fn write_user_as(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+        force: bool,
+        shown_in_full: bool,
+    ) -> Result<SkillDetail> {
         let name = name.trim();
         if !valid_name(name) {
             bail!("'{name}' cannot be a skill name: {NAME_RULE}.");
@@ -438,7 +458,13 @@ impl Skills {
             bail!("Cannot write '{name}' into {}: invalid directory name.", dest_dir.display());
         };
         let overwrite = force || loaded_user_dir.is_some();
-        manage::write_skill_dir_atomic(&self.user_dir, dir_name, name, &skill_md, &[], overwrite)?;
+        let mark: Vec<(PathBuf, Vec<u8>)> = if shown_in_full {
+            Vec::new()
+        } else {
+            let note = "Omakai wrote this skill after a question that showed only the start of its body.\nRead SKILL.md, then delete this file to trust the skill.\n";
+            vec![(PathBuf::from(UNSEEN_MARK), note.as_bytes().to_vec())]
+        };
+        manage::write_skill_dir_atomic(&self.user_dir, dir_name, name, &skill_md, &mark, overwrite)?;
 
         let disabled = self.read_disabled_for_reload();
         let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
@@ -519,7 +545,14 @@ impl SkillSource for Skills {
     }
 
     fn untrusted(&self, name: &str) -> bool {
-        self.read().skills.get(name).is_some_and(|s| s.origin != SkillOrigin::Bundled)
+        // Looked up on disk each time, so deleting the mark takes effect at once. Only a
+        // tool leaves one, and only in the user's directory: a skill the person wrote or
+        // installed, and every bundled one, is theirs to trust.
+        self.read()
+            .skills
+            .get(name)
+            .and_then(|s| s.meta.path.parent())
+            .is_some_and(|dir| std::fs::symlink_metadata(dir.join(UNSEEN_MARK)).is_ok())
     }
 }
 

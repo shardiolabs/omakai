@@ -126,6 +126,16 @@ pub fn age(now: i64, then: i64) -> String {
     }
 }
 
+/// A tool's summary as one line: its first line, with `…` when more lines follow. The
+/// summary of a write holds the whole text for the approval question; where a step is
+/// only named (the chat's tool line, one-shot notes, a trigger's log) it must not spill
+/// over the screen.
+pub fn one_line(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    if lines.next().is_some() { format!("{first} …") } else { first.to_string() }
+}
+
 pub fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
 }
@@ -441,6 +451,14 @@ pub fn site_rows(sites: &[SiteInfo], now: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_summary_of_several_lines_is_named_by_its_first() {
+        assert_eq!(one_line("omarchy theme set nord"), "omarchy theme set nord");
+        assert_eq!(one_line("skill write helper\ndescription: Help.\nbody (9 characters):\n# Helper\n"), "skill write helper …");
+        assert_eq!(one_line("\n  shell cat <<EOF  \nline\nEOF"), "shell cat <<EOF …");
+        assert_eq!(one_line(""), "");
+    }
 
     #[test]
     fn skill_text_cannot_send_control_sequences_to_the_terminal() {

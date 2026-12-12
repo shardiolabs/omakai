@@ -88,8 +88,8 @@ impl Tool for LoadSkill {
         };
 
         match self.source.load(&meta.name) {
-            // A skill that did not ship with Omakai is stored text like any other: an
-            // earlier session may have written it, so reading it taints this one.
+            // A skill a tool wrote without the person seeing all of it is stored text
+            // like any other: reading it taints this session.
             Ok(body) => ToolOutput::ok(cut(body, &meta.path)).with_untrusted(self.source.untrusted(&meta.name)),
             Err(e) => ToolOutput::error(format!("Could not load the skill '{}': {e}", meta.name)),
         }

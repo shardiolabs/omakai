@@ -31,10 +31,10 @@ pub trait SkillSource: Send + Sync {
     fn approval_policy(&self, _name: &str) -> Option<String> {
         None
     }
-    /// Whether the text of `name` was written by someone other than Omakai: a skill the
-    /// user, a community or another program put on disk, which a session that had read
-    /// untrusted content may have written. Loading one taints the session, as reading
-    /// any stored text does. Skills that ship with Omakai are not.
+    /// Whether `name` holds text the person never saw: a skill a tool wrote with a body
+    /// longer than the question about it showed. Loading one taints the session, as
+    /// reading any stored text does. A skill that ships with Omakai, and one the person
+    /// wrote, installed or approved after seeing all of it, is theirs and is not.
     fn untrusted(&self, _name: &str) -> bool {
         false
     }

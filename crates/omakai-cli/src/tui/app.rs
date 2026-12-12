@@ -1696,6 +1696,9 @@ impl App {
                 Entry::Tool { tool, summary, done, preview, .. } => {
                     // The summary usually starts with the tool's name already.
                     let what = if summary.starts_with(tool.as_str()) { summary.clone() } else { format!("{tool} {summary}") };
+                    // A summary may hold several lines (a skill's whole text): the row names
+                    // the step, and the approval question is where all of it is read.
+                    let what = render::one_line(&what);
                     let (kind, mark, tail) = match done {
                         None => (Kind::Tool, '…', String::new()),
                         Some(true) => (Kind::Tool, '✓', String::new()),
@@ -1986,6 +1989,19 @@ mod tests {
         let mut idle = App::new(false, None);
         assert!(idle.on_key(key(KeyCode::Enter)).is_empty());
         assert!(!idle.busy());
+    }
+
+    #[test]
+    fn a_long_summary_of_several_lines_is_one_clipped_row() {
+        let (mut app, id) = running();
+        let summary = format!("skill write helper\ndescription: Help.\nbody (3000 characters):\n{}", "x".repeat(3000));
+        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "skill__write".into(), summary });
+        assert_eq!(texts(&app, 60), ["> set the theme", "", "… skill__write skill write helper …"]);
+        let long = format!("shell {}", "y".repeat(500));
+        event(&mut app, id, Event::ToolStarted { call_id: "c2".into(), tool: "shell".into(), summary: long });
+        let rows = texts(&app, 60);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[3].ends_with('…') && !rows[3].contains('\n') && rows[3].chars().count() <= 60, "{}", rows[3]);
     }
 
     #[test]
