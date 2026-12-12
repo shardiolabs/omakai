@@ -56,6 +56,11 @@ pub enum Call {
     },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
+    /// Hand a follow-up message to the running turn of a session, which reads it before its
+    /// next step. -> `Reply::Ok`; `not_found` when no desktop turn is running there and
+    /// `busy` when that turn already holds as many messages as it takes. Either way the
+    /// message was not taken and is still the client's to send.
+    Steer { session: String, text: String },
     /// Sessions started at the desktop, newest first; with `all`, also the ones channels
     /// and triggers started. A daemon from before `all` lists every session. -> `Reply::Sessions`
     SessionsList {
@@ -334,6 +339,19 @@ pub struct ErrorBody {
 pub enum Event {
     /// First event of a `prompt`: the session the turn runs in.
     Session { session: String },
+    /// A follow-up message sent while the turn was running was appended to the conversation.
+    /// When the model had just finished an answer, `answer` is that answer: the turn goes
+    /// on and its reply holds only the last one. Empty when the message was read between
+    /// two steps.
+    Steered {
+        text: String,
+        #[serde(default)]
+        answer: String,
+    },
+    /// A follow-up message the turn had accepted was not read after all (the turn failed,
+    /// or reached its last step). It is the client's again: send it as the next prompt or
+    /// tell the person.
+    SteerReturned { text: String },
     TextDelta { text: String },
     ReasoningDelta { text: String },
     ToolStarted { call_id: String, tool: String, summary: String },
@@ -935,5 +953,34 @@ mod tests {
         assert!(!glob("echo *(id)", "echo $(id)"));
         // Multi-wildcard mismatch must not backtrack exponentially.
         assert!(!glob("a*a*a*a*a*a*a*a*a*z", &"a".repeat(80)));
+    }
+
+    #[test]
+    fn steering_works_across_versions() {
+        let steer = Request { id: 9, call: Call::Steer { session: "s1".into(), text: "and tomorrow?".into() } };
+        let v: serde_json::Value = serde_json::from_str(&encode(&steer)).unwrap();
+        assert_eq!(v["method"], "steer");
+        assert_eq!(v["params"], serde_json::json!({"session": "s1", "text": "and tomorrow?"}));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), steer);
+
+        for event in [
+            Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() },
+            Event::Steered { text: "and tomorrow?".into(), answer: String::new() },
+            Event::SteerReturned { text: "too late".into() },
+        ] {
+            let frame = Frame::Event { id: 9, event };
+            assert_eq!(serde_json::from_str::<Frame>(&encode(&frame)).unwrap(), frame);
+        }
+        let v: serde_json::Value = serde_json::to_value(Event::SteerReturned { text: "too late".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "steer_returned", "text": "too late"}));
+
+        // A daemon from before `answer` sends the event without it: no answer to show.
+        let old: Event = serde_json::from_str(r#"{"type":"steered","text":"and tomorrow?"}"#).unwrap();
+        assert_eq!(old, Event::Steered { text: "and tomorrow?".into(), answer: String::new() });
+        // And a peer that knows more than this one may add a field to either.
+        let newer: Event = serde_json::from_str(r#"{"type":"steered","text":"t","answer":"a","later":1}"#).unwrap();
+        assert_eq!(newer, Event::Steered { text: "t".into(), answer: "a".into() });
+        let newer: Request = serde_json::from_str(r#"{"id":1,"method":"steer","params":{"session":"s1","text":"t","later":1}}"#).unwrap();
+        assert_eq!(newer.call, Call::Steer { session: "s1".into(), text: "t".into() });
     }
 }

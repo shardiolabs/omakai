@@ -153,6 +153,8 @@ Some servers offer more than tools: resources (files, notes or records to read) 
 
 The two list tools run without asking, like a tool the server marks read-only. Reading a resource or fetching a prompt asks for approval, because the model chooses the address or the arguments that are sent to the server. `always_ask` and `deny` apply to them too, under the names `list_resources`, `read_resource`, `list_prompts` and `get_prompt`. What they return is treated like any other MCP output: it is cut to the usual size, binary content is left out, and it counts as data from outside (see above).
 
+A server's tool is called `<name>__<tool>`. If that is the name of one of Omakai's own tools (a server named `trigger` with a tool `add` would be `trigger__add`), the server's tool is left out and the built-in one keeps the name. The server's other tools work as usual; give the server another name to reach the one that was left out.
+
 A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. A tool's read-only mark comes from the server, so it can change this way too: when it does, the daemon's log has a warning that names the tool. To keep a tool asking whatever the server says, put it in `always_ask`.
 
 ## When a server stops

@@ -69,6 +69,7 @@ disabled = []                  # skill names to leave out of new chats (updated 
 [spaces]
 tools = false                  # let the model read and write artifacts (the spaces skill and the space__ and artifact__ tools)
 artifact_server = true         # host the token-authenticated loopback preview server in omakaid
+remote_view = false            # let channels open artifacts over the live view's HTTPS address (`/spaces` in a chat); see channels.md
 
 [mcp]
 call_timeout_secs = 60
@@ -101,7 +102,7 @@ headless = false
 allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000           # max bytes returned by one browser tool call
-tailscale = false              # offer channels a live view of the browser on your tailnet, and with the vault on a form to enter a secret (or `omakaid --tailscale`)
+tailscale = false              # offer channels a live view of the browser on your tailnet, with the vault on a form to enter a secret, and with `[spaces] remote_view` on the artifact viewer (or `omakaid --tailscale`)
 tailscale_port = 8443          # HTTPS port `tailscale serve` uses for it
 live_bind = ""                 # where the live view listens: a loopback address, 127.0.0.1:18443 when empty
 live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on

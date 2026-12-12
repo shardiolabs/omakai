@@ -13,11 +13,11 @@ pub(crate) struct Parsed {
     pub body: String,
 }
 
-pub(crate) const NAME_RULE: &str =
+pub const NAME_RULE: &str =
     "a skill name is lowercase letters, digits and single hyphens, at most 64 characters (example: my-skill)";
 
 /// The Agent Skills naming rule. The name is also a directory name and what the model types.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

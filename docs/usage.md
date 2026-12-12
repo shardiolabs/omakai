@@ -4,7 +4,7 @@
 
 **Bar widget.** Click the cube in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval mode, the sleep switch, and your triggers.
 
-**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
+**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. `Enter` while an answer is running adds what you typed to it: the model reads it before its next step, and a message that came too late for that runs as the next one. A command typed meanwhile waits and runs when the answer ends, as does anything typed after it; `/help`, `/status`, `/doctor`, `/cancel` and `/quit` run at once. `/cancel` while an answer is running stops this session's answer only, and drops what was waiting. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
 
 ## Slash commands
 
@@ -33,6 +33,20 @@ A line that starts with `/` is a command, in the chat and in the widget. Every `
 **One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
+
+## Built-in management tools
+
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
+
+- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+- **Changing** asks first: `model__keep`, `site__remove`, `skill__write`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
+- **Asked every time, even with yolo on:** `trigger__add`, `trigger__run`, removing a skill, a trigger or an MCP server, replacing a skill that already exists, and `channel__send_image` and `channel__send_file`.
+
+The question shows everything the call will do. For a trigger that is its schedule, its action, its whole `when` command, its condition, the commands it may run unattended, its Space, the channel it sends to, and whether it replaces a trigger you already have. A trigger whose `when` or `command` the shell rules refuse (anything as root, for example) is not added. For a file or an image it is the full path of the file that will be uploaded, with links followed, and the chat it goes to.
+
+Some files are never sent to a chat: anything in Omakai's own config and state directories, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, keyrings, browser profiles, a key file named in the configuration, and any file named `.env` or ending in `.pem` or `.key`. Send those yourself if you mean to.
+
+None of the changing tools runs from a trigger or from a read-only channel. Actions that stop the answering model or change what is asked (`omakai model use`, `omakai daemon restart`, `omakai yolo`, `omakai channel add/approvals`, `omakai mcp add/login/secret`) stay yours to run.
 
 ## Approvals
 

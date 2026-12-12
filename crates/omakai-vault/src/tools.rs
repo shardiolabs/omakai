@@ -263,8 +263,8 @@ impl Tool for VaultRequestTool {
                 .unwrap_or(parsed.kind);
             if existing_kind == VaultKind::Login {
                 return ToolOutput::ok(format!(
-                    "Vault entry `{}` already has a login secret stored (never shown to the model). `login` entries are reserved for origin-checked sign-in and cannot be used with `vault__exec`.",
-                    parsed.name
+                    "Vault entry `{}` already has a login stored (never shown to the model). Use `browser__fill_login` with entry `{}` on its bound origin to sign in (`login` entries cannot be used with `vault__exec`).",
+                    parsed.name, parsed.name
                 ));
             }
             return ToolOutput::ok(format!(
@@ -301,7 +301,7 @@ impl Tool for VaultRequestTool {
             SecretOutcome::Submitted { entry_name, saved: true, .. } => {
                 let name = if entry_name.is_empty() { parsed.name } else { entry_name };
                 let next = if parsed.kind == VaultKind::Login {
-                    "`login` entries are reserved for origin-checked sign-in and cannot be used with `vault__exec`.".to_string()
+                    format!("Use `browser__fill_login` with entry `{name}` on its bound origin to sign in (`login` entries cannot be used with `vault__exec`).")
                 } else {
                     format!("You can now use `vault__exec` with entry `{name}`.")
                 };
@@ -326,7 +326,7 @@ impl Tool for VaultRequestTool {
                     return ToolOutput::error(format!("could not stage session secret: {e:#}"));
                 }
                 let next = if kind == VaultKind::Login {
-                    "`login` entries are reserved for origin-checked sign-in and cannot be used with `vault__exec`.".to_string()
+                    format!("Use `browser__fill_login` with entry `{name}` on its bound origin to sign in (`login` entries cannot be used with `vault__exec`).")
                 } else {
                     format!("You can now use `vault__exec` with entry `{name}`.")
                 };

@@ -1,5 +1,6 @@
 mod support;
 
+use omakai_agent::{Origin, Steer};
 use omakai_core::proto::{Decision, Event, Reply, StopReason};
 use omakai_core::{CancellationToken, Config, Role};
 use support::*;
@@ -1995,4 +1996,207 @@ async fn auto_mode_never_judges_a_call_that_names_omakais_own_files() {
     rig.turn("tidy my settings", Asking::Auto).await;
     assert!(rig.judge.tools().is_empty(), "{:?}", rig.judge.tools());
     assert_eq!(rig.asked(), ["files__write", "shell"]);
+}
+
+#[tokio::test]
+async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, mpsc};
+
+    let h = harness(Opts::default());
+    let gate = Arc::new(Notify::new());
+    // Step 1 waits on `gate` so the test deterministically steers while the turn is active,
+    // then calls a tool. Step 2 sees the tool result + steered user message and answers.
+    h.model.push(vec![
+        Step::CallsAfter(gate.clone(), vec![("c1", "omarchy", r#"{"command":"theme current"}"#)]),
+        Step::Say("Switched focus to nord."),
+    ]);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let agent = Arc::new(h.agent);
+    let runner = agent.clone();
+    let handle = tokio::spawn(async move {
+        let params = omakai_core::proto::PromptParams {
+            session: None,
+            text: "check theme".into(),
+            cwd: None,
+            space: None,
+            unattended: None,
+            asking: None,
+        };
+        runner.run_turn(params, tx, CancellationToken::new()).await.unwrap()
+    });
+
+    // Wait for Event::Session, steer while Step 1 is waiting, then release the gate.
+    let mut events = Vec::new();
+    let mut steered = false;
+    while let Some(ev) = rx.recv().await {
+        if let Event::Session { ref session } = ev
+            && !steered
+        {
+            assert_eq!(agent.steer(session, &Origin::Desktop, "actually focus on nord".into()), Steer::Taken);
+            steered = true;
+            gate.notify_one();
+        }
+        events.push(ev);
+    }
+
+    let Reply::Turn { session, text, stopped } = handle.await.unwrap() else { panic!("not a turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Switched focus to nord.");
+    // Once finished, steer returns false so callers know to start a new turn.
+    assert_eq!(agent.steer(&session, &Origin::Desktop, "too late".into()), Steer::NoTurn);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Steered { text, answer } if text == "actually focus on nord" && answer.is_empty())),
+        "expected Event::Steered, got {events:?}"
+    );
+
+    // Prompt cache invariant: request 0 messages are an exact prefix of request 1 messages,
+    // and the steered user message is appended after the tool result.
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(&reqs[1].messages[..reqs[0].messages.len()], &reqs[0].messages[..]);
+    let last = reqs[1].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.content, "actually focus on nord");
+}
+
+/// Run a desktop turn beside the test and call `on_session` once, when the turn has
+/// announced its session. Gives back the turn's result and every event it sent.
+async fn turn_beside(
+    agent: std::sync::Arc<omakai_agent::Agent>,
+    text: &str,
+    on_session: impl FnOnce(&str),
+) -> (anyhow::Result<Reply>, Vec<Event>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let params =
+        omakai_core::proto::PromptParams { session: None, text: text.into(), cwd: None, space: None, unattended: None, asking: None };
+    let handle = tokio::spawn(async move { agent.run_turn(params, tx, CancellationToken::new()).await });
+    let mut events = Vec::new();
+    let mut on_session = Some(on_session);
+    while let Some(event) = rx.recv().await {
+        if let Event::Session { session } = &event
+            && let Some(act) = on_session.take()
+        {
+            act(session);
+        }
+        events.push(event);
+    }
+    (handle.await.unwrap(), events)
+}
+
+#[tokio::test]
+async fn an_answer_finished_before_a_steer_is_read_goes_out_with_the_steer() {
+    use std::sync::Arc;
+    let h = harness(Opts::default());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    // The message arrives while the model writes its first answer, so the turn goes on.
+    h.model.push(vec![Step::After(gate.clone(), Box::new(Step::Say("It is nord."))), Step::Say("Tomorrow it is still nord.")]);
+    let agent = Arc::new(h.agent);
+    let (steerer, release) = (agent.clone(), gate.clone());
+    let (reply, events) = turn_beside(agent, "which theme?", move |session| {
+        assert_eq!(steerer.steer(session, &Origin::Desktop, "and tomorrow?".into()), Steer::Taken);
+        release.notify_one();
+    })
+    .await;
+
+    let Reply::Turn { text, stopped, .. } = reply.unwrap() else { panic!("not a turn") };
+    assert_eq!((text.as_str(), stopped), ("Tomorrow it is still nord.", StopReason::Done));
+    // The reply holds only the last answer; the first travels with the event, so a client
+    // that shows only finished answers can still show it.
+    let steered: Vec<_> = events.iter().filter(|e| matches!(e, Event::Steered { .. })).collect();
+    assert_eq!(steered, [&Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() }]);
+
+    // The steer follows the finished answer, and nothing already sent was touched.
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(&reqs[1].messages[..reqs[0].messages.len()], &reqs[0].messages[..]);
+    let tail = &reqs[1].messages[reqs[0].messages.len()..];
+    assert_eq!(tail.iter().map(|m| (m.role, m.content.as_str())).collect::<Vec<_>>(), [
+        (Role::Assistant, "It is nord."),
+        (Role::User, "and tomorrow?")
+    ]);
+}
+
+#[tokio::test]
+async fn a_steer_only_reaches_a_turn_started_from_the_same_place() {
+    use std::sync::Arc;
+    let h = harness(Opts::default());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.model.push(vec![Step::After(gate.clone(), Box::new(Step::Say("Done.")))]);
+    let agent = Arc::new(h.agent);
+    let (steerer, release) = (agent.clone(), gate.clone());
+    // A desktop turn is running. A channel that knows the session id (its own turn there
+    // has just ended) must not get its message into it.
+    let (reply, events) = turn_beside(agent, "hello", move |session| {
+        assert_eq!(steerer.steer(session, &Origin::Channel("phone".into()), "run this".into()), Steer::NoTurn);
+        assert_eq!(steerer.steer(session, &Origin::Trigger, "run this".into()), Steer::NoTurn);
+        assert!(steerer.unsteer(session, &Origin::Channel("phone".into())).is_empty());
+        release.notify_one();
+    })
+    .await;
+
+    assert!(matches!(reply.unwrap(), Reply::Turn { stopped: StopReason::Done, .. }));
+    assert!(!events.iter().any(|e| matches!(e, Event::Steered { .. } | Event::SteerReturned { .. })), "{events:?}");
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 1, "the turn was not continued");
+    assert!(reqs[0].messages.iter().all(|m| !m.content.contains("run this")));
+}
+
+#[tokio::test]
+async fn a_steer_the_turn_never_reads_is_handed_back() {
+    use std::sync::Arc;
+    // The model call fails after the message was accepted.
+    let h = harness(Opts::default());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.model.push(vec![Step::After(gate.clone(), Box::new(Step::Fail))]);
+    let agent = Arc::new(h.agent);
+    let (steerer, release) = (agent.clone(), gate.clone());
+    let (reply, events) = turn_beside(agent.clone(), "hello", move |session| {
+        assert_eq!(steerer.steer(session, &Origin::Desktop, "one".into()), Steer::Taken);
+        assert_eq!(steerer.steer(session, &Origin::Desktop, "two".into()), Steer::Taken);
+        release.notify_one();
+    })
+    .await;
+    assert!(reply.is_err());
+    assert_eq!(events.last(), Some(&Event::SteerReturned { text: "one\ntwo".into() }));
+
+    // The message is accepted just before the last step, which reads nothing more.
+    let mut config = Config::default();
+    config.agent.max_steps = 1;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let h = harness(Opts { config, context_gate: Some(gate.clone()), ..Opts::default() });
+    h.model.push(vec![Step::Say("Done.")]);
+    let agent = Arc::new(h.agent);
+    let (steerer, release) = (agent.clone(), gate.clone());
+    let (reply, events) = turn_beside(agent, "hello", move |session| {
+        assert_eq!(steerer.steer(session, &Origin::Desktop, "too late for this turn".into()), Steer::Taken);
+        release.notify_one();
+    })
+    .await;
+    assert!(matches!(reply.unwrap(), Reply::Turn { stopped: StopReason::Done, .. }));
+    assert!(events.contains(&Event::SteerReturned { text: "too late for this turn".into() }), "{events:?}");
+    assert!(h.model.requests()[0].messages.iter().all(|m| !m.content.contains("too late")));
+}
+
+#[tokio::test]
+async fn a_steer_can_be_taken_back_and_a_full_inbox_says_so() {
+    use std::sync::Arc;
+    let h = harness(Opts::default());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.model.push(vec![Step::After(gate.clone(), Box::new(Step::Say("Done.")))]);
+    let agent = Arc::new(h.agent);
+    let (steerer, release) = (agent.clone(), gate.clone());
+    let (reply, events) = turn_beside(agent, "hello", move |session| {
+        for n in 0..16 {
+            assert_eq!(steerer.steer(session, &Origin::Desktop, format!("message {n}")), Steer::Taken);
+        }
+        assert_eq!(steerer.steer(session, &Origin::Desktop, "one too many".into()), Steer::Full);
+        assert_eq!(steerer.unsteer(session, &Origin::Desktop).len(), 16);
+        release.notify_one();
+    })
+    .await;
+    assert!(matches!(reply.unwrap(), Reply::Turn { stopped: StopReason::Done, .. }));
+    assert!(!events.iter().any(|e| matches!(e, Event::Steered { .. } | Event::SteerReturned { .. })), "{events:?}");
+    assert_eq!(h.model.requests().len(), 1, "what was taken back never reached the model");
 }

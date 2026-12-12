@@ -1,6 +1,6 @@
 use crate::hub::Hub;
 use anyhow::{Context, Result};
-use omakai_agent::{Agent, Origin};
+use omakai_agent::{Agent, Origin, Steer};
 use omakai_core::{CancellationToken, Config, ModelManager, SkillSource, SwitchProgress};
 use omakai_mcp::McpHost;
 use omakai_proto::{Call, ErrorBody, Event, Frame, Reply, Request};
@@ -19,6 +19,7 @@ pub struct Parts {
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
     pub browser: Arc<omakai_browser::BrowserHost>,
+    pub spaces: Arc<omakai_spaces::Spaces>,
     pub skills: Arc<omakai_skills::Skills>,
     pub keeper: Arc<crate::keeper::Keeper>,
 }
@@ -68,6 +69,18 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().map_or(omakai_proto::ApprovalMode::Ask, |d| d.parts.hub.approval_mode())
     }
 
+    fn steer(&self, channel: &str, session: &str, text: &str) -> bool {
+        // Only a turn this channel started takes its messages: one the desktop runs in the
+        // same session has the desktop's approval settings.
+        let origin = Origin::Channel(channel.to_string());
+        self.0.upgrade().is_some_and(|d| d.parts.agent.steer(session, &origin, text.to_string()) == Steer::Taken)
+    }
+
+    fn unsteer(&self, channel: &str, session: &str) -> Vec<String> {
+        let origin = Origin::Channel(channel.to_string());
+        self.0.upgrade().map(|d| d.parts.agent.unsteer(session, &origin)).unwrap_or_default()
+    }
+
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
         let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
@@ -98,8 +111,18 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
+    fn browser_session_ended(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.live_session_ended(channel);
+        }
+    }
+
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
+    }
+
+    fn browser_has_live_viewer(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.has_live_viewer(channel))
     }
 
     fn secret_entry_url(&self, channel: &str, request: &omakai_proto::SecretRequest) -> Option<String> {
@@ -109,6 +132,56 @@ impl omakai_channels::Host for ChannelHost {
     fn revoke_secret_url(&self, request_id: &str) {
         if let Some(daemon) = self.0.upgrade() {
             daemon.parts.browser.revoke_secret_url(request_id);
+        }
+    }
+
+    fn list_spaces(&self) -> Vec<omakai_channels::SpaceSummary> {
+        let Some(daemon) = self.0.upgrade() else { return Vec::new() };
+        daemon
+            .parts
+            .spaces
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sp| omakai_channels::SpaceSummary {
+                name: sp.name,
+                description: sp.description,
+                artifacts: sp.artifacts as usize,
+            })
+            .collect()
+    }
+
+    fn list_space_artifacts(&self, space: &str) -> Option<Vec<omakai_channels::ArtifactSummary>> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        let detail = daemon.parts.spaces.get_space(space).ok()??;
+        Some(
+            detail
+                .artifacts
+                .into_iter()
+                .map(|a| omakai_channels::ArtifactSummary {
+                    space: a.space,
+                    name: a.name,
+                    format: a.format,
+                    version: a.version,
+                })
+                .collect(),
+        )
+    }
+
+    fn artifact_view_url(&self, channel: &str, space: &str, file: Option<&str>) -> Option<String> {
+        let daemon = self.0.upgrade()?;
+        if omakai_spaces::check_slug(space).is_err() {
+            return None;
+        }
+        daemon.parts.browser.artifact_view_url(channel, space, file)
+    }
+
+    fn revoke_artifact_links(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_artifact_links(channel);
         }
     }
 }
@@ -146,6 +219,10 @@ impl Daemon {
 
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.shutdown_token.clone()
+    }
+
+    pub(crate) fn channels(&self) -> Option<Arc<omakai_channels::Manager>> {
+        self.channels.get().cloned()
     }
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
@@ -322,6 +399,20 @@ impl Daemon {
                     None => Err(Failure::new("not_found", format!("Session {session} has no running turn."))),
                 }
             }
+
+            // A message from the socket is the desktop's, so it only reaches a turn the
+            // desktop started: never a channel's or a trigger's, which run under other rules.
+            Call::Steer { session, text } => match p.agent.steer(&session, &Origin::Desktop, text) {
+                Steer::Taken => Ok(Reply::Ok),
+                Steer::NoTurn => Err(Failure::new(
+                    "not_found",
+                    format!("Session {session} has no running turn to add this to. Send it as a new message."),
+                )),
+                Steer::Full => Err(Failure::new(
+                    "busy",
+                    format!("Session {session} has too many messages waiting for its running turn. Send it again when the turn finishes."),
+                )),
+            },
 
             Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
@@ -510,6 +601,10 @@ impl Daemon {
             return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
         }
         p.keeper.touch();
+        let browser_owner = match &origin {
+            Origin::Channel(ch) => Some(ch.clone()),
+            Origin::Desktop | Origin::Trigger => None,
+        };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
             && !p.hub.begin_origin(session, is_channel)
@@ -536,6 +631,11 @@ impl Daemon {
                 p.hub.begin_origin(session, is_channel);
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 known = Some(session.clone());
+            }
+            if let Event::ToolStarted { ref tool, .. } = event
+                && tool.starts_with("browser__")
+            {
+                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`; a full or dropped channel must not stall the turn.
             let _ = out.send(Frame::Event { id, event }).await;
