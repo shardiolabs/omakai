@@ -27,16 +27,17 @@ pub struct CapyctlDecisionJudge {
 
 impl CapyctlDecisionJudge {
     pub fn from_config(decision: &DecisionModelConfig, capyctl: &CapyctlConfig) -> Self {
-        let base = if decision.base_url.trim().is_empty() {
-            capyctl.base_url.trim()
-        } else {
-            decision.base_url.trim()
-        };
+        let decision_base = decision.base_url.trim();
+        let capyctl_base = capyctl.base_url.trim();
+        let base = if decision_base.is_empty() { capyctl_base } else { decision_base };
         let endpoint = systemone_url(base);
+        // Only inherit the primary CapyCTL API key when targeting the same origin so an explicit
+        // third-party `[approvals.decision] base_url` never receives CapyCTL credentials.
+        let inherit_key = decision_base.is_empty() || same_origin(decision_base, capyctl_base);
         let api_key_file = decision
             .api_key_file
             .clone()
-            .or_else(|| capyctl.api_key_file.clone())
+            .or_else(|| if inherit_key { capyctl.api_key_file.clone() } else { None })
             .map(|p| expand_tilde(&p));
         let timeout = Duration::from_secs(decision.timeout_secs.max(1));
         let http = reqwest::Client::builder()
@@ -70,7 +71,10 @@ impl ApprovalJudge for CapyctlDecisionJudge {
                 reason: "auto mode has no decision model configured ([approvals.decision] model is empty)".into(),
             };
         }
-        let body = build_request_body(&self.model, req);
+        let body = match build_request_body(&self.model, req) {
+            Ok(body) => body,
+            Err(reason) => return JudgeVerdict::Ask { reason },
+        };
         let mut request = self.http.post(&self.endpoint).json(&body);
         if let Some(path) = &self.api_key_file {
             match read_key_file(path) {
@@ -140,30 +144,44 @@ fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a), reqwest::Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-fn build_state(req: &JudgeRequest) -> String {
+fn build_state(req: &JudgeRequest) -> Result<String, String> {
+    let prompt = req.user_prompt.trim();
+    if prompt.len() > MAX_FIELD_BYTES {
+        return Err("request text is too large for the decision model; asking you instead".into());
+    }
+    let summary = req.summary.trim();
+    if summary.len() > MAX_FIELD_BYTES {
+        return Err("command summary is too large for the decision model; asking you instead".into());
+    }
+    let args = req.args_json.trim();
+    if args.len() > MAX_FIELD_BYTES {
+        return Err("tool arguments are too large for the decision model; asking you instead".into());
+    }
+    let reason = req.reason.trim();
+    if reason.len() > 512 {
+        return Err("risk description is too large for the decision model; asking you instead".into());
+    }
     let mut out = String::new();
     out.push_str("User request: ");
-    out.push_str(truncate_utf8(req.user_prompt.trim(), MAX_FIELD_BYTES));
+    out.push_str(prompt);
     out.push_str("\nTool: ");
     out.push_str(req.tool.trim());
     out.push_str("\nAction: ");
-    out.push_str(truncate_utf8(req.summary.trim(), MAX_FIELD_BYTES));
+    out.push_str(summary);
     out.push_str("\nArguments: ");
-    out.push_str(truncate_utf8(req.args_json.trim(), MAX_FIELD_BYTES));
-    if !req.reason.trim().is_empty() {
+    out.push_str(args);
+    if !reason.is_empty() {
         out.push_str("\nRisk reason: ");
-        out.push_str(truncate_utf8(req.reason.trim(), 512));
+        out.push_str(reason);
     }
     if let Some(site) = &req.site {
         out.push_str("\nWeb site: ");
@@ -175,19 +193,25 @@ fn build_state(req: &JudgeRequest) -> String {
         out.push_str("\nSkill approval guidance:");
         for policy in &req.skill_policies {
             let trimmed = policy.trim();
+            if trimmed.len() > 800 {
+                return Err("skill approval policy is too large for the decision model; asking you instead".into());
+            }
             if !trimmed.is_empty() {
                 out.push_str("\n- ");
-                out.push_str(truncate_utf8(trimmed, 800));
+                out.push_str(trimmed);
             }
         }
     }
-    truncate_utf8(&out, MAX_STATE_BYTES).to_string()
+    if out.len() > MAX_STATE_BYTES {
+        return Err("decision context exceeds the decision model budget; asking you instead".into());
+    }
+    Ok(out)
 }
 
 /// Strictly follows CapyCTL's closed `POST /v1/systemone` contract (`model`, `state`, `questions`).
-fn build_request_body(model: &str, req: &JudgeRequest) -> Value {
-    let state = build_state(req);
-    json!({
+fn build_request_body(model: &str, req: &JudgeRequest) -> Result<Value, String> {
+    let state = build_state(req)?;
+    Ok(json!({
         "model": model,
         "state": state,
         "questions": {
@@ -200,7 +224,7 @@ fn build_request_body(model: &str, req: &JudgeRequest) -> Value {
                 }
             }
         }
-    })
+    }))
 }
 
 fn parse_verdict(body: &str, model: &str, min_allow_probability: f64) -> JudgeVerdict {
@@ -213,18 +237,37 @@ fn parse_verdict(body: &str, model: &str, min_allow_probability: f64) -> JudgeVe
             };
         }
     };
+    if let Some(returned) = v.get("model").and_then(Value::as_str)
+        && returned != model
+    {
+        tracing::warn!(expected = model, returned, "auto mode response model mismatch");
+        return JudgeVerdict::Ask {
+            reason: format!("decision model mismatch (expected `{model}`, got `{returned}`)"),
+        };
+    }
     let Some(ans) = v.get("answers").and_then(|a| a.get("decision")) else {
         return JudgeVerdict::Ask {
             reason: format!("decision model `{model}` response omitted `answers.decision`"),
         };
     };
+    if let Some(kind) = ans.get("type").and_then(Value::as_str)
+        && kind != "choice"
+    {
+        return JudgeVerdict::Ask {
+            reason: format!("decision model `{model}` returned unexpected answer type `{kind}`"),
+        };
+    }
     let choice = ans.get("choice").and_then(Value::as_str).unwrap_or("");
-    let p_allow = ans
+    let Some(p_allow) = ans
         .get("probabilities")
         .and_then(|p| p.get("allow"))
         .and_then(Value::as_f64)
-        .filter(|p| p.is_finite())
-        .unwrap_or(0.0);
+        .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+    else {
+        return JudgeVerdict::Ask {
+            reason: format!("decision model `{model}` returned invalid allow probability"),
+        };
+    };
     if choice == "allow" && p_allow >= min_allow_probability {
         JudgeVerdict::Allow {
             probability: p_allow,
@@ -335,5 +378,62 @@ mod tests {
         assert_eq!(systemone_url("http://127.0.0.1:8443/v1/"), "http://127.0.0.1:8443/v1/systemone");
         assert_eq!(systemone_url("http://127.0.0.1:8443"), "http://127.0.0.1:8443/v1/systemone");
         assert_eq!(systemone_url("http://127.0.0.1:8443/v1/systemone"), "http://127.0.0.1:8443/v1/systemone");
+    }
+
+    #[tokio::test]
+    async fn oversized_arguments_fail_closed_without_truncating() {
+        let mut req = sample_req();
+        req.args_json = format!(r#"{{"command":"{}; rm -rf /"}}"#, "echo ok; ".repeat(300));
+        let decision = DecisionModelConfig {
+            model: "clef-flash-q4km-8gib".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key_file: None,
+            min_allow_probability: 0.85,
+            timeout_secs: 2,
+            policy_skill: String::new(),
+        };
+        let judge = CapyctlDecisionJudge::from_config(&decision, &CapyctlConfig::default());
+        match judge.judge(&req).await {
+            JudgeVerdict::Ask { reason } => assert!(reason.contains("too large"), "{reason}"),
+            other => panic!("expected Ask on oversized args, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn different_base_url_does_not_inherit_capyctl_api_key() {
+        let capyctl = CapyctlConfig {
+            base_url: "http://127.0.0.1:8443/v1".into(),
+            api_key_file: Some(PathBuf::from("/tmp/capyctl.key")),
+            ..CapyctlConfig::default()
+        };
+        let other = DecisionModelConfig {
+            model: "clef-flash-q4km-8gib".into(),
+            base_url: "https://other.example/v1".into(),
+            api_key_file: None,
+            ..DecisionModelConfig::default()
+        };
+        let judge = CapyctlDecisionJudge::from_config(&other, &capyctl);
+        assert!(judge.api_key_file.is_none());
+
+        let same = DecisionModelConfig {
+            base_url: "http://127.0.0.1:8443/v1/systemone".into(),
+            ..other.clone()
+        };
+        assert_eq!(CapyctlDecisionJudge::from_config(&same, &capyctl).api_key_file, Some(PathBuf::from("/tmp/capyctl.key")));
+
+        let empty = DecisionModelConfig { base_url: String::new(), ..other };
+        assert_eq!(CapyctlDecisionJudge::from_config(&empty, &capyctl).api_key_file, Some(PathBuf::from("/tmp/capyctl.key")));
+    }
+
+    #[test]
+    fn rejects_mismatched_model_wrong_type_and_out_of_range_probability() {
+        let wrong_model = r#"{"model":"other-model","answers":{"decision":{"type":"choice","choice":"allow","probabilities":{"allow":0.99,"ask":0.01}}}}"#;
+        assert!(matches!(parse_verdict(wrong_model, "clef-flash-q4km-8gib", 0.85), JudgeVerdict::Ask { .. }));
+
+        let wrong_type = r#"{"model":"clef-flash-q4km-8gib","answers":{"decision":{"type":"score","choice":"allow","probabilities":{"allow":0.99}}}}"#;
+        assert!(matches!(parse_verdict(wrong_type, "clef-flash-q4km-8gib", 0.85), JudgeVerdict::Ask { .. }));
+
+        let bad_prob = r#"{"model":"clef-flash-q4km-8gib","answers":{"decision":{"type":"choice","choice":"allow","probabilities":{"allow":1.5}}}}"#;
+        assert!(matches!(parse_verdict(bad_prob, "clef-flash-q4km-8gib", 0.85), JudgeVerdict::Ask { .. }));
     }
 }

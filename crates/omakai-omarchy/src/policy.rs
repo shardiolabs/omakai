@@ -12,17 +12,22 @@ pub struct Verdict {
     pub risk: Risk,
     /// Why this tier applies. Empty for `ReadOnly`.
     pub reason: String,
+    /// Whether `auto` mode may ask the decision model to approve this `Ask` call.
+    pub auto_judgeable: bool,
 }
 
 impl Verdict {
     fn read_only() -> Self {
-        Self { risk: Risk::ReadOnly, reason: String::new() }
+        Self { risk: Risk::ReadOnly, reason: String::new(), auto_judgeable: false }
     }
     fn ask(reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, reason: reason.into() }
+        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: true }
+    }
+    fn ask_no_auto(reason: impl Into<String>) -> Self {
+        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: false }
     }
     fn deny(reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, reason: reason.into() }
+        Self { risk: Risk::Deny, reason: reason.into(), auto_judgeable: false }
     }
 }
 
@@ -125,7 +130,7 @@ pub fn omarchy_route_risk_in_terminal(routes: &[&str], requires_sudo: bool, hidd
         }
     }
     if needs_root {
-        Verdict::ask("it needs sudo; the user types the password in the terminal window that opens")
+        Verdict::ask_no_auto("it needs sudo; the user types the password in the terminal window that opens")
     } else {
         Verdict::ask("it runs an Omarchy command in a terminal window")
     }
@@ -459,6 +464,9 @@ fn lua_literals_only(text: &str) -> bool {
 pub fn shell_risk(command: &str) -> Verdict {
     match shell_deny_reason(command) {
         Some(why) => Verdict::deny(format!("blocked: {why}")),
+        None if touches_privileged_omakai(command) => Verdict::ask_no_auto(
+            "it changes Omakai triggers, approvals, channels, sites, or vault settings",
+        ),
         None => Verdict::ask("shell commands can change anything the user can"),
     }
 }
@@ -471,13 +479,30 @@ pub fn shell_risk_with(command: &str, sudo_enabled: bool) -> Verdict {
         return shell_risk(command);
     }
     match root_action(command) {
-        Ok(action) => Verdict::ask(format!("it runs as root: {}", action.describe())),
+        Ok(action) => Verdict::ask_no_auto(format!("it runs as root: {}", action.describe())),
         Err(why) => Verdict::deny(format!(
             "blocked: {why}. As root Omakai runs only these, written exactly so and alone on the line: \
              `sudo pacman -S <packages>`, `sudo pacman -Syu`, `sudo systemctl restart <units>`. \
              Ask the user to run anything else in a terminal"
         )),
     }
+}
+
+/// Commands that alter Omakai's own security posture or schedule unattended triggers must
+/// always be approved directly by the person, never by `auto` mode.
+fn touches_privileged_omakai(command: &str) -> bool {
+    segments(command).iter().any(|seg| {
+        let mut iter = seg.words.iter();
+        while let Some(w) = iter.next() {
+            if base(w) == "omakai" {
+                let next = iter.find(|arg| !arg.starts_with('-')).map(String::as_str);
+                if matches!(next, Some("trigger" | "schedule" | "sudo" | "yolo" | "mode" | "site" | "channel" | "vault")) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 fn mentions_root(command: &str) -> bool {
@@ -972,8 +997,13 @@ mod tests {
             "omakai trigger enable tidy",
             "omakai trigger remove tidy",
         ] {
-            assert_eq!(shell(c), Risk::Ask, "{c}");
+            let v = shell_risk(c);
+            assert_eq!(v.risk, Risk::Ask, "{c}");
+            assert!(!v.auto_judgeable, "trigger/schedule command must not be auto-judged: {c}");
         }
+        assert!(!shell_risk_with("sudo pacman -S htop", true).auto_judgeable);
+        assert!(!shell_risk_with("sudo systemctl restart sshd", true).auto_judgeable);
+        assert!(shell_risk("ls -la /tmp").auto_judgeable);
     }
 
     #[test]

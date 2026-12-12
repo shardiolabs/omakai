@@ -251,6 +251,7 @@ fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
     Setup { write, sent, daemon, chat, live, stop, _dir: dir }
@@ -603,6 +604,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -670,6 +672,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -729,6 +732,7 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -853,6 +857,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -902,6 +907,7 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
+        on_mode_change: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1402,6 +1408,7 @@ impl Typing {
             new_session_after: Duration::from_secs(3600),
             live: Arc::new(Mutex::new(Live::default())),
             max_backoff: Duration::from_millis(20),
+            on_mode_change: None,
         };
         tokio::spawn(runner.run(stop.clone()));
         Self { write, sent, chat, daemon, stop, _dir: dir }

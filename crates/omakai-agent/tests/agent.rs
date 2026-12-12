@@ -1741,10 +1741,10 @@ async fn auto_mode_uses_decision_judge_forwards_skill_policies_and_protects_alwa
     })
     .with_judge(judge.clone());
 
-    // Load skill, run an Ask command auto-allowed by judge, an Ask command escalated to approver,
-    // and a Deny command (must stay hard-blocked without reaching the judge).
+    // Load skill (even with mismatched casing), run an Ask command auto-allowed by judge,
+    // an Ask command escalated to approver, and a Deny command (must stay hard-blocked).
     model.push(vec![
-        Step::Calls(vec![("c1", "load_skill", r#"{"name":"charts"}"#)]),
+        Step::Calls(vec![("c1", "load_skill", r#"{"name":"Charts"}"#)]),
         Step::Calls(vec![("c2", "shell", r#"{"command":"set chart"}"#)]),
         Step::Calls(vec![("c3", "shell", r#"{"command":"set theme"}"#)]),
         Step::Calls(vec![("c4", "shell", r#"{"command":"rm -rf /"}"#)]),
@@ -1804,9 +1804,12 @@ async fn auto_mode_judges_browser_and_tainted_steps_but_never_vault_or_passwords
         }
         fn risk(&self, args: &Value) -> RiskDecision {
             if args.get("secret").and_then(Value::as_bool).unwrap_or(false) {
-                RiskDecision::ask_always("browser type #2 password", "enters a password into a login form")
+                // Real browser__type signals password/OTP fields by withholding `site` while
+                // keeping the same generic reason text.
+                RiskDecision::ask_always("browser type #2 [password]", "it enters text into a web page")
             } else {
                 RiskDecision::ask_always("browser type [submit] #13 Search shardio", "it enters text and submits a form")
+                    .within_site("google.com")
             }
         }
         async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
@@ -1849,7 +1852,7 @@ async fn auto_mode_judges_browser_and_tainted_steps_but_never_vault_or_passwords
     let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
     let model = Arc::new(Model::default());
     let approver = Arc::new(FakeApprover {
-        decisions: Mutex::new(vec![Decision::Deny, Decision::Deny].into()),
+        decisions: Mutex::new(vec![Decision::Deny, Decision::Deny, Decision::Deny].into()),
         seen: Mutex::default(),
         everything: Mutex::new(false),
     });
@@ -1881,8 +1884,10 @@ async fn auto_mode_judges_browser_and_tainted_steps_but_never_vault_or_passwords
     model.push(vec![
         Step::Calls(vec![("c1", "call_tool", r#"{"name":"browser__navigate","arguments":{"url":"https://www.google.com/"}}"#)]),
         Step::Calls(vec![("c2", "call_tool", r#"{"name":"browser__type","arguments":{"ref":13,"text":"shardio"}}"#)]),
-        Step::Calls(vec![("c3", "call_tool", r#"{"name":"browser__type","arguments":{"ref":2,"secret":true}}"#)]),
+        Step::Calls(vec![("c3", "call_tool", r#"{"name":"browser__type","arguments":{"ref":2,"secret":true,"text":"hunter2"}}"#)]),
         Step::Calls(vec![("c4", "call_tool", r#"{"name":"vault__exec","arguments":{}}"#)]),
+        // After reading untrusted web content, non-site shell mutations must bypass the judge and ask the human.
+        Step::Calls(vec![("c5", "shell", r#"{"command":"set theme"}"#)]),
         Step::Say("done"),
     ]);
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -1896,17 +1901,19 @@ async fn auto_mode_judges_browser_and_tainted_steps_but_never_vault_or_passwords
     };
     agent.run_turn(params, tx, CancellationToken::new()).await.unwrap();
 
-    // Judge evaluated navigate (untainted) and normal search type (tainted=true),
-    // while password typing and vault__exec bypassed the judge and went straight to human approval.
+    // Judge evaluated navigate (untainted) and normal site-scoped search type (tainted=true),
+    // while password typing (no site), vault__exec, and tainted shell all bypassed the judge.
     let judged = judge.0.lock().unwrap();
     assert_eq!(judged.len(), 2, "expected only navigate + normal type to reach judge, got {judged:?}");
     assert_eq!(judged[0].tool, "browser__navigate");
     assert!(!judged[0].tainted);
     assert_eq!(judged[1].tool, "browser__type");
     assert!(judged[1].tainted);
+    assert!(judged.iter().all(|r| !r.args_json.contains("hunter2")));
 
     let asked = approver.seen();
-    assert_eq!(asked.len(), 2, "password field and vault__exec must always ask human");
+    assert_eq!(asked.len(), 3, "password field, vault__exec, and tainted shell must ask human");
     assert_eq!(asked[0].tool, "browser__type");
     assert_eq!(asked[1].tool, "vault__exec");
+    assert_eq!(asked[2].tool, "shell");
 }

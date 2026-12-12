@@ -64,6 +64,10 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
     }
 
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        self.0.upgrade().map_or(omakai_proto::ApprovalMode::Ask, |d| d.parts.hub.approval_mode())
+    }
+
     async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
         let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;

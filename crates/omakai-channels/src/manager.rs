@@ -206,7 +206,7 @@ pub struct Manager {
     host: Arc<dyn Host>,
     dir: PathBuf,
     state_dir: PathBuf,
-    running: Mutex<BTreeMap<String, Running>>,
+    running: Arc<Mutex<BTreeMap<String, Running>>>,
 }
 
 impl Manager {
@@ -215,7 +215,7 @@ impl Manager {
     }
 
     pub fn in_dirs(host: Arc<dyn Host>, dir: PathBuf, state_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { host, dir, state_dir, running: Mutex::new(BTreeMap::new()) })
+        Arc::new(Self { host, dir, state_dir, running: Arc::new(Mutex::new(BTreeMap::new())) })
     }
 
     /// Bring the running channels in line with the files: start new and changed ones, stop
@@ -264,7 +264,9 @@ impl Manager {
             let prev = stopped.remove(&name);
             let run_stop = stop.clone();
             let host = self.host.clone();
+            let config_dir = self.dir.clone();
             let state_dir = self.state_dir.clone();
+            let running_map = self.running.clone();
             let run_name = name.clone();
             let run_file = file.clone();
             let run_key = key.clone();
@@ -282,6 +284,17 @@ impl Manager {
                 let cursor = state_dir.join(format!("{run_name}.cursor"));
                 let channel = build_channel(&run_file, run_key, cursor);
                 let session_file = state_dir.join(format!("{run_name}.session"));
+                let save_name = run_name.clone();
+                let on_mode_change = Arc::new(move |next: omakai_proto::ApprovalMode| -> Result<(), String> {
+                    let path = config_dir.join(format!("{save_name}.toml"));
+                    let mut file = store::load(&path).map_err(|e| format!("{e:#}"))?;
+                    file.approvals = next.as_str().to_string();
+                    store::save(&config_dir, &save_name, &file).map_err(|e| format!("{e:#}"))?;
+                    if let Some(entry) = running_map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&save_name) {
+                        entry.file.approvals = file.approvals;
+                    }
+                    Ok(())
+                });
                 let runner = Runner {
                     name: run_name,
                     channel,
@@ -294,6 +307,7 @@ impl Manager {
                     new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
                     live: run_live,
                     max_backoff: Duration::from_secs(60),
+                    on_mode_change: Some(on_mode_change),
                 };
                 runner.run(run_stop).await;
             });

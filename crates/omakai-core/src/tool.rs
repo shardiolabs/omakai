@@ -30,27 +30,69 @@ pub struct RiskDecision {
     /// `always_ask` or not. Nothing else is loosened: unattended runs, read-only channels and
     /// yolo treat the call as if this were unset.
     pub site: Option<String>,
+    /// Whether `auto` approval mode may ask the decision model to evaluate this `Risk::Ask`
+    /// call instead of interrupting the user immediately. Set only by the tool implementation:
+    /// defaults to `true` for plain `Ask`, `false` for `ask_always` (vault, MCP overrides,
+    /// password/secret browser fields), and becomes `true` for site-scoped browser steps via
+    /// [`Self::within_site`].
+    pub auto_judgeable: bool,
 }
 
 impl RiskDecision {
     pub fn read_only(summary: impl Into<String>) -> Self {
-        Self { risk: Risk::ReadOnly, summary: summary.into(), reason: String::new(), always_ask: false, site: None }
+        Self {
+            risk: Risk::ReadOnly,
+            summary: summary.into(),
+            reason: String::new(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: false,
+        }
     }
     pub fn ask(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
+        Self {
+            risk: Risk::Ask,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: true,
+        }
     }
     pub fn ask_always(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, summary: summary.into(), reason: reason.into(), always_ask: true, site: None }
+        Self {
+            risk: Risk::Ask,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: true,
+            site: None,
+            auto_judgeable: false,
+        }
+    }
+    /// Prevent `auto` mode from delegating this `Ask` call to the decision model (for example
+    /// root commands or scheduling triggers).
+    pub fn no_auto(mut self) -> Self {
+        self.auto_judgeable = false;
+        self
     }
     /// Mark an `Ask` call as staying inside `site`; see [`RiskDecision::site`].
+    /// Verified non-secret, same-site browser steps may also be evaluated by `auto` mode.
     pub fn within_site(mut self, site: impl Into<String>) -> Self {
         if self.risk == Risk::Ask {
             self.site = Some(site.into());
+            self.auto_judgeable = true;
         }
         self
     }
     pub fn deny(summary: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, summary: summary.into(), reason: reason.into(), always_ask: false, site: None }
+        Self {
+            risk: Risk::Deny,
+            summary: summary.into(),
+            reason: reason.into(),
+            always_ask: false,
+            site: None,
+            auto_judgeable: false,
+        }
     }
 }
 

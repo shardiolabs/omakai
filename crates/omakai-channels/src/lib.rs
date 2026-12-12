@@ -136,6 +136,10 @@ pub trait Host: Send + Sync {
     async fn prompt(&self, channel: &str, params: PromptParams, events: mpsc::Sender<Event>, cancel: CancellationToken) -> Result<Reply, String>;
     /// Answer a pending approval. False when it is no longer pending.
     fn answer(&self, approval_id: &str, decision: Decision) -> bool;
+    /// Current global desktop approval mode, so `/mode` can report the effective mode.
+    fn approval_mode(&self) -> omakai_proto::ApprovalMode {
+        omakai_proto::ApprovalMode::Ask
+    }
     /// A picture of the page the agent's browser is on, when there is one to show.
     async fn browser_preview(&self) -> Option<Preview> {
         None

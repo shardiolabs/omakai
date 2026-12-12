@@ -670,12 +670,18 @@ impl Agent {
                     // The one thing that outlasts `force_ask`: the person was asked about this
                     // site by name and said the agent may move around in it.
                     let site_allowed = decision.site.as_deref().is_some_and(|site| self.site_allowed(turn, site));
+                    // Only the tool implementation decides `auto_judgeable` (never string-matched
+                    // here). When `ask_after_untrusted` is active and the session is tainted, only
+                    // verified same-site browser steps (`decision.site.is_some()`) may be judged;
+                    // local shell/omarchy/hyprctl/MCP mutations and cross-site/secret browser steps
+                    // always ask the user directly.
+                    let auto_eligible = decision.auto_judgeable && (!tainted || decision.site.is_some());
                     let mut auto_note: Option<String> = None;
                     let auto_allowed = if !yolo_allowed
                         && !site_allowed
                         && !session_allowed
                         && auto_would_judge
-                        && auto_can_judge(name, &decision)
+                        && auto_eligible
                     {
                         if let Some(judge) = &self.judge {
                             let req = JudgeRequest {
@@ -689,8 +695,11 @@ impl Agent {
                                 skill_policies: self.skill_policies(turn),
                             };
                             let verdict = tokio::select! {
-                                verdict = judge.judge(&req) => Some(verdict),
                                 _ = turn.cancel.cancelled() => None,
+                                verdict = async {
+                                    let _slot = self.model_slot.lock().await;
+                                    judge.judge(&req).await
+                                } => Some(verdict),
                             };
                             match verdict {
                                 Some(JudgeVerdict::Allow { probability, note }) => {
@@ -791,7 +800,10 @@ impl Agent {
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
         let loaded_skill_name = if name == "load_skill" {
-            args.get("name").and_then(Value::as_str).map(str::to_string)
+            args.get("name")
+                .and_then(Value::as_str)
+                .map(|raw| self.canonical_skill_name(raw))
+                .filter(|s| !s.is_empty())
         } else {
             None
         };
@@ -928,28 +940,38 @@ impl Agent {
         // and `prompt::user_message_with` still places `<time>` after the user's text.
         format!("{block}\n{desktop}")
     }
+
+    /// Match the skill name normalization used by `load_skill` so policy lookups succeed even
+    /// when the model passed different casing, underscores, or backticks.
+    fn canonical_skill_name(&self, asked: &str) -> String {
+        let asked = asked.trim();
+        let normalized = normalize_skill_name(asked);
+        let index = self.deps.skills.index();
+        index
+            .iter()
+            .find(|s| s.name == asked)
+            .or_else(|| index.iter().find(|s| s.name == normalized))
+            .map(|s| s.name.clone())
+            .unwrap_or(normalized)
+    }
 }
 
-/// Whether `auto` mode may consult the decision model for a `Risk::Ask` tool call.
-///
-/// Hard security boundaries never go to the decision model: vault/credential tools,
-/// password/secret fields, and non-browser `always_ask` tools (`sudo`, trigger creation,
-/// explicit MCP `always_ask` overrides). Standard browser navigation and page interactions
-/// set `always_ask` to stop blind `yolo`/`session-allow`, so the reasoning decision model
-/// may evaluate them (with taint state and stricter confidence thresholds).
-fn auto_can_judge(name: &str, decision: &omakai_core::RiskDecision) -> bool {
-    if name.starts_with("vault__") || name == "browser__fill_login" {
-        return false;
+fn normalize_skill_name(name: &str) -> String {
+    let name = name.trim().trim_matches(['`', '"', '\'']);
+    let lower = name.to_lowercase();
+    let tail = lower.trim_end_matches("/skill.md").rsplit('/').next().unwrap_or(&lower);
+    let mut out = String::with_capacity(tail.len());
+    let mut prev_dash = false;
+    for ch in tail.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
     }
-    let reason_lower = decision.reason.to_ascii_lowercase();
-    if reason_lower.contains("password") || reason_lower.contains("secret") || reason_lower.contains("vault") {
-        return false;
-    }
-    let is_browser_interaction = matches!(
-        name,
-        "browser__navigate" | "browser__click" | "browser__type" | "browser__press" | "browser__history" | "browser__tabs"
-    );
-    !decision.always_ask || is_browser_interaction
+    out.trim_end_matches('-').to_string()
 }
 
 fn push_pending(pending: &mut VecDeque<Event>, event: Event) {

@@ -94,6 +94,13 @@ impl SkillSource for FilteredSkills {
     fn refresh_if_changed(&self) -> Result<bool> {
         self.inner.refresh_if_changed()
     }
+
+    fn approval_policy(&self, name: &str) -> Option<String> {
+        if self.hidden(name).is_some() {
+            return None;
+        }
+        self.inner.approval_policy(name)
+    }
 }
 
 /// After an update from a version that kept no origins, every session reads as the
@@ -354,6 +361,9 @@ mod tests {
         fn reload(&self) -> Result<()> {
             Ok(())
         }
+        fn approval_policy(&self, name: &str) -> Option<String> {
+            Some(format!("policy for {name}"))
+        }
     }
 
     fn names(config: &Config) -> Vec<String> {
@@ -374,6 +384,9 @@ mod tests {
         let browser = filtered.load(BROWSER_SKILL).unwrap_err().to_string();
         assert!(browser.contains("No skill named"), "{browser}");
         assert_eq!(filtered.load("other").unwrap(), "body of other");
+        assert_eq!(filtered.approval_policy("other").as_deref(), Some("policy for other"));
+        assert_eq!(filtered.approval_policy(BROWSER_SKILL), None);
+        assert_eq!(filtered.approval_policy(VAULT_SKILL), None);
 
         config.vault.enabled = true;
         assert_eq!(names(&config), [VAULT_SKILL, "other"]);

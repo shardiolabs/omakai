@@ -37,6 +37,9 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
+    /// Optional callback invoked when the user switches mode via `/mode` in chat so the
+    /// channel's config file and running state stay in sync.
+    pub on_mode_change: Option<Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>>,
 }
 
 enum Note {
@@ -292,13 +295,27 @@ impl Runner {
                         ApprovalMode::Auto => "auto (decision model decides when to ask)",
                         ApprovalMode::Yolo => "yolo (nothing is asked)",
                     };
-                    let _ = self.say(&format!("Mode: {desc}. Use /mode ask, /mode auto, or /mode yolo.")).await;
+                    let global = self.host.approval_mode();
+                    let note = if *mode == ApprovalMode::Ask && global != ApprovalMode::Ask {
+                        format!(" Desktop mode is {}, so {} currently applies.", global.as_str(), global.as_str())
+                    } else {
+                        String::new()
+                    };
+                    let _ = self
+                        .say(&format!("Mode: {desc}.{note} Use /mode ask, /mode auto, or /mode yolo."))
+                        .await;
                 }
                 Some(raw) => match ApprovalMode::parse(raw) {
                     Some(next) if next == *mode => {
                         let _ = self.say(&format!("Already in {} mode.", next.as_str())).await;
                     }
                     Some(next) => {
+                        if let Some(save) = &self.on_mode_change
+                            && let Err(e) = save(next)
+                        {
+                            let _ = self.say(&format!("Could not save mode: {e}")).await;
+                            return;
+                        }
                         *mode = next;
                         let _ = std::fs::remove_file(&self.session_file);
                         let msg = match next {

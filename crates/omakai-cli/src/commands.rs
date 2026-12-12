@@ -1050,7 +1050,11 @@ pub async fn yolo(mode: Option<String>) -> Result<()> {
         Some(other) => return Err(Usage(format!("`{other}` is neither on nor off. Use: omakai yolo on, or: omakai yolo off")).into()),
     };
     let Reply::Status { status } = reply else { return Err(unexpected(&reply)) };
-    say(render::yolo(status.yolo));
+    if mode.is_none() && status.approval_mode == omakai_proto::ApprovalMode::Auto {
+        say(render::approval_mode(omakai_proto::ApprovalMode::Auto));
+    } else {
+        say(render::yolo(status.yolo));
+    }
     Ok(())
 }
 

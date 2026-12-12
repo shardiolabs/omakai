@@ -68,6 +68,9 @@ BarWidget {
   // The model that is asleep to free its memory; it loads when the popup opens.
   readonly property string asleepName: status && typeof status.asleep === "string" ? status.asleep : ""
   readonly property bool yolo: status && status.yolo === true
+  readonly property string approvalMode: status && typeof status.approval_mode === "string"
+    ? status.approval_mode
+    : (yolo ? "yolo" : "ask")
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
   property var lastArtifact: null
@@ -283,6 +286,7 @@ BarWidget {
     "/model                choose a model (or /model use <name>)",
     "/new                  start a new conversation",
     "/status               what is running",
+    "/mode ask|auto|yolo   choose approval mode (ask, auto decision model, or yolo)",
     "/yolo on|off          stop or resume asking for approval",
     "/keep always|smart    keep the model loaded, or let it sleep",
     "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
@@ -296,7 +300,7 @@ BarWidget {
     "/doctor               check the setup"
   ]
   readonly property var spaceWords: ["list", "new", "show", "instructions", "remove"]
-  readonly property var cliCommands: ["status", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
+  readonly property var cliCommands: ["status", "mode", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -1372,11 +1376,12 @@ BarWidget {
           foreground: root.textColor
         }
 
-        SwitchRow {
-          title: "Ask before changing things"
-          detail: root.yolo ? "Off (yolo): commands run without asking" : "On: you approve each change"
-          checked: !root.yolo
-          onToggled: root.run(["yolo", root.yolo ? "off" : "on"])
+        MenuRow {
+          title: "Approval mode: " + root.approvalMode
+          detail: root.approvalMode === "yolo" ? "Yolo: commands run without asking (click to switch to ask)"
+            : root.approvalMode === "auto" ? "Auto: decision model decides when to ask (click to switch to yolo)"
+            : "Ask: you approve each change (click to switch to auto)"
+          onTriggered: root.run(["mode", root.approvalMode === "ask" ? "auto" : root.approvalMode === "auto" ? "yolo" : "ask"])
         }
         SwitchRow {
           title: "Keep the model loaded"
