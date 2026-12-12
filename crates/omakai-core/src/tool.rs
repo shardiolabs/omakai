@@ -162,6 +162,13 @@ pub trait Tool: Send + Sync {
     fn returns_untrusted(&self) -> Option<bool> {
         None
     }
+    /// True when a call that is stopped still has something the model must hear: what it
+    /// started may go on running (a command run as root cannot be killed from here), so it
+    /// must not be started again. The loop then gives such a call a moment to end by itself
+    /// on the turn's token, and takes its words, before giving up on it.
+    fn reports_after_stop(&self) -> bool {
+        false
+    }
 }
 
 /// A source of tools that can change at runtime (MCP servers come and go).

@@ -42,6 +42,9 @@ write a long script to a file in several small steps, then run the file.]";
 /// How often one turn recovers from a cut-off tool call before it gives up.
 const MAX_CUT_OFF_RECOVERIES: u32 = 3;
 const MAX_ALLOWED_SESSIONS: usize = 256;
+/// How long a stopped call that reports for itself gets to do so (see `Tool::reports_after_stop`).
+/// Longer than the shell tool waits for a root command to end after stopping it.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Callback returning the compact context block for an active Space.
 pub type SpaceContextFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -1021,9 +1024,16 @@ impl Agent {
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
+        let call = tool.call(args, &ctx);
+        tokio::pin!(call);
         let output = tokio::select! {
-            output = tool.call(args, &ctx) => output,
-            _ = turn.cancel.cancelled() => ToolOutput::error("Stopped: the user cancelled."),
+            output = &mut call => output,
+            _ = turn.cancel.cancelled() => {
+                // A tool that may leave something running says so itself, once it has
+                // stopped what it can: without those words the model would start it again.
+                let own = if tool.reports_after_stop() { tokio::time::timeout(STOP_GRACE, &mut call).await.ok() } else { None };
+                own.unwrap_or_else(|| ToolOutput::error("Stopped: the user cancelled."))
+            }
         };
         let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
         if produced_untrusted {
