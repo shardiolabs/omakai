@@ -331,9 +331,13 @@ async fn reading_text_kept_in_a_space_taints_a_yolo_session() {
         r#"{"name":"space__read","arguments":{"space":"trip"}}"#,
         r#"{"name":"artifact__list","arguments":{"space":"trip"}}"#,
         r#"{"name":"artifact__read","arguments":{"space":"trip","name":"notes"}}"#,
+        r#"{"name":"artifact__diff","arguments":{"space":"trip","name":"notes"}}"#,
     ] {
         let rig = Rig::new();
         rig.seed_trip();
+        rig.spaces
+            .write_artifact("trip", "notes", "md", Some("Notes"), "# Tokyo\n- Shibuya\n", None)
+            .unwrap();
 
         let session = rig
             .turn(
