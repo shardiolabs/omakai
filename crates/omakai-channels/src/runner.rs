@@ -37,9 +37,10 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
-    /// Optional callback invoked when the user switches mode via `/mode` in chat so the
-    /// channel's config file and running state stay in sync.
-    pub on_mode_change: Option<Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>>,
+    /// Writes `approvals = "ask"` to the channel's file when `/mode ask` is sent in the
+    /// chat. It takes no mode on purpose: asking again is the one change a chat message may
+    /// make, so there is nothing here that could write a looser one.
+    pub on_ask: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 enum Note {
@@ -205,6 +206,55 @@ impl Runner {
         Ok(())
     }
 
+    /// Answer `/mode` sent in the chat. How a channel asks is set by the owner on the
+    /// machine; a chat message comes from outside it, so it may read the mode and may make
+    /// the channel ask again, and that is all. It never moves a channel to `auto` or `yolo`
+    /// and never out of read-only: the answer names the command to run on the computer.
+    fn mode_command(&self, wanted: Option<&str>, mode: &mut ApprovalMode) -> String {
+        let on_the_computer = format!("omakai channel approvals {} ask|auto|yolo|read-only", self.name);
+        let Some(raw) = wanted else {
+            if self.read_only {
+                return format!("Mode: read-only (every change is refused). Change it on the computer with: {on_the_computer}");
+            }
+            let desc = match *mode {
+                ApprovalMode::Ask => "ask (asks before changes)",
+                ApprovalMode::Auto => "auto (a decision model decides when to ask)",
+                ApprovalMode::Yolo => "yolo (nothing is asked)",
+            };
+            let global = self.host.approval_mode();
+            let note = if *mode == ApprovalMode::Ask && global != ApprovalMode::Ask {
+                format!(" The computer is in {} mode, which applies here too.", global.as_str())
+            } else {
+                String::new()
+            };
+            return format!("Mode: {desc}.{note} Send /mode ask to be asked before changes. Other modes are set on the computer with: {on_the_computer}");
+        };
+        let Some(next) = ApprovalMode::parse(raw) else {
+            return format!("Unknown mode `{raw}`. Send /mode to see the mode, or /mode ask to be asked before changes.");
+        };
+        if self.read_only {
+            return format!("This channel is read-only, and a chat message cannot change that. Change it on the computer with: {on_the_computer}");
+        }
+        if next == *mode {
+            return format!("Already in {} mode.", next.as_str());
+        }
+        if next != ApprovalMode::Ask {
+            return format!(
+                "Not changed: a chat message cannot make this channel ask less. Set it on the computer with: omakai channel approvals {} {}",
+                self.name,
+                next.as_str()
+            );
+        }
+        if let Some(save) = &self.on_ask
+            && let Err(e) = save()
+        {
+            return format!("Could not save the mode: {e}. Set it on the computer with: omakai channel approvals {} ask", self.name);
+        }
+        *mode = ApprovalMode::Ask;
+        let _ = std::fs::remove_file(&self.session_file);
+        "Mode set to ask. Started a new conversation.".into()
+    }
+
     async fn on_message(
         &self,
         message: Inbound,
@@ -279,59 +329,7 @@ impl Runner {
 
         let mut parts = text.split_whitespace();
         if parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
-            if self.read_only {
-                let _ = self
-                    .say(&format!(
-                        "This channel is read-only. Change it on the computer with: omakai channel approvals {} ask|auto|yolo",
-                        self.name
-                    ))
-                    .await;
-                return;
-            }
-            match parts.next() {
-                None => {
-                    let desc = match *mode {
-                        ApprovalMode::Ask => "ask (asks before changes)",
-                        ApprovalMode::Auto => "auto (decision model decides when to ask)",
-                        ApprovalMode::Yolo => "yolo (nothing is asked)",
-                    };
-                    let global = self.host.approval_mode();
-                    let note = if *mode == ApprovalMode::Ask && global != ApprovalMode::Ask {
-                        format!(" Desktop mode is {}, so {} currently applies.", global.as_str(), global.as_str())
-                    } else {
-                        String::new()
-                    };
-                    let _ = self
-                        .say(&format!("Mode: {desc}.{note} Use /mode ask, /mode auto, or /mode yolo."))
-                        .await;
-                }
-                Some(raw) => match ApprovalMode::parse(raw) {
-                    Some(next) if next == *mode => {
-                        let _ = self.say(&format!("Already in {} mode.", next.as_str())).await;
-                    }
-                    Some(next) => {
-                        if let Some(save) = &self.on_mode_change
-                            && let Err(e) = save(next)
-                        {
-                            let _ = self.say(&format!("Could not save mode: {e}")).await;
-                            return;
-                        }
-                        *mode = next;
-                        let _ = std::fs::remove_file(&self.session_file);
-                        let msg = match next {
-                            ApprovalMode::Ask => "Mode set to ask. Started a new conversation.",
-                            ApprovalMode::Auto => "Mode set to auto (decision model decides when to ask). Started a new conversation.",
-                            ApprovalMode::Yolo => "Mode set to yolo (nothing is asked). Started a new conversation.",
-                        };
-                        let _ = self.say(msg).await;
-                    }
-                    None => {
-                        let _ = self
-                            .say(&format!("Unknown mode `{raw}`. Use: /mode ask, /mode auto, or /mode yolo."))
-                            .await;
-                    }
-                },
-            }
+            let _ = self.say(&self.mode_command(parts.next(), mode)).await;
             return;
         }
 

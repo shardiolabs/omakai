@@ -328,10 +328,15 @@ impl Manager {
                 let channel = build_channel(&run_file, run_key, cursor);
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let save_name = run_name.clone();
-                let on_mode_change = Arc::new(move |next: omakai_proto::ApprovalMode| -> Result<(), String> {
+                // The only write a chat message can cause: back to asking. The value is
+                // fixed here, so no message can turn it into something looser.
+                let on_ask = Arc::new(move || -> Result<(), String> {
                     let path = config_dir.join(format!("{save_name}.toml"));
                     let mut file = store::load(&path).map_err(|e| format!("{e:#}"))?;
-                    file.approvals = next.as_str().to_string();
+                    if file.read_only() {
+                        return Err("the channel is read-only".into());
+                    }
+                    file.approvals = "ask".into();
                     store::save(&config_dir, &save_name, &file).map_err(|e| format!("{e:#}"))?;
                     if let Some(entry) = running_map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&save_name) {
                         entry.file.approvals = file.approvals;
@@ -350,7 +355,7 @@ impl Manager {
                     new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
                     live: run_live,
                     max_backoff: Duration::from_secs(60),
-                    on_mode_change: Some(on_mode_change),
+                    on_ask: Some(on_ask),
                 };
                 runner.run(run_stop).await;
             });
