@@ -102,6 +102,8 @@
 </div>
 <script nonce="__NONCE__">
   const BASE = location.pathname.replace(/\/$/, '');
+  // Raw files are served only under this page's own key: the link alone opens none.
+  const VIEW = '__VIEW__';
   const INITIAL_FILE = new URLSearchParams(location.search).get('file') || '';
   let spaceName = '';
   let activeFile = '';
@@ -200,7 +202,7 @@
     const sig = `${viewMode}:${fname}@${art ? `${art.version}:${art.updated_at}:${art.bytes}` : ''}`;
     if (!force && sig === loadedSig) return;
     loadedSig = sig;
-    const rawUrl = `${BASE}/raw/${encodeURIComponent(fname)}`;
+    const rawUrl = `${BASE}/raw/${VIEW}/${encodeURIComponent(fname)}`;
     if (viewMode === 'diff') {
       showOnly('code');
       fetch(`${BASE}/api/diff/${encodeURIComponent(fname)}`, { cache: 'no-store' })

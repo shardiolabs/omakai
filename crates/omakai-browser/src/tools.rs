@@ -1667,6 +1667,8 @@ const SHARED_HOSTS: &[&str] = &[
     "myshopify.com", "wixsite.com", "weebly.com", "squarespace.com", "neocities.org",
     "sharepoint.com", "atlassian.net", "zendesk.com", "slack.com", "force.com",
     "salesforce.com", "service.gov.uk", "dyndns.org", "duckdns.org",
+    "lovable.app", "csb.app", "r2.dev", "github.dev", "app.github.dev", "githubpreview.dev",
+    "hf.space", "eu.org", "uk.com",
     "framer.ai", "lovable.ai", "bolt.ai", "replit.ai", "vercel.ai", "netlify.ai",
     "fly.ai", "huggingface.ai", "modal.ai", "v0.ai", "gradio.ai", "streamlit.ai",
     "pages.ai", "sites.ai", "app.ai", "koyeb.ai", "render.ai", "railway.ai", "runpod.ai",

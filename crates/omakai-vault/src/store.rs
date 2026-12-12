@@ -84,8 +84,10 @@ pub struct VaultEntry {
 #[serde(default, deny_unknown_fields)]
 struct VaultFile {
     entries: BTreeMap<String, VaultEntry>,
-    /// Monotonic revision per entry, matched against the envelope stored with the secret so
+    /// Monotonic revision per name, matched against the envelope stored with the secret so
     /// concurrent metadata/secret updates can never pair an old origin with a new password.
+    /// A name keeps its number after `remove` (a revision with no entry): a secret that
+    /// could not be cleared from a keyring must never match an entry added later.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     revisions: BTreeMap<String, u64>,
 }
@@ -135,7 +137,9 @@ fn unwrap_secret(name: &str, expected_rev: u64, expected_origin: Option<&str>, r
     match parse_envelope(&raw) {
         Some(envelope) => {
             if envelope.rev != expected_rev || envelope.origin != expected_origin.unwrap_or("") {
-                bail!("vault entry `{name}` was updated concurrently; retry once the update completes");
+                bail!(
+                    "the stored secret for vault entry `{name}` was saved for another revision or origin than vault.toml has (an update did not finish, or the keyring was unavailable during one); save it again with: omakai vault add {name}"
+                );
             }
             Ok(envelope.secret)
         }
@@ -244,6 +248,12 @@ pub trait SecretStore: Send + Sync {
     async fn load(&self, key: &str) -> Result<Option<String>>;
     async fn save(&self, key: &str, value: &str) -> Result<()>;
     async fn clear(&self, key: &str) -> Result<()>;
+    /// Every value held for `key`, the preferred one first. A store made of two (keyring and
+    /// file) can hold one in each after the keyring was unavailable; the caller picks the one
+    /// whose envelope matches the metadata.
+    async fn load_all(&self, key: &str) -> Result<Vec<String>> {
+        Ok(self.load(key).await?.into_iter().collect())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -550,10 +560,32 @@ impl SecretStore for KeyringOrFile {
         }
     }
     async fn clear(&self, key: &str) -> Result<()> {
-        if let Err(e) = self.keyring.clear(key).await {
-            tracing::debug!("keyring unavailable while clearing vault secret: {e:#}");
+        // A save that reached the keyring clears the file, so a value in the file means the
+        // latest save could not reach the keyring: the keyring then holds at most an older
+        // value, which no entry can match again (revisions are never reused).
+        let latest_in_file = matches!(self.file.load(key).await, Ok(Some(_)));
+        let keyring = self.keyring.clear(key).await;
+        self.file.clear(key).await?;
+        match keyring {
+            Ok(()) => Ok(()),
+            Err(e) if latest_in_file => {
+                tracing::warn!("keyring unavailable while clearing a vault secret; the private file was cleared: {e:#}");
+                Ok(())
+            }
+            // The secret may still be in the keyring: saying "removed" would be false.
+            Err(e) => Err(e.context(format!(
+                "the keyring could not be reached, so the secret for `{key}` may still be in it. Unlock the keyring and try again"
+            ))),
         }
-        self.file.clear(key).await
+    }
+    async fn load_all(&self, key: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        match self.keyring.load(key).await {
+            Ok(value) => out.extend(value),
+            Err(e) => tracing::debug!("keyring unavailable, reading private vault file instead: {e:#}"),
+        }
+        out.extend(self.file.load(key).await?);
+        Ok(out)
     }
 }
 
@@ -572,8 +604,23 @@ pub fn default_secret_store(dir: impl Into<PathBuf>) -> Arc<dyn SecretStore> {
     file
 }
 
-/// A session-only entry: its metadata, its secret and its revision.
-type SessionSecret = (VaultEntry, String, u64);
+/// A session-only entry: its metadata, its secret, its revision and when it was last used.
+struct SessionSecret {
+    meta: VaultEntry,
+    secret: String,
+    rev: u64,
+    used: std::time::Instant,
+}
+
+/// Session-only secrets held at once. Past this the one unused for longest is dropped.
+pub const MAX_SESSION_SECRETS: usize = 256;
+
+/// A session-only secret unused for this long is dropped: a session has no end the daemon
+/// is always told about (a desktop chat is simply not continued), and a secret "for this
+/// session" must not stay in memory until the daemon restarts.
+pub const SESSION_SECRET_IDLE: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
+
+type SessionSecrets = HashMap<(String, String), SessionSecret>;
 
 /// Resolved metadata, environment variable, secret value, and redaction list for `vault__exec`.
 #[derive(Clone)]
@@ -589,7 +636,7 @@ pub struct ResolvedExecEnv {
 pub struct Vault {
     meta_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
-    ephemeral: Mutex<HashMap<(String, String), SessionSecret>>,
+    ephemeral: Mutex<SessionSecrets>,
     next_ephemeral_rev: std::sync::atomic::AtomicU64,
 }
 
@@ -608,6 +655,46 @@ impl Vault {
             // High bit distinguishes in-memory session revisions from persistent revisions.
             next_ephemeral_rev: std::sync::atomic::AtomicU64::new(1 << 63),
         }
+    }
+
+    /// The session-only secrets, without the ones idle for too long as of `now`.
+    fn session_secrets_at(&self, now: std::time::Instant) -> std::sync::MutexGuard<'_, SessionSecrets> {
+        let mut map = self.ephemeral.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, held| now.saturating_duration_since(held.used) < SESSION_SECRET_IDLE);
+        map
+    }
+
+    fn session_secrets(&self) -> std::sync::MutexGuard<'_, SessionSecrets> {
+        self.session_secrets_at(std::time::Instant::now())
+    }
+
+    /// This session's entry `name`, marked as used now.
+    fn session_secret(&self, session: &str, name: &str) -> Option<(VaultEntry, String, u64)> {
+        let mut map = self.session_secrets();
+        let held = map.get_mut(&(session.to_string(), name.to_string()))?;
+        held.used = std::time::Instant::now();
+        Some((held.meta.clone(), held.secret.clone(), held.rev))
+    }
+
+    /// Drop every session-only secret of `session` (its conversation ended).
+    pub fn end_session(&self, session: &str) {
+        self.session_secrets().retain(|(s, _), _| s != session);
+    }
+
+    /// The stored secret for `name` that was saved for this revision and origin. With a
+    /// keyring and a file, the first one read may be a value an update could not replace
+    /// while the keyring was unavailable, so each is tried before failing.
+    async fn load_secret(&self, name: &str, rev: u64, origin: Option<&str>) -> Result<String> {
+        let mut mismatch = None;
+        for raw in self.secrets.load_all(name).await? {
+            match unwrap_secret(name, rev, origin, raw) {
+                Ok(secret) => return Ok(secret),
+                Err(e) => mismatch = mismatch.or(Some(e)),
+            }
+        }
+        Err(mismatch.unwrap_or_else(|| {
+            anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}")
+        }))
     }
 
     fn read_file(&self) -> Result<VaultFile> {
@@ -670,16 +757,21 @@ impl Vault {
     }
 
     /// Remove an entry's metadata and clear its stored secret. Returns `true` if it existed.
+    /// When the secret cannot be cleared the entry stays listed, so the removal can be tried
+    /// again; the name keeps its revision either way.
     pub async fn remove(&self, name: &str) -> Result<bool> {
         check_name(name)?;
         let mut file = self.read_file()?;
         let existed = file.entries.remove(name).is_some();
-        file.revisions.remove(name);
-        self.secrets.clear(name).await?;
-        if existed {
-            self.write_file(&file)?;
+        let cleared = self.secrets.clear(name).await;
+        if !existed {
+            // Nothing to keep listed; a leftover that could not be cleared is not this call's.
+            return Ok(false);
         }
-        Ok(existed)
+        cleared.with_context(|| format!("vault entry `{name}` was not removed. Run again: omakai vault remove {name}"))?;
+        self.write_file(&file)?;
+        self.session_secrets().retain(|(_, n), _| n != name);
+        Ok(true)
     }
 
     /// Verify whether `name` is bound to the exact origin of `target_url` (without loading the secret).
@@ -719,12 +811,7 @@ impl Vault {
                 "refused: vault entry `{name}` is bound to `{bound}`, not `{target_origin}`"
             );
         }
-        let raw = self
-            .secrets
-            .load(name)
-            .await?
-            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
-        let secret = unwrap_secret(name, rev, Some(bound), raw)?;
+        let secret = self.load_secret(name, rev, Some(bound)).await?;
         Ok((entry, secret))
     }
 
@@ -740,13 +827,8 @@ impl Vault {
         check_name(name)?;
         let (meta, rev) = match session {
             Some(s) => {
-                if let Some((meta, _, rev)) = self
-                    .ephemeral
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&(s.to_string(), name.to_string()))
-                {
-                    Some((meta.clone(), *rev))
+                if let Some((meta, _, rev)) = self.session_secret(s, name) {
+                    Some((meta, rev))
                 } else {
                     self.get_meta_with_rev(name)?
                 }
@@ -776,13 +858,7 @@ impl Vault {
         target_url: &str,
     ) -> Result<(VaultEntry, String, u64)> {
         check_name(name)?;
-        if let Some((meta, secret, rev)) = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(session.to_string(), name.to_string()))
-            .cloned()
-        {
+        if let Some((meta, secret, rev)) = self.session_secret(session, name) {
             login_bound_to(name, &meta, target_url)?;
             return Ok((meta, secret, rev));
         }
@@ -791,12 +867,7 @@ impl Vault {
             .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: vault__list or omakai vault list"))?;
         // Kind and origin are settled before the keyring is read, so a refusal never loads the password.
         let bound = login_bound_to(name, &meta, target_url)?;
-        let raw = self
-            .secrets
-            .load(name)
-            .await?
-            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
-        let secret = unwrap_secret(name, rev, Some(&bound), raw)?;
+        let secret = self.load_secret(name, rev, Some(&bound)).await?;
         Ok((meta, secret, rev))
     }
 
@@ -819,22 +890,25 @@ impl Vault {
             check_env_var(var)?;
         }
         let rev = self.next_ephemeral_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((session.to_string(), name.to_string()), (entry, secret, rev));
+        let key = (session.to_string(), name.to_string());
+        let mut map = self.session_secrets();
+        if !map.contains_key(&key) && map.len() >= MAX_SESSION_SECRETS {
+            let oldest = map.iter().min_by_key(|(_, held)| held.used).map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, SessionSecret { meta: entry, secret, rev, used: std::time::Instant::now() });
         Ok(())
     }
 
     /// List ephemeral entries for a session (metadata only; never returns secrets).
     pub fn list_ephemeral(&self, session: &str) -> Vec<(String, VaultEntry)> {
         let mut out: Vec<(String, VaultEntry)> = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .session_secrets()
             .iter()
             .filter(|((s, _), _)| s == session)
-            .map(|((_, name), (meta, _, _))| (name.clone(), meta.clone()))
+            .map(|((_, name), held)| (name.clone(), held.meta.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -844,13 +918,8 @@ impl Vault {
     /// then falls back to persistent `vault.toml`. Never reads another session's entry.
     pub fn get_meta_in_session(&self, session: &str, name: &str) -> Result<Option<VaultEntry>> {
         check_name(name)?;
-        if let Some((meta, _, _)) = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(session.to_string(), name.to_string()))
-        {
-            return Ok(Some(meta.clone()));
+        if let Some((meta, _, _)) = self.session_secret(session, name) {
+            return Ok(Some(meta));
         }
         self.get_meta(name)
     }
@@ -864,10 +933,10 @@ impl Vault {
             candidates.push(meta);
         }
         {
-            let guard = self.ephemeral.lock().unwrap_or_else(|p| p.into_inner());
-            for ((_, entry_name), (meta, _, _)) in guard.iter() {
+            let guard = self.session_secrets();
+            for ((_, entry_name), held) in guard.iter() {
                 if entry_name == name {
-                    candidates.push(meta.clone());
+                    candidates.push(held.meta.clone());
                 }
             }
         }
@@ -890,13 +959,7 @@ impl Vault {
         if let Some(meta) = self.get_meta(name)? {
             return Ok(Some(meta));
         }
-        Ok(self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|((_, n), _)| n == name)
-            .map(|(_, (meta, _, _))| meta.clone()))
+        Ok(self.session_secrets().iter().find(|((_, n), _)| n == name).map(|(_, held)| held.meta.clone()))
     }
 
     /// True when `name` already has a stored or session-only secret available.
@@ -904,17 +967,11 @@ impl Vault {
         if check_name(name).is_err() {
             return false;
         }
-        if self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&(session.to_string(), name.to_string()))
-        {
+        if self.session_secret(session, name).is_some() {
             return true;
         }
         if let Ok(Some((meta, rev))) = self.get_meta_with_rev(name)
-            && let Ok(Some(raw)) = self.secrets.load(name).await
-            && let Ok(val) = unwrap_secret(name, rev, meta.origin.as_deref(), raw)
+            && let Ok(val) = self.load_secret(name, rev, meta.origin.as_deref()).await
         {
             return !val.is_empty();
         }
@@ -924,13 +981,7 @@ impl Vault {
     /// Retrieve `(env_var, secret)` for `session`, checking persistent storage then session-only memory.
     pub async fn secret_for_env_in_session(&self, session: &str, name: &str) -> Result<(String, String)> {
         check_name(name)?;
-        if let Some((meta, secret, _)) = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(session.to_string(), name.to_string()))
-            .cloned()
-        {
+        if let Some((meta, secret, _)) = self.session_secret(session, name) {
             let env_var = meta.env_var.ok_or_else(|| {
                 anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
             })?;
@@ -949,12 +1000,7 @@ impl Vault {
             anyhow!("vault entry `{name}` has no `env_var` configured; re-add it with `--env <VAR>`")
         })?;
         check_env_var(&env_var)?;
-        let raw = self
-            .secrets
-            .load(name)
-            .await?
-            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
-        let secret = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
+        let secret = self.load_secret(name, rev, entry.origin.as_deref()).await?;
         Ok((env_var, secret))
     }
 
@@ -970,12 +1016,7 @@ impl Vault {
                 entry.kind.as_str()
             );
         }
-        let raw = self
-            .secrets
-            .load(name)
-            .await?
-            .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name} --kind totp"))?;
-        let seed = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
+        let seed = self.load_secret(name, rev, entry.origin.as_deref()).await?;
         crate::totp::totp_now(&seed)
     }
 
@@ -997,24 +1038,13 @@ impl Vault {
     /// list for `vault__exec` in `session`. Always refuses `VaultKind::Login` entries.
     pub async fn resolve_exec_env_in_session(&self, session: &str, name: &str) -> Result<ResolvedExecEnv> {
         check_name(name)?;
-        let (meta, raw_secret) = if let Some((meta, secret, _)) = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(session.to_string(), name.to_string()))
-            .cloned()
-        {
+        let (meta, raw_secret) = if let Some((meta, secret, _)) = self.session_secret(session, name) {
             (meta, secret)
         } else {
             let (entry, rev) = self
                 .get_meta_with_rev(name)?
                 .ok_or_else(|| anyhow!("no vault entry named `{name}`. List entries with: omakai vault list"))?;
-            let raw = self
-                .secrets
-                .load(name)
-                .await?
-                .ok_or_else(|| anyhow!("no secret stored for vault entry `{name}`. Re-add it with: omakai vault add {name}"))?;
-            let secret = unwrap_secret(name, rev, entry.origin.as_deref(), raw)?;
+            let secret = self.load_secret(name, rev, entry.origin.as_deref()).await?;
             (entry, secret)
         };
         if meta.kind == VaultKind::Login {
@@ -1092,4 +1122,31 @@ fn write_private_atomic(dir: &Path, path: &Path, content: &str) -> Result<()> {
         return Err(e).with_context(|| format!("cannot replace {}", path.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_only_secret_left_unused_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new()));
+        let entry = VaultEntry {
+            kind: VaultKind::Token,
+            origin: None,
+            username: None,
+            env_var: Some("TOK".into()),
+            description: String::new(),
+        };
+        vault.set_ephemeral("s", "tok", entry, "session-secret".into()).unwrap();
+        let now = std::time::Instant::now();
+        assert_eq!(vault.session_secrets_at(now + SESSION_SECRET_IDLE / 2).len(), 1);
+        // Using it starts the time again; left alone past the limit it is gone, from every
+        // way of reading it.
+        assert!(vault.session_secret("s", "tok").is_some());
+        assert!(vault.session_secrets_at(now + SESSION_SECRET_IDLE + std::time::Duration::from_secs(1)).is_empty());
+        assert!(vault.session_secret("s", "tok").is_none());
+        assert!(vault.list_ephemeral("s").is_empty());
+    }
 }

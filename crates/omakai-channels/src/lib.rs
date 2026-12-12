@@ -248,6 +248,10 @@ pub trait Host: Send + Sync {
     /// End every artifact viewer link made for `channel`: its conversation started fresh, or
     /// its loop is stopping (the channel was removed or disabled, or the daemon is stopping).
     fn revoke_artifact_links(&self, _channel: &str) {}
+    /// The conversation `session` will not be continued (`/new`, a change of mode that
+    /// starts fresh, or too long a silence): what was kept for that session alone, such as
+    /// a secret entered "for this session only", goes now.
+    fn session_ended(&self, _session: &str) {}
 }
 
 /// Format a menu for text-only channels such as WhatsApp.

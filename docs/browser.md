@@ -41,7 +41,7 @@ omakai site remove shop.com
 
 Removing a site takes effect at once. The list is kept in `omakai.db` in the state directory, which only you can read.
 
-**What a site is.** The host in the address: `docs.shop.fr` and `www.shop.fr` are two sites. For the endings Omakai knows for certain (such as `.com`, `.org`, `.net`, `.dev`, `.de`, `.co.uk`, `.com.br`), it is the registered domain, so `shop.com` covers `www.shop.com` and `docs.shop.com`. Services that give a subdomain to anyone (`alice.github.io`, `x.pages.dev`, a storage bucket, a hosted blog) are always one site per host. A page that is not encrypted (`http://shop.com`) and a page on another port (`shop.com:8443`) are sites of their own. Omakai has no complete list of such services: if you use one it does not know under a known ending, allowing your page there allows the other pages of that service too, so answer `yes` rather than `always` on a service you share with strangers.
+**What a site is.** The host in the address: `docs.shop.fr` and `www.shop.fr` are two sites. For the endings Omakai knows for certain (such as `.com`, `.org`, `.net`, `.dev`, `.de`, `.co.uk`, `.com.br`), it is the registered domain, so `shop.com` covers `www.shop.com` and `docs.shop.com`. Services that give a subdomain to anyone (`alice.github.io`, `x.pages.dev`, `x.vercel.app`, a preview on `lovable.app` or `github.dev`, a storage bucket, a hosted blog, a free name under `eu.org`) are always one site per host. A page that is not encrypted (`http://shop.com`) and a page on another port (`shop.com:8443`) are sites of their own. Omakai has no complete list of such services: if you use one it does not know under a known ending, allowing your page there allows the other pages of that service too, so answer `yes` rather than `always` on a service you share with strangers.
 
 **What no longer asks on an allowed site:**
 
@@ -55,7 +55,7 @@ This is the reason to allow a site, and its cost: a page on that site can lead O
 
 **What still asks every time, allowed site or not:**
 
-- typing into a field for a password, a code, a card or a file, and typing into or clicking anything in a form that has a password field. Omakai goes by the field's type, name, label and autocomplete hint, so a page that hides what a field is for can get past this;
+- typing into a field for a password, a code, a card or a file, and typing into or clicking anything in a form that has such a field, whether the field is inside the form or tied to it from elsewhere on the page. A form that holds something Omakai cannot look into (an embedded frame, as card fields often are, or a component the site built itself) is treated the same, so expect a question on such forms even when they only search. Omakai goes by the field's type, name, label and autocomplete hint, so a page that hides what a field is for can get past this;
 - a link, or a form, that goes to another site, and an address that is not a web page (`mailto:` and the like);
 - opening an address with a query: Omakai writes that address itself, and a query is where what it has read could be sent out;
 - `Enter` and every other key: they act on whatever has the focus, which no snapshot showed;

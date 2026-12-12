@@ -957,6 +957,33 @@ async fn managed_browser_crash_updates_risk_and_relaunches_with_same_profile() {
         "b.framer.ai",
         "x.lovable.ai",
         "x.replit.ai",
+        // Under endings that are otherwise widened (`app`, `dev`, `org`, `com`, `net`): a
+        // preview, a bucket or a free name there belongs to whoever asked for it.
+        "x.lovable.app",
+        "x.csb.app",
+        "pub-1234.r2.dev",
+        "x.workers.dev",
+        "x.vercel.app",
+        "x.firebaseapp.com",
+        "x.github.dev",
+        "x-8080.app.github.dev",
+        "x.githubpreview.dev",
+        "x.replit.app",
+        "x.replit.dev",
+        "x.onrender.com",
+        "x.fly.dev",
+        "x.ngrok-free.app",
+        "x.trycloudflare.com",
+        "x.streamlit.app",
+        "x.deno.dev",
+        "x.eu.org",
+        "a.x.eu.org",
+        "x.uk.com",
+        "x.hf.space",
+        "x.glitch.me",
+        "x.repl.co",
+        "x.ngrok.io",
+        "x.surge.sh",
     ] {
         assert_eq!(site_of(&format!("https://{host_name}/")), Some(host_name.to_string()), "{host_name}");
     }

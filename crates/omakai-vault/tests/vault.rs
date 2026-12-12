@@ -314,6 +314,18 @@ async fn vault_exec_always_asks_denies_dangerous_commands_and_redacts_secret_exf
 
     // Execute a command that tries to exfiltrate the secret raw, base64-encoded, and on stderr.
     let leak_cmd = r#"printf 'status=ok\nraw=%s\n' "$DEMO_API_KEY"; printf '%s' "$DEMO_API_KEY" | base64 | tr -d '\n'; printf '\n'; echo "err=$DEMO_API_KEY" >&2"#;
+    // A call nobody was asked about is refused, and nothing runs.
+    let unasked = exec_tool.call(json!({"entry": "demo", "command": "printf never-ran"}), &ctx).await;
+    assert!(unasked.is_error && unasked.content.contains("no approval on record"), "{}", unasked.content);
+    assert!(!unasked.content.contains("never-ran"), "{}", unasked.content);
+    // Asked about one command, called with another: refused, and the record is spent.
+    assert_eq!(exec_tool.risk_in_session(&json!({"entry": "demo", "command": "echo asked"}), &ctx.session).risk, Risk::Ask);
+    let swapped = exec_tool.call(json!({"entry": "demo", "command": "printf never-ran"}), &ctx).await;
+    assert!(swapped.is_error && swapped.content.contains("no approval on record"), "{}", swapped.content);
+    let spent = exec_tool.call(json!({"entry": "demo", "command": "echo asked"}), &ctx).await;
+    assert!(spent.is_error && spent.content.contains("no approval on record"), "{}", spent.content);
+
+    assert_eq!(exec_tool.risk_in_session(&json!({"entry": "demo", "command": leak_cmd}), &ctx.session).risk, Risk::Ask);
     let out = exec_tool.call(json!({"entry": "demo", "command": leak_cmd}), &ctx).await;
     assert!(!out.is_error, "unexpected error: {}", out.content);
     assert!(out.untrusted, "vault__exec output must be marked untrusted");
@@ -408,7 +420,9 @@ async fn vault_request_emits_events_supports_session_only_and_refuses_unattended
     let risk = exec_tool.risk(&json!({"entry": "github", "command": "echo $GITHUB_TOKEN"}));
     assert_eq!(risk.risk, Risk::Ask);
     assert!(risk.always_ask);
-    let exec_out = exec_tool.call(json!({"entry": "github", "command": "printf 'ok:%s' \"$GITHUB_TOKEN\""}), &ctx).await;
+    let exec_args = json!({"entry": "github", "command": "printf 'ok:%s' \"$GITHUB_TOKEN\""});
+    assert_eq!(exec_tool.risk_in_session(&exec_args, &ctx.session).risk, Risk::Ask);
+    let exec_out = exec_tool.call(exec_args, &ctx).await;
     assert!(!exec_out.is_error, "{}", exec_out.content);
     assert!(exec_out.content.contains("ok:[REDACTED:vault:github]"));
     assert!(!exec_out.content.contains(ephemeral_secret));
@@ -584,6 +598,7 @@ async fn totp_entries_validate_seed_enforce_origin_and_inject_live_code() {
     let ctx = ToolCtx::new("totp-test", dir.path().to_path_buf(), CancellationToken::new());
 
     let cmd = r#"printf 'len=%d is_digits=%s leaked=%s\n' "${#GH_TOTP}" "$(echo "$GH_TOTP" | grep -qE '^[0-9]{6}$' && echo yes || echo no)" "$GH_TOTP""#;
+    assert_eq!(exec_tool.risk_in_session(&json!({"entry": "gh2fa", "command": cmd}), &ctx.session).risk, Risk::Ask);
     let out = exec_tool.call(json!({"entry": "gh2fa", "command": cmd}), &ctx).await;
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("len=6 is_digits=yes"), "expected 6-digit TOTP in env: {}", out.content);
@@ -1054,7 +1069,9 @@ async fn secret_revision_envelope_refuses_mismatched_origin_or_concurrent_update
         .login_for_origin_in_session("sess-a", "portal", "https://portal.example.com/login")
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("updated concurrently"), "{err:#}");
+    let text = err.to_string();
+    assert!(text.contains("another revision or origin") && text.contains("omakai vault add portal"), "{text}");
+    assert!(!text.contains("retry"), "retrying never fixes a mismatch: {text}");
 }
 
 fn login_entry(origin: &str) -> VaultEntry {
@@ -1157,4 +1174,175 @@ async fn login_is_refused_on_any_other_origin_without_repeating_the_page_address
     }
     // The default port written out is the same origin.
     assert!(vault.check_login_for_origin(Some("s"), "portal", "https://PORTAL.example.com:443/a?b#c").is_ok());
+}
+
+/// A keyring that can stop answering, as a locked or stopped one does.
+#[derive(Default)]
+struct FlakyKeyring {
+    inner: MemorySecretStore,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl FlakyKeyring {
+    fn set_down(&self, down: bool) {
+        self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn check(&self) -> anyhow::Result<()> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("keyring locked");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SecretStore for FlakyKeyring {
+    async fn load(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.check()?;
+        self.inner.load(key).await
+    }
+    async fn save(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.save(key, value).await
+    }
+    async fn clear(&self, key: &str) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.clear(key).await
+    }
+}
+
+fn token_entry() -> VaultEntry {
+    VaultEntry { kind: VaultKind::Token, origin: None, username: None, env_var: Some("X_TOKEN".into()), description: String::new() }
+}
+
+fn flaky_vault(dir: &std::path::Path) -> (Vault, Arc<FlakyKeyring>) {
+    let keyring = Arc::new(FlakyKeyring::default());
+    let store = KeyringOrFile::new(keyring.clone(), Arc::new(FileSecretStore::new(dir.join("secrets"))));
+    (Vault::new(dir.join("vault.toml"), Arc::new(store)), keyring)
+}
+
+#[tokio::test]
+async fn a_removed_secret_never_comes_back_when_the_keyring_was_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, keyring) = flaky_vault(dir.path());
+    vault.add("x", token_entry(), "old-password").await.unwrap();
+
+    // The keyring cannot be reached: the secret is still in it, so the removal is refused,
+    // says what to do, and the entry stays listed for the next try.
+    keyring.set_down(true);
+    let err = format!("{:#}", vault.remove("x").await.unwrap_err());
+    assert!(err.contains("keyring could not be reached") && err.contains("omakai vault remove x"), "{err}");
+    assert!(!err.contains("old-password"), "{err}");
+    assert_eq!(vault.list().unwrap().len(), 1);
+
+    // Saved again while it is down, then the keyring comes back still holding the old value.
+    vault.add("x", token_entry(), "new-password").await.unwrap();
+    keyring.set_down(false);
+    assert!(keyring.inner.load("x").await.unwrap().is_some(), "the stale value is what this test is about");
+    assert_eq!(vault.secret_for_env("x").await.unwrap().1, "new-password");
+
+    // Removed for real, then added: the name does not start again at revision 1, so nothing
+    // left behind under an old revision can match it.
+    assert!(vault.remove("x").await.unwrap());
+    assert!(vault.list().unwrap().is_empty());
+    assert!(keyring.inner.load("x").await.unwrap().is_none());
+    let stale = {
+        let other = tempfile::tempdir().unwrap();
+        let (first, first_keyring) = flaky_vault(other.path());
+        first.add("x", token_entry(), "old-password").await.unwrap();
+        first_keyring.inner.load("x").await.unwrap().unwrap()
+    };
+    keyring.inner.save("x", &stale).await.unwrap();
+    keyring.set_down(true);
+    vault.add("x", token_entry(), "third-password").await.unwrap();
+    keyring.set_down(false);
+    assert_eq!(vault.secret_for_env("x").await.unwrap().1, "third-password");
+    let text = std::fs::read_to_string(dir.path().join("vault.toml")).unwrap();
+    assert!(text.contains("x = 3"), "revisions go on across a removal: {text}");
+}
+
+#[tokio::test]
+async fn an_update_made_while_the_keyring_was_down_is_the_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, keyring) = flaky_vault(dir.path());
+    vault.add("x", token_entry(), "v1").await.unwrap();
+    keyring.set_down(true);
+    vault.add("x", token_entry(), "v2").await.unwrap();
+    assert_eq!(vault.secret_for_env("x").await.unwrap().1, "v2");
+    // Back up, the keyring still holds v1: the file's value matches the metadata and wins.
+    keyring.set_down(false);
+    assert_eq!(vault.secret_for_env("x").await.unwrap().1, "v2");
+    assert!(vault.has_secret_in_session("s", "x").await);
+
+    // With the latest secret in the file, an unreachable keyring does not block removal
+    // (a machine whose keyring never answers must still be able to remove an entry), and
+    // what the keyring kept is of a revision no later entry gets.
+    keyring.set_down(true);
+    assert!(vault.remove("x").await.unwrap());
+    keyring.set_down(false);
+    vault.add("x", token_entry(), "v3").await.unwrap();
+    assert_eq!(vault.secret_for_env("x").await.unwrap().1, "v3");
+}
+
+#[tokio::test]
+async fn a_secret_that_matches_no_store_says_to_add_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, keyring) = flaky_vault(dir.path());
+    vault.add("x", token_entry(), "v1").await.unwrap();
+    let v1 = keyring.inner.load("x").await.unwrap().unwrap();
+    vault.add("x", token_entry(), "v2").await.unwrap();
+    // As after an update whose secret was never written: only the older value is stored.
+    keyring.inner.save("x", &v1).await.unwrap();
+    let err = format!("{:#}", vault.secret_for_env("x").await.unwrap_err());
+    assert!(err.contains("omakai vault add x"), "{err}");
+    assert!(!err.contains("retry") && !err.contains("v1"), "{err}");
+    assert!(!vault.has_secret_in_session("s", "x").await);
+}
+
+#[tokio::test]
+async fn vault_toml_keeps_its_format_and_a_removed_name_keeps_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.toml");
+    // A file as the previous version wrote it.
+    std::fs::write(&path, "[entries.old]\nkind = \"token\"\nenv_var = \"OLD\"\n\n[revisions]\nold = 4\n").unwrap();
+    let vault = Vault::new(path.clone(), Arc::new(MemorySecretStore::new()));
+    assert_eq!(vault.list().unwrap()[0].0, "old");
+    vault.add("old", token_entry(), "secret").await.unwrap();
+    assert!(vault.remove("old").await.unwrap());
+    assert!(!vault.remove("old").await.unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[revisions]") && text.contains("old = 5") && !text.contains("[entries.old]"), "{text}");
+    assert!(vault.list().unwrap().is_empty());
+    assert!(vault.get_meta("old").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn session_only_secrets_end_with_their_session_and_are_bounded() {
+    use omakai_vault::MAX_SESSION_SECRETS;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new()));
+    vault.set_ephemeral("a", "x", token_entry(), "secret-a".into()).unwrap();
+    vault.set_ephemeral("b", "x", token_entry(), "secret-b".into()).unwrap();
+    vault.set_ephemeral("b", "y", token_entry(), "secret-y".into()).unwrap();
+
+    // The session ended: only its own secrets go.
+    vault.end_session("a");
+    assert!(vault.list_ephemeral("a").is_empty());
+    assert_eq!(vault.list_ephemeral("b").len(), 2);
+    assert!(vault.secret_for_env_in_session("a", "x").await.is_err());
+
+    // Removing the entry drops the session-only secrets of that name too.
+    vault.add("x", token_entry(), "saved").await.unwrap();
+    assert!(vault.remove("x").await.unwrap());
+    assert_eq!(vault.list_ephemeral("b"), vec![("y".to_string(), token_entry())]);
+
+    // Full: the one unused for longest goes, never the one just stored or one in use.
+    for n in 0..MAX_SESSION_SECRETS + 5 {
+        vault.set_ephemeral(&format!("s{n}"), "k", token_entry(), "v".into()).unwrap();
+        assert_eq!(vault.secret_for_env_in_session("b", "y").await.unwrap().1, "secret-y", "an entry in use stays");
+    }
+    let held: usize = (0..MAX_SESSION_SECRETS + 5).map(|n| vault.list_ephemeral(&format!("s{n}")).len()).sum();
+    assert_eq!(held, MAX_SESSION_SECRETS - 1);
+    assert!(vault.list_ephemeral("s0").is_empty());
+    assert_eq!(vault.list_ephemeral(&format!("s{}", MAX_SESSION_SECRETS + 4)).len(), 1);
 }

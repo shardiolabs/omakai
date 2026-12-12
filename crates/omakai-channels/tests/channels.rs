@@ -101,6 +101,8 @@ struct Daemon {
     artifact_base_url: Mutex<Option<String>>,
     /// The channels whose artifact links the runner ended.
     revoked_artifact_links: Mutex<Vec<String>>,
+    /// The sessions the runner said were over.
+    forgotten_sessions: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -305,6 +307,10 @@ impl Host for Daemon {
 
     fn revoke_artifact_links(&self, channel: &str) {
         self.revoked_artifact_links.lock().unwrap().push(channel.to_string());
+    }
+
+    fn session_ended(&self, session: &str) {
+        self.forgotten_sessions.lock().unwrap().push(session.to_string());
     }
 }
 
@@ -524,8 +530,11 @@ async fn new_starts_a_fresh_conversation() {
     s.next().await;
     s.say("/new");
     assert_eq!(s.next().await, "Started a new conversation.");
+    // The host is told which session is over, so what it kept for that one alone goes.
+    assert_eq!(*s.daemon.forgotten_sessions.lock().unwrap(), ["s1"]);
     s.say("hello");
     s.next().await;
+    assert_eq!(s.daemon.forgotten_sessions.lock().unwrap().len(), 1, "a first message ends nothing");
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "/new is not a question for the model");
     assert_eq!(prompts[1].session, None);

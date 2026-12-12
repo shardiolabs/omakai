@@ -316,7 +316,7 @@ impl Runner {
         // A fresh conversation, as `/new` makes one: nothing allowed "always" under the
         // looser mode carries over.
         self.host.revoke_artifact_links(&self.name);
-        let _ = std::fs::remove_file(&self.session_file);
+        self.forget_session();
         if self.previews {
             self.host.browser_session_ended(&self.name);
         }
@@ -458,7 +458,7 @@ impl Runner {
 
         if matches!(word, "/new" | "new") {
             self.host.revoke_artifact_links(&self.name);
-            let _ = std::fs::remove_file(&self.session_file);
+            self.forget_session();
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
@@ -539,6 +539,10 @@ impl Runner {
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
         let session = self.session();
+        if session.is_none() {
+            // Quiet for too long: the old conversation is over as surely as after `/new`.
+            self.forget_session();
+        }
         // Only a channel that shows the page gets a way to watch it, and a read-only one
         // can watch and stop but not act: taking control changes things. A fresh conversation
         // drops any previous live-view link first.
@@ -1142,6 +1146,17 @@ impl Runner {
         let id = std::fs::read_to_string(&self.session_file).ok()?;
         let id = id.trim();
         (!id.is_empty()).then(|| id.to_string())
+    }
+
+    /// End the stored conversation: the next message starts a new one, and the host drops
+    /// what it kept for the old one alone (a secret given "for this session").
+    fn forget_session(&self) {
+        if let Ok(id) = std::fs::read_to_string(&self.session_file)
+            && !id.trim().is_empty()
+        {
+            self.host.session_ended(id.trim());
+        }
+        let _ = std::fs::remove_file(&self.session_file);
     }
 
     fn remember(&self, session: &str) {
