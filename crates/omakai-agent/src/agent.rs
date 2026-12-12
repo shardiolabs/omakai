@@ -37,8 +37,8 @@ Omarchy commands that need root run in the omarchy tool. A command as root canno
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
-const CUT_OFF_NOTE: &str = "[Your last tool call was cut off before it was complete, so nothing ran. Try again with a much shorter call: \
-write a long script to a file in several small steps, then run the file.]";
+const CUT_OFF_NOTE: &str = "[Your last answer did not fit and was cut off before it was complete, so nothing ran. Try again with a much \
+shorter tool call: write a long script to a file in several small steps, then run the file.]";
 /// How often one turn recovers from a cut-off tool call before it gives up.
 const MAX_CUT_OFF_RECOVERIES: u32 = 3;
 const MAX_ALLOWED_SESSIONS: usize = 256;
@@ -405,7 +405,9 @@ impl Agent {
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
             // No room left for an answer by the server's own count, or the last call came
             // back cut off: drop every earlier turn, whatever the estimate says.
-            let answer_room = self.deps.config.agent.max_output_tokens;
+            // The room an answer is given is capped at a quarter of the window: an answer
+            // limit set as high as the window would otherwise read every prompt as full.
+            let answer_room = self.deps.config.agent.max_output_tokens.min(context_tokens / 4);
             let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
             let cut = if make_room || full {
                 make_room = false;
@@ -483,15 +485,11 @@ impl Agent {
                 // happened, and let the model try again.
                 Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
                     cut_off_recoveries += 1;
-                    make_room = true;
-                    tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call arrived cut off; making room and trying again: {e:#}");
-                    // After the first try the model is told, so it writes less. The note is
-                    // only ever appended, like a message sent while the turn runs.
-                    if cut_off_recoveries > 1 {
-                        let note = Message::user(CUT_OFF_NOTE);
-                        let seq = store.append(&session.id, &note)?;
-                        history.push((seq, note));
-                    }
+                    tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {e:#}");
+                    make_room = window_is_tight(&history, fixed_bytes, context_tokens);
+                    let note = Message::user(CUT_OFF_NOTE);
+                    let seq = store.append(&session.id, &note)?;
+                    history.push((seq, note));
                     continue;
                 }
                 Some(Err(e)) => {
@@ -539,6 +537,22 @@ impl Agent {
                 cached_tokens = usage.cached_tokens,
                 "model call"
             );
+
+            // A server that stops at the token limit without an error hands over the call as
+            // far as it got. Stored, the model would be told "not valid JSON" and write the
+            // same again; arguments cut before their first byte would even run as `{}`.
+            // It is the same cut-off, so it gets the same answer, and nothing is stored.
+            let cut_short = outcome.finish_reason == "length"
+                && outcome.message.tool_calls.last().is_some_and(|call| call.arguments.trim().is_empty() || parse_arguments(&call.arguments).is_err());
+            if cut_short && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step {
+                cut_off_recoveries += 1;
+                tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call stopped at the token limit; trying again");
+                make_room = window_is_tight(&history, fixed_bytes, context_tokens);
+                let note = Message::user(CUT_OFF_NOTE);
+                let seq = store.append(&session.id, &note)?;
+                history.push((seq, note));
+                continue;
+            }
 
             // The assistant message is stored exactly as the model produced it.
             let assistant = outcome.message;
@@ -1210,12 +1224,24 @@ fn cut_to_this_turn(history: &[(i64, Message)], turn_start_seq: i64) -> Option<i
     (first < turn_start_seq && history.iter().any(|(seq, _)| *seq == turn_start_seq)).then_some(turn_start_seq)
 }
 
-/// True when a model call failed because the server could not read a tool call the model
-/// had not finished writing. llama.cpp says so in these words when the answer hits the
-/// token limit or the end of the context window in the middle of the arguments.
+/// True when a model call failed for want of room: the server could not read a tool call
+/// the model had not finished writing (llama.cpp says so in these words when the answer
+/// hits the token limit or the end of the window in the middle of the arguments), or it
+/// refused a prompt that no longer fits the window.
 fn is_cut_off_call(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_lowercase();
-    text.contains("failed to parse tool call") || (text.contains("tool call") && text.contains("parse error"))
+    let cut_off = text.contains("failed to parse tool call") || (text.contains("tool call") && text.contains("parse error"));
+    let too_long = text.contains("context") && ["exceed", "too long", "too large", "maximum context", "context length", "context size"].iter().any(|w| text.contains(w));
+    cut_off || too_long
+}
+
+/// True when the history takes more than half the window by the byte estimate. Then a
+/// cut-off most likely came from the window, and dropping the earlier turns helps; below
+/// that it came from the answer limit, and dropping them would lose the conversation for
+/// nothing.
+fn window_is_tight(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32) -> bool {
+    let total = fixed_bytes + history.iter().map(|(_, m)| message_bytes(m)).sum::<usize>();
+    total as f64 > context_tokens as f64 * 4.0 * COMPACT_TO
 }
 
 /// The model's argument text as a JSON object. Empty text counts as `{}`.
