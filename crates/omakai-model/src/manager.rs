@@ -66,7 +66,8 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
 
 /// The row to suggest on this machine when nothing was chosen: a recipe shipped with
 /// Omakai that fits it, else one of Omarchy's local models that is already set up.
-/// Among several, one that is downloaded comes first, then the first by name.
+/// Among several, one that is downloaded comes first, then the first by name. A recipe
+/// marked `optional` is never suggested: it is there for whoever asks for it by name.
 pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
     let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
     let pick = |wanted: &dyn Fn(&RecipeInfo) -> bool| {
@@ -74,7 +75,7 @@ pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
         found.sort_by(|&a, &b| rows[b].downloaded.cmp(&rows[a].downloaded).then_with(|| rows[a].name.cmp(&rows[b].name)));
         found.first().copied()
     };
-    pick(&|r| r.provider == "capyctl" && r.source == "shipped" && fits(r)).or_else(|| pick(&|r| r.provider == "omarchy" && r.downloaded && fits(r)))
+    pick(&|r| r.provider == "capyctl" && r.source == "shipped" && !r.optional && fits(r)).or_else(|| pick(&|r| r.provider == "omarchy" && r.downloaded && fits(r)))
 }
 
 /// The model to start when none was chosen and the configuration names none: the

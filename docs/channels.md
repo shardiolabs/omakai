@@ -19,7 +19,7 @@ Every channel is connected the same way: get a key from the chat service, give i
 | Where the key comes from | Settings, Agents, create an agent, copy its API key (also in the agent's chat: Chat info, API key) | Message `@BotFather`, run `/newbot`, copy the bot token |
 | Command | `omakai channel add whatsapp` | `omakai channel add telegram --chat-id <YOUR_USER_ID>` |
 | Who can write to it | Only you: WhatsApp lets nobody else write to your agent | Only the chat in `--chat-id`; anyone else is ignored |
-| Answering a question about a change | Type `yes`, `no` or `always` | Tap Allow, Always or Deny, or type the answer |
+| Answering a question about a change | Type `yes`, `no` or `always`, or react on the question with thumbs up, heart/star, or thumbs down | Tap Allow, Always or Deny, or type the answer |
 
 The command asks for the key. It is not shown while you paste it, and is stored in `~/.config/omakai/channels/<name>.key`, readable only by you. The channel's settings go in `<name>.toml` beside it.
 
@@ -45,7 +45,7 @@ These work for every kind of channel:
 | `stop` | Cancels the request that is running |
 | `/new` | Starts a fresh conversation |
 
-A conversation left alone for four hours starts fresh by itself. You can send follow-up messages at any time while Omakai is working: plain messages steer the active turn before its next step, and slash commands like `/new` are queued and run in order once the turn finishes (sending `stop` cancels the active turn and clears anything queued). Only text messages are read for now. While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
+A conversation left alone for four hours starts fresh by itself. Text messages and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). You can send follow-up messages at any time while Omakai is working: plain messages steer the active turn before its next step, and slash commands like `/new` are queued and run in order once the turn finishes (sending `stop` cancels the active turn and clears anything queued). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
 Answers are shown in the chat app's own formatting: bold, code and links as the app writes them, and a table as one short block per row, since a phone has no room for columns. A table whose rows do not match its header is sent as it was written, so nothing is left out.
 
@@ -111,7 +111,7 @@ omakai channel approvals whatsapp ask         ask in the chat before changes (th
 omakai channel approvals whatsapp yolo        make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel send whatsapp "Backup done"    send a message to the channel's own chat
-omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture
+omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture (WebP is converted to JPEG when `magick` is installed)
 omakai channel send whatsapp --file <path> "<caption>"    send any file as it is, up to 50 MiB
 omakai channel remove whatsapp      disconnect and delete the key
 ```
