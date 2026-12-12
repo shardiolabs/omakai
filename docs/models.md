@@ -4,21 +4,22 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two 8 GB GPU recipes ship with Omakai; add more with `omakai model add <directory-or-git-url>` |
+| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two ship with Omakai, one of them optional; add more with `omakai model add <directory-or-git-url>` |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
 
-## Shipped recipes and the recommended model
+## The recommended model
 
-Omakai ships two `llamacpp` recipes for an 8 GB NVIDIA GPU and marks the model it suggests for your machine in `omakai model`:
+Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests for your machine in `omakai model`:
 
-- **`gemma4-26b-8gib`** (recommended on an 8 GB GPU with 16 GB or more of RAM): Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 6.7 GB peak VRAM, 13.5 GB download. Thinking is off by default so tool calls answer quickly.
-- **`qwen4-35b-a3b-8gib`** (8 GB GPU with 20 GB or more of RAM): Qwen4 35B-A3B `UD-IQ1_S`, 32k context, about 40 tokens a second, 6.8 GB peak VRAM, 20 GB download.
+- **With an NVIDIA GPU of 8 GB or more and 20 GB of RAM:** `qwen4-35b-a3b-8gib`, Qwen4 35B-A3B at about 40 tokens a second.
 - **Otherwise:** one of Omarchy's local models that is already set up.
 
-Both recipes need CapyCTL 0.2.3 or later with a `llamacpp` engine registered (`capyctl engine add <path to llama-server> --name llamacpp`).
+`omakai model use qwen4-35b-a3b-8gib` downloads the model first, about 20 GB, into `~/models`. Nothing is downloaded unless you ask for it.
 
-`omakai model use gemma4-26b-8gib` (or `omakai model use qwen4-35b-a3b-8gib`) downloads the model first into `~/models`. Nothing is downloaded unless you ask for it. If you already have `qwen4-35b-a3b-8gib` downloaded, Omakai prefers the downloaded recipe rather than prompting for a new download.
+The second recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
+
+Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered (`capyctl engine add <path to llama-server> --name llamacpp`).
 
 Which model starts when the daemon does:
 

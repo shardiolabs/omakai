@@ -7,7 +7,7 @@ Model recipes that ship with Omakai. Each directory holds a CapyCTL `deployment.
 - `description` is what the model picker shows: one or two short sentences saying which hardware it is for, how fast it is and what must be installed.
 - Nothing is downloaded unless the user asks. `[download]` gives the command and a `check_path` that exists once the model is there. The script must be safe to run again, resume a partial download and pin the revision it fetches.
 - Paths use `~` or are relative to the recipe directory. No user names, hostnames or addresses.
-- The picker marks one recipe as recommended for the machine, and `model.default_recipe` in the config can name the one to start with. A recipe that should be preferred on some hardware states its requirements truthfully; do not add a special case in code.
+- The picker marks one recipe as recommended for the machine, and `model.default_recipe` in the config can name the one to start with. A recipe that should be preferred on some hardware states its requirements truthfully; do not add a special case in code. A recipe that must never be suggested or started unasked (not measured yet, or a matter of taste) says `optional = true` in `omakai.toml`.
 
 Test: `cargo test -p omakai-model` (`tests/recipes.rs` covers the recipe format and the search order).
 
