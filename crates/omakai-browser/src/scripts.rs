@@ -35,7 +35,22 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   // it has one, so a form is only read through the prototype.
   const proto = typeof Element !== "undefined" && Element.prototype;
   const attr = (el, k) => String((proto ? proto.getAttribute.call(el, k) : el.getAttribute(k)) || "");
-  const fields = form => Array.from(proto ? proto.querySelectorAll.call(form, "input,textarea") : form.querySelectorAll("input,textarea"));
+  const within = (form, sel) => Array.from(proto ? proto.querySelectorAll.call(form, sel) : form.querySelectorAll(sel));
+  // The form's own list of controls has the ones tied to it from outside by `form=`, which
+  // are sent with it as surely as the ones inside. Read through the prototype too: a field
+  // named `elements` answers for `form.elements`.
+  const formProto = typeof HTMLFormElement !== "undefined" && HTMLFormElement.prototype;
+  const elementsDesc = formProto && Object.getOwnPropertyDescriptor(formProto, "elements");
+  const listed = form => (elementsDesc && elementsDesc.get ? Array.from(elementsDesc.get.call(form)) : []);
+  const fields = form => listed(form).concat(within(form, "input,textarea"));
+  const shadowDesc = proto && Object.getOwnPropertyDescriptor(proto, "shadowRoot");
+  // A frame, a custom element (a tag name with a hyphen) or a shadow root: what is inside
+  // cannot be read from here, and may be the password or card field.
+  const unreadable = el => {
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "iframe" || tag === "frame" || tag === "object" || tag === "embed" || tag.indexOf("-") !== -1) return true;
+    return !!(shadowDesc && shadowDesc.get ? shadowDesc.get.call(el) : el.shadowRoot);
+  };
   const SECRET = /pass|pwd|secret|token|otp|2fa|mfa|\bpin\b|one.?time|verif|security.?code|auth.?code|cvv|cvc|card|iban|ssn|social.?security|api.?key|private.?key|seed.?phrase|recovery/i;
   const inputProto = typeof HTMLInputElement !== "undefined" && HTMLInputElement.prototype;
   const filesDesc = inputProto && Object.getOwnPropertyDescriptor(inputProto, "files");
@@ -65,13 +80,16 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   };
   const formOf = el => el.form || (typeof el.closest === "function" ? el.closest("form") : null);
   const secretForms = new Map();
-  // True for a secret field and for everything in a form that has one: sending that form
-  // sends the secret. Anything that cannot be read counts as secret.
+  // True for a secret field and for everything in a form that has one, or that holds
+  // something whose inside cannot be read: sending that form sends the secret. Anything
+  // that cannot be read counts as secret.
   const guarded = (el, form) => {
     try {
       if (secretField(el, false)) return true;
       if (!form) return false;
-      if (!secretForms.has(form)) secretForms.set(form, fields(form).some(f => secretField(f, true)));
+      if (!secretForms.has(form)) {
+        secretForms.set(form, fields(form).some(f => secretField(f, true)) || listed(form).concat(within(form, "*")).some(unreadable));
+      }
       return secretForms.get(form);
     } catch (_) {
       return true;
@@ -668,24 +686,26 @@ mod tests {
         assert!(typed.contains(r#"String(location.href || "") !== "https://example.com/""#));
     }
 
-    fn probe_js_engine() -> Option<&'static str> {
+    /// Every JavaScript engine on this machine, so a script is checked under each: `node`
+    /// has the Web `URL`, the macOS `jsc` shell does not. None is not a failure.
+    fn js_engines() -> Vec<&'static str> {
         // Probe with a trivial expression first so broken version-manager shims are skipped
         // instead of failing tests on machines without a working JS runtime.
-        if Command::new("node").args(["-e", "1"]).output().is_ok_and(|o| o.status.success()) {
-            return Some("node");
-        }
         let jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
-        if Command::new(jsc).args(["-e", "1"]).output().is_ok_and(|o| o.status.success()) {
-            return Some(jsc);
-        }
-        None
+        ["node", jsc]
+            .into_iter()
+            .filter(|engine| Command::new(engine).args(["-e", "1"]).output().is_ok_and(|o| o.status.success()))
+            .collect()
     }
 
     #[test]
     fn real_page_scripts_block_value_leaks_ref_hijack_and_mark_truncation() {
-        let Some(engine) = probe_js_engine() else {
-            return;
-        };
+        for engine in js_engines() {
+            real_page_scripts_on(engine);
+        }
+    }
+
+    fn real_page_scripts_on(engine: &str) {
 
         let click_ok_js = click_js(
             Some(1),
@@ -758,10 +778,21 @@ const elements = [
 ];
 // Three forms: one that holds a password, one sent to another site, and a search form whose
 // only other field is the page's own hidden token.
-const fakeForm = (action, fields) => ({{
-  getAttribute: k => (k === "action" ? action : null),
-  querySelectorAll: () => fields,
-}});
+// `inside` is what the form contains, `listed` what its `elements` gives (the controls
+// tied to it by `form=` as well). A field named `elements` answers for `form.elements`, so
+// every form here has one: only the prototype's getter tells the truth.
+class HTMLFormElement {{
+  get elements() {{ return this.listed; }}
+}}
+globalThis.HTMLFormElement = HTMLFormElement;
+const fakeForm = (action, inside, listed) => {{
+  const form = new HTMLFormElement();
+  form.listed = listed || inside.filter(el => ["INPUT", "TEXTAREA", "BUTTON"].includes(el.tagName));
+  form.getAttribute = k => (k === "action" ? action : null);
+  form.querySelectorAll = sel => (sel === "*" ? inside : inside.filter(el => ["INPUT", "TEXTAREA"].includes(el.tagName)));
+  Object.defineProperty(form, "elements", {{ value: [] }});
+  return form;
+}};
 const inForm = (el, action, others) => {{
   el.form = fakeForm(action, [el].concat(others));
   elements.push(el);
@@ -776,6 +807,27 @@ inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search" }}), "/search
 elements.push(emptyFile);
 const chosenFile = new FakeEl("input", {{ type: "file" }}, {{ files: [{{ name: "doc.pdf" }}] }});
 inForm(new FakeEl("textarea", {{ name: "q", "aria-label": "Search with file" }}), "/search", [chosenFile]);
+// A password outside the form, tied to it by `form=`: the field and the button inside send it.
+const tiedQ = new FakeEl("input", {{ type: "text", name: "q" }});
+const tiedGo = new FakeEl("button", {{}}, {{ innerText: "Go" }});
+tiedQ.form = tiedGo.form = fakeForm("/go", [tiedQ, tiedGo], [tiedQ, tiedGo, new FakeEl("input", {{ type: "password", form: "f" }})]);
+elements.push(tiedQ, tiedGo);
+// What cannot be read inside a form guards it: a frame (a card field), a custom element,
+// a form-associated custom element tied from outside, and a shadow root.
+const beside = (other, listed) => {{
+  const el = new FakeEl("input", {{ type: "search", placeholder: "Find" }});
+  el.form = fakeForm("/search", [el, other], listed);
+  elements.push(el);
+}};
+beside(new FakeEl("iframe", {{ src: "https://pay.example/card" }}));
+beside(new FakeEl("x-card-number", {{}}));
+const outsideCustom = new FakeEl("div", {{}});
+beside(outsideCustom, [new FakeEl("my-password", {{ form: "f" }})]);
+const shadowHost = new FakeEl("div", {{}});
+shadowHost.shadowRoot = {{}};
+beside(shadowHost);
+// And a plain search form with nothing of the kind is still not guarded.
+beside(new FakeEl("div", {{}}));
 for (let i = 0; i < 65; i++) {{
   elements.push(new FakeEl("a", {{ href: "https://example.com/" + i }}, {{ innerText: "Link " + i }}));
 }}
@@ -882,6 +934,11 @@ printFn(JSON.stringify(out));
         // field is not, even beside the page's hidden token.
         let guarded: Vec<bool> = [1, 2, 3, 4, 9, 10, 11, 12, 13, 14].iter().map(|&i| refs[i]["guarded"] == true).collect();
         assert_eq!(guarded, [true, true, false, false, true, false, false, false, true, true]);
+        // A password tied to the form from outside guards the field and the button in it;
+        // a frame, a custom element inside or tied from outside, and a shadow root guard
+        // their form; a plain search form stays unguarded.
+        let guarded: Vec<bool> = (15..=21).map(|i| refs[i]["guarded"] == true).collect();
+        assert_eq!(guarded, [true, true, true, true, true, true, false], "{:?}", &refs[15..=21]);
         assert_eq!(refs[4]["action"], "");
         if res["hasUrl"] == true {
             assert_eq!(refs[10]["action"], "https://collect.example/in");
@@ -910,9 +967,12 @@ printFn(JSON.stringify(out));
 
     #[test]
     fn fill_login_script_blocks_get_forms_bad_submitters_and_post_fill_action_mutation() {
-        let Some(engine) = probe_js_engine() else {
-            return;
-        };
+        for engine in js_engines() {
+            fill_login_script_on(engine);
+        }
+    }
+
+    fn fill_login_script_on(engine: &str) {
         let url = "https://auth.example/login";
         let origin = "https://auth.example";
         let pw_exp = ExpectedRef { url, tag: "input", label: "Password", href: "" };

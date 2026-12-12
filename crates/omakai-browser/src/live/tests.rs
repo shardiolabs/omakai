@@ -268,10 +268,10 @@ async fn the_agent_and_the_person_never_drive_the_browser_together() {
     let cancel = CancellationToken::new();
     // A tool call is in the middle of acting: the takeover waits, then gives up.
     let acting = live.cdp.enter_tool(&cancel).await.unwrap();
-    assert!(!live.cdp.take_over(Duration::from_millis(50)).await);
+    assert!(live.cdp.take_over(Duration::from_millis(50)).await.is_none());
     assert!(!live.cdp.is_taken_over(), "a takeover that did not happen holds nothing");
     drop(acting);
-    assert!(live.cdp.take_over(Duration::from_millis(50)).await);
+    let held = live.cdp.take_over(Duration::from_millis(50)).await.expect("the browser is idle");
 
     // While the person has the browser, a tool call waits.
     let waiting = {
@@ -280,15 +280,59 @@ async fn the_agent_and_the_person_never_drive_the_browser_together() {
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiting.is_finished());
-    live.cdp.release_takeover();
+    live.cdp.release_takeover(held);
     assert!(tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap().is_ok());
 
     // A stopped turn does not wait for the person.
-    assert!(live.cdp.take_over(Duration::from_millis(50)).await);
+    assert!(live.cdp.take_over(Duration::from_millis(50)).await.is_some());
     cancel.cancel();
     assert!(live.cdp.enter_tool(&cancel).await.is_err());
     live.server.shutdown().await;
     assert!(!live.cdp.is_taken_over(), "shutting down gives the browser back");
+}
+
+#[tokio::test]
+async fn a_takeover_that_gives_up_or_ends_never_gives_back_another_one() {
+    let live = start();
+    let cancel = CancellationToken::new();
+
+    // Two chats ask at once while a tool call is acting. Only the first waits for the
+    // browser; the second holds nothing and is told to try again.
+    let acting = live.cdp.enter_tool(&cancel).await.unwrap();
+    let first = {
+        let cdp = live.cdp.clone();
+        tokio::spawn(async move { cdp.take_over(Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(live.cdp.take_over(Duration::from_millis(20)).await.is_none());
+    // The second one giving up did not take the first one's hold away.
+    assert!(live.cdp.is_taken_over());
+    drop(acting);
+    let first = first.await.unwrap().expect("the first takeover gets the browser");
+    assert!(live.cdp.is_taken_over());
+
+    // Giving back with a number that is not the holder's changes nothing: a takeover
+    // that ended earlier, or one that never held the browser.
+    live.cdp.release_takeover(first + 1);
+    live.cdp.release_takeover(0);
+    assert!(live.cdp.is_taken_over());
+    live.cdp.release_takeover(first);
+    assert!(!live.cdp.is_taken_over());
+
+    // The next takeover is not ended by the first one being given back again.
+    let second = live.cdp.take_over(Duration::from_millis(50)).await.unwrap();
+    assert_ne!(second, first);
+    live.cdp.release_takeover(first);
+    assert!(live.cdp.is_taken_over());
+    live.cdp.release_takeover(second);
+
+    // A takeover dropped while it waits (its connection ran out of time) holds nothing.
+    let acting = live.cdp.enter_tool(&cancel).await.unwrap();
+    let dropped = tokio::time::timeout(Duration::from_millis(30), live.cdp.take_over(Duration::from_secs(5))).await;
+    assert!(dropped.is_err());
+    assert!(!live.cdp.is_taken_over(), "the agent is not held back by a takeover nobody is waiting for");
+    drop(acting);
+    live.server.shutdown().await;
 }
 
 #[tokio::test]
@@ -884,23 +928,40 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
         .unwrap();
     assert_eq!(meta["artifacts"].as_array().unwrap().len(), 2);
 
+    // The page carries a key for this opening, and a raw file is served only under it: the
+    // link alone, a made-up key, or the key of another link opens none.
+    let view = view_key(&html);
+    assert_ne!(view, token);
+    let as_alice = |url: String| live.http.get(url).header("Tailscale-User-Login", "alice@example.com").send();
+    for no_key in [format!("{base_url}/raw/data.json"), format!("{base_url}/raw/{}/data.json", "0".repeat(32)), format!("{base_url}/raw//data.json")] {
+        let refused = as_alice(no_key.clone()).await.unwrap();
+        assert_eq!(refused.status(), 403, "{no_key}");
+        assert!(refused.headers().get("access-control-allow-origin").is_none(), "a refusal is readable by nobody");
+        assert!(refused.text().await.unwrap().contains("Reload the page"));
+    }
+    let other_link = live.server.artifact_view_url_over("tablet", "research", None, true).unwrap();
+    let other_page = as_alice(other_link.clone()).await.unwrap().text().await.unwrap();
+    assert_eq!(as_alice(format!("{base_url}/raw/{}/data.json", view_key(&other_page))).await.unwrap().status(), 403);
+    // The rest of the link's routes are not readable from another site either.
+    for route in ["", "/api/space", "/api/diff/dashboard.html"] {
+        let answer = as_alice(format!("{base_url}{route}")).await.unwrap();
+        assert!(answer.headers().get("access-control-allow-origin").is_none(), "{route}");
+    }
+
     // A raw file isolates itself: `sandbox` without `allow-same-origin` in its own policy, so
-    // model-written script has an opaque origin top-level or framed, and only the viewer on
-    // this server may frame it. The token is in no header. ACAO: null lets the opaque frame
-    // fetch its sibling files.
-    let raw = live
-        .http
-        .get(format!("{base_url}/raw/data.json"))
-        .header("Tailscale-User-Login", "alice@example.com")
-        .send()
-        .await
-        .unwrap();
+    // model-written script has an opaque origin top-level or framed. It may be framed by the
+    // viewer and by what may frame the viewer. The token is in no header. ACAO: null lets
+    // the opaque frame fetch its sibling files.
+    let raw = as_alice(format!("{base_url}/raw/{view}/data.json")).await.unwrap();
     assert_eq!(raw.status(), 200);
     let raw_csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
     assert!(raw_csp.starts_with("sandbox allow-scripts;"), "{raw_csp}");
     assert!(!raw_csp.contains("allow-same-origin"), "{raw_csp}");
-    assert!(raw_csp.ends_with("frame-ancestors 'self'"), "{raw_csp}");
-    assert!(!raw_csp.contains("telegram"), "{raw_csp}");
+    assert!(raw_csp.ends_with("frame-ancestors 'self' https://web.telegram.org"), "{raw_csp}");
+    assert!(raw_csp.contains("webrtc 'block'") && raw_csp.contains("form-action 'none'"), "{raw_csp}");
+    assert!(raw.headers().get("x-frame-options").is_none(), "it would refuse the viewer's own frame in Telegram's web client");
+    assert_eq!(raw.headers().get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(raw.headers().get("x-dns-prefetch-control").unwrap(), "off");
     assert!(raw_csp.contains(&format!("connect-src http://{}/a/;", live.addr)), "{raw_csp}");
     for (name, value) in raw.headers() {
         assert!(!value.to_str().unwrap_or("").contains(token), "the token is in the {name} header");
@@ -919,18 +980,35 @@ async fn artifact_viewer_serves_scoped_space_files_and_checks_tailscale_login() 
     assert!(diff.text().await.unwrap().contains("+ <h1>Dashboard</h1>"));
 
     assert_eq!(
-        live.http.get(format!("{base_url}/raw/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        live.http.get(format!("{base_url}/raw/{view}/%2e%2e%2fsecret")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         403
     );
     assert_eq!(
-        live.http.get(format!("{base_url}/raw/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
+        live.http.get(format!("{base_url}/raw/{view}/.meta")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         403
     );
     assert_eq!(
         live.http.post(format!("{base_url}/api/space")).header("Tailscale-User-Login", "alice@example.com").send().await.unwrap().status(),
         405
     );
+
+    // A key ends with its time, and the oldest goes when the page was opened too often.
+    lock(&live.server.shared.artifacts)[0].views[0].1 = Instant::now() - Duration::from_secs(1);
+    assert_eq!(as_alice(format!("{base_url}/raw/{view}/data.json")).await.unwrap().status(), 403);
+    let first = view_key(&as_alice(base_url.to_string()).await.unwrap().text().await.unwrap());
+    for _ in 0..MAX_ARTIFACT_VIEWS {
+        assert_eq!(as_alice(base_url.to_string()).await.unwrap().status(), 200);
+    }
+    assert_eq!(lock(&live.server.shared.artifacts)[0].views.len(), MAX_ARTIFACT_VIEWS);
+    assert_eq!(as_alice(format!("{base_url}/raw/{first}/data.json")).await.unwrap().status(), 403);
     live.server.shutdown().await;
+}
+
+/// The key the viewer page was given for its raw files.
+fn view_key(html: &str) -> String {
+    let key = html.split("const VIEW = '").nth(1).expect("the page holds a key").split('\'').next().unwrap().to_string();
+    assert_eq!(key.len(), 32, "{key}");
+    key
 }
 
 #[tokio::test]
@@ -1043,13 +1121,113 @@ async fn an_html_artifact_is_sandboxed_by_its_own_response() {
     let live = start();
     live.server.set_artifact_provider(Arc::new(FakeArtifacts));
     let url = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
-    let raw = live.http.get(format!("{url}/raw/dashboard.html")).send().await.unwrap();
+    let view = view_key(&live.http.get(&url).send().await.unwrap().text().await.unwrap());
+    let raw = live.http.get(format!("{url}/raw/{view}/dashboard.html")).send().await.unwrap();
     assert_eq!(raw.status(), 200);
     let csp = raw.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
     let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
     assert!(directives.contains(&"sandbox allow-scripts"), "{csp}");
-    assert!(directives.contains(&"frame-ancestors 'self'"), "{csp}");
+    // Every ancestor must be allowed, and in Telegram's web client the viewer that frames
+    // this file is itself in Telegram's frame: with `'self'` alone the preview was blank.
+    assert!(directives.contains(&"frame-ancestors 'self' https://web.telegram.org"), "{csp}");
+    assert!(directives.contains(&"webrtc 'block'"), "{csp}");
     live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_the_three_pages_may_be_framed_and_only_by_telegram() {
+    let live = start();
+    collect_secrets(&live);
+    live.server.set_artifact_provider(Arc::new(FakeArtifacts));
+    let (_cancel, viewer) = live.turn("phone", true);
+    let secret = live.secret_url("phone", "sec-frame");
+    let artifact = live.server.artifact_view_url_over("phone", "research", None, true).unwrap();
+    let ancestors = |answer: &reqwest::Response| {
+        let csp = answer.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+        let found: Vec<String> = csp.split(';').map(str::trim).filter(|d| d.starts_with("frame-ancestors")).map(str::to_string).collect();
+        assert_eq!(found.len(), 1, "{csp}");
+        found[0].clone()
+    };
+
+    // The pages Telegram opens as a Mini App: its web client frames them, nothing else may.
+    // `X-Frame-Options` cannot say that, so it is left out rather than refuse Telegram.
+    for page in [&viewer, &secret, &artifact] {
+        let answer = live.http.get(page).send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{page}");
+        assert_eq!(ancestors(&answer), "frame-ancestors https://web.telegram.org", "{page}");
+        assert!(answer.headers().get("x-frame-options").is_none(), "{page}");
+        assert_eq!(answer.headers().get("referrer-policy").unwrap(), "no-referrer", "{page}");
+    }
+
+    // Everything else is framed by nobody: what the pages load, a refusal, an unknown path.
+    let base = format!("http://{}", live.addr);
+    let others = [
+        format!("{viewer}/frame?seq=0"),
+        format!("{viewer}/nothing"),
+        format!("{artifact}/api/space"),
+        format!("{artifact}/api/diff/dashboard.html"),
+        format!("{base}/s/{}", "0".repeat(32)),
+        format!("{base}/v/{}", "0".repeat(32)),
+        format!("{base}/a/{}", "0".repeat(32)),
+        format!("{base}/"),
+    ];
+    for url in others {
+        let answer = live.http.get(&url).send().await.unwrap();
+        assert_eq!(ancestors(&answer), "frame-ancestors 'none'", "{url}");
+        assert_eq!(answer.headers().get("x-frame-options").unwrap(), "DENY", "{url}");
+        assert_eq!(answer.headers().get("referrer-policy").unwrap(), "no-referrer", "{url}");
+        assert_eq!(answer.headers().get("x-dns-prefetch-control").unwrap(), "off", "{url}");
+    }
+    let posted = live.http.post(format!("{viewer}/stop")).header("Origin", "https://evil.example").send().await.unwrap();
+    assert_eq!(posted.status(), 403);
+    assert_eq!(ancestors(&posted), "frame-ancestors 'none'");
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_submission_dropped_while_the_vault_works_gives_the_link_back() {
+    let live = start();
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    // A vault that never answers a submission, as when the connection's time runs out first.
+    live.server.set_secret_handler(Arc::new(move |sub| {
+        let sink = sink.clone();
+        Box::pin(async move {
+            if !sub.cancelled {
+                std::future::pending::<()>().await;
+            }
+            sink.lock().unwrap().push(sub);
+            Ok(())
+        })
+    }));
+    let url = live.secret_url("phone", "sec-dropped");
+    let token = url.rsplit('/').next().unwrap().to_string();
+    let request = Request {
+        method: "POST".into(),
+        target: format!("/v/{token}/submit"),
+        origin: Some(format!("http://{}", live.addr)),
+        content_type: Some("application/json".into()),
+        tailscale_user: None,
+        body: br#"{"secret":"s3cr3t"}"#.to_vec(),
+    };
+    let (mut server_end, _client_end) = tokio::io::duplex(4096);
+    let shared = live.server.shared.clone();
+    let rest = format!("{token}/submit");
+    let handling = handle_secret(&mut server_end, &request, &rest, &shared);
+    assert!(tokio::time::timeout(Duration::from_millis(100), handling).await.is_err(), "the task was dropped mid-submission");
+
+    // The link is not left busy: it is not counted as a failed try, and when its time is
+    // over it goes and the request is cancelled, so no turn waits on it.
+    {
+        let secrets = lock(&live.server.shared.secrets);
+        assert!(!secrets[0].busy);
+        assert_eq!(secrets[0].failed, 0);
+    }
+    expire_secrets(&live.server.shared, Instant::now() + SECRET_TOKEN_TTL).await;
+    assert!(lock(&live.server.shared.secrets).is_empty());
+    let items = received.lock().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].cancelled && items[0].request.id == "sec-dropped");
 }
 
 #[tokio::test]
@@ -1117,7 +1295,7 @@ async fn turns_and_the_control_watchdog_never_wait_on_each_other() {
         let (shared, done) = (shared.clone(), done_tx.clone());
         std::thread::spawn(move || {
             for _ in 0..20_000 {
-                *lock(&shared.control) = Some(Control { owner: "phone".into(), seen: Instant::now(), acted: false });
+                *lock(&shared.control) = Some(Control { owner: "phone".into(), seen: Instant::now(), acted: false, takeover: 0 });
                 shared.expire_control(CONTROL_IDLE);
             }
             let _ = done.send(());
