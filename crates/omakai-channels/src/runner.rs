@@ -2,7 +2,7 @@
 //! a turn runs the loop keeps listening, because the next message may be the answer to an
 //! approval or a request to stop.
 
-use crate::{Channel, ChannelError, Host, Inbound};
+use crate::{Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply};
 use std::collections::HashSet;
@@ -150,6 +150,7 @@ impl Runner {
         let (inbox_tx, mut inbox) = mpsc::channel::<Inbound>(64);
         let reader = tokio::spawn(read(self.name.clone(), self.channel.clone(), self.live.clone(), self.max_backoff, inbox_tx, stop.clone()));
         let mut turn: Option<Turn> = None;
+        let mut pending_menu: Option<TextMenu> = None;
         // Whether this conversation's chat was sent a link to the live view. Only then does
         // an idle `stop` mean "close it".
         let mut live_link_sent = false;
@@ -164,7 +165,7 @@ impl Runner {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut live_link_sent, &mut inbox).await,
-                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut live_link_sent, &notes_tx).await,
+                Some(message) = inbox.recv() => self.on_message(message, &mut turn, &mut pending_menu, &mut live_link_sent, &notes_tx).await,
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
@@ -173,6 +174,9 @@ impl Runner {
             }
         }
         reader.abort();
+        // The loop ends when the channel is removed or disabled, or the daemon stops: a link
+        // to a Space must not outlive the chat it was sent to.
+        self.host.revoke_artifact_links(&self.name);
         if let Some(mut turn) = turn {
             turn.stop();
             for id in &turn.pending_secrets {
@@ -217,6 +221,7 @@ impl Runner {
         &self,
         message: Inbound,
         turn: &mut Option<Turn>,
+        pending_menu: &mut Option<TextMenu>,
         live_link_sent: &mut bool,
         notes: &mpsc::Sender<Note>,
     ) {
@@ -234,6 +239,16 @@ impl Runner {
                 running.asking = None;
                 running.waiting_approval = None;
                 self.ping_working(running);
+            }
+            return;
+        }
+        // Inline menu button taps (e.g. Telegram `/spaces`) are routed strictly to menu
+        // handling and can never answer approvals or start chat prompts.
+        if let Some(cmd) = message.menu_command {
+            if turn.is_none()
+                && let Some(arg) = parse_spaces_command(&cmd)
+            {
+                self.handle_spaces_command(arg, pending_menu).await;
             }
             return;
         }
@@ -279,13 +294,40 @@ impl Runner {
             return;
         }
 
+        // A numbered menu is answered by the very next message, soon after it was shown, or
+        // not at all: a number sent later is an ordinary message again.
+        let menu = pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
+
         if matches!(word, "/new" | "new") {
+            self.host.revoke_artifact_links(&self.name);
             let _ = std::fs::remove_file(&self.session_file);
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
             *live_link_sent = false;
             let _ = self.say("Started a new conversation.").await;
+            return;
+        }
+
+        if let Some(menu) = menu
+            && text.bytes().all(|b| b.is_ascii_digit())
+        {
+            match text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| menu.choices.get(i)) {
+                Some(chosen) => {
+                    let chosen = chosen.clone();
+                    Box::pin(self.on_message(Inbound::text(chosen), turn, pending_menu, live_link_sent, notes)).await;
+                }
+                None => {
+                    let _ = self.say(&format!("Choose a number from 1 to {}, or send /spaces.", menu.choices.len())).await;
+                    // Still the same menu and the same deadline: a mistyped number gets another try.
+                    *pending_menu = Some(menu);
+                }
+            }
+            return;
+        }
+
+        if let Some(arg) = parse_spaces_command(text) {
+            self.handle_spaces_command(arg, pending_menu).await;
             return;
         }
 
@@ -640,6 +682,103 @@ impl Runner {
         })
     }
 
+    /// Remember the numbered choices just sent, on a channel that has no buttons to tap.
+    fn text_menu(&self, choices: Vec<String>) -> Option<TextMenu> {
+        (!self.channel.menu_buttons()).then(|| TextMenu { choices, shown: tokio::time::Instant::now() })
+    }
+
+    async fn handle_spaces_command(&self, space: Option<&str>, pending_menu: &mut Option<TextMenu>) {
+        *pending_menu = None;
+        match space {
+            None => {
+                let spaces = self.host.list_spaces();
+                if spaces.is_empty() {
+                    let _ = self.say("No spaces yet. Ask me to create one, or run: omakai space new <name>").await;
+                    return;
+                }
+                let mut items = Vec::with_capacity(spaces.len());
+                let mut next_menu = Vec::with_capacity(spaces.len());
+                for sp in spaces {
+                    let count = if sp.artifacts == 1 {
+                        "1 artifact".to_string()
+                    } else {
+                        format!("{} artifacts", sp.artifacts)
+                    };
+                    let label = if sp.description.trim().is_empty() {
+                        format!("{} ({count})", sp.name)
+                    } else {
+                        let desc: String = sp.description.trim().chars().take(40).collect();
+                        format!("{} ({count}) — {desc}", sp.name)
+                    };
+                    let cmd = format!("/spaces {}", sp.name);
+                    next_menu.push(cmd.clone());
+                    items.push(MenuItem { label, action: MenuAction::Command(cmd) });
+                }
+                let header = "Spaces — choose one to view its artifacts (or send /spaces <name>):";
+                match self.channel.send_menu(header, &items).await {
+                    Ok(()) => *pending_menu = self.text_menu(next_menu),
+                    Err(e) => tracing::warn!(channel = %self.name, "could not send spaces menu: {e}"),
+                }
+            }
+            Some(slug) => {
+                let Some(artifacts) = self.host.list_space_artifacts(slug) else {
+                    let _ = self.say(&format!("No space named `{slug}`. Send /spaces to list existing spaces.")).await;
+                    return;
+                };
+                if artifacts.is_empty() {
+                    let items = vec![MenuItem {
+                        label: "All spaces".into(),
+                        action: MenuAction::Command("/spaces".into()),
+                    }];
+                    if self
+                        .channel
+                        .send_menu(&format!("Space `{slug}` has no artifacts yet."), &items)
+                        .await
+                        .is_ok()
+                    {
+                        *pending_menu = self.text_menu(vec!["/spaces".into()]);
+                    }
+                    return;
+                }
+                let mut items = Vec::new();
+                let mut has_links = false;
+                for art in &artifacts {
+                    let fname = format!("{}.{}", art.name, art.format);
+                    if let Some(url) = self.host.artifact_view_url(&self.name, slug, Some(&fname)) {
+                        has_links = true;
+                        items.push(MenuItem {
+                            label: format!("{fname} (v{})", art.version),
+                            action: MenuAction::OpenUrl(url),
+                        });
+                    }
+                }
+                if has_links {
+                    items.push(MenuItem {
+                        label: "All spaces".into(),
+                        action: MenuAction::Command("/spaces".into()),
+                    });
+                    let header = format!("Space `{slug}` — open an artifact:");
+                    // Do not log transport error details here: an upstream rejection can repeat
+                    // the HTTPS bearer URL sent in the menu payload.
+                    if self.channel.send_menu(&header, &items).await.is_ok() {
+                        *pending_menu = self.text_menu(vec!["/spaces".into()]);
+                    } else {
+                        tracing::warn!(channel = %self.name, "could not send artifacts menu");
+                    }
+                } else {
+                    let mut lines = vec![format!("Space `{slug}` artifacts:")];
+                    for art in &artifacts {
+                        lines.push(format!("- {}.{} (v{})", art.name, art.format, art.version));
+                    }
+                    lines.push(format!(
+                        "To open them from this chat, set `remote_view = true` under [spaces] in config.toml and start `omakaid --tailscale`. On the computer, run: omakai artifact open {slug} <name>"
+                    ));
+                    let _ = self.say(&lines.join("\n")).await;
+                }
+            }
+        }
+    }
+
     /// The session to continue: the last one, unless it has been quiet for too long.
     fn session(&self) -> Option<String> {
         let age = std::fs::metadata(&self.session_file).and_then(|m| m.modified()).ok()?;
@@ -742,6 +881,29 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
+}
+
+/// How long after a numbered menu a bare number is still read as a choice from it.
+const MENU_REPLY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// The choices of the last numbered menu sent, on a channel without buttons.
+struct TextMenu {
+    choices: Vec<String>,
+    shown: tokio::time::Instant,
+}
+
+fn parse_spaces_command(text: &str) -> Option<Option<&str>> {
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let head = parts.next()?.to_ascii_lowercase();
+    if head != "/spaces" {
+        return None;
+    }
+    let arg = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(arg)
 }
 
 fn browser_activity_label(tool: &str, summary: &str) -> String {

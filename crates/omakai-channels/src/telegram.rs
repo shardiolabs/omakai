@@ -4,7 +4,7 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, store};
+use crate::{Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown, store};
 use async_trait::async_trait;
 use omakai_proto::{Decision, SecretRequest};
 use reqwest::StatusCode;
@@ -307,11 +307,13 @@ impl Channel for Telegram {
                     continue;
                 }
                 self.answer_callback(&cb.id).await;
-                if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
-                    self.clear_keyboard(chat_id, msg_id).await;
-                }
                 if let Some(parsed) = cb.data.as_deref().and_then(parse_approval_callback) {
-                    inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed) });
+                    if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
+                        self.clear_keyboard(chat_id, msg_id).await;
+                    }
+                    inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed), menu_command: None });
+                } else if let Some(cmd) = cb.data.as_deref().and_then(parse_menu_callback) {
+                    inbound.push(Inbound { text: String::new(), approval_reply: None, menu_command: Some(cmd) });
                 }
             }
         }
@@ -534,6 +536,46 @@ impl Channel for Telegram {
         Err(Self::classify_http(status, &body))
     }
 
+    async fn send_menu(&self, text: &str, items: &[MenuItem]) -> Result<(), ChannelError> {
+        let mut rows = Vec::new();
+        for item in items {
+            match &item.action {
+                MenuAction::Command(cmd) => {
+                    let data = format!("cmd:{cmd}");
+                    if data.len() <= 64 {
+                        rows.push(vec![json!({ "text": item.label, "callback_data": data })]);
+                    }
+                }
+                MenuAction::OpenUrl(url) if url.starts_with("https://") => {
+                    rows.push(vec![json!({ "text": item.label, "web_app": { "url": url } })]);
+                }
+                MenuAction::OpenUrl(_) => {}
+            }
+        }
+        if rows.is_empty() {
+            return self.send(&format_text_menu(text, items)).await;
+        }
+        let payload = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": { "inline_keyboard": rows },
+        });
+        let (status, body) = self.post_message(&payload).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::BAD_REQUEST {
+            tracing::warn!("Telegram rejected inline menu ({status}); falling back to plain text");
+            return self.send(&format_text_menu(text, items)).await;
+        }
+        Err(Self::classify_http(status, &body))
+    }
+
+    fn menu_buttons(&self) -> bool {
+        true
+    }
+
     async fn send_image(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
         self.send_upload("sendPhoto", "photo", mime, filename, bytes, caption).await
     }
@@ -629,6 +671,29 @@ fn parse_approval_callback(data: &str) -> Option<(String, Decision)> {
         _ => return None,
     };
     Some((id.to_string(), decision))
+}
+
+/// Only accept menu callbacks for `/spaces` or `/spaces <valid-slug>`. Arbitrary callback data
+/// is ignored so a forged or stale button can never reach approval or chat handling.
+fn parse_menu_callback(data: &str) -> Option<String> {
+    let cmd = data.strip_prefix("cmd:")?.trim();
+    let mut parts = cmd.split_whitespace();
+    let head = parts.next()?;
+    if !head.eq_ignore_ascii_case("/spaces") {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (None, _) => Some("/spaces".into()),
+        (Some(slug), None)
+            if !slug.is_empty()
+                && slug.len() <= 48
+                && (slug.as_bytes()[0].is_ascii_lowercase() || slug.as_bytes()[0].is_ascii_digit())
+                && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') =>
+        {
+            Some(format!("/spaces {slug}"))
+        }
+        _ => None,
+    }
 }
 
 /// Never let reqwest's error URL leak the Telegram bot token into logs or status output.
