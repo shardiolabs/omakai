@@ -931,7 +931,12 @@ impl Runner {
                     }
                     Ok(_) => {}
                     Err(why) => {
-                        let _ = self.say(&format!("That did not work: {why}")).await;
+                        // The one failure a fresh conversation always cures: say so, since
+                        // the server's own advice ("try increasing it") is not for a chat.
+                        let low = why.to_lowercase();
+                        let full = low.contains("context") && (low.contains("exceed") || low.contains("too long"));
+                        let hint = if full { "\nThis conversation has grown too long for the model. Send /new to start a fresh one." } else { "" };
+                        let _ = self.say(&format!("That did not work: {why}{hint}")).await;
                     }
                 }
                 if self.previews && close_live && ok_turn && !was_cancelled {
