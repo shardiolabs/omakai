@@ -524,6 +524,21 @@ async fn a_channel_with_previews_off_gets_text_only() {
 }
 
 #[tokio::test]
+async fn clear_and_reset_start_a_fresh_conversation_too() {
+    let mut s = start(true);
+    for word in ["/clear", "/reset", "/Clear"] {
+        s.say("hello");
+        s.next().await;
+        s.say(word);
+        assert_eq!(s.next().await, "Started a new conversation.", "{word}");
+    }
+    let prompts = s.daemon.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "none of them is a question for the model");
+    assert!(prompts.iter().all(|p| p.session.is_none()), "each hello began a conversation of its own");
+    s.stop.cancel();
+}
+
+#[tokio::test]
 async fn new_starts_a_fresh_conversation() {
     let mut s = start(true);
     s.say("hello");
