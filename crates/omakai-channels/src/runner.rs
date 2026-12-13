@@ -456,8 +456,7 @@ impl Runner {
         // not at all: a number sent later is an ordinary message again.
         let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
-        // `/clear` and `/reset` are what other chat tools call it, and what people try first.
-        if matches!(word, "/new" | "new" | "/clear" | "/reset") {
+        if matches!(word, "/new" | "new") {
             self.host.revoke_artifact_links(&self.name);
             self.forget_session();
             if self.previews {
@@ -1259,7 +1258,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 }
 
 fn is_control_word(word: &str) -> bool {
-    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/reset" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 /// A word that answers an approval question.

@@ -44,7 +44,7 @@ These work for every kind of channel:
 | Any request | Omakai does it and answers |
 | `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web site, `yes` covers that site until the answer arrives, and `always` keeps it allowed in every conversation, at the desktop too, until `omakai site remove <site>` is run on the computer; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
-| `/new`, `/clear` or `/reset` | Starts a fresh conversation |
+| `/new` | Starts a fresh conversation |
 | `/mode` | Shows how this channel asks. `/mode ask` makes it ask before every change again and starts a fresh conversation. A chat message cannot make a channel ask less: `auto`, `yolo` and leaving `read-only` are set on the computer with `omakai channel approvals <name> <mode>` |
 | `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
 
