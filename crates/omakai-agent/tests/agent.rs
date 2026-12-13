@@ -2255,8 +2255,12 @@ async fn a_steer_can_be_taken_back_and_a_full_inbox_says_so() {
 
 // --------------------------------------------------------------------------- a cut-off tool call
 
+fn said(r: &omakai_core::ChatRequest, what: &str) -> bool {
+    r.messages.iter().any(|m| m.content.contains(what))
+}
+
 #[tokio::test]
-async fn a_cut_off_tool_call_makes_room_and_tries_again_instead_of_ending_the_turn() {
+async fn a_cut_off_tool_call_is_told_to_the_model_and_tried_again_instead_of_ending_the_turn() {
     let h = harness(Opts::default());
     h.model.push(vec![Step::Say("The first answer."), Step::CutOff, Step::Say("Done.")]);
     let first = h.turn(None, "an earlier question").await;
@@ -2266,39 +2270,133 @@ async fn a_cut_off_tool_call_makes_room_and_tries_again_instead_of_ending_the_tu
 
     let reqs = h.model.requests();
     assert_eq!(reqs.len(), 3);
-    let said = |r: &omakai_core::ChatRequest, what: &str| r.messages.iter().any(|m| m.content.contains(what));
-    // The call that was cut off still carried the earlier turn; the next try dropped it,
-    // so the model has the whole window for this one.
-    assert!(said(&reqs[1], "an earlier question") && said(&reqs[1], "write the script"));
-    assert!(!said(&reqs[2], "an earlier question") && said(&reqs[2], "write the script"));
-    // The first try again says nothing to the model: more room may be all it needed.
-    assert!(!said(&reqs[2], "cut off"));
-}
-
-#[tokio::test]
-async fn a_tool_call_cut_off_twice_is_told_to_the_model_and_the_session_survives_giving_up() {
-    let h = harness(Opts::default());
-    h.model.push(vec![Step::CutOff, Step::CutOff, Step::Say("Done in small steps.")]);
-    let turn = h.turn(None, "write the script").await;
-    assert_eq!(turn.text, "Done in small steps.");
-    let reqs = h.model.requests();
-    assert_eq!(reqs.len(), 3);
+    // The window was nowhere near full, so the limit on one answer cut it off: the
+    // conversation is kept, and the model is told to write less.
+    assert!(said(&reqs[2], "an earlier question") && said(&reqs[2], "write the script"));
     let note = reqs[2].messages.last().unwrap();
     assert!(note.content.contains("cut off") && note.content.contains("shorter"), "{}", note.content);
     // Only appended: what was sent before is still the start of what is sent now.
     assert!(wire(&reqs[2]).starts_with(&wire(&reqs[1])));
+}
 
-    // It gives up after a few tries, in words that say what happened, and the next
-    // message in the same session is answered: nothing is left half open.
+#[tokio::test]
+async fn a_cut_off_in_a_full_window_drops_the_earlier_turns() {
+    // A window so small that one earlier turn fills more than half of it.
+    let h = harness(Opts { context_tokens: 1500, ..Opts::default() });
+    h.model.push(vec![Step::Say("An earlier answer."), Step::CutOff, Step::Say("Done.")]);
+    let first = h.turn(None, &format!("an earlier question {}", "x".repeat(400))).await;
+    let second = h.turn(Some(&first.session), "write the script").await;
+    assert_eq!(second.text, "Done.");
+    let reqs = h.model.requests();
+    assert!(said(&reqs[1], "an earlier question"));
+    assert!(!said(&reqs[2], "an earlier question") && said(&reqs[2], "write the script") && said(&reqs[2], "cut off"));
+}
+
+#[tokio::test]
+async fn a_call_that_stopped_at_the_token_limit_and_a_prompt_too_long_are_the_same_cut_off() {
+    let h = harness(Opts::default());
+    let tool = &h.shell;
+    // Half a call without an error, then a call with no arguments at all: neither is
+    // stored or run, and the model is told each time.
+    h.model.push(vec![Step::Truncated("shell", r#"{"command": "python3 - <<'EOF'\nimport"#), Step::Truncated("shell", ""), Step::TooLong, Step::Say("Done.")]);
+    let turn = h.turn(None, "write the script").await;
+    assert_eq!(turn.text, "Done.");
+    assert!(tool.calls().is_empty(), "a cut-off call ran");
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[3].messages.iter().all(|m| m.tool_calls.is_empty()), "a cut-off call was stored");
+    assert_eq!(reqs[3].messages.iter().filter(|m| m.content.contains("cut off")).count(), 3);
+
+    // A whole call that merely ended at the limit runs as usual.
+    h.model.push(vec![Step::Truncated("shell", r#"{"command": "ls"}"#), Step::Say("Listed.")]);
+    let turn = h.turn(Some(&turn.session), "list").await;
+    assert_eq!(turn.text, "Listed.");
+}
+
+#[tokio::test]
+async fn giving_up_on_a_cut_off_leaves_a_session_that_still_answers() {
+    let h = harness(Opts::default());
     h.model.push(vec![Step::CutOff, Step::CutOff, Step::CutOff, Step::CutOff, Step::Say("Still here.")]);
-    let failed = h.try_turn(Some(&turn.session), "again").await;
+    let failed = h.try_turn(None, "write the script").await;
     assert!(format!("{:#}", failed.err().unwrap()).contains("Failed to parse tool call"));
-    let after = h.turn(Some(&turn.session), "are you there?").await;
-    assert_eq!(after.text, "Still here.");
+    assert_eq!(h.model.requests().len(), 4, "three tries, then it gives up");
 
     // Any other failure still ends the turn at once.
     h.model.push(vec![Step::Fail]);
+    h.model.script.lock().unwrap().rotate_right(1);
     let before = h.model.requests().len();
-    assert!(h.try_turn(Some(&turn.session), "boom").await.is_err());
+    assert!(h.try_turn(None, "boom").await.is_err());
     assert_eq!(h.model.requests().len(), before + 1);
+    assert_eq!(h.turn(None, "are you there?").await.text, "Still here.");
+}
+
+/// A stopped root command may go on running, and only the tool can say so. The loop lets
+/// such a tool finish on the turn's token and keeps its words; any other tool is dropped
+/// at once, as before.
+#[tokio::test]
+async fn a_stopped_call_that_reports_for_itself_is_heard_and_any_other_is_dropped() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct Lingering {
+        reports: bool,
+    }
+
+    #[async_trait]
+    impl Tool for Lingering {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "linger".into(), description: "Starts something it cannot stop".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("linger")
+        }
+        fn reports_after_stop(&self) -> bool {
+            self.reports
+        }
+        async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+            ctx.cancel.cancelled().await;
+            // What stopping takes: longer than the loop would wait without the report.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            ToolOutput::error("It may still be running as root. Do not start it again.")
+        }
+    }
+
+    for (reports, heard) in [(true, "It may still be running as root. Do not start it again."), (false, "Stopped: the user cancelled.")] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(AgentDeps {
+            config: Config::default(),
+            store: Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap()),
+            models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+            core_tools: vec![Arc::new(Lingering { reports })],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), cwd: None, space: None, unattended: None, asking: None };
+
+        model.push(vec![Step::Calls(vec![("c1", "linger", "{}")])]);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let Reply::Turn { session, stopped, .. } = agent.run_turn(params(None), tx, cancel).await.unwrap() else { panic!("not a turn") };
+        assert_eq!(stopped, StopReason::Cancelled);
+
+        // What the model reads about that call on the next turn.
+        model.push(vec![Step::Say("ok")]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        agent.run_turn(params(Some(session)), tx, CancellationToken::new()).await.unwrap();
+        let requests = model.requests();
+        assert_eq!(tool_results(requests.last().unwrap()), [heard], "reports_after_stop = {reports}");
+    }
 }

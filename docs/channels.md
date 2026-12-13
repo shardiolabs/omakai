@@ -99,6 +99,7 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 - A machine that is itself tagged has no owner. There the live view stays off until `live_allowed_users` is set; the log says so.
 - The check is about other devices on the tailnet. A program already running on this machine can reach `127.0.0.1:18443` directly and claim any login, so there the link is the only key.
 - While a link works, whoever passes both checks sees what the browser shows, signed-in pages too, and can take control of that browser with your logins. Do not forward the picture or the link.
+- No other web site can show these pages inside one of its own. Only Telegram's web client (`web.telegram.org`) may, because that is how it opens the button; so a page that learned a link cannot put the live view under your finger and have you take control or stop the task without seeing it. No address of the link is ever sent on to another site.
 
 Instead of Tailscale you can put your own HTTPS proxy in front of `127.0.0.1:18443` and set `live_public_url` to its `https://` address. Then the link is the only key and works from wherever that address is reachable: if that is the internet, so is the browser, for anyone who gets the link. Keep the proxy on a private network. `live_allowed_users` is still checked if you set it, against the `Tailscale-User-Login` header of each request; that protects only when your proxy sets the header itself and drops the one a client sends, as Tailscale Serve does.
 
@@ -136,8 +137,8 @@ It uses the same server and the same setup as the live view: `omakaid --tailscal
 - A link shows one Space, read-only, to the channel it was sent to. It stops working after 30 minutes, when you send `/new` in that chat, when the channel is removed or disabled, and when the daemon stops. Send `/spaces` again for a new one.
 - **Who can use the link** is the same as for the live view: the link, and under `--tailscale` (or with `live_allowed_users`) the Tailscale login of whoever opens it. With your own proxy and no `live_allowed_users` the link is the only key, so anyone who gets it can read that Space until it runs out.
 - The page is told an artifact's name, format, version, date and size, and its content. It is not told where the files are on this machine.
-- An HTML or SVG artifact may hold script the model wrote. It runs shut off from the rest of the server: it cannot reach the live view or the secret form, and it can load only files of its own Space. Its address holds the link's key, so a script in an artifact can read the other artifacts of that Space while the link works, and nothing else.
-- In Telegram's web client (`web.telegram.org`) the `Preview` of an HTML or SVG artifact stays empty, because such an artifact may be framed only by Omakai's own page. Use `Code` there, or the Telegram app.
+- An HTML or SVG artifact may hold script the model wrote. It runs shut off from the rest of the server: it cannot reach the live view or the secret form, and it can load only files of its own Space. Its address holds the link's key, so a script in an artifact can read the other artifacts of that Space while the link works, and nothing else. The files themselves open only for the viewer page you opened: each opening gets a key of its own, so a link that got out does not let a page on another site read your artifacts through your browser.
+- The `Preview` of an HTML or SVG artifact works in Telegram's web client (`web.telegram.org`) as in the app.
 
 ## Manage
 

@@ -9,6 +9,9 @@ use tokio::sync::mpsc;
 use crate::client::{Client, DaemonError, LOST, unexpected};
 use crate::render::{self, DIM, RESET};
 
+/// The most a note about a running step takes of a line.
+const NOTE_COLUMNS: usize = 200;
+
 pub struct Turn {
     pub text: String,
     pub session: Option<String>,
@@ -274,9 +277,17 @@ impl Output {
         let _ = stdout.flush();
     }
 
+    /// Text for stdout. A closed pipe (`omakai "..." | head`) means the reader is gone, and
+    /// the turn goes on without it: `println!` would abort the process instead.
+    fn write_out(text: &str) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(text.as_bytes());
+        let _ = stdout.flush();
+    }
+
     fn end_line(&mut self) {
         if std::mem::take(&mut self.mid_line) {
-            println!();
+            Self::write_out("\n");
         }
     }
 
@@ -303,7 +314,8 @@ impl Output {
             }
             Event::ToolStarted { tool, summary, .. } => {
                 let what = if summary.starts_with(tool.as_str()) { summary } else { format!("{tool} {summary}") };
-                self.note(&format!("· {what}"));
+                // One clipped line: the whole of a long summary belongs in the question.
+                self.note(&format!("· {}", render::truncate(&render::one_line(&what), NOTE_COLUMNS)));
             }
             Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
             Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),
@@ -322,7 +334,7 @@ impl Output {
     fn finish(&mut self, text: &str, stopped: StopReason) -> i32 {
         // A daemon that did not stream still gets its answer shown.
         if !self.printed && !text.is_empty() {
-            println!("{}", text.trim_end());
+            Self::write_out(&format!("{}\n", text.trim_end()));
         }
         self.end_line();
         match stopped {

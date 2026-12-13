@@ -16,12 +16,12 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum time one proactive image upload + send may wait.
 const IMAGE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum image size accepted by `send_image_to` (10 MiB, within Telegram/WhatsApp limits).
-const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum time one proactive file upload + send may wait. A file is larger than a picture.
 const FILE_SEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum file size accepted by `send_file_to` (50 MiB: what a Telegram bot may upload, and
 /// under what WhatsApp takes as a document). The file is held in memory while it is sent.
-const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf) -> Arc<dyn Channel> {
     match file.kind.as_str() {
@@ -81,6 +81,33 @@ pub async fn send_image_to(name: &str, image_path: &Path, caption: &str) -> Resu
 
 /// [`send_image_to`] with explicit config and state directories (for tests).
 pub async fn send_image_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, image_path: &Path, caption: &str) -> Result<()> {
+    let meta = std::fs::metadata(image_path).with_context(|| format!("cannot read image {}", image_path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file.", image_path.display());
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        bail!("Image {} is larger than {} MiB.", image_path.display(), MAX_IMAGE_BYTES / (1024 * 1024));
+    }
+    let bytes = std::fs::read(image_path).with_context(|| format!("cannot read image {}", image_path.display()))?;
+    send_image_bytes_to_in_dirs(dir, state_dir, name, image_path, bytes, caption).await
+}
+
+/// Send image bytes the caller already read, under the name of `image_path`. For a caller
+/// that checked the file it opened and must send exactly those bytes: nothing is read
+/// from `image_path` again.
+pub async fn send_image_bytes_to(name: &str, image_path: &Path, bytes: Vec<u8>, caption: &str) -> Result<()> {
+    send_image_bytes_to_in_dirs(&store::dir(), &store::state_dir(), name, image_path, bytes, caption).await
+}
+
+/// [`send_image_bytes_to`] with explicit config and state directories (for tests).
+pub async fn send_image_bytes_to_in_dirs(
+    dir: &Path,
+    state_dir: &Path,
+    name: &str,
+    image_path: &Path,
+    bytes: Vec<u8>,
+    caption: &str,
+) -> Result<()> {
     store::check_name(name)?;
     let path = dir.join(format!("{name}.toml"));
     if !path.is_file() {
@@ -90,14 +117,10 @@ pub async fn send_image_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, ima
     if !file.enabled {
         bail!("Channel `{name}` is disabled. Enable it with: omakai channel enable {name}");
     }
-    let meta = std::fs::metadata(image_path).with_context(|| format!("cannot read image {}", image_path.display()))?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file.", image_path.display());
-    }
-    if meta.len() == 0 {
+    if bytes.is_empty() {
         bail!("Image {} is empty.", image_path.display());
     }
-    if meta.len() > MAX_IMAGE_BYTES {
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
         bail!("Image {} is larger than {} MiB.", image_path.display(), MAX_IMAGE_BYTES / (1024 * 1024));
     }
     let ext = image_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -108,7 +131,6 @@ pub async fn send_image_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, ima
         _ => bail!("Unsupported image format `{}`: use .png, .jpg, or .webp.", image_path.display()),
     };
     let filename = image_path.file_name().and_then(|n| n.to_str()).unwrap_or("image.png");
-    let bytes = std::fs::read(image_path).with_context(|| format!("cannot read image {}", image_path.display()))?;
     // WhatsApp enforces a 500 KiB limit on `image/webp`, and Telegram handles JPEG photos more
     // reliably than WebP. Transcode WebP to JPEG when ImageMagick (`magick`) is installed,
     // falling back to the original WebP bytes otherwise.
@@ -170,6 +192,33 @@ pub async fn send_file_to(name: &str, file_path: &Path, caption: &str) -> Result
 
 /// [`send_file_to`] with explicit config and state directories (for tests).
 pub async fn send_file_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, file_path: &Path, caption: &str) -> Result<()> {
+    let meta = std::fs::metadata(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file. To send a folder, pack it first: tar -czf <name>.tar.gz <folder>", file_path.display());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        bail!("File {} is larger than {} MiB, the most a channel takes.", file_path.display(), MAX_FILE_BYTES / (1024 * 1024));
+    }
+    let bytes = std::fs::read(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
+    send_file_bytes_to_in_dirs(dir, state_dir, name, file_path, bytes, caption).await
+}
+
+/// Send file bytes the caller already read, as a document under the name of `file_path`.
+/// For a caller that checked the file it opened and must send exactly those bytes: nothing
+/// is read from `file_path` again.
+pub async fn send_file_bytes_to(name: &str, file_path: &Path, bytes: Vec<u8>, caption: &str) -> Result<()> {
+    send_file_bytes_to_in_dirs(&store::dir(), &store::state_dir(), name, file_path, bytes, caption).await
+}
+
+/// [`send_file_bytes_to`] with explicit config and state directories (for tests).
+pub async fn send_file_bytes_to_in_dirs(
+    dir: &Path,
+    state_dir: &Path,
+    name: &str,
+    file_path: &Path,
+    bytes: Vec<u8>,
+    caption: &str,
+) -> Result<()> {
     store::check_name(name)?;
     let path = dir.join(format!("{name}.toml"));
     if !path.is_file() {
@@ -179,21 +228,16 @@ pub async fn send_file_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, file
     if !file.enabled {
         bail!("Channel `{name}` is disabled. Enable it with: omakai channel enable {name}");
     }
-    let meta = std::fs::metadata(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file. To send a folder, pack it first: tar -czf <name>.tar.gz <folder>", file_path.display());
-    }
-    if meta.len() == 0 {
+    if bytes.is_empty() {
         bail!("File {} is empty.", file_path.display());
     }
-    if meta.len() > MAX_FILE_BYTES {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         bail!("File {} is larger than {} MiB, the most a channel takes.", file_path.display(), MAX_FILE_BYTES / (1024 * 1024));
     }
     let Some(filename) = file_path.file_name().and_then(|n| n.to_str()) else {
         bail!("The name of {} cannot be shown in a chat. Rename the file and send it again.", file_path.display());
     };
     let mime = file_mime(file_path);
-    let bytes = std::fs::read(file_path).with_context(|| format!("cannot read file {}", file_path.display()))?;
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
     let channel = build_channel(&file, key, cursor);

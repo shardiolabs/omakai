@@ -295,14 +295,32 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The prefixes of Omakai's own deferred tools (`browser__open`, `vault__exec`,
+/// `trigger__add`). A server's tools are named `<server>__<tool>`, so a server with one
+/// of these names could offer a tool under a built-in tool's name.
+pub const RESERVED_NAMES: [&str; 11] =
+    ["omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact"];
+
+/// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.
+pub fn is_reserved_name(name: &str) -> bool {
+    RESERVED_NAMES.iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 /// Stricter check applied when adding a new server so newly added names never start with
-/// `-` or `_` (avoiding flag confusion in CLIs and keyring tools), while existing entries
-/// in `mcp.toml` keep loading.
+/// `-` or `_` (avoiding flag confusion in CLIs and keyring tools) and never take the
+/// prefix of Omakai's own tools, while existing entries in `mcp.toml` keep loading.
 pub fn validate_new_name(name: &str) -> Result<()> {
     validate_name(name)?;
     if !name.as_bytes()[0].is_ascii_alphanumeric() {
         bail!(
             "`{name}` is not a usable server name: start with a letter or digit, then use 1-32 letters, digits, `-` or `_`, without a double underscore"
+        );
+    }
+    if is_reserved_name(name) {
+        bail!(
+            "`{name}` is the name of Omakai's own `{}__*` tools, so a server cannot have it. Pick another name, for example `my-{}` (--name with a preset).",
+            name.to_ascii_lowercase(),
+            name.to_ascii_lowercase()
         );
     }
     Ok(())
@@ -474,6 +492,15 @@ mod tests {
         assert!(validate_new_name("_legacy").is_err());
         assert!(validate_new_name("-flag").is_err());
         validate_new_name("github").unwrap();
+        // A new server cannot take the prefix of Omakai's own tools; one already in
+        // `mcp.toml` still loads, and the daemon hides the tools that clash.
+        for reserved in RESERVED_NAMES {
+            let err = validate_new_name(reserved).unwrap_err().to_string();
+            assert!(err.contains("Pick another name"), "{err}");
+            validate_name(reserved).unwrap();
+        }
+        assert!(validate_new_name("Vault").is_err());
+        validate_new_name("vault-notes").unwrap();
     }
 
     #[test]

@@ -55,6 +55,10 @@ const LINK_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 const SECRET_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a mobile Space artifact viewer link (`/a/<token>`) works before expiring.
 const ARTIFACT_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long one opening of the artifact viewer can load raw files, and never past its link.
+const ARTIFACT_VIEW_TTL: Duration = Duration::from_secs(30 * 60);
+/// Openings of one artifact link that can load raw files at once. Past this the oldest ends.
+const MAX_ARTIFACT_VIEWS: usize = 8;
 /// Maximum concurrent artifact viewer links kept in memory.
 const MAX_ARTIFACT_LINKS: usize = 32;
 /// Keep capturing live frames for this long after the last request from a viewer.
@@ -131,6 +135,8 @@ struct Control {
     seen: Instant,
     /// The person did something on the page, so what the agent remembers of it is stale.
     acted: bool,
+    /// The takeover this control holds, so giving it back never gives back another's.
+    takeover: u64,
 }
 
 /// What a request with a valid token may do.
@@ -184,6 +190,9 @@ struct PendingArtifactLink {
     owner: String,
     space: String,
     expires_at: Instant,
+    /// One key per opening of the viewer page, and when it ends. A raw file is served only
+    /// under a key (`/a/<token>/raw/<key>/<file>`), and only the page is given one.
+    views: Vec<(String, Instant)>,
 }
 
 struct PendingSecretLink {
@@ -269,11 +278,13 @@ impl Shared {
     /// so the agent's refs and page addresses are dropped first: its next click or key
     /// press fails closed until it looks at the page again.
     fn release_control(&self) {
-        let held = lock(&self.control).take();
-        if held.is_some_and(|c| c.acted) {
+        let Some(held) = lock(&self.control).take() else {
+            return;
+        };
+        if held.acted {
             self.cdp.clear_snapshots();
         }
-        self.cdp.release_takeover();
+        self.cdp.release_takeover(held.takeover);
     }
 
     /// Take control back when the turn it was taken in is over, its link ran out, or the
@@ -762,6 +773,7 @@ impl LiveServer {
             owner: channel.to_string(),
             space: space.to_string(),
             expires_at: now + ARTIFACT_TOKEN_TTL,
+            views: Vec::new(),
         });
         Some(format!("{base}/a/{token}{query}"))
     }
@@ -780,6 +792,8 @@ impl LiveServer {
         lock(&self.shared.secrets).clear();
         lock(&self.shared.artifacts).clear();
         self.shared.release_control();
+        // And a takeover still waiting for the browser, which no control records yet.
+        self.shared.cdp.release_any_takeover();
         self.shared.stop.cancel();
         let tailscale = lock(&self.shared.tailscale).take();
         if let Some(ts) = tailscale {
@@ -996,7 +1010,7 @@ where
     match (post, sub) {
         (false, "") => {
             let html = VIEWER_HTML.replace("__MAY_CONTROL__", if access.may_control { "true" } else { "false" });
-            let _ = write_response(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html.as_bytes()).await;
+            let _ = write_response_csp(&mut stream, "200 OK", "text/html; charset=utf-8", &viewer_csp(), &[], html.as_bytes()).await;
         }
         (false, "frame") => {
             let want_after = parse_seq(query);
@@ -1055,17 +1069,17 @@ where
                     return;
                 }
                 if !shared.controlled_by(&access.owner) {
-                    if !shared.cdp.take_over(TAKEOVER_WAIT).await {
+                    let Some(takeover) = shared.cdp.take_over(TAKEOVER_WAIT).await else {
                         respond_json(&mut stream, "409 Conflict", json!({ "error": "The agent is finishing a step. Try again in a moment." })).await;
                         return;
-                    }
+                    };
                     // The turn may have ended or been stopped while this waited.
                     if shared.access(token).is_none() {
-                        shared.cdp.release_takeover();
+                        shared.cdp.release_takeover(takeover);
                         respond_json(&mut stream, "403 Forbidden", json!({ "error": "This live view has ended." })).await;
                         return;
                     }
-                    *lock(&shared.control) = Some(Control { owner: access.owner.clone(), seen: Instant::now(), acted: false });
+                    *lock(&shared.control) = Some(Control { owner: access.owner.clone(), seen: Instant::now(), acted: false, takeover });
                     shared.set_activity("In control");
                 }
             } else if shared.controlled_by(&access.owner) {
@@ -1175,8 +1189,20 @@ fn sanitize_header_value(s: &str) -> String {
         .collect()
 }
 
-/// What every answer but the Secure Store form is sent with.
-const DEFAULT_CSP: &str = "default-src 'none'; img-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+/// What an answer is sent with unless it is one of the three pages or a raw artifact. It is
+/// never shown in a frame: a page elsewhere that learned a link must not get to draw it.
+const DEFAULT_CSP: &str = "default-src 'none'; img-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Who may show one of the three pages (`/s/`, `/v/`, `/a/`) in a frame: Telegram's web
+/// client, which opens a Mini App button that way, and nobody else. Framed by any other
+/// site, the live view would post from its own origin with the visitor's Tailscale login,
+/// so a click the visitor was tricked into would take control or stop the task.
+const PAGE_ANCESTORS: &str = "https://web.telegram.org";
+
+/// The live view page: `DEFAULT_CSP` but for who may frame it.
+fn viewer_csp() -> String {
+    DEFAULT_CSP.replace("frame-ancestors 'none'", &format!("frame-ancestors {PAGE_ANCESTORS}"))
+}
 
 async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
@@ -1202,11 +1228,18 @@ async fn write_response_csp<S: AsyncWrite + Unpin>(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Referrer-Policy: no-referrer\r\n\
+         X-DNS-Prefetch-Control: off\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Content-Security-Policy: {csp}\r\n\
          Connection: close\r\n",
         body.len()
     );
+    // The older header can only say "nobody" or "this site", so it is sent only where
+    // nobody may frame the answer: beside a policy that allows Telegram it would say less
+    // than the policy does, and a browser that knows only this header would refuse.
+    if csp.contains("frame-ancestors 'none'") {
+        head.push_str("X-Frame-Options: DENY\r\n");
+    }
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -1287,6 +1320,22 @@ fn claim_secret(shared: &Shared, candidate: &str) -> Option<SecretRequest> {
     }
     entry.busy = true;
     Some(entry.request.clone())
+}
+
+/// A claimed link, given back when the submission is over however it ends. A link that was
+/// used or withdrawn meanwhile is no longer there, and nothing happens.
+struct SecretClaim<'a> {
+    shared: &'a Shared,
+    token: &'a str,
+}
+
+impl Drop for SecretClaim<'_> {
+    fn drop(&mut self) {
+        let mut secrets = lock(&self.shared.secrets);
+        if let Some(entry) = secrets.iter_mut().find(|e| constant_time_eq(e.token.as_bytes(), self.token.as_bytes())) {
+            entry.busy = false;
+        }
+    }
 }
 
 /// Remove the link for good: it was used, or cancelled.
@@ -1405,7 +1454,7 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
             let html = SECRET_HTML.replace("__NONCE__", &nonce).replace("__META_JSON__", &safe_meta);
             // Telegram's web client shows a Mini App in a frame; nothing else may frame this.
             let csp = format!(
-                "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org"
+                "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {PAGE_ANCESTORS}"
             );
             let _ = write_response_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], html.as_bytes()).await;
         }
@@ -1417,6 +1466,10 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
                 respond_json(stream, "403 Forbidden", json!({ "error": SECRET_LINK_GONE })).await;
                 return;
             };
+            // From here to the answer the link is busy, and this task can be dropped while it
+            // waits for the vault (the connection's time limit). Without this the link would
+            // stay busy: refused to the person, kept by `expire_secrets`, never cancelled.
+            let _claim = SecretClaim { shared, token };
             let outcome = match parsed {
                 None => Err("Invalid request.".to_string()),
                 Some(_) if secret.is_empty() => Err("Enter a secret before continuing.".to_string()),
@@ -1461,10 +1514,44 @@ async fn handle_secret<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request,
 }
 
 /// The policy sent with a raw artifact file. `src` is where its sibling files may come from.
+///
+/// `sandbox` is what isolates the file, not `frame-ancestors`: every ancestor has to match
+/// that directive, and the viewer that frames the file may itself be framed by Telegram's
+/// web client, so the file allows the viewer (`'self'`) and what may frame the viewer.
+/// `webrtc 'block'` closes a way out that `connect-src` does not cover. Browsers have no
+/// directive that stops the file from sending its own frame to another address, so the
+/// rest rests on what the address can open (see `handle_artifact`).
 fn raw_artifact_csp(src: &str) -> String {
     format!(
-        "sandbox allow-scripts; default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        "sandbox allow-scripts; default-src {src} 'unsafe-inline' data: blob:; connect-src {src}; img-src {src} data: blob:; style-src {src} 'unsafe-inline'; script-src {src} 'unsafe-inline'; base-uri 'none'; form-action 'none'; webrtc 'block'; frame-ancestors 'self' {PAGE_ANCESTORS}"
     )
+}
+
+/// A key for one opening of the viewer page of the link `candidate`.
+fn new_artifact_view(shared: &Shared, candidate: &str) -> Option<String> {
+    let key = new_token()?;
+    let now = Instant::now();
+    let mut links = lock(&shared.artifacts);
+    let link = links.iter_mut().find(|l| constant_time_eq(l.token.as_bytes(), candidate.as_bytes()) && l.expires_at > now)?;
+    link.views.retain(|(_, until)| *until > now);
+    while link.views.len() >= MAX_ARTIFACT_VIEWS {
+        link.views.remove(0);
+    }
+    link.views.push((key.clone(), (now + ARTIFACT_VIEW_TTL).min(link.expires_at)));
+    Some(key)
+}
+
+/// Whether `key` was given to a page opened from the link `candidate`, and still holds.
+fn artifact_view_alive(shared: &Shared, candidate: &str, key: &str) -> bool {
+    let now = Instant::now();
+    let links = lock(&shared.artifacts);
+    let mut alive = false;
+    for link in links.iter().filter(|l| constant_time_eq(l.token.as_bytes(), candidate.as_bytes()) && l.expires_at > now) {
+        for (held, until) in &link.views {
+            alive |= constant_time_eq(held.as_bytes(), key.as_bytes()) && *until > now;
+        }
+    }
+    alive
 }
 
 fn expire_artifacts(shared: &Shared, now: Instant) {
@@ -1568,9 +1655,15 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
             let _ = write_response(stream, "503 Service Unavailable", "text/plain", &[], b"try again").await;
             return;
         };
-        let html = ARTIFACT_HTML.replace("__NONCE__", &nonce);
+        // Raw files open only with a key this page is given, so the link alone is not
+        // enough to read one: see the raw route below.
+        let Some(view) = new_artifact_view(shared, token) else {
+            let _ = write_response(stream, "503 Service Unavailable", "text/plain", &[], b"try again").await;
+            return;
+        };
+        let html = ARTIFACT_HTML.replace("__NONCE__", &nonce).replace("__VIEW__", &view);
         let csp = format!(
-            "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org"
+            "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {PAGE_ANCESTORS}"
         );
         let _ = write_response_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], html.as_bytes()).await;
         return;
@@ -1598,7 +1691,20 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
         }
         return;
     }
-    if let Some(raw_name) = sub.strip_prefix("raw/") {
+    if let Some(keyed) = sub.strip_prefix("raw/") {
+        // A raw file answers `Origin: null`, because the sandboxed frame it is shown in has
+        // no origin and must still fetch its sibling files. A sandboxed page on any other
+        // site looks exactly the same from here (`Origin: null`, `Sec-Fetch-Site:
+        // cross-site`, and no `Referer`: a document with an opaque origin sends none), so
+        // the header cannot be kept for our own frame. What keeps such a page from reading
+        // a Space through the visitor's browser is the key: it is made when the viewer page
+        // is opened and is only in that page, which no other site can read or frame, so a
+        // link that leaked opens no raw file on its own.
+        let (view, raw_name) = keyed.split_once('/').unwrap_or((keyed, ""));
+        if !artifact_view_alive(shared, token, view) {
+            let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"This preview has ended. Reload the page, or send /spaces in the chat for a new link.").await;
+            return;
+        }
         let Some(file) = safe_artifact_file(raw_name) else {
             let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"forbidden").await;
             return;
@@ -1610,7 +1716,7 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
                 // viewer's frame, top-level, or framed by another page), so it never runs in the
                 // origin of `/s/` and `/v/`. The sources stop at `/a/`: it can load its sibling
                 // files and reach nothing else here. The token is left out of the header on
-                // purpose; `Origin: null` reads are allowed for those sibling files.
+                // purpose.
                 let mut raw_sources = vec![format!("{}/a/", shared.local_origin)];
                 if let Some(pub_origin) = lock(&shared.public).as_ref().map(|p| p.origin.clone())
                     && pub_origin != shared.local_origin

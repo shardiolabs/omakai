@@ -14,6 +14,11 @@ pub const MAX_ARTIFACT_BYTES: usize = 512 * 1024;
 /// Maximum length of Space instructions injected into turn context.
 const CONTEXT_INSTRUCTIONS_CHARS: usize = 1200;
 
+/// Left beside `INSTRUCTIONS.md` when a tool wrote it. The model worded those instructions,
+/// perhaps from a page it had read, so a turn that gets them as context is treated as
+/// having read untrusted content. Removed when the person sets the instructions themselves.
+const TOOL_WRITTEN_MARK: &str = ".instructions-from-tool";
+
 const ALLOWED_FORMATS: &[&str] = &[
     "md", "html", "svg", "txt", "csv", "json", "css", "js", "ts", "py", "sh", "rs", "sql", "yaml", "toml",
 ];
@@ -219,6 +224,7 @@ impl Spaces {
             let dir = self.space_dir(name)?;
             let inst_path = self.instructions_path(name)?;
             write_atomic(&dir, &inst_path, inst)?;
+            self.clear_tool_written_mark(name)?;
         }
         self.space_info(name)?
             .ok_or_else(|| anyhow!("space `{name}` was created but could not be read back"))
@@ -233,15 +239,63 @@ impl Spaces {
         self.create_space(name, desc, None, None)
     }
 
-    /// Update a Space's `INSTRUCTIONS.md`. Creates the Space if needed.
+    /// Update a Space's `INSTRUCTIONS.md` with the person's own text (the CLI and the
+    /// chat). Creates the Space if needed. The instructions count as theirs from then on.
     pub fn set_instructions(&self, name: &str, instructions: &str) -> Result<SpaceInfo> {
+        self.write_instructions(name, instructions)?;
+        self.clear_tool_written_mark(name)?;
+        self.space_info(name)?
+            .ok_or_else(|| anyhow!("space `{name}` could not be read back"))
+    }
+
+    /// Update a Space's `INSTRUCTIONS.md` with text a tool call carried. The mark is
+    /// written first: if the write stops halfway, the Space reads as untrusted, not trusted.
+    pub fn set_instructions_from_tool(&self, name: &str, instructions: &str) -> Result<SpaceInfo> {
+        self.ensure_space(name)?;
+        let dir = self.space_dir(name)?;
+        write_atomic(&dir, &dir.join(TOOL_WRITTEN_MARK), "")?;
+        self.write_instructions(name, instructions)?;
+        self.space_info(name)?
+            .ok_or_else(|| anyhow!("space `{name}` could not be read back"))
+    }
+
+    /// Whether the Space has instructions that a tool wrote and the person has not set
+    /// again since. A turn bound to such a Space starts as one that read untrusted content.
+    pub fn instructions_from_tool(&self, name: &str) -> bool {
+        let Ok(dir) = self.space_dir(name) else { return false };
+        std::fs::symlink_metadata(dir.join(TOOL_WRITTEN_MARK)).is_ok() && !self.instructions(name).trim().is_empty()
+    }
+
+    /// The text of `INSTRUCTIONS.md`, empty when there is none. A link is not followed:
+    /// what it leads to is not this Space's text.
+    pub fn instructions(&self, name: &str) -> String {
+        let Ok(path) = self.instructions_path(name) else { return String::new() };
+        match read_plain(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    tracing::warn!("the instructions of space `{name}` are not used: {e:#}");
+                }
+                String::new()
+            }
+        }
+    }
+
+    fn write_instructions(&self, name: &str, instructions: &str) -> Result<()> {
         self.ensure_space(name)?;
         let dir = self.space_dir(name)?;
         let path = self.instructions_path(name)?;
         write_atomic(&dir, &path, instructions)?;
-        self.touch_space(name)?;
-        self.space_info(name)?
-            .ok_or_else(|| anyhow!("space `{name}` could not be read back"))
+        self.touch_space(name)
+    }
+
+    fn clear_tool_written_mark(&self, name: &str) -> Result<()> {
+        let mark = self.space_dir(name)?.join(TOOL_WRITTEN_MARK);
+        match std::fs::remove_file(&mark) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("cannot remove {}", mark.display())),
+        }
     }
 
     fn touch_space(&self, name: &str) -> Result<()> {
@@ -277,12 +331,7 @@ impl Spaces {
     /// Read a Space's metadata, `INSTRUCTIONS.md`, and artifacts.
     pub fn get_space(&self, name: &str) -> Result<Option<SpaceDetail>> {
         let Some(info) = self.space_info(name)? else { return Ok(None) };
-        let inst_path = self.instructions_path(name)?;
-        let instructions = match std::fs::read_to_string(&inst_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", inst_path.display())),
-        };
+        let instructions = self.instructions(name);
         let artifacts = self.list_artifacts(name)?;
         Ok(Some(SpaceDetail { info, instructions, artifacts }))
     }
@@ -327,6 +376,7 @@ impl Spaces {
     /// Also picks up plain files dropped directly into `artifacts/` by the user.
     pub fn list_artifacts(&self, space: &str) -> Result<Vec<ArtifactInfo>> {
         let dir = self.artifacts_dir(space)?;
+        refuse_linked_dir(&dir)?;
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -336,7 +386,10 @@ impl Spaces {
         for entry in rd {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
+            // A link is not an artifact: reading it would read whatever it leads to, and
+            // a write would copy that into `.history/`. `DirEntry::metadata` does not
+            // follow links, so the size and time below are the entry's own.
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
             let Some(fname) = entry.file_name().to_str().map(str::to_string) else { continue };
@@ -396,9 +449,13 @@ impl Spaces {
             .ok_or_else(|| anyhow!("no artifact `{raw_name}` in space `{space}`"))?;
         let mut versions = vec![info.version];
         let hdir = self.history_dir(space)?;
+        refuse_linked_dir(&hdir)?;
         let prefix = format!("{}.v", info.name);
         if let Ok(rd) = std::fs::read_dir(&hdir) {
             for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
                 let Some(fname) = entry.file_name().to_str().map(str::to_string) else { continue };
                 if let Some(rest) = fname.strip_prefix(&prefix)
                     && let Some((ver_str, _ext)) = rest.split_once('.')
@@ -418,15 +475,18 @@ impl Spaces {
             return Ok(PathBuf::from(&info.path));
         }
         let hdir = self.history_dir(space)?;
+        refuse_linked_dir(&hdir)?;
         // Format could theoretically have changed across versions; look up exact `.v<N>.*`.
         let exact = hdir.join(format!("{}.v{version}.{}", info.name, info.format));
-        if exact.is_file() {
+        if is_plain_file(&exact) {
             return Ok(exact);
         }
         let prefix = format!("{}.v{version}.", info.name);
         if let Ok(rd) = std::fs::read_dir(&hdir) {
             for entry in rd.flatten() {
-                if entry.file_name().to_str().is_some_and(|f| f.starts_with(&prefix)) {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && entry.file_name().to_str().is_some_and(|f| f.starts_with(&prefix))
+                {
                     return Ok(entry.path());
                 }
             }
@@ -446,8 +506,7 @@ impl Spaces {
         let versions = self.artifact_versions(space, &info.name)?;
         let target_ver = version.unwrap_or(info.version);
         let path = self.version_file_path(space, &info, target_ver)?;
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read artifact {}", path.display()))?;
+        let content = read_plain(&path)?;
         info.version = target_ver;
         info.bytes = content.len() as u64;
         Ok(ArtifactContent { info, content, versions })
@@ -477,14 +536,18 @@ impl Spaces {
 
         self.ensure_space(space)?;
         let adir = self.artifacts_dir(space)?;
+        refuse_linked_dir(&adir)?;
         ensure_private_dir(&adir)?;
 
         let existing = self.find_artifact(space, &name)?;
         let now = now_secs();
         let (version, previous_version, prev_text, created_at) = if let Some(prev) = existing {
-            let old_text = std::fs::read_to_string(&prev.path).unwrap_or_default();
+            // The file may have been swapped for a link since it was listed: then nothing
+            // of what the link leads to is kept as a revision.
+            let old_text = read_plain(Path::new(&prev.path)).unwrap_or_default();
             // Snapshot the previous version before overwriting so nothing is ever lost.
             let hdir = self.history_dir(space)?;
+            refuse_linked_dir(&hdir)?;
             let snap = hdir.join(format!("{}.v{}.{}", prev.name, prev.version, prev.format));
             write_atomic(&hdir, &snap, &old_text)?;
             // If format changed, remove the old extension file after snapshotting it.
@@ -591,7 +654,7 @@ impl Spaces {
     /// True when an artifact file references another sibling artifact in the same Space
     /// (e.g. `dashboard.html` loading `./data.json` or `chart.svg`).
     pub fn references_sibling(&self, space: &str, info: &ArtifactInfo) -> bool {
-        let Ok(content) = std::fs::read_to_string(&info.path) else { return false };
+        let Ok(content) = read_plain(Path::new(&info.path)) else { return false };
         let Ok(all) = self.list_artifacts(space) else { return false };
         let self_file = format!("{}.{}", info.name, info.format);
         all.iter().any(|other| {
@@ -772,6 +835,36 @@ fn unified_diff(old_label: &str, new_label: &str, old: &str, new: &str) -> Strin
         }
     }
     out
+}
+
+/// True for a regular file that is not a link.
+fn is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Read a file of a Space, never through a link: a link in a Space would otherwise let a
+/// read-only tool return any file the user can read.
+fn read_plain(path: &Path) -> Result<String> {
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "{} is a link or not a regular file, so it is not read. Replace it with a copy of the file it points to.",
+            path.display()
+        );
+    }
+    std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+/// Refuse a directory of a Space that is a link: everything under it would be read from
+/// and written to wherever it leads. A missing directory is fine.
+fn refuse_linked_dir(dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "{} is a link, so it is not used. Replace it with a real directory holding the files.",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {

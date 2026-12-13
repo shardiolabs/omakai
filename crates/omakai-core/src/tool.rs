@@ -93,6 +93,22 @@ impl RiskDecision {
     }
 }
 
+/// How much of a text a question shows before it is cut; see [`excerpt`].
+pub const QUESTION_TEXT_CHARS: usize = 1500;
+
+/// `text` as a question shows it: whole when it has at most `max_chars` characters, else
+/// its beginning and how many characters are left out. A person approving a write must
+/// know when they are not shown all of it.
+pub fn excerpt(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((at, _)) => {
+            let more = text[at..].chars().count();
+            format!("{}\n[{more} more characters are not shown]", &text[..at])
+        }
+        None => text.to_string(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolCtx {
     pub session: String,
@@ -161,6 +177,13 @@ pub trait Tool: Send + Sync {
     /// and core local tools as trusted unless `ToolOutput.untrusted` is set.
     fn returns_untrusted(&self) -> Option<bool> {
         None
+    }
+    /// True when a call that is stopped still has something the model must hear: what it
+    /// started may go on running (a command run as root cannot be killed from here), so it
+    /// must not be started again. The loop then gives such a call a moment to end by itself
+    /// on the turn's token, and takes its words, before giving up on it.
+    fn reports_after_stop(&self) -> bool {
+        false
     }
 }
 

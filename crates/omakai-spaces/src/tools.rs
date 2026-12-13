@@ -7,7 +7,7 @@ use crate::open::{open_default, open_webapp};
 use crate::serve::{PanelAction, PanelMode, request_launch_ticket, request_panel_action};
 use crate::store::{DEFAULT_SPACE, Spaces, check_slug, normalize_format};
 use async_trait::async_trait;
-use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+use omakai_core::{QUESTION_TEXT_CHARS, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec, excerpt};
 use omakai_proto::Event;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -24,7 +24,11 @@ fn stored_text(text: impl Into<String>) -> ToolOutput {
     ToolOutput::ok(text).with_untrusted(true)
 }
 
-pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn Tool>> {
+/// The Space a session is bound to, by session id. The daemon supplies it, so a question
+/// can name the Space a call without a `space` argument would act on.
+pub type SessionSpaceFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>, session_space: Option<SessionSpaceFn>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SpaceListTool { spaces: spaces.clone() }),
         Arc::new(SpaceReadTool { spaces: spaces.clone() }),
@@ -34,8 +38,8 @@ pub fn all_tools(spaces: Arc<Spaces>, base_url: Option<String>) -> Vec<Arc<dyn T
         Arc::new(ArtifactReadTool { spaces: spaces.clone() }),
         Arc::new(ArtifactDiffTool { spaces: spaces.clone() }),
         Arc::new(ArtifactWriteTool { spaces: spaces.clone() }),
-        Arc::new(ArtifactRemoveTool { spaces: spaces.clone() }),
-        Arc::new(ArtifactOpenTool { spaces, base_url }),
+        Arc::new(ArtifactRemoveTool { spaces: spaces.clone(), session_space: session_space.clone() }),
+        Arc::new(ArtifactOpenTool { spaces, base_url, session_space }),
     ]
 }
 
@@ -47,6 +51,29 @@ fn resolve_space(args: &Value, ctx: &ToolCtx) -> String {
         .map(str::to_string)
         .or_else(|| ctx.space.clone())
         .unwrap_or_else(|| DEFAULT_SPACE.to_string())
+}
+
+/// The Space a call names, as the question shows it: the `space` argument, else the
+/// session's active Space, else the default one, exactly as [`resolve_space`] picks it when
+/// the call runs. `None` when the session is not known and the call names no Space.
+fn space_for_question(
+    args: &Value,
+    session: Option<&str>,
+    session_space: Option<&SessionSpaceFn>,
+) -> Option<String> {
+    if let Some(sp) = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(sp.to_string());
+    }
+    let (session, lookup) = (session?, session_space?);
+    Some(lookup(session).unwrap_or_else(|| DEFAULT_SPACE.to_string()))
+}
+
+/// `verb <space>/<name>`, or `verb <name> in the active Space` when the Space is not known.
+fn artifact_target(verb: &str, space: Option<&str>, name: &str) -> String {
+    match space {
+        Some(sp) => format!("{verb} {sp}/{name}"),
+        None => format!("{verb} {name} in the active Space"),
+    }
 }
 
 struct SpaceListTool {
@@ -200,10 +227,29 @@ impl Tool for SpaceCreateTool {
         if let Err(e) = check_slug(name) {
             return RiskDecision::deny(format!("space create {name}"), format!("{e:#}"));
         }
-        RiskDecision::ask(
-            format!("space create {name}"),
-            "it creates or updates an Omakai Space and its INSTRUCTIONS.md",
-        )
+        let exists = self.spaces.space_info(name).ok().flatten().is_some();
+        match args.get("instructions").and_then(Value::as_str) {
+            // The instructions go into every later turn bound to this Space, so the
+            // person is shown the text and asked every time, yolo or not.
+            Some(inst) => {
+                let replaces = if self.spaces.instructions(name).trim().is_empty() {
+                    ""
+                } else {
+                    " (replaces the existing instructions)"
+                };
+                let verb = if exists { "space update" } else { "space create" };
+                RiskDecision::ask_always(
+                    format!(
+                        "{verb} {name}, setting its instructions{replaces}:\n{}",
+                        excerpt(inst, QUESTION_TEXT_CHARS)
+                    ),
+                    "it writes the instructions every later turn in this Space is given",
+                )
+            }
+            // Nothing to do, so nothing to ask.
+            None if exists => RiskDecision::read_only(format!("space create {name} (it already exists)")),
+            None => RiskDecision::ask(format!("space create {name}"), "it creates an empty Omakai Space"),
+        }
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -223,15 +269,23 @@ impl Tool for SpaceCreateTool {
         // `INSTRUCTIONS.md` (which `space__read` already marks untrusted), so `space__list`
         // stays free of model-written free text.
         let existed = self.spaces.space_info(name).ok().flatten().is_some();
-        let info = match instructions {
-            Some(inst) => self.spaces.set_instructions(name, inst),
-            None => self.spaces.ensure_space(name),
+        let Some(inst) = instructions else {
+            if existed {
+                return ToolOutput::ok(format!(
+                    "Space `{name}` already exists. Nothing was changed. Pass `instructions` to set its instructions."
+                ));
+            }
+            return match self.spaces.ensure_space(name) {
+                Ok(info) => ToolOutput::ok(format!("Created space `{}`\nPath: {}", info.name, info.path)),
+                Err(e) => ToolOutput::error(format!("{e:#}")),
+            };
         };
-        match info {
+        // Marked as written by a tool: later turns in this Space are given these
+        // instructions as context, and must then count as having read untrusted text.
+        match self.spaces.set_instructions_from_tool(name, inst) {
             Ok(info) => {
                 let verb = if existed { "Updated" } else { "Created" };
-                let note = if instructions.is_some() { " (saved INSTRUCTIONS.md)" } else { "" };
-                ToolOutput::ok(format!("{verb} space `{}`{note}\nPath: {}", info.name, info.path))
+                ToolOutput::ok(format!("{verb} space `{}` (saved INSTRUCTIONS.md)\nPath: {}", info.name, info.path))
             }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
@@ -638,6 +692,29 @@ impl Tool for ArtifactWriteTool {
 
 struct ArtifactRemoveTool {
     spaces: Arc<Spaces>,
+    session_space: Option<SessionSpaceFn>,
+}
+
+impl ArtifactRemoveTool {
+    fn decide(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("artifact remove", "missing `name`: pass the artifact name to delete");
+        }
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        if let Err(e) = check_slug(stem) {
+            return RiskDecision::deny(format!("artifact remove {name}"), format!("{e:#}"));
+        }
+        // The Space is named, also when the call left it out: what is deleted depends on it.
+        let space = space_for_question(args, session, self.session_space.as_ref());
+        let summary = artifact_target("artifact remove", space.as_deref(), name);
+        if let Some(sp) = &space
+            && let Err(e) = check_slug(sp)
+        {
+            return RiskDecision::deny(summary, format!("{e:#}"));
+        }
+        RiskDecision::ask_always(summary, "it permanently deletes the artifact and its revision history")
+    }
 }
 
 #[async_trait]
@@ -665,27 +742,11 @@ impl Tool for ArtifactRemoveTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if name.is_empty() {
-            return RiskDecision::deny("artifact remove", "missing `name`: pass the artifact name to delete");
-        }
-        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
-        if let Err(e) = check_slug(stem) {
-            return RiskDecision::deny(format!("artifact remove {name}"), format!("{e:#}"));
-        }
-        if let Some(sp) = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            if let Err(e) = check_slug(sp) {
-                return RiskDecision::deny(format!("artifact remove {sp}/{name}"), format!("{e:#}"));
-            }
-            return RiskDecision::ask_always(
-                format!("artifact remove {sp}/{name}"),
-                "it permanently deletes the artifact and its revision history",
-            );
-        }
-        RiskDecision::ask_always(
-            format!("artifact remove {name}"),
-            "it permanently deletes the artifact and its revision history",
-        )
+        self.decide(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.decide(args, Some(session))
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -709,6 +770,28 @@ impl Tool for ArtifactRemoveTool {
 struct ArtifactOpenTool {
     spaces: Arc<Spaces>,
     base_url: Option<String>,
+    session_space: Option<SessionSpaceFn>,
+}
+
+impl ArtifactOpenTool {
+    fn decide(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            return RiskDecision::deny("artifact open", "missing `name`: pass the artifact name to open");
+        }
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        if let Err(e) = check_slug(stem) {
+            return RiskDecision::deny(format!("artifact open {name}"), format!("{e:#}"));
+        }
+        let space = space_for_question(args, session, self.session_space.as_ref());
+        let summary = artifact_target("artifact open", space.as_deref(), name);
+        if let Some(sp) = &space
+            && let Err(e) = check_slug(sp)
+        {
+            return RiskDecision::deny(summary, format!("{e:#}"));
+        }
+        RiskDecision::ask(summary, "it opens the artifact in your desktop browser or default app")
+    }
 }
 
 #[async_trait]
@@ -736,23 +819,11 @@ impl Tool for ArtifactOpenTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if name.is_empty() {
-            return RiskDecision::deny("artifact open", "missing `name`: pass the artifact name to open");
-        }
-        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
-        if let Err(e) = check_slug(stem) {
-            return RiskDecision::deny(format!("artifact open {name}"), format!("{e:#}"));
-        }
-        if let Some(sp) = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            && let Err(e) = check_slug(sp)
-        {
-            return RiskDecision::deny(format!("artifact open {sp}/{name}"), format!("{e:#}"));
-        }
-        RiskDecision::ask(
-            format!("artifact open {name}"),
-            "it opens the artifact in your desktop browser or default app",
-        )
+        self.decide(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.decide(args, Some(session))
     }
 
     fn returns_untrusted(&self) -> Option<bool> {

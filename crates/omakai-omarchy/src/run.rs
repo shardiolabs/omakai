@@ -328,6 +328,34 @@ async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) 
     }
 }
 
+/// The tasks reading a child's output. Dropping them closes the pipes, which is right for
+/// a command that was killed: whatever it left behind stops at its next write. A command
+/// that may run as root cannot be killed, and a `pacman` that dies of a closed pipe in the
+/// middle of a transaction leaves the system half updated. Its readers are left to run
+/// until it ends by itself, also when the call that started it is stopped or dropped.
+struct Pumps {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    outlive_the_call: bool,
+}
+
+impl Pumps {
+    async fn finish(&mut self) {
+        for task in &mut self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Pumps {
+    fn drop(&mut self) {
+        if !self.outlive_the_call {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+}
+
 /// Ensures the spawned child's process group is killed even if the caller drops
 /// `run()` mid-flight (e.g., inside an outer `tokio::select!` on cancellation).
 struct ProcessGroupGuard {
@@ -546,12 +574,13 @@ async fn run_inner(
     };
     let stdout_cap = Arc::new(Mutex::new(Capture::new(cap)));
     let stderr_cap = if merge_stderr { stdout_cap.clone() } else { Arc::new(Mutex::new(Capture::new(cap))) };
-    let mut pumps = tokio::task::JoinSet::new();
+    // The readers of a command that may be root are not tied to this call: see `Pumps`.
+    let mut pumps = Pumps { tasks: Vec::new(), outlive_the_call: may_gain_privileges };
     if let Some(out) = child.stdout.take() {
-        pumps.spawn(pump(out, stdout_cap.clone()));
+        pumps.tasks.push(tokio::spawn(pump(out, stdout_cap.clone())));
     }
     if let Some(err) = child.stderr.take() {
-        pumps.spawn(pump(err, stderr_cap.clone()));
+        pumps.tasks.push(tokio::spawn(pump(err, stderr_cap.clone())));
     }
     let mut pg_guard = ProcessGroupGuard { pid: child.id() };
     let outcome = tokio::select! {
@@ -575,10 +604,8 @@ async fn run_inner(
         }
     }
     // A background grandchild can keep the pipes open; do not wait for it.
-    let drain = async { while pumps.join_next().await.is_some() {} };
-    if tokio::time::timeout(Duration::from_millis(300), drain).await.is_err() {
-        pumps.abort_all();
-    }
+    let _ = tokio::time::timeout(Duration::from_millis(300), pumps.finish()).await;
+    drop(pumps);
     let mut output = stdout_cap.lock().map(|c| c.render()).unwrap_or_default();
     if !merge_stderr && !matches!(outcome, Outcome::Exited(0)) {
         let err = stderr_cap.lock().map(|c| c.render()).unwrap_or_default();
@@ -746,6 +773,30 @@ mod tests {
             .ok()
             .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with('Z')))
             .unwrap_or(false)
+    }
+
+    /// A root process cannot be killed, so it outlives a timeout. Stood in for here by a
+    /// job in a process group of its own, which the kill does not reach either.
+    #[tokio::test]
+    async fn a_command_that_outlives_its_stop_keeps_its_output_pipe_only_when_it_may_be_root() {
+        for (as_root, survives) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("finished");
+            // `set -m` gives the background job its own process group. It writes after the
+            // stop: with the pipe closed that write kills it before it reaches the marker.
+            let script = format!("set -m; (sleep 1; echo late; echo late; touch {}) & wait", marker.display());
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &script]);
+            let cancel = CancellationToken::new();
+            let limit = Duration::from_millis(200);
+            let finished = if as_root { run_sudo(cmd, limit, 4096, &cancel).await } else { run(cmd, limit, 4096, &cancel).await };
+            assert_eq!(finished.outcome, Outcome::TimedOut(limit));
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !marker.exists() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(marker.exists(), survives, "may gain privileges: {as_root}");
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -172,8 +172,11 @@ pub(crate) struct CdpClient {
     managed_child: std::sync::Mutex<Option<tokio::process::Child>>,
     launch_lock: Mutex<()>,
     next_id: AtomicU64,
-    /// The person in the live viewer has the browser; tool calls wait.
-    takeover: AtomicBool,
+    /// The number of the takeover that has the browser for the person in the live viewer,
+    /// or 0 while the agent has it; tool calls wait while it is not 0. A number, not a flag:
+    /// a takeover that gives up or ends must not give back one that began after it.
+    takeover: AtomicU64,
+    next_takeover: AtomicU64,
     takeover_notify: Notify,
     /// Held (shared) by every running tool call, so a takeover can wait for them.
     driving: tokio::sync::RwLock<()>,
@@ -196,14 +199,15 @@ impl CdpClient {
             managed_child: std::sync::Mutex::new(None),
             launch_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
-            takeover: AtomicBool::new(false),
+            takeover: AtomicU64::new(0),
+            next_takeover: AtomicU64::new(1),
             takeover_notify: Notify::new(),
             driving: tokio::sync::RwLock::new(()),
         }
     }
 
     pub(crate) fn is_taken_over(&self) -> bool {
-        self.takeover.load(Ordering::Acquire)
+        self.takeover.load(Ordering::Acquire) != 0
     }
 
     /// True when the configured CDP endpoint is on loopback (`127.0.0.1`, `[::1]`, or `localhost`).
@@ -221,22 +225,40 @@ impl CdpClient {
 
     /// Hand the browser to the person in the live viewer. Returns once no tool call is in
     /// the middle of acting on the page, so the agent and the person never drive it at the
-    /// same time; false (and nothing changed) when a call does not finish within `wait`.
-    pub(crate) async fn take_over(&self, wait: Duration) -> bool {
-        self.takeover.store(true, Ordering::Release);
-        match tokio::time::timeout(wait, self.driving.write()).await {
-            Ok(_idle) => true,
-            Err(_) => {
-                self.release_takeover();
-                false
+    /// same time. Gives the takeover's number, to give the browser back with; nothing (and
+    /// nothing changed) when a call does not finish within `wait`, when another takeover
+    /// holds the browser or is waiting for it, or when this is dropped while it waits.
+    pub(crate) async fn take_over(&self, wait: Duration) -> Option<u64> {
+        let id = self.next_takeover.fetch_add(1, Ordering::Relaxed);
+        self.takeover.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        // Until the browser is idle this takeover holds the agent back; whatever ends the
+        // wait without success must let the agent go on.
+        struct Waiting<'a>(&'a CdpClient, u64, bool);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if !self.2 {
+                    self.0.release_takeover(self.1);
+                }
             }
+        }
+        let mut waiting = Waiting(self, id, false);
+        let idle = tokio::time::timeout(wait, self.driving.write()).await.is_ok();
+        waiting.2 = idle;
+        idle.then_some(id)
+    }
+
+    /// Give the browser back to the agent, if takeover `id` is the one that has it.
+    pub(crate) fn release_takeover(&self, id: u64) {
+        if id != 0 && self.takeover.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.takeover_notify.notify_waiters();
         }
     }
 
-    /// Give the browser back to the agent.
-    pub(crate) fn release_takeover(&self) {
-        self.takeover.store(false, Ordering::Release);
-        self.takeover_notify.notify_waiters();
+    /// Give the browser back to the agent whoever has it: the live view is shutting down.
+    pub(crate) fn release_any_takeover(&self) {
+        if self.takeover.swap(0, Ordering::AcqRel) != 0 {
+            self.takeover_notify.notify_waiters();
+        }
     }
 
     /// Every browser tool call holds this while it runs. It waits while the person has

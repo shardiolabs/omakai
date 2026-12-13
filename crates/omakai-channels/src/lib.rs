@@ -12,7 +12,11 @@ pub mod store;
 pub mod telegram;
 pub mod whatsapp;
 
-pub use manager::{Manager, send_file_to, send_file_to_in_dirs, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs};
+pub use manager::{
+    MAX_FILE_BYTES, MAX_IMAGE_BYTES, Manager, send_file_bytes_to, send_file_bytes_to_in_dirs, send_file_to,
+    send_file_to_in_dirs, send_image_bytes_to, send_image_bytes_to_in_dirs, send_image_to, send_image_to_in_dirs,
+    send_to, send_to_in_dirs,
+};
 pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
@@ -248,6 +252,10 @@ pub trait Host: Send + Sync {
     /// End every artifact viewer link made for `channel`: its conversation started fresh, or
     /// its loop is stopping (the channel was removed or disabled, or the daemon is stopping).
     fn revoke_artifact_links(&self, _channel: &str) {}
+    /// The conversation `session` will not be continued (`/new`, a change of mode that
+    /// starts fresh, or too long a silence): what was kept for that session alone, such as
+    /// a secret entered "for this session only", goes now.
+    fn session_ended(&self, _session: &str) {}
 }
 
 /// Format a menu for text-only channels such as WhatsApp.

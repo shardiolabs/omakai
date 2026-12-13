@@ -101,6 +101,8 @@ struct Daemon {
     artifact_base_url: Mutex<Option<String>>,
     /// The channels whose artifact links the runner ended.
     revoked_artifact_links: Mutex<Vec<String>>,
+    /// The sessions the runner said were over.
+    forgotten_sessions: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -305,6 +307,10 @@ impl Host for Daemon {
 
     fn revoke_artifact_links(&self, channel: &str) {
         self.revoked_artifact_links.lock().unwrap().push(channel.to_string());
+    }
+
+    fn session_ended(&self, session: &str) {
+        self.forgotten_sessions.lock().unwrap().push(session.to_string());
     }
 }
 
@@ -524,8 +530,11 @@ async fn new_starts_a_fresh_conversation() {
     s.next().await;
     s.say("/new");
     assert_eq!(s.next().await, "Started a new conversation.");
+    // The host is told which session is over, so what it kept for that one alone goes.
+    assert_eq!(*s.daemon.forgotten_sessions.lock().unwrap(), ["s1"]);
     s.say("hello");
     s.next().await;
+    assert_eq!(s.daemon.forgotten_sessions.lock().unwrap().len(), 1, "a first message ends nothing");
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "/new is not a question for the model");
     assert_eq!(prompts[1].session, None);
@@ -701,6 +710,25 @@ async fn a_message_past_the_queue_limit_is_reported_not_dropped() {
     s.say("stop");
     assert_eq!(s.next().await, "Stopping.");
     assert_eq!(s.next().await, "Stopped.");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn what_is_sent_after_stop_runs_once_the_stopped_turn_is_gone() {
+    let mut s = start(false);
+    *s.daemon.accept_steers.lock().unwrap() = true;
+    s.say("wait");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Both arrive before the stopped turn has ended: the second is for afterwards.
+    s.say("stop");
+    s.say("do this instead");
+    assert_eq!(s.next().await, "Stopping.");
+    // Whatever the stopped turn last said is not sent as an answer: only that it ended.
+    assert_eq!(s.next().await, "Stopped.");
+    assert_eq!(s.next().await, "echo: do this instead");
+    assert!(s.daemon.steers.lock().unwrap().is_empty(), "a stopped turn takes nothing more");
+    let prompts: Vec<String> = s.daemon.prompts.lock().unwrap().iter().map(|p| p.text.clone()).collect();
+    assert_eq!(prompts, ["wait", "do this instead"]);
     s.stop.cancel();
 }
 
@@ -1771,7 +1799,10 @@ async fn the_typing_mark_rests_while_an_approval_waits_however_long() {
     for prompt_fails in [false, true] {
         let mut t = Typing::start(None, prompt_fails);
         t.say("change it slowly");
-        if !prompt_fails {
+        if prompt_fails {
+            // The chat is told a question waits that it cannot be shown.
+            assert!(t.next().await.contains("Answer it on the computer"));
+        } else {
             assert!(t.next().await.contains("Allow this?"));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

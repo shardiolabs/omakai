@@ -28,6 +28,10 @@ pub enum Step {
     Fail,
     /// Fails as llama.cpp does when the model's tool call ends before its arguments do.
     CutOff,
+    /// Stops at the token limit without an error, as some servers do: the call as far as it got.
+    Truncated(&'static str, &'static str),
+    /// Refuses the prompt as too long for the window.
+    TooLong,
 }
 
 #[derive(Default)]
@@ -103,6 +107,11 @@ impl ModelClient for Model {
                 anyhow::bail!("cancelled")
             }
             Some(Step::Fail) => anyhow::bail!("HTTP 500: boom"),
+            Some(Step::Truncated(name, arguments)) => {
+                let calls = vec![ToolCall { id: "cut".into(), name: name.into(), arguments: arguments.into() }];
+                Ok(ChatOutcome { message: Message::assistant("", calls), usage, finish_reason: "length".into() })
+            }
+            Some(Step::TooLong) => anyhow::bail!("HTTP 400: the request exceeds the available context size, try increasing it"),
             Some(Step::CutOff) => anyhow::bail!("the model endpoint reported an error mid-stream: Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error at line 1, column 670: syntax error while parsing value - invalid string: missing closing quote"),
             Some(Step::After(..)) => anyhow::bail!("a gated step holds a plain step, not another gate"),
             None => anyhow::bail!("the test script ran out of model replies"),

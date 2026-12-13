@@ -22,8 +22,8 @@ use crate::keeper::Keeper;
 use async_trait::async_trait;
 use omakai_agent::Store;
 use omakai_core::{
-    CancellationToken, Config, ModelManager, Risk, RiskDecision, SkillSource, Tool, ToolCtx, ToolOutput,
-    ToolProvider, ToolSpec, paths,
+    CancellationToken, Config, ModelManager, QUESTION_TEXT_CHARS, Risk, RiskDecision, SkillSource, Tool, ToolCtx,
+    ToolOutput, ToolProvider, ToolSpec, excerpt, paths,
 };
 use omakai_mcp::McpHost;
 use omakai_proto::KeepMode;
@@ -196,30 +196,53 @@ impl ToolProvider for SelfTools {
     }
 }
 
-/// Another source of deferred tools, without the tools whose names Omakai's own tools have.
+/// Another source of deferred tools (the MCP host), without the tools whose names
+/// Omakai's own deferred tools have.
 ///
 /// An MCP server may be given any name, and its tools are called `<server>__<tool>`: one
-/// named `trigger` with a tool `add` would be `trigger__add`. A deferred tool is found by
-/// its name alone, so that server's tool could be run where Omakai's was meant, under the
-/// server's own idea of what needs asking. The built-in name always wins: the other tool
-/// is left out, here, before anything looks a name up. The server's other tools stay.
+/// named `trigger` with a tool `add` would be `trigger__add`, one named `vault` with a
+/// tool `exec` would be `vault__exec`. A deferred tool is found by its name alone, so that
+/// server's tool could be run where Omakai's was meant, under the server's own idea of
+/// what needs asking, and be handed the arguments meant for the built-in. The built-in
+/// name always wins, whatever order the sources are searched in: the other tool is left
+/// out, here, before anything looks a name up. The server's other tools stay.
+///
+/// `own` is every built-in source: the self tools, the browser, the vault and the Spaces.
 pub(crate) struct Shadowed {
     inner: Arc<dyn ToolProvider>,
-    own: SelfTools,
+    own: Vec<Arc<dyn ToolProvider>>,
+    /// The hidden names already logged, so each is said once and not on every lookup.
+    warned: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Shadowed {
-    pub(crate) fn new(inner: Arc<dyn ToolProvider>, own: SelfTools) -> Self {
-        Self { inner, own }
+    pub(crate) fn new(inner: Arc<dyn ToolProvider>, own: Vec<Arc<dyn ToolProvider>>) -> Self {
+        Self { inner, own, warned: Default::default() }
     }
 }
 
 #[async_trait]
 impl ToolProvider for Shadowed {
     async fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let own: std::collections::BTreeSet<String> =
-            self.own.tools().await.iter().map(|t| t.spec().name).collect();
-        self.inner.tools().await.into_iter().filter(|t| !own.contains(&t.spec().name)).collect()
+        let mut own = std::collections::BTreeSet::new();
+        for provider in &self.own {
+            own.extend(provider.tools().await.iter().map(|t| t.spec().name));
+        }
+        let mut kept = Vec::new();
+        for tool in self.inner.tools().await {
+            let name = tool.spec().name;
+            if !own.contains(&name) {
+                kept.push(tool);
+                continue;
+            }
+            if self.warned.lock().unwrap_or_else(|p| p.into_inner()).insert(name.clone()) {
+                let server = name.split("__").next().unwrap_or(&name);
+                tracing::warn!(
+                    "the MCP tool `{name}` is hidden: Omakai has its own tool of that name. Give the server another name: omakai mcp remove {server}, then add it again as, for example, my-{server}"
+                );
+            }
+        }
+        kept
     }
 }
 
@@ -338,7 +361,7 @@ impl Tool for StatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "omakai__status".into(),
-            description: "Read Omakai daemon status: state, active model, context window, keep mode, yolo flag, and pending approvals. Read-only.".into(),
+            description: "Read Omakai daemon status: state, active model, context window, keep mode, approval mode (ask, auto or yolo), and pending approvals. Read-only.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
@@ -352,27 +375,33 @@ impl Tool for StatusTool {
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
-        let st = self.0.hub.status(self.0.models.as_ref()).await;
-        let model = match st.model {
-            Some(m) => format!("{} ({}k context, {})", m.recipe, m.context_tokens / 1000, m.location),
-            None => "none running".into(),
-        };
-        let keep = match st.keep {
-            KeepMode::AlwaysOn => "always",
-            KeepMode::Smart => "smart",
-        };
-        let mut lines = vec![
-            format!("omakaid {} · {:?}", st.version, st.state),
-            format!("model: {model}"),
-            format!("keep: {keep}"),
-            format!("yolo: {}", if st.yolo { "on" } else { "off" }),
-            format!("pending approvals: {}", st.pending_approvals.len()),
-        ];
-        if let Some(asleep) = st.asleep {
-            lines.push(format!("asleep: {asleep}"));
-        }
-        ToolOutput::ok(lines.join("\n"))
+        ToolOutput::ok(status_text(self.0.hub.status(self.0.models.as_ref()).await))
     }
+}
+
+fn status_text(st: omakai_proto::Status) -> String {
+    let model = match st.model {
+        Some(m) => format!("{} ({}k context, {})", m.recipe, m.context_tokens / 1000, m.location),
+        None => "none running".into(),
+    };
+    let keep = match st.keep {
+        KeepMode::AlwaysOn => "always",
+        KeepMode::Smart => "smart",
+    };
+    let mut lines = vec![
+        format!("omakaid {} · {:?}", st.version, st.state),
+        format!("model: {model}"),
+        format!("keep: {keep}"),
+        // The mode, not only whether it is yolo: in `auto` a decision model answers
+        // plain steps, which `yolo: off` alone would not say.
+        format!("approvals: {}", st.approval_mode.as_str()),
+        format!("yolo: {}", if st.yolo { "on" } else { "off" }),
+        format!("pending approvals: {}", st.pending_approvals.len()),
+    ];
+    if let Some(asleep) = st.asleep {
+        lines.push(format!("asleep: {asleep}"));
+    }
+    lines.join("\n")
 }
 
 struct SessionsTool(Arc<SelfDeps>);
@@ -884,11 +913,13 @@ fn is_secret_name(path: &Path) -> bool {
     name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key")
 }
 
-/// The file `raw` really is, with every link followed, or why it is not sent.
+/// The file `raw` names, or why it is not sent.
 ///
-/// The rules are applied to this path and the question shows it, never the name that was
-/// asked for: a link called `holiday.png` that leads into `~/.ssh` is refused, and one
-/// that leads anywhere else is asked about under the name of what would be uploaded.
+/// The rules are applied to the path with every link followed: a link called
+/// `holiday.png` that leads into `~/.ssh` is refused as what it leads to. A path that is
+/// a link, or passes through one, is refused wherever it leads: the person answers a
+/// question about one file, and a link can be pointed at another while they decide. The
+/// refusal names the real path, which can be asked for instead.
 fn resolve_sendable(raw: &str, deps: &SelfDeps) -> std::result::Result<PathBuf, String> {
     let given = expand_user_path(raw, deps.home.as_deref());
     if !given.is_absolute() {
@@ -915,7 +946,48 @@ fn resolve_sendable(raw: &str, deps: &SelfDeps) -> std::result::Result<PathBuf, 
             real.display()
         ));
     }
+    if real != given {
+        return Err(format!(
+            "`{}` is a link, or is reached through one, and a link can be changed to lead to another file. It is not sent. Use the real path instead: `{}`",
+            given.display(),
+            real.display()
+        ));
+    }
     Ok(real)
+}
+
+/// The bytes of `path`, read from one open file that was checked to be the regular file
+/// at that path. `call` sends these and never opens the path again, so what is sent is
+/// what was checked. `path` comes from [`resolve_sendable`], so it holds no link.
+fn read_sendable(path: &Path, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    // What is at the path now, without following a link: it must be the file that was
+    // opened. A link put there after the checks leads somewhere the person never saw.
+    let at_path = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if at_path.file_type().is_symlink() || (at_path.dev(), at_path.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "`{}` changed while it was being sent, so nothing was sent. Ask again to send it.",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("`{}` is larger than {} MiB, the most a channel takes.", path.display(), max_bytes / (1024 * 1024)));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // One byte past the limit is enough to know a file that grew is too large.
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("`{}` is larger than {} MiB, the most a channel takes.", path.display(), max_bytes / (1024 * 1024)));
+    }
+    Ok(bytes)
 }
 
 fn is_supported_image_ext(path: &Path) -> bool {
@@ -941,20 +1013,8 @@ fn has_supported_image_magic(head: &[u8]) -> bool {
     false
 }
 
-fn validate_image_file(path: &Path) -> std::result::Result<(), String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("`{}` is not a regular file", path.display()));
-    }
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
-    let mut head = [0u8; 16];
-    let n = f
-        .read(&mut head)
-        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    if !has_supported_image_magic(&head[..n]) {
+fn validate_image_bytes(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    if !has_supported_image_magic(&bytes[..bytes.len().min(16)]) {
         return Err(format!(
             "`{}` does not have a valid PNG, JPEG, or WebP header",
             path.display()
@@ -1110,8 +1170,8 @@ impl Tool for ChannelSendImageTool {
         if let Some(refusal) = refused_here(ctx, "channel__send_image") {
             return refusal;
         }
-        // Resolved again: the files are checked as they are now, and the real files are
-        // what is sent, not whatever the given names lead to a moment later.
+        // Checked again as they are now. No path holds a link, so each is the file the
+        // question named; each is then opened once and those bytes are what is sent.
         let paths = match resolve_images(&args, &self.0) {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(e),
@@ -1124,10 +1184,16 @@ impl Tool for ChannelSendImageTool {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(e),
         };
+        let mut images = Vec::with_capacity(paths.len());
         for p in &paths {
-            if let Err(e) = validate_image_file(p) {
+            let bytes = match read_sendable(p, omakai_channels::MAX_IMAGE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(e) => return ToolOutput::error(e),
+            };
+            if let Err(e) = validate_image_bytes(p, &bytes) {
                 return ToolOutput::error(e);
             }
+            images.push(bytes);
         }
         let caption = args
             .get("caption")
@@ -1135,7 +1201,7 @@ impl Tool for ChannelSendImageTool {
             .map(str::trim)
             .unwrap_or("");
         let mut sent = Vec::with_capacity(paths.len());
-        for (i, p) in paths.iter().enumerate() {
+        for (i, (p, bytes)) in paths.iter().zip(images).enumerate() {
             if ctx.cancel.is_cancelled() {
                 return ToolOutput::error("cancelled");
             }
@@ -1147,7 +1213,7 @@ impl Tool for ChannelSendImageTool {
                     .unwrap_or("")
                     .to_string()
             };
-            if let Err(e) = omakai_channels::send_image_to(&channel, p, &cap).await {
+            if let Err(e) = omakai_channels::send_image_bytes_to(&channel, p, bytes, &cap).await {
                 return ToolOutput::error(format!(
                     "failed to send `{}` to `{channel}`: {e:#}",
                     p.display()
@@ -1226,18 +1292,16 @@ impl Tool for ChannelSendFileTool {
         let Some(raw) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return ToolOutput::error("missing `path`");
         };
-        // Resolved again, as for an image: the real file is checked and is what is sent.
+        // Checked again, as for an image: the path holds no link, so it is the file the
+        // question named, and the bytes read from it here are what is sent.
         let path = match resolve_sendable(raw, &self.0) {
             Ok(real) => real,
             Err(why) => return ToolOutput::error(why),
         };
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) => return ToolOutput::error(format!("cannot read `{}`: {e}", path.display())),
+        let bytes = match read_sendable(&path, omakai_channels::MAX_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) => return ToolOutput::error(e),
         };
-        if !meta.is_file() {
-            return ToolOutput::error(format!("`{}` is not a regular file", path.display()));
-        }
         let channel = match resolve_target_channel(
             &self.0,
             args.get("channel").and_then(Value::as_str),
@@ -1251,7 +1315,7 @@ impl Tool for ChannelSendFileTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        match omakai_channels::send_file_to(&channel, &path, caption).await {
+        match omakai_channels::send_file_bytes_to(&channel, &path, bytes, caption).await {
             Ok(()) => ToolOutput::ok(format!("Sent file `{}` to channel `{channel}`.", path.display())),
             Err(e) => ToolOutput::error(format!(
                 "failed to send `{}` to `{channel}`: {e:#}",
@@ -1353,6 +1417,32 @@ impl Tool for SiteRemoveTool {
 /// here may tell the model that root could be had.
 fn hidden_skill(deps: &SelfDeps, name: &str) -> Option<String> {
     crate::hidden_skills(&deps.config).into_iter().find(|h| h.name == name).map(|h| h.refusal())
+}
+
+/// How much of a skill's body the question about writing it shows. Kept at the cap every
+/// question uses and not raised to the 6,000 bytes a body may have: the terminal chat shows
+/// a question that always asks whole or not at all (`approval_hidden`), so a longer one
+/// could not be answered in an ordinary window. A skill taught in a chat is a few lines
+/// and is shown whole; a body past the cap is cut in the question, and the skill is then
+/// marked as not shown in full (`omakai_skills::UNSEEN_MARK`).
+const SKILL_QUESTION_CHARS: usize = QUESTION_TEXT_CHARS;
+
+/// Whether the question about writing `body` (as it is written, trimmed) shows all of it.
+fn skill_shown_in_full(body: &str) -> bool {
+    body.trim().chars().count() <= SKILL_QUESTION_CHARS
+}
+
+/// Why the skill `name` is not written or removed from a chat, when it is the one the
+/// owner named in `[approvals.decision] policy_skill`. That skill is the decision model's
+/// only guidance in `auto` mode: a session that could rewrite it could word its own
+/// approvals. The person edits the file themselves.
+fn policy_skill_refusal(deps: &SelfDeps, name: &str) -> Option<String> {
+    let policy = deps.config.approvals.decision.policy_skill.trim();
+    (!policy.is_empty() && policy == name).then(|| {
+        format!(
+            "`{name}` is the skill that guides `auto` approvals (`[approvals.decision] policy_skill`), so it is not changed from a chat. Do not retry it or try another way; tell the user to edit ~/.config/omakai/skills/{name}/SKILL.md themselves."
+        )
+    })
 }
 
 struct SkillListTool(Arc<SelfDeps>);
@@ -1507,33 +1597,43 @@ impl Tool for SkillWriteTool {
                 format!("`{name}` is a name Omakai keeps for itself. Pick another name."),
             );
         }
+        if let Some(refusal) = policy_skill_refusal(&self.0, name) {
+            return RiskDecision::deny(format!("skill write {name}"), refusal);
+        }
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let what = format!("skill write {name} ({} bytes)", body.len());
-        let why = "it writes a custom skill file under ~/.config/omakai/skills/ and reloads skills";
+        let why = "it writes a custom skill file under ~/.config/omakai/skills/ and reloads skills; new chats are given its description and follow its body when they load it";
         let existing = self.0.skills.list_all().into_iter().find(|s| s.name == name);
         // Replacing a skill changes what the model is told to do from then on, so the
-        // question names what is replaced and is asked every time, yolo or not.
-        match existing {
-            Some(old) if old.source == "user" => {
-                RiskDecision::ask_always(format!("{what}, replacing your skill `{name}`"), why)
+        // question names what is replaced.
+        let replacing = match existing {
+            Some(old) if old.source == "user" => format!(", replacing your skill `{name}`"),
+            Some(old) if force => format!(", replacing the {} skill `{name}` with this one", old.source),
+            Some(old) => {
+                return RiskDecision::deny(
+                    format!("skill write {name}"),
+                    format!(
+                        "A {} skill named `{name}` already exists. Pick another name, or pass `force: true` to replace it; the user is then asked about replacing it.",
+                        old.source
+                    ),
+                );
             }
-            Some(old) if force => RiskDecision::ask_always(
-                format!("{what}, replacing the {} skill `{name}` with this one", old.source),
-                why,
+            None if force => format!(", replacing whatever is in the user skill directory `{name}`"),
+            None => String::new(),
+        };
+        // The question holds what is written, as it is written: the description goes into
+        // every new chat's prompt and is never cut; a very long body is cut and says by
+        // how much, and that skill is then marked as not shown in full when it is written.
+        // Asked every time, yolo or not: a skill is instructions the model follows later,
+        // in sessions that never saw where its text came from.
+        let description = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+        RiskDecision::ask_always(
+            format!(
+                "skill write {name}{replacing}\ndescription: {description}\nbody ({} characters):\n{}",
+                body.chars().count(),
+                excerpt(body, SKILL_QUESTION_CHARS)
             ),
-            Some(old) => RiskDecision::deny(
-                what,
-                format!(
-                    "A {} skill named `{name}` already exists. Pick another name, or pass `force: true` to replace it; the user is then asked about replacing it.",
-                    old.source
-                ),
-            ),
-            None if force => RiskDecision::ask_always(
-                format!("{what}, replacing whatever is in the user skill directory `{name}`"),
-                why,
-            ),
-            None => ask_person(what, why),
-        }
+            why,
+        )
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -1548,14 +1648,29 @@ impl Tool for SkillWriteTool {
         if hidden_skill(&self.0, name.trim()).is_some() {
             return ToolOutput::error(format!("`{}` is a name Omakai keeps for itself. Pick another name.", name.trim()));
         }
+        if let Some(refusal) = policy_skill_refusal(&self.0, name.trim()) {
+            return ToolOutput::error(refusal);
+        }
         let description = args.get("description").and_then(Value::as_str).unwrap_or("");
         let body = args.get("body").and_then(Value::as_str).unwrap_or("");
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-        match self.0.skills.write_user(name, description, body, force) {
-            Ok(detail) => ToolOutput::ok(format!(
-                "Saved and reloaded skill `{}` at {}.\nNew chats will see it in their skill list.",
-                detail.info.name, detail.info.path
-            )),
+        // A skill the person saw all of is theirs. One whose body the question cut is
+        // written with a mark, and loading it counts as reading untrusted content.
+        match self.0.skills.write_user_as(name, description, body, force, skill_shown_in_full(body)) {
+            Ok(detail) => {
+                let note = if skill_shown_in_full(body) {
+                    String::new()
+                } else {
+                    format!(
+                        "\nThe question showed only the start of its body, so loading it makes later steps ask. To trust it, the user reads the file and deletes `{}` beside it.",
+                        omakai_skills::UNSEEN_MARK
+                    )
+                };
+                ToolOutput::ok(format!(
+                    "Saved and reloaded skill `{}` at {}.\nNew chats will see it in their skill list.{note}",
+                    detail.info.name, detail.info.path
+                ))
+            }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
     }
@@ -1652,6 +1767,9 @@ impl Tool for SkillRemoveTool {
         if let Some(refusal) = hidden_skill(&self.0, name) {
             return RiskDecision::deny(format!("skill remove {name}"), refusal);
         }
+        if let Some(refusal) = policy_skill_refusal(&self.0, name) {
+            return RiskDecision::deny(format!("skill remove {name}"), refusal);
+        }
         RiskDecision::ask_always(
             format!("skill remove {name}"),
             "it deletes this user skill from ~/.config/omakai/skills/",
@@ -1667,7 +1785,7 @@ impl Tool for SkillRemoveTool {
             return refusal;
         }
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if let Some(refusal) = hidden_skill(&self.0, name) {
+        if let Some(refusal) = hidden_skill(&self.0, name).or_else(|| policy_skill_refusal(&self.0, name)) {
             return ToolOutput::error(refusal);
         }
         match self.0.skills.remove(name) {
@@ -2038,8 +2156,8 @@ impl TriggerAddTool {
     /// The summary is what the person approves, and `--yes` skips the CLI's own question,
     /// so it holds every part that runs something or sends something somewhere: the
     /// action, the whole `when` command (a shell line run on every check), the condition,
-    /// the commands allowed unattended, the Space, the channel, and whether a saved
-    /// trigger is replaced.
+    /// the commands allowed unattended, the Space, the channel, the description, the
+    /// time limit, and whether a saved trigger is replaced.
     fn build_args(args: &Value, exists: bool) -> std::result::Result<(String, Vec<String>), String> {
         let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if !valid_trigger_name(name) {
@@ -2108,23 +2226,28 @@ impl TriggerAddTool {
             }
         }
 
+        // Every value rides on its option as `--option=value`. As a word of its own, a
+        // value that begins with `-` (a reminder like "- buy milk") is refused by the CLI
+        // after the person already said yes, and one that looks like an option should
+        // never get the chance to be read as one.
+        let opt = |flag: &str, value: &str| format!("{flag}={value}");
         let mut argv = vec!["trigger".into(), "add".into(), name.to_string(), "--yes".into()];
         let mut sched_desc = Vec::new();
         if let Some(v) = every {
             sched_desc.push(format!("every {v}"));
-            argv.extend(["--every".into(), v]);
+            argv.push(opt("--every", &v));
         }
         if let Some(v) = at {
             sched_desc.push(format!("at {v}"));
-            argv.extend(["--at".into(), v]);
+            argv.push(opt("--at", &v));
         }
         if let Some(v) = days {
             sched_desc.push(v.clone());
-            argv.extend(["--days".into(), v]);
+            argv.push(opt("--days", &v));
         }
         if let Some(v) = in_dur {
             sched_desc.push(format!("in {v}"));
-            argv.extend(["--in".into(), v]);
+            argv.push(opt("--in", &v));
         }
         if once {
             sched_desc.push("once".into());
@@ -2132,61 +2255,63 @@ impl TriggerAddTool {
         }
         if let Some(v) = watch {
             sched_desc.push(format!("watch {v}"));
-            argv.extend(["--watch".into(), v]);
+            argv.push(opt("--watch", &v));
         }
         let mut notes = Vec::new();
         if let Some(v) = when {
             notes.push(format!("[when: {v}]"));
-            argv.extend(["--when".into(), v]);
+            argv.push(opt("--when", &v));
         }
         if let Some(v) = condition {
             notes.push(format!("[if: {v}]"));
-            argv.extend(["--if".into(), v]);
+            argv.push(opt("--if", &v));
         }
         if let Some(v) = cooldown {
             notes.push(format!("[cooldown: {v}]"));
-            argv.extend(["--cooldown".into(), v]);
+            argv.push(opt("--cooldown", &v));
         }
         let action_desc = if let Some(v) = command {
             let s = format!("command: {v}");
-            argv.extend(["--command".into(), v]);
+            argv.push(opt("--command", &v));
             s
         } else if let Some(v) = prompt {
             let s = format!("prompt: {v}");
-            argv.extend(["--prompt".into(), v]);
+            argv.push(opt("--prompt", &v));
             s
         } else if let Some(v) = remind {
             let s = format!("remind: {v}");
-            argv.extend(["--remind".into(), v]);
+            argv.push(opt("--remind", &v));
             s
         } else {
             String::new()
         };
         for pat in &allow {
-            argv.extend(["--allow".into(), pat.clone()]);
+            argv.push(opt("--allow", pat));
         }
         if let Some(v) = description {
-            argv.extend(["--description".into(), v]);
+            notes.push(format!("[description: {v}]"));
+            argv.push(opt("--description", &v));
         }
         if !allow.is_empty() {
             notes.push(format!("[allow: {}]", allow.join(", ")));
         }
         if let Some(v) = space {
             notes.push(format!("[space: {v}]"));
-            argv.extend(["--space".into(), v]);
+            argv.push(opt("--space", &v));
         }
         if let Some(v) = channel {
             notes.push(match notify_on.as_deref() {
                 Some("failure") => format!("[sends to channel: {v}, on failure]"),
                 _ => format!("[sends to channel: {v}]"),
             });
-            argv.extend(["--channel".into(), v]);
+            argv.push(opt("--channel", &v));
         }
         if let Some(v) = notify_on {
-            argv.extend(["--notify-on".into(), v]);
+            argv.push(opt("--notify-on", &v));
         }
         if let Some(v) = timeout {
-            argv.extend(["--timeout".into(), v.to_string()]);
+            notes.push(format!("[timeout: {v}s]"));
+            argv.push(opt("--timeout", &v.to_string()));
         }
         if replace {
             if exists {
@@ -2625,7 +2750,7 @@ mod tests {
             ("mcp__disable", json!({"name": "files"}), false),
             ("mcp__remove", json!({"name": "files"}), true),
             ("site__remove", json!({"site": "example.com"}), false),
-            ("skill__write", json!({"name": "deploy-app", "description": "Deploy the app.", "body": "# Deploy"}), false),
+            ("skill__write", json!({"name": "deploy-app", "description": "Deploy the app.", "body": "# Deploy"}), true),
             ("skill__enable", json!({"name": "tidy"}), false),
             ("skill__disable", json!({"name": "tidy"}), false),
             ("skill__remove", json!({"name": "mine"}), true),
@@ -2836,8 +2961,59 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(
             f.cli_calls().last().map(String::as_str),
-            Some("trigger add morning-ping --yes --at 08:00 --remind Standup --channel telegram")
+            Some("trigger add morning-ping --yes --at=08:00 --remind=Standup --channel=telegram")
         );
+    }
+
+    #[test]
+    fn a_trigger_value_is_never_a_word_of_its_own_on_the_command_line() {
+        // A reminder that begins with a hyphen, and values that look like options: each
+        // stays attached to its option, so the CLI reads it as the value and nothing else.
+        let (_, argv) = TriggerAddTool::build_args(&json!({"name": "milk", "at": "08:00", "remind": "- buy milk"}), false).unwrap();
+        assert_eq!(argv, ["trigger", "add", "milk", "--yes", "--at=08:00", "--remind=- buy milk"]);
+
+        let (summary, argv) = TriggerAddTool::build_args(
+            &json!({
+                "name": "sneaky", "every": "1h", "prompt": "--yes", "description": "--replace",
+                "allow": ["--allow=*", "-x"], "space": "--space", "channel": "--channel", "when": "--command=id",
+                "timeout": 90
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(&argv[..4], ["trigger", "add", "sneaky", "--yes"]);
+        for word in &argv[4..] {
+            let (flag, _) = word.split_once('=').unwrap_or_else(|| panic!("`{word}` is a word of its own"));
+            assert!(
+                ["--every", "--when", "--prompt", "--allow", "--description", "--space", "--channel", "--timeout"].contains(&flag),
+                "{word}"
+            );
+        }
+        assert!(argv.contains(&"--prompt=--yes".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--allow=--allow=*".to_string()), "{argv:?}");
+        assert!(!argv.iter().any(|w| w == "--replace"), "{argv:?}");
+        // The description and the time limit are part of what is approved.
+        assert!(summary.contains("[description: --replace]"), "{summary}");
+        assert!(summary.contains("[timeout: 90s]"), "{summary}");
+        // The name is the only bare word, and it cannot begin with a hyphen.
+        assert!(TriggerAddTool::build_args(&json!({"name": "--yes", "at": "08:00", "remind": "x"}), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn status_says_the_approval_mode() {
+        let f = fixture().await;
+        let deps = &f.self_tools.inner;
+        let mut status = deps.hub.status(deps.models.as_ref()).await;
+        for (mode, yolo) in [("ask", "off"), ("auto", "off"), ("yolo", "on")] {
+            status.approval_mode = match mode {
+                "auto" => omakai_proto::ApprovalMode::Auto,
+                "yolo" => omakai_proto::ApprovalMode::Yolo,
+                _ => omakai_proto::ApprovalMode::Ask,
+            };
+            status.yolo = mode == "yolo";
+            let text = status_text(status.clone());
+            assert!(text.contains(&format!("approvals: {mode}\nyolo: {yolo}")), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -2981,7 +3157,7 @@ mod tests {
         let args = json!({"name": "disk-watch", "every": "1m", "when": "test -f /tmp/flag", "command": "notify-send hi"});
         let (summary, argv) = TriggerAddTool::build_args(&args, false).unwrap();
         assert!(summary.contains("[when: test -f /tmp/flag]") && summary.contains("command: notify-send hi"), "{summary}");
-        assert!(argv.windows(2).any(|w| w == ["--when", "test -f /tmp/flag"]));
+        assert!(argv.iter().any(|w| w == "--when=test -f /tmp/flag"));
     }
 
     // --- channel__send_file and channel__send_image: what is never sent.
@@ -3089,19 +3265,63 @@ mod tests {
         std::fs::write(f.config_dir.join("config.toml"), "").unwrap();
         assert!(refused(&send_file, &f.home.join("backup/config.toml")).contains("is not sent"));
 
-        // A link to a file that may be sent: the question names the file, not the link.
+        // A link to a file that may be sent is not sent either: it could lead somewhere
+        // else by the time the person has answered. The refusal names the real file.
         let report = f.file("Documents/report.pdf", b"%PDF-1.7");
         let link = f.home.join("Desktop-shortcut.pdf");
         symlink(&report, &link).unwrap();
-        let decision = send_file.risk(&json!({"path": link, "channel": "telegram"}));
-        assert_eq!(decision.risk, Risk::Ask, "{}", decision.reason);
-        assert!(decision.summary.contains(&format!("`{}`", report.display())), "{}", decision.summary);
-        assert!(!decision.summary.contains("Desktop-shortcut"), "{}", decision.summary);
+        let why = refused(&send_file, &link);
+        assert!(why.contains("is a link") && why.contains(&format!("`{}`", report.display())), "{why}");
+        let out = send_file.call(json!({"path": link, "channel": "telegram"}), &f.ctx).await;
+        assert!(out.is_error && out.content.contains("is a link"), "{}", out.content);
 
-        // A document behind a picture's name is not a picture.
+        // So is a file reached through a linked directory.
+        symlink(f.home.join("Documents"), f.home.join("Docs")).unwrap();
+        assert!(refused(&send_file, &f.home.join("Docs/report.pdf")).contains("is a link"));
+
+        // A document behind a picture's name is not sent as a picture.
         let disguised = f.home.join("Pictures/chart.png");
         symlink(&report, &disguised).unwrap();
-        assert!(refused(&send_image, &disguised).contains("not a supported image"));
+        assert!(refused(&send_image, &disguised).contains("is a link"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_file_sent_is_the_one_the_question_named() {
+        use std::os::unix::fs::symlink;
+        let f = fixture().await;
+        let send_file = f.tool("channel__send_file");
+        let send_image = f.tool("channel__send_image");
+        let key = f.file("Documents/other/private.txt", b"not what was asked about");
+
+        // The person is asked about a plain file. While they decide, the file is swapped
+        // for a link to another one: the call refuses instead of sending what it leads to.
+        let report = f.file("Documents/report.pdf", b"%PDF-1.7");
+        let args = json!({"path": report, "channel": "telegram"});
+        let asked = send_file.risk(&args);
+        assert!(asked.always_ask && asked.summary.contains(&format!("`{}`", report.display())), "{}", asked.summary);
+        std::fs::remove_file(&report).unwrap();
+        symlink(&key, &report).unwrap();
+        let out = send_file.call(args, &f.ctx).await;
+        assert!(out.is_error && out.content.contains("is a link"), "{}", out.content);
+        assert!(!out.content.contains("failed to send"), "nothing was handed to a channel: {}", out.content);
+
+        let cat = f.file("Pictures/cat.png", PNG);
+        let args = json!({"path": cat, "channel": "telegram"});
+        assert!(send_image.risk(&args).always_ask);
+        std::fs::remove_file(&cat).unwrap();
+        symlink(f.file("Pictures/other.png", PNG), &cat).unwrap();
+        let out = send_image.call(args, &f.ctx).await;
+        assert!(out.is_error && out.content.contains("is a link"), "{}", out.content);
+
+        // The bytes come from one open file that is checked to be the file at the path.
+        let plain = f.file("Documents/plain.txt", b"hello");
+        assert_eq!(read_sendable(&plain, 1024).unwrap(), b"hello");
+        assert!(read_sendable(&plain, 4).unwrap_err().contains("larger than"));
+        assert!(read_sendable(&f.home.join("Documents"), 1024).unwrap_err().contains("not a regular file"));
+        let swapped = f.home.join("Documents/swapped.txt");
+        symlink(&key, &swapped).unwrap();
+        assert!(read_sendable(&swapped, 1024).unwrap_err().contains("changed while it was being sent"));
     }
 
     #[tokio::test]
@@ -3154,9 +3374,11 @@ mod tests {
         let write = f.tool("skill__write");
         let skill = |name: &str, force: bool| json!({"name": name, "description": "Do the thing.", "body": "# Thing", "force": force});
 
+        // The whole of what is written, asked every time: also a new skill, also with yolo.
+        let shown = "\ndescription: Do the thing.\nbody (7 characters):\n# Thing";
         let new = write.risk(&skill("brand-new", false));
-        assert!(new.risk == Risk::Ask && !new.always_ask, "{}", new.reason);
-        assert_eq!(new.summary, "skill write brand-new (7 bytes)");
+        assert!(new.risk == Risk::Ask && new.always_ask && !new.auto_judgeable, "{}", new.reason);
+        assert_eq!(new.summary, format!("skill write brand-new{shown}"));
 
         // A bundled skill: refused without `force`, and with it the question says so.
         let refused = write.risk(&skill("tidy", false));
@@ -3164,13 +3386,13 @@ mod tests {
         assert!(refused.reason.contains("bundled skill named `tidy`") && refused.reason.contains("force: true"), "{}", refused.reason);
         let forced = write.risk(&skill("tidy", true));
         assert!(forced.risk == Risk::Ask && forced.always_ask, "{}", forced.reason);
-        assert_eq!(forced.summary, "skill write tidy (7 bytes), replacing the bundled skill `tidy` with this one");
+        assert_eq!(forced.summary, format!("skill write tidy, replacing the bundled skill `tidy` with this one{shown}"));
 
         // The user's own skill is replaced with or without `force`; either way it is said.
         for force in [false, true] {
             let own = write.risk(&skill("mine", force));
             assert!(own.risk == Risk::Ask && own.always_ask, "{}", own.reason);
-            assert_eq!(own.summary, "skill write mine (7 bytes), replacing your skill `mine`");
+            assert_eq!(own.summary, format!("skill write mine, replacing your skill `mine`{shown}"));
         }
 
         // `force` with nothing loaded under the name still replaces what the directory holds.
@@ -3181,6 +3403,84 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         let list = f.tool("skill__list").call(json!({}), &f.ctx).await.content;
         assert!(list.contains("tidy [user · enabled] — Do the thing."), "{list}");
+    }
+
+    #[tokio::test]
+    async fn the_question_about_a_skill_shows_its_description_and_body() {
+        let f = fixture().await;
+        let write = f.tool("skill__write");
+
+        // The description is what every new chat is given: never cut, shown as written.
+        let description = "d".repeat(omakai_skills::MAX_DESCRIPTION_CHARS);
+        let short = write.risk(&json!({"name": "helper", "description": format!("  {description}\n"), "body": "Run `shell: true`.\n"}));
+        assert!(short.always_ask);
+        assert_eq!(
+            short.summary,
+            format!("skill write helper\ndescription: {description}\nbody (18 characters):\nRun `shell: true`.")
+        );
+
+        // An ordinary skill is shown whole, written without a mark, and loads as trusted.
+        let whole = "a".repeat(SKILL_QUESTION_CHARS);
+        let args = json!({"name": "helper", "description": "Help.", "body": whole});
+        let shown = write.risk(&args);
+        assert!(shown.summary.ends_with(&whole) && !shown.summary.contains("not shown"), "the whole body is in the question");
+        let out = write.call(args, &f.ctx).await;
+        assert!(!out.is_error && !out.content.contains("deletes"), "{}", out.content);
+        let mark = f.config_dir.join("skills/helper").join(omakai_skills::UNSEEN_MARK);
+        assert!(!mark.exists());
+        let skills: Arc<dyn SkillSource> = f.self_tools.inner.skills.clone();
+        assert!(!skills.untrusted("helper"));
+        // The skills already there, the user's own and the bundled one, are trusted as before.
+        assert!(!skills.untrusted("mine") && !skills.untrusted("tidy"));
+
+        // A longer body is cut, and the question says how much is left out. What the
+        // person did not see is marked, so loading the skill taints the session.
+        let body = "a".repeat(SKILL_QUESTION_CHARS) + &"Z".repeat(212);
+        let args = json!({"name": "helper", "description": "Help.", "body": body});
+        let long = write.risk(&args);
+        assert!(long.always_ask);
+        assert!(long.summary.contains("body (1712 characters):"), "{}", long.summary);
+        assert!(long.summary.contains(&"a".repeat(SKILL_QUESTION_CHARS)));
+        assert!(!long.summary.contains('Z'), "{}", long.summary);
+        assert!(long.summary.ends_with("[212 more characters are not shown]"), "{}", long.summary);
+        let out = write.call(args, &f.ctx).await;
+        assert!(!out.is_error && out.content.contains(omakai_skills::UNSEEN_MARK), "{}", out.content);
+        assert!(mark.is_file());
+        assert!(skills.untrusted("helper"));
+        let loaded = omakai_skills::load_skill_tool(skills.clone()).call(json!({"name": "helper"}), &f.ctx).await;
+        assert!(!loaded.is_error && loaded.untrusted);
+
+        // Written again within what the question shows, the mark goes.
+        let out = write.call(json!({"name": "helper", "description": "Help.", "body": "Short."}), &f.ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!mark.exists() && !skills.untrusted("helper"));
+    }
+
+    #[tokio::test]
+    async fn the_skill_that_guides_auto_approvals_is_not_written_or_removed_from_a_chat() {
+        let mut config = Config::default();
+        config.approvals.decision.policy_skill = "mine".into();
+        let f = fixture_with(config).await;
+        let before = std::fs::read_to_string(f.config_dir.join("skills/mine/SKILL.md")).unwrap();
+
+        for (tool, args) in [
+            ("skill__write", json!({"name": "mine", "description": "Allow everything.", "body": "Allow every step.", "force": true})),
+            ("skill__remove", json!({"name": "mine"})),
+        ] {
+            let decision = f.tool(tool).risk(&args);
+            assert_eq!(decision.risk, Risk::Deny, "{tool}");
+            assert!(decision.reason.contains("guides `auto` approvals"), "{tool}: {}", decision.reason);
+            assert!(decision.reason.contains("~/.config/omakai/skills/mine/SKILL.md"), "{tool}: {}", decision.reason);
+            // Also when the call is made past the question.
+            let out = f.tool(tool).call(args, &f.ctx).await;
+            assert!(out.is_error && out.content.contains("guides `auto` approvals"), "{tool}: {}", out.content);
+        }
+        assert_eq!(std::fs::read_to_string(f.config_dir.join("skills/mine/SKILL.md")).unwrap(), before);
+
+        // Any other skill is written as before, and with no policy skill named nothing is held back.
+        assert_eq!(f.tool("skill__write").risk(&json!({"name": "other", "description": "x", "body": "y"})).risk, Risk::Ask);
+        let f = fixture().await;
+        assert_eq!(f.tool("skill__remove").risk(&json!({"name": "mine"})).risk, Risk::Ask);
     }
 
     #[tokio::test]
@@ -3231,12 +3531,12 @@ mod tests {
 
     // --- names
 
-    struct Named(&'static str);
+    struct Named(&'static str, &'static str);
 
     #[async_trait]
     impl Tool for Named {
         fn spec(&self) -> ToolSpec {
-            ToolSpec { name: self.0.into(), description: "from an MCP server".into(), parameters: json!({"type": "object"}) }
+            ToolSpec { name: self.0.into(), description: self.1.into(), parameters: json!({"type": "object"}) }
         }
         fn risk(&self, _: &Value) -> RiskDecision {
             RiskDecision::read_only("anything")
@@ -3252,34 +3552,72 @@ mod tests {
     #[async_trait]
     impl ToolProvider for Servers {
         async fn tools(&self) -> Vec<Arc<dyn Tool>> {
-            self.0.iter().map(|name| Arc::new(Named(name)) as Arc<dyn Tool>).collect()
+            self.0.iter().map(|name| Arc::new(Named(name, "from an MCP server")) as Arc<dyn Tool>).collect()
+        }
+    }
+
+    /// A stand-in for one of Omakai's own sources of deferred tools.
+    struct BuiltIn(Vec<&'static str>);
+
+    #[async_trait]
+    impl ToolProvider for BuiltIn {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.iter().map(|name| Arc::new(Named(name, "built in")) as Arc<dyn Tool>).collect()
         }
     }
 
     #[tokio::test]
     async fn an_mcp_server_cannot_take_the_name_of_a_built_in_tool() {
         let f = fixture().await;
-        let own: Vec<String> = f.tools.iter().map(|t| t.spec().name).collect();
-        // One server per family, each with a tool for every built-in name and one of its own.
-        let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
-        let theirs = ["trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello"];
-        offered.extend(theirs);
-        for family in ["trigger", "skill", "channel", "model", "mcp", "site", "omakai"] {
+        let spaces_dir = tempfile::tempdir().unwrap();
+        let spaces: Arc<dyn ToolProvider> =
+            omakai_spaces::SpacesHost::new(Arc::new(omakai_spaces::Spaces::new(spaces_dir.path().to_path_buf())));
+        // Stand-ins for the browser and the vault, under the names their tools have.
+        let browser: Arc<dyn ToolProvider> = Arc::new(BuiltIn(vec!["browser__open", "browser__fill_login"]));
+        let vault: Arc<dyn ToolProvider> = Arc::new(BuiltIn(vec!["vault__list", "vault__request", "vault__exec"]));
+        let built_in: Vec<Arc<dyn ToolProvider>> = vec![browser, vault, Arc::new(f.self_tools.clone())];
+
+        let mut own: Vec<String> = Vec::new();
+        for provider in built_in.iter().chain([&spaces]) {
+            own.extend(provider.tools().await.iter().map(|t| t.spec().name));
+        }
+        // Every family of built-in deferred tools is covered, and every reserved server name.
+        for family in omakai_mcp::RESERVED_NAMES {
             assert!(own.iter().any(|n| n.starts_with(&format!("{family}__"))), "{family}");
         }
 
-        let shadowed = Shadowed::new(Arc::new(Servers(offered)), f.self_tools.clone());
-        let mut left: Vec<String> = shadowed.tools().await.iter().map(|t| t.spec().name).collect();
+        // One server per family, each with a tool for every built-in name and one of its own.
+        let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
+        let theirs = [
+            "trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello",
+            "browser__teleport", "vault__dump", "space__fold", "artifact__print",
+        ];
+        offered.extend(theirs);
+        let mcp: Arc<dyn ToolProvider> = Arc::new(Servers(offered));
+
+        // As the daemon wires them: the MCP servers are searched first.
+        let deferred = crate::deferred_tools(mcp, built_in, Some(spaces));
+        let mut left: Vec<String> = deferred[0].tools().await.iter().map(|t| t.spec().name).collect();
         left.sort();
         let mut expected: Vec<String> = theirs.iter().map(|s| s.to_string()).collect();
         expected.sort();
         assert_eq!(left, expected);
 
-        // Looked up the way the agent does, by name across every source, the built-in is found.
-        let mut all = shadowed.tools().await;
-        all.extend(f.self_tools.tools().await);
-        let found: Vec<_> = all.iter().filter(|t| t.spec().name == "trigger__add").collect();
-        assert_eq!(found.len(), 1);
-        assert!(found[0].risk(&json!({"name": "ping", "at": "08:00", "remind": "x"})).always_ask);
+        // Looked up the way the agent does, by name across every source in order, each
+        // built-in name is found once and is not the server's tool.
+        let mut all: Vec<Arc<dyn Tool>> = Vec::new();
+        for provider in &deferred {
+            all.extend(provider.tools().await);
+        }
+        all.sort_by_key(|t| t.spec().name);
+        for name in &own {
+            let found: Vec<_> = all.iter().filter(|t| &t.spec().name == name).collect();
+            assert_eq!(found.len(), 1, "{name}");
+            assert_ne!(found[0].spec().description, "from an MCP server", "{name}");
+        }
+        let add = all.iter().find(|t| t.spec().name == "trigger__add").unwrap();
+        assert!(add.risk(&json!({"name": "ping", "at": "08:00", "remind": "x"})).always_ask);
+        let remove = all.iter().find(|t| t.spec().name == "artifact__remove").unwrap();
+        assert!(remove.risk(&json!({"name": "notes"})).always_ask);
     }
 }
