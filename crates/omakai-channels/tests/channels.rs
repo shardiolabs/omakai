@@ -112,6 +112,9 @@ impl Host for Daemon {
         self.prompts.lock().unwrap().push(params.clone());
         let session = params.session.clone().unwrap_or_else(|| "s1".to_string());
         let _ = events.send(Event::Session { session: session.clone() }).await;
+        if params.text == "fail too long" {
+            return Err("The model call failed (step 1 of this turn): the model endpoint reported an error mid-stream: request (36313 tokens) exceeds the available context size (32768 tokens), try increasing it".into());
+        }
         if params.text == "fail" {
             return Err("No model is running. Start one with: omakai model".into());
         }
@@ -773,6 +776,21 @@ async fn a_failed_turn_says_why() {
     let mut s = start(false);
     s.say("fail");
     assert_eq!(s.next().await, "That did not work: No model is running. Start one with: omakai model");
+}
+
+#[tokio::test]
+async fn a_conversation_too_long_for_the_model_says_how_to_start_a_fresh_one() {
+    let mut s = start(false);
+    s.say("fail too long");
+    // The test chat takes short messages, so the answer arrives in pieces.
+    let mut said = String::new();
+    while !said.ends_with("Send /new to start a fresh one.") {
+        said.push_str(&s.next().await);
+        said.push(' ');
+        said = said.trim_end().to_string();
+    }
+    assert!(said.contains("exceeds the available context size"), "{said}");
+    assert!(said.contains("grown too long for the model"), "{said}");
 }
 
 #[tokio::test]
