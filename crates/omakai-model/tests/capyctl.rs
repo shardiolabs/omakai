@@ -107,6 +107,33 @@ async fn start_exit_codes_are_explained() {
     }
 }
 
+/// CapyCTL fetches a model its deployment names on Hugging Face, and stops waiting before a
+/// large one has arrived. That is a download still running, not a model that failed.
+#[tokio::test]
+async fn a_model_capyctl_is_still_downloading_is_said_to_be_that() {
+    let stub = Stub::new();
+    stub.flag("start-says-m", "error: model_source_pending: the model source is still downloading\n");
+    let err = format!("{:#}", capyctl(&stub).start("m").await.unwrap_err());
+    assert!(err.contains("CapyCTL is still downloading the model for m") && err.contains("Run `omakai model use m` again"), "{err}");
+    assert!(err.contains("capyctl status deployment m"), "{err}");
+}
+
+/// A recipe from elsewhere may name an engine this CapyCTL does not have.
+#[tokio::test]
+async fn an_engine_capyctl_does_not_have_is_named_with_the_way_to_register_it() {
+    let stub = Stub::new();
+    stub.flag("deploy-says", "error: profile_not_published: no allowed host publishes vllm\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("fp8");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deployment.yaml"), "name: gemma-fp8\nengine: vllm\nmodel: {hf: org/gemma@abc}\n").unwrap();
+    let recipe = Recipe::load(&dir, "community").unwrap();
+    let err = format!("{:#}", capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap_err());
+    assert!(err.contains("gemma-fp8 needs the engine `vllm`, which is not registered with CapyCTL"), "{err}");
+    assert!(err.contains("capyctl engine add <path-to-the-engine> --name vllm") && err.contains("omakai model use gemma-fp8"), "{err}");
+    assert!(err.contains("profile_not_published"), "keeps CapyCTL's own words: {err}");
+}
+
 #[tokio::test]
 async fn management_unavailable_names_the_fix() {
     let stub = Stub::new();

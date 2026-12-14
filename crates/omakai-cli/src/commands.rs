@@ -10,6 +10,9 @@ use omakai_proto::{
     Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply,
     SkillInstallParams, State, encode, paths,
 };
+use omakai_core::Config;
+use omakai_model::browse::{self, Machine};
+use omakai_model::recipe::{Dirs, Recipe, discover};
 use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
@@ -85,15 +88,165 @@ pub async fn watch(json: bool) -> Result<()> {
 
 /// `all`: also list, one per row, the models this machine cannot run.
 fn say_recipes(models: &[RecipeInfo], json: bool, all: bool) {
-    let dim = std::io::stdout().is_terminal();
-    let rows = |models: &[RecipeInfo]| {
-        render::recipe_list(models, all).into_iter().map(|line| if dim && line.dim { format!("{DIM}{}{RESET}", line.text) } else { line.text }).collect()
-    };
-    let empty = format!("No models found. Set one up with: {}, or add a recipe with: omakai model add <dir-or-url>", render::MODEL_SETUP);
+    let rows = |models: &[RecipeInfo]| shown(render::recipe_list(models, all));
+    let empty = format!("No models found. Set one up with: {}, or find a recipe with: {}", render::MODEL_SETUP, render::MODEL_BROWSE);
     say_rows(models, json, rows, &empty);
 }
 
+/// The lines of a listing, set back where they are marked and the terminal can show it.
+fn shown(lines: Vec<render::ListLine>) -> Vec<String> {
+    let dim = std::io::stdout().is_terminal();
+    lines.into_iter().map(|line| if dim && line.dim { format!("{DIM}{}{RESET}", line.text) } else { line.text }).collect()
+}
+
+/// A word as it can be typed back into a shell.
+fn quoted(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@~+".contains(c)) { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
+}
+
+/// `omakai model browse`: what a recipe repository offers. Runs here, not in the daemon:
+/// it reads files and changes nothing the daemon keeps, so it also works before the
+/// daemon or a model is there, which is when someone looks for a model.
+async fn model_browse(source: Option<String>, engine: Option<String>, text: Option<String>, all: bool, json: bool) -> Result<()> {
+    let named = source.is_some();
+    let source = source.unwrap_or_else(|| browse::DEFAULT_SOURCE.to_string());
+    if let Err(e) = browse::place(&source) {
+        // `omakai model browse gemma`: a word is something to look for, not a place.
+        return Err(Usage(format!("{e:#}\nTo look for it among the default recipes: {} --match {}", render::MODEL_BROWSE, quoted(&source))).into());
+    }
+    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
+    if matches!(browse::place(&source), Ok(browse::Place::Git(_))) {
+        note(&format!("Looking at {source}."));
+    }
+    let checkout = browse::open(&dirs, &source).await?;
+    let found = browse::scan(&checkout.root, "community");
+    let machine = Machine::detect(&config, &dirs).await;
+    let rows = browse::filter(browse::rows(&found, &machine), engine.as_deref(), text.as_deref());
+    if json {
+        rows.iter().for_each(say_json);
+        return Ok(());
+    }
+
+    let mut again = render::MODEL_BROWSE.to_string();
+    for (flag, value) in [("", named.then_some(&source)), ("--engine ", engine.as_ref()), ("--match ", text.as_ref())] {
+        if let Some(value) = value {
+            again.push_str(&format!(" {flag}{}", quoted(value)));
+        }
+    }
+    let mut notes = vec![];
+    match (found.skipped.len(), all) {
+        (0, _) => {}
+        (_, true) => notes.extend(found.skipped.iter().map(|(path, why)| format!("Skipped {path}: {why}."))),
+        (1, false) => notes.push(format!("1 directory could not be read as a recipe. See why with: {again} --all")),
+        (n, false) => notes.push(format!("{n} directories could not be read as recipes. See why with: {again} --all")),
+    }
+    if found.truncated {
+        notes.push(format!("{source} holds more recipes than are read; only the first {} are listed.", found.offers.len()));
+    }
+    notes.extend(checkout.note);
+    if found.offers.is_empty() {
+        say(&format!("No recipe found in {source}: a recipe is a directory with a CapyCTL deployment.yaml, at most three directories down."));
+        notes.iter().for_each(|n| say(n));
+        return Ok(());
+    }
+    let offers: Vec<render::Offered> = rows.iter().map(|r| render::Offered { info: &r.info, engine: r.engine.as_deref(), in_list: r.in_list }).collect();
+    shown(render::offer_list(&offers, all, &quoted(&source), &again, &notes)).iter().for_each(|l| say(l));
+    Ok(())
+}
+
+/// `omakai model add`: copy recipes into the model list. Here and not in the daemon for
+/// the same reason as browsing, and because an older daemon would add a whole
+/// repository where only some recipes were named.
+async fn model_add(source: String, names: Vec<String>, all: bool) -> Result<()> {
+    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
+    if matches!(browse::place(&source), Ok(browse::Place::Git(_))) {
+        note(&format!("Fetching {source}."));
+    }
+    let added = browse::add(&dirs, &source, &names, all).await?;
+    if added.len() > browse::WHOLE_SOURCE_LIMIT {
+        let names: Vec<&str> = added.iter().map(|r| r.name.as_str()).collect();
+        say(&format!("Added {} recipes: {}.", added.len(), names.join(", ")));
+        say("See what each one needs with: omakai model list --all");
+        say("Use one with: omakai model use <NAME>");
+        return Ok(());
+    }
+    let machine = Machine::detect(&config, &dirs).await;
+    for recipe in &added {
+        say(&format!("Added {}.", recipe.name));
+        for step in browse::next_steps(recipe, &machine) {
+            step.lines().for_each(|line| say(&format!("  {line}")));
+        }
+    }
+    Ok(())
+}
+
+/// `omakai model remove`: delete a recipe the user added. The daemon is asked which
+/// model is in use when it is there; without it the recorded choice stands in.
+async fn model_remove(name: String) -> Result<()> {
+    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
+    let running = match Client::connect().await {
+        Ok(mut client) => match client.call(Call::Status).await {
+            Ok(Reply::Status { status }) => Some(status.model.map(|m| m.recipe).or(status.asleep)),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let in_use = running.unwrap_or_else(|| omakai_model::preferred_recipe(&config, &dirs));
+    let dir = browse::remove(&dirs, &config, &name, in_use.as_deref())?;
+    say(&format!("Removed {} ({}). Model files it downloaded are left where they are.", name.strip_prefix("capyctl:").unwrap_or(&name), dir.display()));
+    Ok(())
+}
+
+/// What is asked before a download command that did not ship with Omakai is run.
+fn download_question(recipe: &Recipe, command: &str) -> String {
+    format!(
+        "The model for {} is not downloaded. Its recipe did not ship with Omakai, and it fetches the model with this command, run in {}:\n\n  {command}\n\nRead it, and any script it names, before you agree: it runs as you.\nRun it now? [y/N] ",
+        recipe.name,
+        recipe.dir.display()
+    )
+}
+
+fn says_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// The download command the person agrees to for `name`, when its recipe brings one
+/// that did not ship with Omakai and the model is not there yet. Asked here because
+/// only a terminal can show the command and take the answer; anywhere else the switch
+/// is refused, and the daemon refuses it too if it is sent without the agreement.
+fn agree_to_download(name: &str) -> Result<Option<String>> {
+    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
+    let plain = name.strip_prefix("capyctl:").unwrap_or(name);
+    let Some(recipe) = discover(&dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == plain) else { return Ok(None) };
+    let Some(command) = recipe.unread_download() else { return Ok(None) };
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(anyhow!("{}", recipe.download_refusal(command)));
+    }
+    eprint!("{}", download_question(&recipe, command));
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).context("cannot read the answer")?;
+    if !says_yes(&answer) {
+        return Err(anyhow!("Nothing was downloaded, and the model in use is unchanged."));
+    }
+    Ok(Some(command.to_string()))
+}
+
+/// The model commands that work on recipe files, which are there whether or not the
+/// daemon is: they must not wait for it or fail without it.
+async fn model_files(action: ModelCmd) -> Result<()> {
+    match action {
+        ModelCmd::Browse { source, engine, text, all, json } => model_browse(source, engine, text, all, json).await,
+        ModelCmd::Add { source, names, all } => model_add(source, names, all).await,
+        ModelCmd::Remove { name } => model_remove(name).await,
+        _ => Ok(()),
+    }
+}
+
 pub async fn model(action: Option<ModelCmd>) -> Result<()> {
+    let action = match action {
+        Some(files @ (ModelCmd::Browse { .. } | ModelCmd::Add { .. } | ModelCmd::Remove { .. })) => return model_files(files).await,
+        other => other,
+    };
     let mut client = Client::connect().await?;
     match action {
         None | Some(ModelCmd::List { .. }) => {
@@ -111,8 +264,9 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
             }
         }
         Some(ModelCmd::Use { recipe }) => {
+            let download_ok = agree_to_download(&recipe)?;
             let reply = client
-                .call_with(Call::ModelUse { name: recipe }, |event| {
+                .call_with(Call::ModelUse { name: recipe, download_ok }, |event| {
                     if let Event::Progress { stage, message } = event {
                         note(&format!("{stage}: {message}"));
                     }
@@ -135,17 +289,7 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
             let Reply::Status { status } = reply else { return Err(unexpected(&reply)) };
             say(render::keep(status.keep));
         }
-        Some(ModelCmd::Add { source }) => {
-            let reply = client
-                .call_with(Call::ModelAdd { source }, |event| {
-                    if let Event::Progress { stage, message } = event {
-                        note(&format!("{stage}: {message}"));
-                    }
-                })
-                .await?;
-            let Reply::Models { models } = reply else { return Err(unexpected(&reply)) };
-            say_recipes(&models, false, false);
-        }
+        Some(files @ (ModelCmd::Browse { .. } | ModelCmd::Add { .. } | ModelCmd::Remove { .. })) => model_files(files).await?,
         Some(ModelCmd::Endpoint { action }) => {
             let (call, done) = match action {
                 EndpointCmd::Add { name, base_url, model, key_env, key_file, context } => {
@@ -1890,7 +2034,43 @@ pub fn open_desktop_target(target: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{approvals_mode, expand_home};
+    use super::{approvals_mode, download_question, expand_home, quoted, says_yes};
+
+    #[test]
+    fn a_download_command_from_elsewhere_is_shown_whole_and_only_yes_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("deployment.yaml"), "name: scripted\n").unwrap();
+        std::fs::write(dir.path().join("omakai.toml"), "[download]\ncommand = \"bash download.sh --all\"\ncheck_path = \"model.gguf\"\n").unwrap();
+        let recipe = omakai_model::Recipe::load(dir.path(), "community").unwrap();
+        assert_eq!(recipe.unread_download(), Some("bash download.sh --all"));
+
+        let question = download_question(&recipe, "bash download.sh --all");
+        assert!(question.contains("\n\n  bash download.sh --all\n\n"), "the command on a line of its own:\n{question}");
+        assert!(question.contains(&format!("run in {}", dir.path().display())) && question.contains("did not ship with Omakai"), "{question}");
+        assert!(question.ends_with("Run it now? [y/N] "), "{question}");
+
+        for yes in ["y", "Y\n", " yes \n", "YES"] {
+            assert!(says_yes(yes), "{yes:?}");
+        }
+        // Anything else, an empty line and a closed input included, is a no.
+        for no in ["", "\n", "n", "no", "yep", "y y", "bash download.sh --all"] {
+            assert!(!says_yes(no), "{no:?}");
+        }
+
+        // A recipe Omakai ships, and one whose model is there, have nothing to ask about.
+        assert_eq!(omakai_model::Recipe::load(dir.path(), "shipped").unwrap().unread_download(), None);
+        std::fs::write(dir.path().join("model.gguf"), "").unwrap();
+        assert_eq!(recipe.unread_download(), None);
+    }
+
+    #[test]
+    fn a_word_is_quoted_only_when_a_shell_would_split_it() {
+        assert_eq!(quoted("https://example.com/recipes.git"), "https://example.com/recipes.git");
+        assert_eq!(quoted("~/my-recipes"), "~/my-recipes");
+        assert_eq!(quoted("two words"), "'two words'");
+        assert_eq!(quoted("it's"), "'it'\\''s'");
+        assert_eq!(quoted(""), "''");
+    }
 
     #[test]
     fn only_a_leading_tilde_of_your_own_home_is_expanded() {

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 omakai-core.workspace = true
+omakai-model.workspace = true
 omakai-proto.workspace = true
 omakai-channels.workspace = true
 omakai-spaces.workspace = true

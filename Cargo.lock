@@ -1688,6 +1688,7 @@ dependencies = [
  "omakai-channels",
  "omakai-core",
  "omakai-mcp",
+ "omakai-model",
  "omakai-proto",
  "omakai-spaces",
  "omakai-testkit",

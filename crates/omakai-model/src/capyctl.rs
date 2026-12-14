@@ -143,6 +143,17 @@ impl Capyctl {
         }
     }
 
+    /// The engine profiles registered with CapyCTL (`llamacpp`, `vllm`, a custom name),
+    /// or `None` when that cannot be told: CapyCTL is missing or down, too old to list
+    /// engines, or answered something unexpected. Not knowing never rules a recipe out.
+    pub async fn engines(&self) -> Option<Vec<String>> {
+        let out = self.run(&["list", "engines", "--json"], LOOK_TIMEOUT).await.ok()?;
+        if !out.ok() {
+            return None;
+        }
+        parse_engines(&out.stdout)
+    }
+
     pub async fn list(&self) -> Result<Vec<Deployment>> {
         let out = self.run(&["list", "deployments", "--json"], Duration::from_secs(30)).await?;
         if !out.ok() {
@@ -154,14 +165,14 @@ impl Capyctl {
     /// `capyctl start deployment <name> --wait`. A `runtime_retained` failure is cleared
     /// with one stop and one more start.
     pub async fn start(&self, name: &str) -> Result<()> {
-        let mut out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
-        if !out.ok() && out.mentions("runtime_retained") {
-            tracing::info!("{name}: runtime retained, stopping and starting once more");
-            self.stop(name).await?;
-            out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
-        }
+        let out = self.start_once(name).await?;
         if out.ok() {
             return Ok(());
+        }
+        // CapyCTL fetches a model its deployment names on Hugging Face, and gives up
+        // waiting before a large one is there. That is not a failure of the model.
+        if out.mentions("model_source_pending") {
+            bail!("CapyCTL is still downloading the model for {name}. Run `omakai model use {name}` again when it is done; `capyctl status deployment {name}` shows how far it is");
         }
         let why = match out.code {
             Some(4) => "there is no room for it: another model is holding the GPU or RAM. Stop it with `omakai model stop` and try again",
@@ -171,6 +182,16 @@ impl Capyctl {
             _ => "CapyCTL reported an error",
         };
         Err(anyhow!("starting {name} failed: {why}. CapyCTL said:\n{}", out.said()))
+    }
+
+    async fn start_once(&self, name: &str) -> Result<Output> {
+        let mut out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
+        if !out.ok() && out.mentions("runtime_retained") {
+            tracing::info!("{name}: runtime retained, stopping and starting once more");
+            self.stop(name).await?;
+            out = self.run(&["start", "deployment", name, "--wait"], self.start_timeout).await?;
+        }
+        Ok(out)
     }
 
     /// `capyctl stop deployment <name>`, then wait until the deployment is seen stopped.
@@ -225,6 +246,15 @@ impl Capyctl {
         }
         let file = recipe.deployment_file.to_string_lossy();
         let out = self.run(&["deploy", "model", "--file", &file], Duration::from_secs(300)).await?;
+        if !out.ok() && out.mentions("profile_not_published") {
+            let engine = recipe.engine.as_deref().unwrap_or("it names");
+            bail!(
+                "{} needs the engine `{engine}`, which is not registered with CapyCTL. Register it with `capyctl engine add <path-to-the-engine> --name {engine}` (the recipe's README says which engine and version), then run `omakai model use {}` again. CapyCTL said:\n{}",
+                recipe.name,
+                recipe.name,
+                out.said()
+            );
+        }
         if !out.ok() {
             return Err(self.fail(&format!("creating the deployment for recipe {}", recipe.name), &out));
         }
@@ -247,6 +277,19 @@ pub fn parse_deployments(json: &str) -> Result<Vec<Deployment>> {
             })
         })
         .collect())
+}
+
+/// Parse `capyctl list engines --json`: `{"engines": [{"profile": "llamacpp", ...}]}`.
+/// A bare list and a `name` in place of `profile` are read too. `None` when it is not
+/// JSON of that kind, which is "cannot tell", not "no engines".
+pub fn parse_engines(json: &str) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let rows = v.get("engines").unwrap_or(&v).as_array()?;
+    let mut names: Vec<String> =
+        rows.iter().filter_map(|e| e.get("profile").or_else(|| e.get("name"))?.as_str().map(str::to_string)).collect();
+    names.sort();
+    names.dedup();
+    Some(names)
 }
 
 /// The inference API key from `[capyctl] api_key_file`: the bare key, or JSON with `api_key`.
