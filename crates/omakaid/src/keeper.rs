@@ -243,9 +243,14 @@ impl Keeper {
         match &outcome {
             Ok(_) => {
                 tracing::info!(%recipe, ms = started.elapsed().as_millis() as u64, "model loaded");
+                self.hub.set_model_problem(None);
                 self.started().await;
             }
-            Err(_) => self.set_loading(false),
+            Err(e) => {
+                self.set_loading(false);
+                // The status says this from now on, instead of "asleep, loads when you ask".
+                self.hub.set_model_problem(Some(format!("{recipe} could not be loaded: {e:#}")));
+            }
         }
         outcome.map(|_| true)
     }

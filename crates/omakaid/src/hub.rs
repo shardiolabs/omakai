@@ -27,6 +27,8 @@ struct Inner {
     channel_sessions: BTreeSet<String>,
     keep: KeepMode,
     asleep: Option<String>,
+    /// Why the last try to load the model failed, until a model runs again.
+    model_problem: Option<String>,
     loading: bool,
     artifacts_url: Option<String>,
 }
@@ -130,6 +132,13 @@ impl Hub {
         self.set_mode(if on { ApprovalMode::Yolo } else { ApprovalMode::Ask })
     }
 
+    /// The model could not be loaded, and why: shown until a model runs again. A model
+    /// that failed to load is not "asleep", which promises it loads when asked.
+    pub fn set_model_problem(&self, problem: Option<String>) {
+        self.lock().model_problem = problem;
+        self.touch();
+    }
+
     /// What the keeper wants shown: its mode, the sleeping model and whether one is loading.
     pub fn set_keep(&self, keep: KeepMode, asleep: Option<String>, loading: bool) {
         {
@@ -214,13 +223,19 @@ impl Hub {
     pub async fn status(&self, models: &dyn ModelManager) -> Status {
         let model = models.active().await;
         let model_running = model.is_some();
-        let inner = self.lock();
+        let mut inner = self.lock();
+        if model_running {
+            // Whatever went wrong before, a model runs now.
+            inner.model_problem = None;
+        }
         let state = if !inner.pending.is_empty() || !inner.pending_secrets.is_empty() {
             State::WaitingApproval
         } else if !inner.busy.is_empty() {
             State::Thinking
         } else if inner.loading {
             State::Loading
+        } else if model.is_none() && inner.model_problem.is_some() {
+            State::ModelDown
         } else if model.is_none() && inner.asleep.is_some() {
             State::Asleep
         } else if model.is_none() {
@@ -240,6 +255,7 @@ impl Hub {
             approval_mode: self.approval_mode(),
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
+            model_problem: inner.model_problem.clone(),
             artifacts_url: inner.artifacts_url.clone(),
             fixed_prompt_tokens: None,
         }
@@ -349,6 +365,60 @@ mod tests {
         config.approvals.channel_timeout_secs = channel_timeout_secs;
         config.approvals.notify = false;
         Hub::new(&config)
+    }
+
+    /// A model manager that only says whether a model runs.
+    struct Models(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl ModelManager for Models {
+        async fn active(&self) -> Option<omakai_proto::ActiveModel> {
+            self.0.load(std::sync::atomic::Ordering::SeqCst).then(|| omakai_proto::ActiveModel {
+                recipe: "fast".into(),
+                model: "fast".into(),
+                context_tokens: 32768,
+                location: "local".into(),
+            })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn omakai_core::ModelClient>> {
+            anyhow::bail!("unused")
+        }
+        async fn list(&self) -> anyhow::Result<Vec<omakai_proto::RecipeInfo>> {
+            Ok(vec![])
+        }
+        async fn use_recipe(&self, _: &str, _: tokio::sync::mpsc::Sender<omakai_core::SwitchProgress>) -> anyhow::Result<omakai_proto::ActiveModel> {
+            anyhow::bail!("unused")
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn add(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_could_not_be_loaded_is_down_not_asleep() {
+        let hub = hub(60, 0);
+        let models = Models(std::sync::atomic::AtomicBool::new(false));
+        // Nothing runs at start and the model waits to be needed: asleep, as before.
+        hub.set_keep(KeepMode::AlwaysOn, Some("fast".into()), false);
+        let status = hub.status(&models).await;
+        assert_eq!((status.state, status.model_problem), (State::Asleep, None));
+
+        // Loading it failed: "asleep, loads when you ask" would be a promise it cannot keep.
+        hub.set_model_problem(Some("fast could not be loaded: its server does not answer".into()));
+        let status = hub.status(&models).await;
+        assert_eq!(status.state, State::ModelDown);
+        assert_eq!(status.model_problem.as_deref(), Some("fast could not be loaded: its server does not answer"));
+
+        // A model runs again, however it got there: the old failure is forgotten for good.
+        models.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = hub.status(&models).await;
+        assert_eq!((status.state, status.model_problem), (State::Idle, None));
+        models.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let status = hub.status(&models).await;
+        assert_eq!((status.state, status.model_problem), (State::Asleep, None));
     }
 
     /// Marked `always_ask`, so a yolo file in the state directory of the machine running
