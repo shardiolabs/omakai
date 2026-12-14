@@ -36,7 +36,8 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 | `--from-release <url-or-file>` | Install a release tarball, from an `https://` URL or a local file |
 | `--bind "<keys>"` | Use other keys for the chat (default `SUPER + ALT + O`) |
 | `--no-bind` | Add no keybinding |
-| `--no-model` | Skip choosing a model at the end |
+| `--with-capyctl` | When no model can be used yet, run `omakai model setup` without offering it first. It still asks before each of its steps |
+| `--no-model` | Skip choosing or setting up a model at the end |
 
 ## What it puts where
 
@@ -57,6 +58,7 @@ A file the installer edits only gains a marked block, and is copied to `<file>.b
 ## After installing
 
 - Pick a model: `omakai model`. The one recommended for your machine is marked; see [Models](models.md).
+- When no model can be used yet, the installer offers to set up a local one, and `omakai model setup` does the same later: CapyCTL, a llama.cpp engine and the model, asking before each step. See [Set up a local model](models.md#set-up-a-local-model). `--check` lists what it would find missing.
 - Optional: reach it from your phone with WhatsApp (`omakai channel add whatsapp`) or Telegram (`omakai channel add telegram --chat-id <ID>`). See [Channels](channels.md).
 
 ## Check

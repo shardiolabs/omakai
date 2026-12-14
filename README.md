@@ -14,7 +14,7 @@ On an Omarchy desktop, as your user:
 curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
 ```
 
-It installs the latest release, or builds from source when there is none (that needs `git` and Rust). You also need one source for a model: a running [CapyCTL](https://github.com/edurdias/capyctl) with a recipe, Omarchy's local models, or any OpenAI-compatible endpoint.
+It installs the latest release, or builds from source when there is none (that needs `git` and Rust). You also need one source for a model: a running [CapyCTL](https://github.com/edurdias/capyctl) with a recipe, Omarchy's local models, or any OpenAI-compatible endpoint. On a machine with an NVIDIA GPU and none of these, the installer offers `omakai model setup`, which sets up CapyCTL, a llama.cpp engine and the model, asking before each step.
 
 The installer sets up the user service, the bar widget, the menu entries and a keybinding (`SUPER + ALT + O`). To build it yourself or see what it changes, read [docs/install.md](docs/install.md). `~/.local/share/omakai/share/install/uninstall.sh` takes it all back.
 
@@ -34,6 +34,7 @@ Omakai asks before it changes anything. Answer in the popup, the chat, or the no
 ```
 omakai status                     what is running
 omakai model                      pick a model
+omakai model setup                set up a local model where there is none, asking before each step
 omakai model keep always|smart    keep the model loaded, or let it sleep while unused
 omakai yolo on|off                stop or resume asking for approval
 omakai mode ask|auto|yolo         or let a decision model answer the plain steps (auto)
