@@ -521,15 +521,41 @@ async fn the_old_single_endpoint_config_still_gives_that_model() {
     let req = omakai_core::ChatRequest { messages: vec![omakai_core::Message::user("x")], tools: vec![], max_tokens: None, temperature: None, reasoning_effort: None };
     let out = m.client().await.unwrap().chat(req, tx, omakai_core::CancellationToken::new()).await.unwrap();
     assert_eq!(out.message.tool_calls[0].name, "ping");
-    let body: serde_json::Value = serde_json::from_str(&fake.requests.lock().unwrap()[0]).unwrap();
+    // The last request: the first was the manager asking whether the server is there.
+    let body: serde_json::Value = serde_json::from_str(fake.requests.lock().unwrap().last().unwrap()).unwrap();
     assert_eq!(body["model"], "my-model");
 }
 
 #[tokio::test]
+async fn an_endpoint_whose_server_is_off_is_not_the_running_model() {
+    // The machine was restarted, and the server behind the chosen endpoint was not.
+    let mut w = world(DEAD, DEAD);
+    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.config.model.provider = "endpoint".into();
+    w.config.model.endpoint.base_url = DEAD.into();
+    w.config.model.endpoint.model = "my-model".into();
+    let m = w.manager().await;
+    // Nothing is running, and the status says so, instead of "ready" until the first
+    // message fails.
+    assert_eq!(m.active().await, None);
+    // With a local model up, that one is used instead of a server that is not there.
+    w.capy.set_deployments(&[(FAST, "running", 1, 32768)]);
+    assert_eq!(w.manager().await.active().await.unwrap().recipe, FAST);
+    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    let list = m.list().await.unwrap();
+    assert!(list.iter().any(|r| r.name == "my-model" && !r.active), "it is still on offer, just not running");
+    let why = m.client().await.err().expect("no client for a model that is not there").to_string();
+    assert!(why.contains("No model is running"), "{why}");
+}
+
+#[tokio::test]
 async fn the_old_cloud_section_is_listed_only_when_enabled() {
+    // The address is one that answers: a cloud model whose server cannot be reached is
+    // not the running model.
+    let fake = tool_caller().await;
     let mut w = world(DEAD, DEAD);
     w.config.model.provider = "cloud".into();
-    w.config.cloud.base_url = "https://example.invalid/v1".into();
+    w.config.cloud.base_url = fake.url.clone();
     w.config.cloud.model = "big".into();
     // Not enabled: the daemon still starts, the local model is in use, nothing leaves the machine.
     let m = w.manager().await;

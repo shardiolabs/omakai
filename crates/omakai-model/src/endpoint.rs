@@ -226,6 +226,10 @@ fn reach(known: &Known) -> Serving {
     Serving { base_url: e.base_url.clone(), key, model: e.model.clone(), context_tokens: e.context_tokens, location: location.into() }
 }
 
+/// How long an endpoint gets to answer before it counts as not there. Short: the status
+/// of the daemon waits on it.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[async_trait]
 impl Provider for Endpoints {
     fn id(&self) -> &'static str {
@@ -263,6 +267,15 @@ impl Provider for Endpoints {
 
     async fn serving(&self, name: &str) -> Result<Serving> {
         Ok(reach(&self.find(name)?))
+    }
+
+    /// Any answer at all counts, also a refusal for want of a key: the server is there.
+    /// Only no connection, or none in time, means it is not.
+    async fn answers(&self, name: &str) -> bool {
+        let Ok(known) = self.find(name) else { return false };
+        let url = format!("{}/models", known.entry.base_url.trim_end_matches('/'));
+        let Ok(client) = reqwest::Client::builder().timeout(ANSWER_TIMEOUT).build() else { return false };
+        client.get(url).send().await.is_ok()
     }
 
     async fn prepare(&self, name: &str, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {

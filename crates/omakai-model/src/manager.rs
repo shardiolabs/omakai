@@ -126,7 +126,12 @@ struct State {
     client: Option<Arc<dyn ModelClient>>,
     /// The user stopped the model: an endpoint is not picked up again until one is chosen.
     stopped: bool,
+    /// When a model Omakai does not start itself was last asked whether it answers.
+    asked: Option<std::time::Instant>,
 }
+
+/// How often the status may ask an endpoint whether it is still there, or back.
+const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 
 struct Manager {
     config: Config,
@@ -246,11 +251,22 @@ impl Manager {
         let preferred = preferred_recipe(&self.config, &self.dirs).and_then(|p| self.resolve(&catalog, &p).ok());
         let ready: Vec<Choice> = self.up(&catalog, None).await.unwrap_or_default().into_iter().filter(|(_, ready)| *ready).map(|(c, _)| c).collect();
         let stopped = self.state().stopped;
-        let found = match preferred {
+        // A model Omakai runs is up because it was seen running. An endpoint was only ever
+        // written down: its server may be off, as after a restart of the machine, and then
+        // it is not the running model. Whatever else is up is used instead.
+        let preferred = match preferred {
             Some(p) if ready.contains(&p) => Some(p),
-            Some(p) if !self.providers[p.provider].holds_memory() && !stopped => Some(p),
-            _ => ready.into_iter().next(),
+            Some(p) if !self.providers[p.provider].holds_memory() && !stopped => {
+                if self.providers[p.provider].answers(&p.name).await {
+                    Some(p)
+                } else {
+                    tracing::info!("{} is the chosen model, and its server does not answer", p.shown);
+                    None
+                }
+            }
+            _ => None,
         };
+        let found = preferred.or_else(|| ready.into_iter().next());
         let mut adopted = None;
         if let Some(choice) = found {
             match self.providers[choice.provider].serving(&choice.name).await {
@@ -258,7 +274,39 @@ impl Manager {
                 Err(e) => tracing::debug!("{} looks ready but cannot be reached: {e:#}", choice.shown),
             }
         }
+        self.state().asked = Some(std::time::Instant::now());
         self.set_active(adopted)
+    }
+
+    /// Keep what `active` says true for a model Omakai does not start itself: an endpoint
+    /// that stopped answering is no longer the running model, and one that is back is
+    /// taken up again. Asked at most every `ASK_EVERY`, since every status request comes
+    /// through here, and never while a model is being switched.
+    async fn ask_the_endpoint(&self) {
+        let (running, due) = {
+            let state = self.state();
+            let running = state.active.as_ref().map(|a| a.choice.clone());
+            (running, state.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY))
+        };
+        if !due {
+            return;
+        }
+        let Ok(_switching) = self.switching.try_lock() else { return };
+        match running {
+            Some(choice) if !self.providers[choice.provider].holds_memory() => {
+                let there = self.providers[choice.provider].answers(&choice.name).await;
+                self.state().asked = Some(std::time::Instant::now());
+                if !there {
+                    tracing::warn!("{} stopped answering: no model is running until it is back", choice.shown);
+                    self.set_active(None);
+                }
+            }
+            // One that Omakai runs: nothing to ask.
+            Some(_) => {}
+            None => {
+                self.probe().await;
+            }
+        }
     }
 
     fn build_client(serving: &Serving) -> Result<Arc<dyn ModelClient>> {
@@ -352,6 +400,7 @@ impl ModelManager for Manager {
     }
 
     async fn active(&self) -> Option<ActiveModel> {
+        self.ask_the_endpoint().await;
         self.state().active.as_ref().map(|a| a.model.clone())
     }
 

@@ -49,6 +49,8 @@ omakai model endpoint remove big
 
 Omakai never stores a key: an endpoint names an environment variable (`--key-env`) or a file (`--key-file`) that holds it. An endpoint is checked before the local model is stopped, so a dead endpoint costs nothing.
 
+Omakai does not start an endpoint's server, so it asks whether it is there: when the daemon starts, and every 20 seconds after. While the server does not answer, the status says no model is running instead of ready, and a local model that is up is used in its place. When the server is back, Omakai takes it up again by itself.
+
 ## Sleeping and waking
 
 A local model holds a lot of memory. By default Omakai lets it sleep:
