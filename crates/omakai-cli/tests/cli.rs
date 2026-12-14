@@ -569,7 +569,7 @@ fn recipe_source(fake: &Fake) -> String {
     };
     let gemma = write(
         "llamacpp/gemma-8gib",
-        "name: gemma4-8gib\nengine: llamacpp\nmodel:\n  source:\n    type: huggingface\n    repo: google/gemma\nresources: {gpu: 6.5GiB, ram: 16GiB}\nengine_config:\n  context_length: 32768\n",
+        "name: gemma4-8gib\nengine: llamacpp\nmodel:\n  source:\n    type: huggingface\n    repo: google/gemma\nresources: {gpu: 0.5GiB, ram: 1GiB}\nengine_config:\n  context_length: 32768\n",
     );
     std::fs::write(gemma.join("README.md"), "# Gemma 4 on llama.cpp, 8 GiB\n").unwrap();
     write("llamacpp/by-hand", "name: by-hand\nengine: llamacpp\nmodel: Some-GGUF\n");
@@ -604,12 +604,12 @@ fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
         lines,
         [
             format!("Recipes in {up}. None is measured by Omakai.").as_str(),
-            "  MODEL        ENGINE    CONTEXT  MEMORY                 STATE         ABOUT",
-            "  by-hand      llamacpp  -        not stated             can be added  This recipe does not say how to fetch its model (`Some-GGUF` in CapyCTL's model store); see its README or deployment.yaml.",
-            "  gemma4-8gib  llamacpp  32k      6.5 GB GPU, 16 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads the model the first time it starts.",
-            "  scripted     llamacpp  -        not stated             can be added  Fetched by a script.",
-            "  gemma-fp8    vllm      64k      not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. CapyCTL downloads the model the first time it starts.",
-            "  qwen         vllm      -        not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL. CapyCTL downloads the model the first time it starts.",
+            "  MODEL        ENGINE    CONTEXT  MEMORY                STATE         ABOUT",
+            "  by-hand      llamacpp  -        not stated            can be added  This recipe does not say how to fetch its model (`Some-GGUF` in CapyCTL's model store); see its README or deployment.yaml.",
+            "  gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads the model the first time it starts.",
+            "  scripted     llamacpp  -        not stated            can be added  Fetched by a script.",
+            "  gemma-fp8    vllm      64k      not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. CapyCTL downloads the model the first time it starts.",
+            "  qwen         vllm      -        not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. CapyCTL downloads the model the first time it starts.",
             format!("1 more does not fit this machine. See it with: omakai model browse {up} --all").as_str(),
             format!("1 directory could not be read as a recipe. See why with: omakai model browse {up} --all").as_str(),
             format!("Add one with: omakai model add {up} <NAME>").as_str(),
@@ -621,7 +621,7 @@ fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
 
     let run = fake.run(&["model", "browse", &up, "--all"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(run.stdout.contains("  clef         llamacpp  -        not stated             does not fit  does not fit: answers `decisions` requests, not chat"), "{}", run.stdout);
+    assert!(run.stdout.contains("  clef         llamacpp  -        not stated            does not fit  does not fit: answers `decisions` requests, not chat"), "{}", run.stdout);
     assert!(run.stdout.contains("Skipped broken: ") && run.stdout.contains("has no `name:`"), "{}", run.stdout);
     assert!(!run.stdout.contains("--all"), "{}", run.stdout);
     assert!(run.stdout.trim_end().ends_with(&format!("Add one with: omakai model add {up} <NAME>")));
@@ -671,7 +671,7 @@ fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
     // No CapyCTL on the PATH.
     let run = fake.run(&["model", "browse", &up, "--match", "gemma4"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      6.5 GB GPU, 16 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads"), "{}", run.stdout);
+    assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads"), "{}", run.stdout);
     assert!(run.stdout.contains("These need CapyCTL. Set it up with: omakai model setup"), "{}", run.stdout);
 
     // `browse gemma` names no place: the way to search is said.
