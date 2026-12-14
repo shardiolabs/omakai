@@ -83,6 +83,10 @@ impl Fake {
         cmd.args(args)
             .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
             .env("OMAKAI_CONFIG_DIR", self.config())
+            // Recipes are read by the CLI itself: never the ones of whoever runs the tests.
+            .env("OMAKAI_DATA_DIR", self.dir.path().join("data"))
+            .env("OMAKAI_CACHE_DIR", self.dir.path().join("cache"))
+            .env("OMAKAI_SHARE_DIR", self.dir.path().join("share"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
             .env("STUB_LOG", self.dir.path().join("log"))
             .current_dir(self.dir.path());
@@ -390,7 +394,7 @@ fn model_list_has_headings_and_shows_what_is_in_use_first() {
     let run = fake.run(&["model", "list"]);
     assert_eq!(run.code, 0);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 3, "{}", run.stdout);
+    assert_eq!(rows.len(), 4, "{}", run.stdout);
     assert_eq!(rows[0].split_whitespace().collect::<Vec<_>>(), ["MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"]);
     // Each heading sits over its column.
     for (heading, cell) in [("SOURCE", "capyctl"), ("CONTEXT", "32k"), ("SPEED", "45 t/s"), ("TOOLS", "28/30"), ("STATE", "downloaded"), ("ABOUT", "Small and quick")] {
@@ -399,6 +403,8 @@ fn model_list_has_headings_and_shows_what_is_in_use_first() {
     assert!(rows[1].starts_with("* fast"), "{}", rows[1]);
     // The one that does not fit is counted, not listed; not a terminal, so nothing is dimmed.
     assert_eq!(rows[2], "1 more does not fit this machine. See it with: omakai model list --all");
+    // Nobody here has added a recipe yet, so where more come from is said.
+    assert_eq!(rows[3], "Find more models with: omakai model browse");
     assert!(!run.stdout.contains('\u{1b}'), "{}", run.stdout);
 }
 
@@ -408,7 +414,7 @@ fn model_list_all_adds_the_models_that_do_not_fit_with_the_reason() {
     let run = fake.run(&["model", "list", "--all"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 3, "{}", run.stdout);
+    assert_eq!(rows.len(), 4, "{}", run.stdout);
     assert!(rows[1].starts_with("* fast"), "{}", rows[1]);
     assert!(rows[2].starts_with("  max"), "{}", rows[2]);
     assert!(rows[2].contains("omarchy") && rows[2].contains("300k"), "{}", rows[2]);
@@ -427,14 +433,18 @@ fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run(
     assert!(rows[2].contains("downloaded") && !rows[2].contains("needs"), "{}", rows[2]);
     assert_eq!(
         rows[4..],
-        ["2 more do not fit this machine. See them with: omakai model list --all", "To use a model that needs CapyCTL, run: omakai model setup"],
+        [
+            "2 more do not fit this machine. See them with: omakai model list --all",
+            "To use a model that needs CapyCTL, run: omakai model setup",
+            "Find more models with: omakai model browse"
+        ],
         "{}",
         run.stdout
     );
 
     let run = fake.run(&["model", "list", "--all"]);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 7, "{}", run.stdout);
+    assert_eq!(rows.len(), 8, "{}", run.stdout);
     assert!(rows[4].starts_with("  big-one") && rows[5].starts_with("  huge-one"), "{}", run.stdout);
     assert_eq!(rows[6], "To use a model that needs CapyCTL, run: omakai model setup");
 }
@@ -446,22 +456,29 @@ fn model_list_with_nothing_to_use_yet_ends_with_what_a_new_user_does() {
     let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: waiting.clone() })]);
     let run = fake.run(&["model", "list"]);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 4, "{}", run.stdout);
-    assert_eq!(rows[3], "No model can be used yet. Set one up with: omakai model setup");
+    assert_eq!(rows.len(), 5, "{}", run.stdout);
+    assert_eq!(rows[3..], ["No model can be used yet. Set one up with: omakai model setup", "Find more models with: omakai model browse"]);
 
     // Nothing fits at all: the models are listed anyway, with the reason, and the same line.
     let unfit: Vec<RecipeInfo> = new_machine().into_iter().filter(|r| r.unfit_reason.is_some()).collect();
     let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: unfit.clone() })]);
     let run = fake.run(&["model", "list"]);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 4, "{}", run.stdout);
+    assert_eq!(rows.len(), 5, "{}", run.stdout);
     assert!(rows[1].starts_with("  big-one") && rows[1].contains("does not fit: runtime vllm"), "{}", rows[1]);
     assert!(rows[2].starts_with("  huge-one"), "{}", rows[2]);
     assert_eq!(rows[3], "No model can be used yet. Set one up with: omakai model setup");
+    assert_eq!(rows[4], "Find more models with: omakai model browse");
+
+    // Someone who added a recipe knows where they come from: the line is not repeated to them.
+    let mut mine = recipes();
+    mine[0].source = "community".into();
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: mine.clone() })]);
+    assert!(!fake.run(&["model", "list"]).stdout.contains("omakai model browse"));
 
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: vec![] })]);
     let run = fake.run(&["model", "list"]);
-    assert_eq!(run.stdout.trim(), "No models found. Set one up with: omakai model setup, or add a recipe with: omakai model add <dir-or-url>");
+    assert_eq!(run.stdout.trim(), "No models found. Set one up with: omakai model setup, or find a recipe with: omakai model browse");
 }
 
 #[test]
@@ -499,7 +516,7 @@ fn model_use_shows_progress_then_the_new_model() {
     assert!(run.stderr.contains("Stopping max"), "{}", run.stderr);
     assert!(run.stderr.contains("Starting fast"), "{}", run.stderr);
     assert_eq!(run.stdout.trim(), "Now using fast (32k context, local).");
-    assert_eq!(fake.calls(), [Call::ModelUse { name: "fast".into() }]);
+    assert_eq!(fake.calls(), [Call::ModelUse { name: "fast".into(), download_ok: None }]);
 }
 
 #[test]
@@ -516,16 +533,265 @@ fn model_use_failure_explains_and_exits_1() {
 }
 
 #[test]
-fn model_stop_and_add_send_their_calls() {
-    let fake = Fake::start(|r| match r.call {
-        Call::ModelStop => vec![ok(r.id, Reply::Ok)],
-        _ => vec![ok(r.id, Reply::Models { models: recipes() })],
-    });
+fn model_stop_sends_its_call() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Ok)]);
     assert_eq!(fake.run(&["model", "stop"]).code, 0);
-    let run = fake.run(&["model", "add", "https://example.com/recipes.git"]);
+    assert_eq!(fake.calls(), [Call::ModelStop]);
+}
+
+// ---- model browse, add, remove: recipe files, no daemon ----
+
+/// A directory laid out like a recipe repository: a recipe per directory, grouped by engine.
+fn recipe_source(fake: &Fake) -> String {
+    let up = fake.dir.path().join("upstream");
+    let write = |path: &str, deployment: &str| {
+        let dir = up.join(path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("deployment.yaml"), deployment).unwrap();
+        dir
+    };
+    let gemma = write(
+        "llamacpp/gemma-8gib",
+        "name: gemma4-8gib\nengine: llamacpp\nmodel:\n  source:\n    type: huggingface\n    repo: google/gemma\nresources: {gpu: 6.5GiB, ram: 16GiB}\nengine_config:\n  context_length: 32768\n",
+    );
+    std::fs::write(gemma.join("README.md"), "# Gemma 4 on llama.cpp, 8 GiB\n").unwrap();
+    write("llamacpp/by-hand", "name: by-hand\nengine: llamacpp\nmodel: Some-GGUF\n");
+    write("llamacpp/clef", "# A decision model\nname: clef\nengine: llamacpp\nmodel: Clef-GGUF\napi: decisions\n");
+    write("vllm/gemma-fp8", "# Gemma 4 FP8 on vLLM\nname: gemma-fp8\nengine: vllm\nmodel: {hf: org/gemma@abc}\nengine_config:\n  context_length: 65536\n");
+    write("vllm/qwen", "name: qwen\nengine: vllm\nmodel: {hf: org/qwen@abc}\n");
+    let scripted = write("llamacpp/scripted", "name: scripted\nengine: llamacpp\nmodel: Scripted\n");
+    std::fs::write(scripted.join("omakai.toml"), "description = \"Fetched by a script.\"\n[download]\ncommand = \"bash download.sh\"\ncheck_path = \"model.gguf\"\n").unwrap();
+    std::fs::write(scripted.join("download.sh"), "touch \"$STUB_LOG.ran\"; touch model.gguf\n").unwrap();
+    write("broken", "kind: deployment\n");
+    up.to_string_lossy().to_string()
+}
+
+/// A CapyCTL that runs and has the `llamacpp` engine.
+fn capyctl_with_llamacpp(fake: &Fake) {
+    fake.stub(
+        "capyctl",
+        r#"case "$1 $2" in "list deployments") echo '[]';; "list engines") echo '{"engines":[{"profile":"llamacpp","host":"here","custom":false}]}';; esac"#,
+    );
+}
+
+#[test]
+fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
+    let fake = Fake::down();
+    capyctl_with_llamacpp(&fake);
+    let up = recipe_source(&fake);
+
+    let run = fake.run(&["model", "browse", &up]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            format!("Recipes in {up}. None is measured by Omakai.").as_str(),
+            "  MODEL        ENGINE    CONTEXT  MEMORY                 STATE         ABOUT",
+            "  by-hand      llamacpp  -        not stated             can be added  This recipe does not say how to fetch its model (`Some-GGUF` in CapyCTL's model store); see its README or deployment.yaml.",
+            "  gemma4-8gib  llamacpp  32k      6.5 GB GPU, 16 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads the model the first time it starts.",
+            "  scripted     llamacpp  -        not stated             can be added  Fetched by a script.",
+            "  gemma-fp8    vllm      64k      not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. CapyCTL downloads the model the first time it starts.",
+            "  qwen         vllm      -        not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL. CapyCTL downloads the model the first time it starts.",
+            format!("1 more does not fit this machine. See it with: omakai model browse {up} --all").as_str(),
+            format!("1 directory could not be read as a recipe. See why with: omakai model browse {up} --all").as_str(),
+            format!("Add one with: omakai model add {up} <NAME>").as_str(),
+        ]
+    );
+    // Looking adds nothing, runs nothing and needs no daemon.
+    assert!(!fake.dir.path().join("data").exists() && !fake.config().join("recipes").exists());
+    assert!(!fake.dir.path().join("log.ran").exists());
+
+    let run = fake.run(&["model", "browse", &up, "--all"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("  clef         llamacpp  -        not stated             does not fit  does not fit: answers `decisions` requests, not chat"), "{}", run.stdout);
+    assert!(run.stdout.contains("Skipped broken: ") && run.stdout.contains("has no `name:`"), "{}", run.stdout);
+    assert!(!run.stdout.contains("--all"), "{}", run.stdout);
+    assert!(run.stdout.trim_end().ends_with(&format!("Add one with: omakai model add {up} <NAME>")));
+}
+
+#[test]
+fn model_browse_filters_by_engine_and_text_and_prints_json() {
+    let fake = Fake::down();
+    capyctl_with_llamacpp(&fake);
+    let up = recipe_source(&fake);
+    let names = |run: &Run| -> Vec<String> {
+        run.stdout.lines().filter(|l| l.starts_with("  ") && !l.starts_with("  MODEL")).map(|l| l.split_whitespace().next().unwrap().to_string()).collect()
+    };
+
+    let run = fake.run(&["model", "browse", &up, "--engine", "vllm"]);
+    assert_eq!(names(&run), ["gemma-fp8", "qwen"], "{}", run.stdout);
+    let run = fake.run(&["model", "browse", &up, "--match", "gemma"]);
+    assert_eq!(names(&run), ["gemma4-8gib", "gemma-fp8"], "{}", run.stdout);
+    let run = fake.run(&["model", "browse", &up, "--engine", "llamacpp", "--match", "gemma"]);
+    assert_eq!(names(&run), ["gemma4-8gib"], "{}", run.stdout);
+    // The command to see the rest keeps the filters it was given.
+    let run = fake.run(&["model", "browse", &up, "--engine", "llamacpp"]);
+    assert!(run.stdout.contains(&format!("See it with: omakai model browse {up} --engine llamacpp --all")), "{}", run.stdout);
+    let run = fake.run(&["model", "browse", &up, "--match", "no such thing"]);
     assert_eq!(run.code, 0);
-    assert!(run.stdout.contains("fast"));
-    assert_eq!(fake.calls(), [Call::ModelStop, Call::ModelAdd { source: "https://example.com/recipes.git".into() }]);
+    assert!(run.stdout.starts_with(&format!("No recipe in {up} matches. See them all with: omakai model browse {up}")), "{}", run.stdout);
+
+    // One object per line, every recipe, like `model list --json`.
+    let run = fake.run(&["model", "browse", &up, "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let rows: Vec<serde_json::Value> = run.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 6);
+    let fp8 = rows.iter().find(|r| r["name"] == "gemma-fp8").unwrap();
+    assert_eq!((&fp8["engine"], &fp8["path"], &fp8["weights"], &fp8["in_list"]), (&"vllm".into(), &"vllm/gemma-fp8".into(), &"capyctl".into(), &false.into()));
+    assert_eq!(fp8["needs_setup"], "needs the engine `vllm`, which is not registered with CapyCTL");
+    assert_eq!(rows.iter().find(|r| r["name"] == "clef").unwrap()["unfit_reason"], "answers `decisions` requests, not chat");
+    // A row is a RecipeInfo too.
+    assert!(run.stdout.lines().all(|l| serde_json::from_str::<RecipeInfo>(l).is_ok()));
+    let run = fake.run(&["model", "browse", &up, "--json", "--engine", "vllm"]);
+    assert_eq!(run.stdout.lines().count(), 2);
+}
+
+#[test]
+fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
+    let fake = Fake::down();
+    let up = recipe_source(&fake);
+    // No CapyCTL on the PATH.
+    let run = fake.run(&["model", "browse", &up, "--match", "gemma4"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      6.5 GB GPU, 16 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads"), "{}", run.stdout);
+    assert!(run.stdout.contains("These need CapyCTL. Set it up with: omakai model setup"), "{}", run.stdout);
+
+    // `browse gemma` names no place: the way to search is said.
+    let run = fake.run(&["model", "browse", "gemma"]);
+    assert_eq!(run.code, 2);
+    assert!(run.stderr.contains("`gemma` is not a directory, a file or a git URL"), "{}", run.stderr);
+    assert!(run.stderr.contains("omakai model browse --match gemma"), "{}", run.stderr);
+    let help = fake.run(&["model", "browse", "--help"]).stdout;
+    assert!(help.contains("https://github.com/edurdias/capyctl-recipes") && help.contains("--match <TEXT>") && help.contains("--engine <ENGINE>"), "{help}");
+}
+
+#[test]
+fn model_add_takes_names_and_says_what_comes_next() {
+    let fake = Fake::down();
+    capyctl_with_llamacpp(&fake);
+    let up = recipe_source(&fake);
+
+    // Too many to add whole.
+    let run = fake.run(&["model", "add", &up]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("holds 6 recipes") && run.stderr.contains(&format!("omakai model browse {up}")), "{}", run.stderr);
+    assert!(run.stderr.contains(&format!("omakai model add {up} <NAME>...")) && run.stderr.contains(&format!("omakai model add {up} --all")), "{}", run.stderr);
+
+    let run = fake.run(&["model", "add", &up, "gemma"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("There is no recipe named `gemma`") && run.stderr.contains("The closest are: gemma-fp8, gemma4-8gib."), "{}", run.stderr);
+    assert!(!fake.config().join("recipes").exists());
+
+    let run = fake.run(&["model", "add", &up, "gemma4-8gib", "gemma-fp8", "scripted"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        run.stdout.lines().collect::<Vec<_>>(),
+        [
+            "Added gemma4-8gib.",
+            "  CapyCTL downloads its model the first time it starts, which can take a long while.",
+            "  Use it with: omakai model use gemma4-8gib",
+            "Added gemma-fp8.",
+            "  Its engine `vllm` is not registered with CapyCTL. Register it first: capyctl engine add <path-to-the-engine> --name vllm",
+            "  The recipe's README says which engine and version.",
+            "  CapyCTL downloads its model the first time it starts, which can take a long while.",
+            "  Use it with: omakai model use gemma-fp8",
+            "Added scripted.",
+            "  Its model is fetched by `bash download.sh`, a command that did not ship with Omakai: `omakai model use scripted` shows it and asks before running it.",
+            "  Use it with: omakai model use scripted",
+        ]
+    );
+    let recipes = fake.config().join("recipes");
+    let mut added: Vec<String> = std::fs::read_dir(&recipes).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    added.sort();
+    assert_eq!(added, ["gemma-fp8", "gemma4-8gib", "scripted"], "only what was named");
+    assert!(!fake.dir.path().join("log.ran").exists() && !recipes.join("scripted/model.gguf").exists(), "adding runs nothing");
+
+    let run = fake.run(&["model", "add", &up, "scripted"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("A recipe named scripted is already there") && run.stderr.contains("omakai model remove scripted"), "{}", run.stderr);
+
+    // The listing now says which are there.
+    let run = fake.run(&["model", "browse", &up, "--match", "scripted"]);
+    assert!(run.stdout.contains("  scripted  llamacpp  -        not stated  in your list"), "{}", run.stdout);
+
+    let run = fake.run(&["model", "add", &up, "--all"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Added by-hand.") && run.stdout.contains("Added clef.") && run.stdout.contains("Added qwen."), "{}", run.stdout);
+    assert!(run.stdout.contains("  It does not fit this machine: it answers `decisions` requests, not chat.\n  Remove it with: omakai model remove clef"), "{}", run.stdout);
+    assert_eq!(std::fs::read_dir(&recipes).unwrap().count(), 6);
+    assert_eq!(fake.run(&["model", "add", &up, "--all", "qwen"]).code, 2, "names and --all do not go together");
+
+    let help = fake.run(&["model", "add", "--help"]).stdout;
+    assert!(help.contains("https://github.com/edurdias/capyctl-recipes") && help.contains("[NAME]...") && help.contains("omakai model browse"), "{help}");
+}
+
+#[test]
+fn model_remove_deletes_an_added_recipe_but_not_the_one_in_use() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
+    let up = recipe_source(&fake);
+    assert_eq!(fake.run(&["model", "add", &up, "scripted", "qwen"]).code, 0);
+    let recipes = fake.config().join("recipes");
+
+    let run = fake.run(&["model", "remove", "qwen"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), format!("Removed qwen ({}). Model files it downloaded are left where they are.", recipes.join("qwen").display()));
+    assert!(!recipes.join("qwen").exists() && recipes.join("scripted").is_dir());
+    let run = fake.run(&["model", "remove", "qwen"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("There is no recipe named `qwen`"), "{}", run.stderr);
+
+    // The daemon says which model is in use; that one stays.
+    let in_use = Fake::start(|r| {
+        let model = ActiveModel { recipe: "scripted".into(), model: "scripted".into(), context_tokens: 32768, location: "local".into() };
+        vec![ok(r.id, Reply::Status { status: Status { model: Some(model), ..status(State::Idle) } })]
+    });
+    let up = recipe_source(&in_use);
+    assert_eq!(in_use.run(&["model", "add", &up, "scripted"]).code, 0);
+    let run = in_use.run(&["model", "remove", "scripted"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("scripted is the model in use") && run.stderr.contains("omakai model stop"), "{}", run.stderr);
+    assert!(in_use.config().join("recipes/scripted").is_dir());
+
+    // Without a daemon the recorded choice stands in for it.
+    let down = Fake::down();
+    let up = recipe_source(&down);
+    assert_eq!(down.run(&["model", "add", &up, "scripted", "qwen"]).code, 0);
+    std::fs::write(down.config().join("model.toml"), "provider = \"capyctl\"\nrecipe = \"scripted\"\n").unwrap();
+    assert_eq!(down.run(&["model", "remove", "scripted"]).code, 1);
+    assert_eq!(down.run(&["model", "remove", "qwen"]).code, 0);
+}
+
+/// A recipe from elsewhere brings a download command nobody here has read. `model use`
+/// shows it and asks, which takes a terminal; without one it refuses, and the daemon is
+/// not even asked to switch.
+#[test]
+fn model_use_refuses_an_unread_download_command_without_a_terminal() {
+    let fake = Fake::start(|r| {
+        vec![ok(r.id, Reply::Model { model: ActiveModel { recipe: "scripted".into(), model: "scripted".into(), context_tokens: 32768, location: "local".into() } })]
+    });
+    let up = recipe_source(&fake);
+    assert_eq!(fake.run(&["model", "add", &up, "scripted", "gemma4-8gib"]).code, 0);
+    let dir = fake.config().join("recipes/scripted");
+
+    for answer in [None, Some("y\n")] {
+        let run = fake.run_with_stdin(&["model", "use", "scripted"], answer);
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert!(run.stderr.contains("did not ship with Omakai") && run.stderr.contains("`bash download.sh`"), "{}", run.stderr);
+        assert!(run.stderr.contains(&format!("run in {}", dir.display())) && run.stderr.contains("Run `omakai model use scripted` in a terminal"), "{}", run.stderr);
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert!(!fake.dir.path().join("log.ran").exists() && !dir.join("model.gguf").exists());
+
+    // A recipe with no command of its own is switched to as ever, agreeing to nothing.
+    assert_eq!(fake.run(&["model", "use", "gemma4-8gib"]).code, 0);
+    // Once the model is there, there is nothing left to ask about.
+    std::fs::write(dir.join("model.gguf"), "").unwrap();
+    assert_eq!(fake.run(&["model", "use", "scripted"]).code, 0);
+    assert_eq!(
+        fake.calls(),
+        [Call::ModelUse { name: "gemma4-8gib".into(), download_ok: None }, Call::ModelUse { name: "scripted".into(), download_ok: None }]
+    );
 }
 
 // ---- model setup ----
@@ -687,7 +953,7 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
         ]
     );
     assert!(!fake.dir.path().join("run/model-setup").exists(), "the downloaded installer is removed");
-    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into() }));
+    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into(), download_ok: None }));
 
     // The daemon is told where CapyCTL and its key file are; the key is not in the file.
     let config = std::fs::read_to_string(fake.config().join("config.toml")).unwrap();

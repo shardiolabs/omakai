@@ -25,7 +25,7 @@ struct World {
 /// set up but stopped, serving at `omarchy_url` once started) next to an image model.
 fn world(capy_url: &str, omarchy_url: &str) -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share") };
+    let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share"), cache: tmp.path().join("cache") };
     install_recipe("recipe-fast", &dirs.user_recipes());
     let capy = Stub::new();
     capy.set_deployments(&[(FAST, "running", 1, 32768)]);

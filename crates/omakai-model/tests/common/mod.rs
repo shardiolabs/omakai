@@ -145,6 +145,11 @@ pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"
 /// - `retained-once-<name>`: the next `start deployment <name>` fails with `runtime_retained`
 /// - `start-exit-<name>`: `start deployment <name>` exits with the code in the file
 /// - `engine-exists`: `engine add` fails saying the engine already exists
+/// - `start-sleeps-<name>`: `start deployment <name>` first sleeps the seconds in the file
+/// - `start-says-<name>`: `start deployment <name>` fails saying what is in the file
+/// - `deploy-says`: `deploy model` fails saying what is in the file
+/// - `engines.json`: printed by `list engines`; without it that command fails, as on a
+///   CapyCTL that cannot list its engines
 pub struct Stub {
     pub dir: tempfile::TempDir,
 }
@@ -171,6 +176,9 @@ case "$1 $2" in
     done
     printf '%s\n' "$out"
     ;;
+  "list engines")
+    if [ -f "$dir/engines.json" ]; then cat "$dir/engines.json"; else echo 'error: unknown resource' >&2; exit 2; fi
+    ;;
   "stop deployment")
     if [ -f "$dir/stop-polls-$3" ]; then cp "$dir/stop-polls-$3" "$dir/lingers-$3"; else touch "$dir/stopped-$3"; fi
     ;;
@@ -180,11 +188,22 @@ case "$1 $2" in
       echo 'error: runtime_retained: the previous runtime is still held' >&2
       exit 1
     fi
+    if [ -f "$dir/start-sleeps-$3" ]; then sleep "$(cat "$dir/start-sleeps-$3")"; fi
+    if [ -f "$dir/start-says-$3" ]; then
+      cat "$dir/start-says-$3" >&2
+      exit 1
+    fi
     if [ -f "$dir/start-exit-$3" ]; then
       echo "start failed" >&2
       exit "$(cat "$dir/start-exit-$3")"
     fi
     rm -f "$dir/stopped-$3"
+    ;;
+  "deploy model")
+    if [ -f "$dir/deploy-says" ]; then
+      cat "$dir/deploy-says" >&2
+      exit 24
+    fi
     ;;
   "engine add")
     if [ -f "$dir/engine-exists" ]; then
@@ -231,9 +250,14 @@ impl Stub {
     pub fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default().lines().map(str::to_string).collect()
     }
-    /// The log without the `list deployments` calls: what CapyCTL was told to do.
+    /// The log without the `list` calls: what CapyCTL was told to do.
     pub fn acts(&self) -> Vec<String> {
-        self.log().into_iter().filter(|l| !l.starts_with("list deployments")).collect()
+        self.log().into_iter().filter(|l| !l.starts_with("list ")).collect()
+    }
+    /// The engine profiles `list engines` reports.
+    pub fn set_engines(&self, profiles: &[&str]) {
+        let rows: Vec<_> = profiles.iter().map(|p| serde_json::json!({"profile": p, "host": "this-machine", "custom": false})).collect();
+        self.flag("engines.json", &serde_json::json!({"engines": rows}).to_string());
     }
 }
 

@@ -14,13 +14,15 @@ pub struct Dirs {
     pub config: PathBuf,
     pub data: PathBuf,
     pub share: PathBuf,
+    /// Copies that can be fetched again (a recipe repository being looked at).
+    pub cache: PathBuf,
 }
 
 impl Dirs {
     /// The real directories (`OMAKAI_*` overrides included).
     pub fn from_env() -> Self {
         use omakai_proto::paths;
-        Self { config: paths::config_dir(), data: paths::data_dir(), share: paths::system_share_dir() }
+        Self { config: paths::config_dir(), data: paths::data_dir(), share: paths::system_share_dir(), cache: paths::cache_dir() }
     }
     pub fn user_recipes(&self) -> PathBuf {
         self.config.join("recipes")
@@ -30,6 +32,10 @@ impl Dirs {
     }
     pub fn model_toml(&self) -> PathBuf {
         self.config.join("model.toml")
+    }
+    /// Where recipe repositories are fetched to be looked at. Never searched for recipes.
+    pub fn recipe_sources(&self) -> PathBuf {
+        self.cache.join("recipe-sources")
     }
 }
 
@@ -90,6 +96,47 @@ struct Download {
     check_path: Option<String>,
 }
 
+/// How the model files of a recipe get onto the machine, as far as the recipe says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Weights {
+    /// `omakai.toml` gives a download command.
+    Command,
+    /// The deployment names a Hugging Face repository, which CapyCTL fetches itself
+    /// the first time the deployment starts.
+    Capyctl,
+    /// The deployment names a directory in CapyCTL's model store, and nothing Omakai
+    /// reads says how the files get there.
+    ByHand(String),
+    /// The deployment names no model Omakai recognises.
+    Unknown,
+}
+
+impl Weights {
+    /// `command`, `capyctl`, `by_hand` or `unknown`, for output a program reads.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Weights::Command => "command",
+            Weights::Capyctl => "capyctl",
+            Weights::ByHand(_) => "by_hand",
+            Weights::Unknown => "unknown",
+        }
+    }
+
+    /// What a person should know before using the recipe, or `None` when Omakai fetches
+    /// the model itself.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Weights::Command => None,
+            Weights::Capyctl => Some("CapyCTL downloads the model the first time it starts".into()),
+            Weights::ByHand(model) => Some(format!("This recipe does not say how to fetch its model (`{model}` in CapyCTL's model store); see its README or deployment.yaml")),
+            Weights::Unknown => Some("This recipe does not say how to fetch its model; see its README or deployment.yaml".into()),
+        }
+    }
+}
+
+/// The largest recipe text file Omakai reads: a deployment, an index or a README.
+pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Recipe {
     /// The deployment name: also the recipe name and the `model` sent in chat requests.
@@ -115,6 +162,9 @@ pub struct Recipe {
     pub download_command: Option<String>,
     /// Exists once the model is downloaded. `~` and paths relative to the recipe directory work.
     pub check_path: Option<PathBuf>,
+    pub weights: Weights,
+    /// `api:` in deployment.yaml, when it is not the chat API (`decisions`).
+    pub api: Option<String>,
 }
 
 impl Recipe {
@@ -141,9 +191,22 @@ impl Recipe {
 
         let manifest = Some(dir.join("manifest.yaml")).filter(|p| p.is_file());
         let check_path = index.download.check_path.as_deref().map(|p| expand(p, dir));
+        let download_command = index.download.command.filter(|c| !c.trim().is_empty());
+        let weights = if download_command.is_some() {
+            Weights::Command
+        } else if ["model.hf", "model.source.repo", "model.source.type"].iter().any(|key| yaml.contains_key(*key)) {
+            Weights::Capyctl
+        } else {
+            yaml.get("model").map_or(Weights::Unknown, |model| Weights::ByHand(printable(model)))
+        };
+        // A recipe that was not written for Omakai has no index: its README's title, or
+        // the comment that opens its deployment, is the best account of what it is.
+        let description = index.description.map(|d| one_line(&d, MAX_DESCRIPTION_CHARS)).filter(|d| !d.is_empty()).or_else(|| title(dir, &text)).unwrap_or_default();
         Ok(Self {
-            engine: yaml.get("engine").cloned(),
-            description: index.description.unwrap_or_default(),
+            engine: yaml.get("engine").map(|e| printable(e)).filter(|e| !e.is_empty()),
+            weights,
+            api: yaml.get("api").map(|a| printable(a)).filter(|a| !a.is_empty() && a != "chat"),
+            description,
             context_tokens: index.context_tokens.or_else(|| yaml.get("engine_config.context_length")?.parse().ok()),
             tokens_per_second: index.tokens_per_second,
             tool_call_score: index.tool_call_score,
@@ -151,7 +214,7 @@ impl Recipe {
             ram_mib: index.ram_mib.or_else(|| parse_mib(yaml.get("resources.ram")?)),
             download_mib: index.download_mib,
             optional: index.optional,
-            download_command: index.download.command.filter(|c| !c.trim().is_empty()),
+            download_command,
             check_path,
             name,
             dir: dir.to_path_buf(),
@@ -167,8 +230,37 @@ impl Recipe {
         self.check_path.as_ref().is_none_or(|p| p.exists())
     }
 
+    /// The download command that must be read and agreed to before it runs: one that
+    /// did not ship with Omakai, for a model that is not there yet.
+    pub fn unread_download(&self) -> Option<&str> {
+        self.download_command.as_deref().filter(|_| self.source != "shipped" && !self.downloaded())
+    }
+
+    /// Said in place of running such a command where nobody can be shown it and asked.
+    pub fn download_refusal(&self, command: &str) -> String {
+        format!(
+            "The model for {name} is not downloaded. Its recipe did not ship with Omakai and fetches the model with `{command}`, run in {dir}. Omakai runs such a command only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the command and asks.",
+            name = self.name,
+            dir = self.dir.display()
+        )
+    }
+
+    /// The description with what a person must know about fetching the model after it.
+    pub fn about(&self) -> String {
+        match self.weights.note() {
+            None => self.description.clone(),
+            Some(note) if self.description.is_empty() => format!("{note}."),
+            Some(note) => format!("{}. {note}.", self.description.trim_end_matches('.')),
+        }
+    }
+
     /// Why the recipe does not fit this machine, or `None` when it fits (or cannot be told).
     pub fn unfit_reason(&self, hw: &Hardware) -> Option<String> {
+        // Omakai talks to a model through chat completions; one that only answers
+        // decision requests cannot be the model in use, whatever the hardware.
+        if let Some(api) = &self.api {
+            return Some(format!("answers `{api}` requests, not chat"));
+        }
         if let (Some(need), Some(have)) = (self.gpu_mib, hw.gpu_mib)
             && need > have
         {
@@ -185,7 +277,7 @@ impl Recipe {
     pub fn info(&self, hw: &Hardware, active: bool) -> RecipeInfo {
         RecipeInfo {
             name: self.name.clone(),
-            description: self.description.clone(),
+            description: self.about(),
             context_tokens: self.context_tokens,
             tokens_per_second: self.tokens_per_second,
             tool_call_score: self.tool_call_score.clone(),
@@ -265,6 +357,49 @@ pub fn parse_mib(text: &str) -> Option<u32> {
         _ => return None,
     };
     Some(mib.round() as u32)
+}
+
+/// Text from a recipe as it may be printed: no control characters (a recipe from elsewhere
+/// must not be able to move the cursor or recolour the terminal), one line, and cut where
+/// a name or a title has long ended.
+pub fn printable(text: &str) -> String {
+    one_line(text, 160)
+}
+
+/// The longest description a recipe's index may give: a few sentences, as the shipped ones are.
+const MAX_DESCRIPTION_CHARS: usize = 400;
+
+fn one_line(text: &str, most: usize) -> String {
+    let line: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(most) {
+        Some((at, _)) => format!("{}...", line[..at].trim_end()),
+        None => line,
+    }
+}
+
+/// A text file of a recipe, read only when it is a plain file (never a link, which could
+/// point anywhere) of a sane size.
+pub fn read_text(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// What a recipe without an index says it is: the first heading or line of its README,
+/// else the first line of the comment that opens its deployment.yaml.
+fn title(dir: &Path, deployment: &str) -> Option<String> {
+    let readme = read_text(&dir.join("README.md")).and_then(|text| {
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        Some(printable(line.trim_start_matches('#')))
+    });
+    let comment = || {
+        let line = deployment.lines().map(str::trim).find(|l| !l.is_empty())?;
+        Some(printable(line.strip_prefix('#')?))
+    };
+    readme.filter(|t| !t.is_empty()).or_else(comment).filter(|t| !t.is_empty())
 }
 
 fn expand(path: &str, dir: &Path) -> PathBuf {

@@ -118,6 +118,22 @@ pub fn is_server_down(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.downcast_ref::<ServerDown>().is_some())
 }
 
+/// The provider's program was given its time and did not finish.
+#[derive(Debug)]
+pub struct TimedOut(pub String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+pub fn is_timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<TimedOut>().is_some())
+}
+
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     /// `capyctl`, `omarchy` or `endpoint`: shown in listings and used in `provider:name`.
@@ -156,8 +172,9 @@ pub(crate) trait Provider: Send + Sync {
     async fn serving(&self, name: &str) -> Result<Serving>;
 
     /// Everything that can be settled before the running model is touched: does it fit,
-    /// is it downloaded.
-    async fn prepare(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<()>;
+    /// is it downloaded. `download_ok` is the download command the person read and agreed
+    /// to, when the model comes with one that did not ship with Omakai.
+    async fn prepare(&self, name: &str, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()>;
 
     /// Start `name` and wait until it serves.
     async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving>;
@@ -188,7 +205,7 @@ pub(crate) async fn run_command(
     let mut attempt = 0;
     let output = loop {
         match tokio::time::timeout(timeout, command.output()).await {
-            Err(_) => bail!("`{shown}` did not finish within {} s.{timeout_hint}", timeout.as_secs()),
+            Err(_) => return Err(anyhow::Error::new(TimedOut(format!("`{shown}` did not finish within {} s.{timeout_hint}", timeout.as_secs())))),
             Ok(Ok(out)) => break out,
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(anyhow::Error::new(NotInstalled(missing.to_string()))),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {

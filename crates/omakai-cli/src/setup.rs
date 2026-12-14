@@ -1108,7 +1108,7 @@ impl World for Real {
     async fn use_model(&mut self, name: &str) -> Result<String> {
         let mut client = Client::connect().await?;
         let reply = client
-            .call_with(Call::ModelUse { name: name.to_string() }, |event| {
+            .call_with(Call::ModelUse { name: name.to_string(), download_ok: None }, |event| {
                 if let Event::Progress { stage, message } = event {
                     say(&format!("{stage}: {message}"));
                 }

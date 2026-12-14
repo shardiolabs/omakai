@@ -208,8 +208,41 @@ pub enum ModelCmd {
     /// Keep the local model loaded (`always`), or let it sleep while unused and load when
     /// a question is coming (`smart`). Without a mode: show the current one
     Keep { mode: Option<String> },
-    /// Add a recipe directory, file or git URL
-    Add { source: String },
+    /// Show the recipes a repository offers, without adding any. Those that fit this
+    /// machine come first; each says what it still needs (CapyCTL, an engine, model files)
+    #[command(after_help = "Without SOURCE: https://github.com/edurdias/capyctl-recipes, the public recipes of CapyCTL's author.\nNothing from the repository is run, and nothing is added: `omakai model add <SOURCE> <NAME>` does that.")]
+    Browse {
+        /// A git URL or a directory holding recipes [default: https://github.com/edurdias/capyctl-recipes]
+        source: Option<String>,
+        /// Only recipes for this engine, such as llamacpp or vllm
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+        /// Only recipes whose name, engine or description holds this text
+        #[arg(long = "match", value_name = "TEXT")]
+        text: Option<String>,
+        /// Also list the recipes this machine cannot run and those skipped, with the reason
+        #[arg(long)]
+        all: bool,
+        /// One JSON object per line: a RecipeInfo plus engine, path, weights and in_list
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add recipes to the model list: one recipe directory or deployment.yaml, or the
+    /// recipes named from a directory or git repository that holds many
+    #[command(after_help = "Find names with: omakai model browse [SOURCE]\nThe public recipes of CapyCTL's author are at https://github.com/edurdias/capyctl-recipes, for example:\n  omakai model add https://github.com/edurdias/capyctl-recipes gemma4-26b-8gib-8x16k\nA recipe is copied, never run. Its model is fetched later, by `omakai model use`.")]
+    Add {
+        /// A recipe directory, a deployment.yaml, or a directory or git URL holding recipes
+        source: String,
+        /// The recipes to add from SOURCE, as `omakai model browse` names them. Without
+        /// one, a source of a few recipes is added whole and a larger one is not
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+        /// Add every recipe in SOURCE, however many
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+    },
+    /// Remove a recipe you added. Its downloaded model files are left alone
+    Remove { name: String },
     /// Set up a local model on a machine that has none: CapyCTL, a llama.cpp engine, the
     /// service and the recommended model. Looks first and asks before each step
     Setup {

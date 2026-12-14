@@ -2,8 +2,7 @@ mod common;
 
 use common::{Fake, Resp, Stub, install_recipe, serve, text_chunk, tool_call_stream};
 use omakai_core::{Config, ModelManager, SwitchProgress};
-use omakai_model::{Dirs, Hardware, add_recipes, manager_with, preferred_recipe};
-use std::path::Path;
+use omakai_model::{Dirs, Hardware, manager_with, preferred_recipe};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -11,7 +10,8 @@ const FAST: &str = "inkling-2-mini-fast";
 const LONG: &str = "inkling-2-mini-long";
 
 struct World {
-    tmp: tempfile::TempDir,
+    /// Held so the directories outlive the test.
+    _tmp: tempfile::TempDir,
     stub: Stub,
     dirs: Dirs,
     config: Config,
@@ -21,7 +21,7 @@ struct World {
 /// stopped and an unrelated deployment is running.
 fn world(endpoint: &str) -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share") };
+    let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share"), cache: tmp.path().join("cache") };
     install_recipe("recipe-fast", &dirs.user_recipes());
     let long = dirs.user_recipes().join("long");
     std::fs::create_dir_all(&long).unwrap();
@@ -38,7 +38,7 @@ fn world(endpoint: &str) -> World {
     config.capyctl.api_key_file = Some(key);
     // No Omarchy local models here: `providers.rs` covers those.
     config.omarchy_models.binary = tmp.path().join("no-omarchy-models").to_string_lossy().to_string();
-    World { tmp, stub, dirs, config }
+    World { _tmp: tmp, stub, dirs, config }
 }
 
 impl World {
@@ -50,6 +50,17 @@ impl World {
 async fn switch(m: &Arc<dyn ModelManager>, recipe: &str) -> (anyhow::Result<omakai_proto::ActiveModel>, Vec<SwitchProgress>) {
     let (tx, mut rx) = mpsc::channel(64);
     let out = m.use_recipe(recipe, tx).await;
+    let mut progress = vec![];
+    while let Ok(p) = rx.try_recv() {
+        progress.push(p);
+    }
+    (out, progress)
+}
+
+/// A switch by someone who was shown `download_ok` and agreed to it.
+async fn switch_agreeing(m: &Arc<dyn ModelManager>, recipe: &str, download_ok: &str) -> (anyhow::Result<omakai_proto::ActiveModel>, Vec<SwitchProgress>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let out = m.use_recipe_allowing(recipe, Some(download_ok), tx).await;
     let mut progress = vec![];
     while let Ok(p) = rx.try_recv() {
         progress.push(p);
@@ -292,7 +303,8 @@ async fn switch_downloads_and_creates_a_missing_deployment() {
     let m = w.manager().await;
     assert!(!m.list().await.unwrap().iter().find(|r| r.name == "tiny-indexed").unwrap().downloaded);
 
-    let (out, progress) = switch(&m, "tiny-indexed").await;
+    // A recipe that did not ship with Omakai: its command runs only once it was agreed to.
+    let (out, progress) = switch_agreeing(&m, "tiny-indexed", "touch model.gguf").await;
     assert_eq!(out.unwrap().context_tokens, 32768);
     assert_eq!(stages(&progress), vec!["download", "stop", "start", "check"]);
     assert!(progress[0].message.contains("2400 MiB"));
@@ -319,7 +331,7 @@ async fn missing_model_without_a_download_command_is_explained() {
     assert!(err.contains("not downloaded") && err.contains("model.gguf"), "{err}");
 
     std::fs::write(dir.join("omakai.toml"), "[download]\ncommand = \"echo boom >&2; exit 3\"\ncheck_path = \"model.gguf\"\n").unwrap();
-    let (out, _) = switch(&m, "tiny-indexed").await;
+    let (out, _) = switch_agreeing(&m, "tiny-indexed", "echo boom >&2; exit 3").await;
     let err = format!("{:#}", out.unwrap_err());
     assert!(err.contains("boom"), "{err}");
     assert_eq!(m.active().await.unwrap().recipe, LONG, "the running model was not touched");
@@ -350,63 +362,73 @@ async fn stop_reports_a_model_that_is_still_loaded() {
     assert!(w.stub.acts().iter().all(|l| l.starts_with("stop deployment")), "{:?}", w.stub.acts());
 }
 
+/// A recipe from elsewhere brings a command nobody here has read. Switching to it
+/// runs that command only for someone who was shown exactly it and agreed; a switch
+/// from anywhere that cannot ask (a picker, the bar, a wake) is refused with the way
+/// to agree, and nothing is run or stopped.
 #[tokio::test]
-async fn add_copies_a_directory_or_a_file_into_user_recipes() {
-    let w = world("http://127.0.0.1:1/v1");
+async fn a_download_command_that_did_not_ship_runs_only_when_agreed_to() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let dir = install_recipe("recipe-indexed", &w.dirs.community_recipes());
+    std::fs::write(dir.join("omakai.toml"), "[download]\ncommand = \"touch ran; touch model.gguf\"\ncheck_path = \"model.gguf\"\n").unwrap();
     let m = w.manager().await;
-    let src = install_recipe("recipe-indexed", &w.tmp.path().join("elsewhere"));
 
-    m.add(&src.to_string_lossy()).await.unwrap();
-    let dest = w.dirs.user_recipes().join("tiny-indexed");
-    assert!(dest.join("deployment.yaml").is_file() && dest.join("omakai.toml").is_file());
-    assert!(m.list().await.unwrap().iter().any(|r| r.name == "tiny-indexed" && r.source == "user"));
+    let (out, progress) = switch(&m, "tiny-indexed").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("did not ship with Omakai") && err.contains("`touch ran; touch model.gguf`"), "{err}");
+    assert!(err.contains("omakai model use tiny-indexed") && err.contains("in a terminal"), "{err}");
+    assert!(progress.is_empty() && !dir.join("ran").exists(), "nothing ran");
+    assert!(w.stub.acts().is_empty(), "{:?}", w.stub.acts());
+    assert_eq!(m.active().await.unwrap().recipe, LONG, "the running model was not touched");
 
-    // Adding it again does not overwrite.
-    let err = format!("{:#}", m.add(&src.to_string_lossy()).await.unwrap_err());
-    assert!(err.contains("already"), "{err}");
+    // Agreeing to some other command is not agreeing to this one.
+    let (out, _) = switch_agreeing(&m, "tiny-indexed", "touch model.gguf").await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("did not ship with Omakai"));
+    assert!(!dir.join("ran").exists());
 
-    // A single deployment.yaml.
-    let file = w.tmp.path().join("solo.yaml");
-    std::fs::write(&file, "name: solo\nengine: llamacpp\n").unwrap();
-    assert_eq!(add_recipes(&w.dirs, &file.to_string_lossy()).await.unwrap(), vec!["solo"]);
-    assert!(w.dirs.user_recipes().join("solo/deployment.yaml").is_file());
+    let (out, progress) = switch_agreeing(&m, "tiny-indexed", "touch ran; touch model.gguf").await;
+    out.unwrap();
+    assert_eq!(stages(&progress)[0], "download");
+    assert!(dir.join("ran").exists());
 
-    // Names cannot escape the recipes directory.
-    std::fs::write(&file, "name: ../evil\n").unwrap();
-    assert!(add_recipes(&w.dirs, &file.to_string_lossy()).await.is_err());
-
-    let err = format!("{:#}", m.add("definitely not a thing").await.unwrap_err());
-    assert!(err.contains("not a directory, a file or a git URL"), "{err}");
+    // Once the model is there, there is nothing left to agree to.
+    let (out, _) = switch(&m, LONG).await;
+    out.unwrap();
+    let (out, _) = switch(&m, "tiny-indexed").await;
+    out.unwrap();
 }
 
-fn git(dir: &Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// A recipe from a repository usually names its model on Hugging Face, and CapyCTL
+/// downloads it during the first start, which takes longer than a start is given.
+#[tokio::test]
+async fn a_start_that_runs_out_of_time_while_capyctl_downloads_says_so() {
+    let mut w = world("http://127.0.0.1:1/v1");
+    w.config.capyctl.start_timeout_secs = 1;
+    let dir = w.dirs.community_recipes().join("fetched");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deployment.yaml"), "name: fetched\nengine: llamacpp\nmodel: {hf: org/model@abc}\n").unwrap();
+    w.stub.flag("start-sleeps-fetched", "4");
+    let m = w.manager().await;
+    assert!(m.list().await.unwrap().iter().any(|r| r.name == "fetched" && r.description == "CapyCTL downloads the model the first time it starts."));
+
+    let (out, progress) = switch(&m, "fetched").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("CapyCTL may still be downloading the model for fetched") && err.contains("Run `omakai model use fetched` again later"), "{err}");
+    assert!(err.contains("did not finish within 1 s"), "{err}");
+    assert!(progress.iter().any(|p| p.stage == "start" && p.message.contains("CapyCTL downloads the model first")), "{progress:?}");
 }
 
+/// A recipe Omakai ships was read by the people who ship it: asking for the model is
+/// enough, as before.
 #[tokio::test]
-async fn add_clones_a_git_url_into_community_recipes() {
-    let w = world("http://127.0.0.1:1/v1");
-    let repo = w.tmp.path().join("upstream/capy-recipes");
-    install_recipe("recipe-indexed", &repo.join("recipes"));
-    if !(git(&repo, &["init", "-q"]) && git(&repo, &["add", "."]) && git(&repo, &["commit", "-q", "-m", "recipes"])) {
-        eprintln!("git is not usable here; skipping");
-        return;
-    }
-    let url = format!("file://{}", repo.display());
+async fn a_shipped_recipe_downloads_when_its_model_is_asked_for() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let dir = install_recipe("recipe-indexed", &w.dirs.share.join("recipes"));
     let m = w.manager().await;
-    m.add(&url).await.unwrap();
-
-    assert!(w.dirs.community_recipes().join("capy-recipes/recipes/recipe-indexed/deployment.yaml").is_file());
-    assert!(m.list().await.unwrap().iter().any(|r| r.name == "tiny-indexed" && r.source == "community"));
-    assert!(format!("{:#}", m.add(&url).await.unwrap_err()).contains("already exists"));
-
-    let err = format!("{:#}", m.add(&format!("file://{}/missing.git", w.tmp.path().display())).await.unwrap_err());
-    assert!(err.contains("Cloning"), "{err}");
-    assert!(!w.dirs.community_recipes().join("missing").exists());
+    let (out, progress) = switch(&m, "tiny-indexed").await;
+    out.unwrap();
+    assert_eq!(stages(&progress)[0], "download");
+    assert!(dir.join("model.gguf").exists());
 }

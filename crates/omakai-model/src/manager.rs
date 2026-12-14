@@ -6,13 +6,12 @@ use crate::client::OpenAiClient;
 use crate::endpoint::{Endpoints, legacy_name};
 use crate::omarchy::OmarchyModels;
 use crate::provider::{Provider, Serving, is_not_installed, say};
-use crate::recipe::{Dirs, Hardware, Recipe, recipe_dirs, yaml_scalars};
+use crate::recipe::{Dirs, Hardware};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use omakai_core::config::EndpointEntry;
 use omakai_core::{CancellationToken, ChatRequest, Config, Message, ModelClient, ModelManager, SwitchProgress, ToolSpec};
 use omakai_proto::{ActiveModel, RecipeInfo};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -217,7 +216,7 @@ impl Manager {
         match plain.as_slice() {
             [one] => Ok((*one).clone()),
             [] if catalog.rows.is_empty() => bail!(
-                "There is no model named `{wanted}`: no models are available. Add a recipe with `omakai model add <directory-or-git-url>` or an endpoint with `omakai model endpoint add`."
+                "There is no model named `{wanted}`: no models are available. Find recipes with `omakai model browse`, or add an endpoint with `omakai model endpoint add`."
             ),
             [] => {
                 let names: Vec<&str> = catalog.rows.iter().map(|(c, _)| c.shown.as_str()).collect();
@@ -435,11 +434,15 @@ impl ModelManager for Manager {
     }
 
     async fn use_recipe(&self, recipe: &str, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
+        self.use_recipe_allowing(recipe, None, progress).await
+    }
+
+    async fn use_recipe_allowing(&self, recipe: &str, download_ok: Option<&str>, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
         let _one_at_a_time = self.switching.lock().await;
         let catalog = self.catalog().await;
         let wanted = self.resolve(&catalog, recipe)?;
         let provider = &self.providers[wanted.provider];
-        provider.prepare(&wanted.name, &progress).await?;
+        provider.prepare(&wanted.name, download_ok, &progress).await?;
 
         let up = self.up(&catalog, Some(wanted.provider)).await?;
         // What to go back to: the model that was serving before, when it is another one.
@@ -515,7 +518,7 @@ impl ModelManager for Manager {
     }
 
     async fn add(&self, source: &str) -> Result<()> {
-        add_recipes(&self.dirs, source).await.map(|_| ())
+        crate::browse::add_recipes(&self.dirs, source).await.map(|_| ())
     }
 
     async fn add_endpoint(&self, endpoint: EndpointEntry) -> Result<()> {
@@ -532,108 +535,4 @@ impl ModelManager for Manager {
         }
         Ok(())
     }
-}
-
-/// Register recipes from a directory, a `deployment.yaml` file or a git URL.
-/// Returns the names added (for a git URL: the names found in the clone).
-pub async fn add_recipes(dirs: &Dirs, source: &str) -> Result<Vec<String>> {
-    let source = source.trim();
-    let local = match source.strip_prefix("~/").zip(std::env::var_os("HOME")) {
-        Some((rest, home)) => PathBuf::from(home).join(rest),
-        None => PathBuf::from(source),
-    };
-    if local.is_dir() {
-        let found = recipe_dirs(&local);
-        if found.is_empty() {
-            bail!("No recipe found in {}: a recipe is a directory with a CapyCTL deployment.yaml.", local.display());
-        }
-        let mut names = vec![];
-        for dir in found {
-            let recipe = Recipe::load(&dir, "user")?;
-            let dest = user_recipe_dir(dirs, &recipe.name)?;
-            copy_dir(&dir, &dest).with_context(|| format!("cannot copy {} to {}", dir.display(), dest.display()))?;
-            names.push(recipe.name);
-        }
-        return Ok(names);
-    }
-    if local.is_file() {
-        let text = std::fs::read_to_string(&local).with_context(|| format!("cannot read {}", local.display()))?;
-        let name = yaml_scalars(&text)
-            .get("name")
-            .cloned()
-            .ok_or_else(|| anyhow!("{} has no `name:`; expected a CapyCTL deployment.yaml.", local.display()))?;
-        let dest = user_recipe_dir(dirs, &name)?;
-        std::fs::create_dir_all(&dest)
-            .and_then(|_| std::fs::write(dest.join("deployment.yaml"), text))
-            .with_context(|| format!("cannot write the recipe to {}", dest.display()))?;
-        return Ok(vec![name]);
-    }
-    if !is_git_url(source) {
-        bail!("`{source}` is not a directory, a file or a git URL. Give the path of a recipe directory (with a deployment.yaml) or the URL of a recipe repository.");
-    }
-
-    let repo = source.trim_end_matches('/').trim_end_matches(".git").rsplit(['/', ':']).next().unwrap_or_default();
-    if !safe_name(repo) {
-        bail!("Cannot work out a directory name from `{source}`.");
-    }
-    let dest = dirs.community_recipes().join(repo);
-    if dest.exists() {
-        bail!("{} already exists. Update it with `git -C {} pull`, or remove it and add it again.", dest.display(), dest.display());
-    }
-    std::fs::create_dir_all(dirs.community_recipes()).with_context(|| format!("cannot create {}", dirs.community_recipes().display()))?;
-    let out = tokio::process::Command::new("git")
-        .args(["clone", "--depth", "1", "--quiet", source])
-        .arg(&dest)
-        .stdin(std::process::Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("cannot run `git`; install git to add recipe repositories")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_dir_all(&dest);
-        bail!("Cloning {source} failed. git said:\n{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let names: Vec<String> = recipe_dirs(&dest).iter().filter_map(|d| Recipe::load(d, "community").ok()).map(|r| r.name).collect();
-    if names.is_empty() {
-        let _ = std::fs::remove_dir_all(&dest);
-        bail!("{source} was cloned but holds no recipe (no deployment.yaml within three directory levels), so it was removed again.");
-    }
-    Ok(names)
-}
-
-fn is_git_url(source: &str) -> bool {
-    ["http://", "https://", "ssh://", "git://", "file://", "git@"].iter().any(|p| source.starts_with(p)) || source.ends_with(".git")
-}
-
-fn safe_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn user_recipe_dir(dirs: &Dirs, name: &str) -> Result<PathBuf> {
-    if !safe_name(name) {
-        bail!("The recipe name `{name}` cannot be used as a directory name (letters, digits, `-`, `_` and `.` only).");
-    }
-    let dest = dirs.user_recipes().join(name);
-    if dest.exists() {
-        bail!("A recipe named {name} is already in {}. Remove that directory first to replace it.", dest.display());
-    }
-    Ok(dest)
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let (path, target) = (entry.path(), to.join(entry.file_name()));
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        if path.is_dir() {
-            copy_dir(&path, &target)?;
-        } else {
-            std::fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }

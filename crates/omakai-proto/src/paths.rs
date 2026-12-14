@@ -30,6 +30,12 @@ pub fn data_dir() -> PathBuf {
     dir("OMAKAI_DATA_DIR", "XDG_DATA_HOME", ".local/share")
 }
 
+/// `~/.cache/omakai`: copies Omakai can fetch again, such as a recipe repository being
+/// looked at. Nothing here is a recipe in use; deleting the directory loses nothing.
+pub fn cache_dir() -> PathBuf {
+    dir("OMAKAI_CACHE_DIR", "XDG_CACHE_HOME", ".cache")
+}
+
 /// `~/.local/state/omakai`: the SQLite database and logs.
 pub fn state_dir() -> PathBuf {
     dir("OMAKAI_STATE_DIR", "XDG_STATE_HOME", ".local/state")
