@@ -77,7 +77,8 @@ impl Fake {
         self.run_with_stdin(args, None)
     }
 
-    fn run_with_stdin(&self, args: &[&str], stdin_data: Option<&str>) -> Run {
+    /// The binary with this fake's directories, ready to be given more.
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_omakai"));
         cmd.args(args)
             .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
@@ -85,6 +86,11 @@ impl Fake {
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
             .env("STUB_LOG", self.dir.path().join("log"))
             .current_dir(self.dir.path());
+        cmd
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin_data: Option<&str>) -> Run {
+        let mut cmd = self.command(args);
         if let Some(data) = stdin_data {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
             child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
@@ -389,6 +395,212 @@ fn model_stop_and_add_send_their_calls() {
     assert_eq!(run.code, 0);
     assert!(run.stdout.contains("fast"));
     assert_eq!(fake.calls(), [Call::ModelStop, Call::ModelAdd { source: "https://example.com/recipes.git".into() }]);
+}
+
+// ---- model setup ----
+
+/// The stand-in for CapyCTL. What it has is kept as files under `$HOME/state`.
+const CAPYCTL_STUB: &str = r#"echo "capyctl $*" >> "$STUB_LOG"
+case "$1 $2" in
+"--version ") echo "capyctl 0.3.2" ;;
+"engine list") if [ -e "$HOME/state/engine" ]; then echo '[{"name":"llamacpp","engine":"llamacpp"}]'; else echo '[]'; fi ;;
+"engine add") : > "$HOME/state/engine"; echo "Registered llamacpp" ;;
+"list deployments") if [ -e "$HOME/state/server" ]; then echo '[]'; else echo '{"error":{"code":"management_unavailable"}}' >&2; exit 1; fi ;;
+esac"#;
+
+/// A machine for `omakai model setup`: a home of its own, one recipe that ships, an
+/// NVIDIA GPU, and a `PATH` that holds nothing but stubs, so that a step the test forgot
+/// cannot reach a real `curl`, `git` or `cmake`. The stubs use the shell's own commands
+/// and a few programs by their full path, for the same reason.
+fn setup_machine(fake: &Fake) {
+    let root = fake.dir.path();
+    for dir in ["home/state", "home/.local/bin", "home/.local/state/capyctl/identity", "data", "share/recipes/qwen-8gib"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let recipe = root.join("share/recipes/qwen-8gib");
+    std::fs::write(recipe.join("deployment.yaml"), "schema_version: 1\nkind: deployment\nname: qwen-8gib\nengine: llamacpp\nmodel: Qwen\n").unwrap();
+    // Little RAM asked for, so the recipe fits whatever machine runs the test.
+    let index = "gpu_mib = 7168\nram_mib = 512\ndownload_mib = 20285\n\n[download]\ncommand = \"bash download.sh\"\ncheck_path = \"~/models/Qwen/part-2.gguf\"\n";
+    std::fs::write(recipe.join("omakai.toml"), index).unwrap();
+
+    fake.stub("nvidia-smi", "echo 8192");
+    for tool in ["c++", "make", "nvcc", "hf"] {
+        fake.stub(tool, "exit 0");
+    }
+    // The installer it "downloads" puts the CapyCTL stand-in where the real one goes.
+    omakai_testkit::write_executable(&root.join("home/capyctl.stub"), &format!("#!/bin/sh\n{CAPYCTL_STUB}\n"));
+    fake.stub(
+        "curl",
+        r#"echo "curl $*" >> "$STUB_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+[ -e "$HOME/state/no-network" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+printf '%s\n' 'echo "installer $*" >> "$STUB_LOG"' '[ -e "$HOME/state/broken-installer" ] && { echo "glibc is too old"; exit 3; }' '/bin/cp "$HOME/capyctl.stub" "$HOME/.local/bin/capyctl"' ': > "$HOME/state/unit"' > "$out""#,
+    );
+    fake.stub(
+        "systemctl",
+        r#"echo "systemctl $*" >> "$STUB_LOG"
+case "$2" in
+cat) [ -e "$HOME/state/unit" ] || exit 1 ;;
+enable) [ -e "$HOME/state/engine" ] && { : > "$HOME/state/server"; echo "api_key: stub" > "$HOME/.local/state/capyctl/identity/credentials"; } ;;
+esac
+exit 0"#,
+    );
+    fake.stub(
+        "git",
+        r#"echo "git $1" >> "$STUB_LOG"
+for last; do :; done
+case "$1" in
+clone) /bin/mkdir -p "$last"; : > "$last/CMakeLists.txt"; echo "Cloning into llama.cpp" ;;
+-C) echo 171527522610996f5f0acf12334e185156ca8f44 ;;
+esac"#,
+    );
+    fake.stub(
+        "cmake",
+        r#"echo "cmake $1" >> "$STUB_LOG"
+case "$1" in
+-S) echo "-- Configuring done" ;;
+--build) /bin/mkdir -p "$2/bin"; echo '#!/bin/sh' > "$2/bin/llama-server"; echo "[100%] Built target llama-server" ;;
+esac"#,
+    );
+}
+
+fn setup(fake: &Fake, args: &[&str]) -> Run {
+    let root = fake.dir.path();
+    let mut argv = vec!["model", "setup"];
+    argv.extend(args);
+    let mut cmd = fake.command(&argv);
+    cmd.env("HOME", root.join("home")).env("PATH", root.join("bin")).env("OMAKAI_DATA_DIR", root.join("data")).env("OMAKAI_SHARE_DIR", root.join("share"));
+    Run::from(cmd.stdin(Stdio::null()).output().unwrap())
+}
+
+/// A daemon with no model until one is asked for.
+fn daemon_without_a_model() -> Fake {
+    let mut running: Option<ActiveModel> = None;
+    Fake::start(move |r| match &r.call {
+        Call::ModelList => {
+            let row = RecipeInfo { name: "qwen-8gib".into(), download_mib: Some(20285), source: "shipped".into(), provider: "capyctl".into(), recommended: true, ..Default::default() };
+            vec![ok(r.id, Reply::Models { models: vec![row] })]
+        }
+        Call::ModelUse { .. } => {
+            let model = ActiveModel { recipe: "qwen-8gib".into(), model: "qwen-8gib".into(), context_tokens: 32768, location: "local".into() };
+            running = Some(model.clone());
+            vec![ev(r.id, Event::Progress { stage: "download".into(), message: "Downloading the model for qwen-8gib (20285 MiB).".into() }), ok(r.id, Reply::Model { model })]
+        }
+        _ => {
+            let state = if running.is_some() { State::Idle } else { State::ModelDown };
+            vec![ok(r.id, Reply::Status { status: Status { model: running.clone(), ..status(state) } })]
+        }
+    })
+}
+
+#[test]
+fn model_setup_check_says_what_a_fresh_machine_lacks_and_changes_nothing() {
+    let fake = Fake::down();
+    setup_machine(&fake);
+    let run = setup(&fake, &["--check"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert!(rows[0].starts_with("ok  hardware  NVIDIA GPU with 8192 MiB") && rows[0].ends_with("qwen-8gib fits"), "{}", rows[0]);
+    assert_eq!(
+        rows[1..],
+        [
+            "--  capyctl   not installed. Install it with: omakai model setup",
+            "--  engine    not looked at: CapyCTL comes first",
+            "--  service   not looked at: CapyCTL comes first",
+            "--  model     unknown: the Omakai daemon is not running. Start it with: omakai daemon start",
+            "",
+            "Set up what is missing with: omakai model setup",
+        ]
+    );
+
+    // With nobody to ask and no --yes it does the same, and says why.
+    let run = setup(&fake, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(run.stdout.starts_with("There is no terminal to ask in, so nothing is changed"), "{}", run.stdout);
+    assert!(run.stdout.contains("omakai model setup --yes") && run.stdout.contains("--  capyctl   not installed"), "{}", run.stdout);
+    assert_eq!(fake.log(), "", "nothing was downloaded, built or started");
+    assert!(!fake.config().join("config.toml").exists());
+
+    // The two flags contradict each other.
+    assert_eq!(setup(&fake, &["--check", "--yes"]).code, 2);
+}
+
+#[test]
+fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
+    let fake = daemon_without_a_model();
+    setup_machine(&fake);
+    let home = fake.dir.path().join("home");
+    let run = setup(&fake, &["--yes"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    // What the programs print is on the terminal while they run.
+    for said in ["Cloning into llama.cpp", "[100%] Built target llama-server", "download: Downloading the model for qwen-8gib (20285 MiB).", "Download qwen-8gib now, then start it? yes (--yes)"] {
+        assert!(run.stdout.contains(said), "{said}\n{}", run.stdout);
+    }
+    assert!(run.stdout.ends_with("Running model: qwen-8gib (32k context, local)\n"), "{}", run.stdout);
+
+    // In order: the installer from a file, the build, the engine, then the service.
+    let log = fake.log();
+    let steps: Vec<&str> = log.lines().filter(|line| !["capyctl --version", "capyctl engine list", "capyctl list deployments", "systemctl --user cat", "git -C"].iter().any(|look| line.starts_with(look))).collect();
+    assert!(steps[0].starts_with("curl -fsSL --proto =https --tlsv1.2 -o ") && steps[0].ends_with("/capyctl-install.sh https://edurdias.github.io/capyctl/install.sh"), "{}", steps[0]);
+    let server = fake.dir.path().join("data/llama.cpp/v1.1.0/build/bin/llama-server");
+    assert_eq!(
+        steps[1..],
+        [
+            "installer --systemd standalone",
+            "git clone",
+            "cmake -S",
+            "cmake --build",
+            &format!("capyctl engine add {} --name llamacpp", server.display()),
+            "systemctl --user enable --now capyctl-standalone",
+            "systemctl --user restart omakai.service",
+        ]
+    );
+    assert!(!fake.dir.path().join("run/model-setup").exists(), "the downloaded installer is removed");
+    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into() }));
+
+    // The daemon is told where CapyCTL and its key file are; the key is not in the file.
+    let config = std::fs::read_to_string(fake.config().join("config.toml")).unwrap();
+    let expected = format!(
+        "# CapyCTL, as `omakai model setup` found it.\n[capyctl]\nbinary = \"{0}/.local/bin/capyctl\"\napi_key_file = \"{0}/.local/state/capyctl/identity/credentials\"\n",
+        home.display()
+    );
+    assert_eq!(config, expected);
+
+    // Again: every step finds its part there, nothing runs, and the check passes.
+    std::fs::remove_file(fake.dir.path().join("log")).unwrap();
+    let again = setup(&fake, &["--yes"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(again.stdout.contains("A model is already running: qwen-8gib (32k context, local)."), "{}", again.stdout);
+    assert!(!again.stdout.contains("Done now"), "{}", again.stdout);
+    for line in fake.log().lines() {
+        assert!(["capyctl --version", "capyctl engine list", "capyctl list deployments"].iter().any(|look| line.starts_with(look)), "{line}");
+    }
+    assert_eq!(std::fs::read_to_string(fake.config().join("config.toml")).unwrap(), expected);
+    let check = setup(&fake, &["--check"]);
+    assert_eq!(check.code, 0, "{}", check.stdout);
+    assert!(check.stdout.ends_with("Nothing is missing.\n") && !check.stdout.contains("--  "), "{}", check.stdout);
+}
+
+#[test]
+fn model_setup_stops_at_a_download_or_an_installer_that_fails() {
+    let fake = daemon_without_a_model();
+    setup_machine(&fake);
+    let state = fake.dir.path().join("home/state");
+
+    std::fs::write(state.join("no-network"), "").unwrap();
+    let run = setup(&fake, &["--yes"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("Downloading CapyCTL's installer from https://edurdias.github.io/capyctl/install.sh failed: curl: (6) Could not resolve host."), "{}", run.stderr);
+    assert!(!fake.log().contains("installer"), "{}", fake.log());
+    std::fs::remove_file(state.join("no-network")).unwrap();
+
+    std::fs::write(state.join("broken-installer"), "").unwrap();
+    let run = setup(&fake, &["--yes"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stdout.contains("glibc is too old") && run.stdout.contains("Nothing was changed."), "{}", run.stdout);
+    assert!(run.stderr.contains("CapyCTL's installer failed (exit code 3).") && run.stderr.contains("run `omakai model setup` again"), "{}", run.stderr);
+    assert!(!fake.log().contains("git clone") && !fake.log().contains("systemctl"), "{}", fake.log());
+    assert!(fake.calls().iter().all(|call| !matches!(call, Call::ModelUse { .. })));
 }
 
 // ---- mcp ----

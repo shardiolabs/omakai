@@ -271,7 +271,7 @@ fn turn_off(path: &Path, keys: &[&'static str]) -> Result<Vec<&'static str>> {
 }
 
 /// True for the line that opens table `name`: `[name]`, with spaces or a comment after it.
-fn is_heading(line: &str, name: &str) -> bool {
+pub(crate) fn is_heading(line: &str, name: &str) -> bool {
     line.trim().strip_prefix('[').and_then(|rest| rest.split_once(']')).is_some_and(|(inside, after)| {
         let after = after.trim();
         inside.trim() == name && (after.is_empty() || after.starts_with('#'))

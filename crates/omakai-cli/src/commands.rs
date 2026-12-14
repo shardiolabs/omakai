@@ -96,7 +96,12 @@ fn say_recipes(models: &[RecipeInfo], json: bool) {
     say_rows(models, json, rows, "No recipes found. Add one with: omakai model add <dir-or-url>");
 }
 
-pub async fn model(action: Option<ModelCmd>) -> Result<()> {
+pub async fn model(action: Option<ModelCmd>) -> Result<i32> {
+    // The one model command that has work to do before there is a daemon to talk to.
+    let action = match action {
+        Some(ModelCmd::Setup { yes, check }) => return crate::setup::run(crate::setup::Options { yes, check }).await,
+        other => other,
+    };
     let mut client = Client::connect().await?;
     match action {
         None | Some(ModelCmd::List { .. }) => {
@@ -164,8 +169,10 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
             let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
             say(&done);
         }
+        // Handled before the daemon was reached.
+        Some(ModelCmd::Setup { .. }) => {}
     }
-    Ok(())
+    Ok(0)
 }
 
 fn say_servers(reply: Reply, json: bool) -> Result<()> {
@@ -1178,7 +1185,7 @@ pub async fn doctor() -> Result<i32> {
         Ok(s) => match &s.model {
             Some(m) if s.state != State::ModelDown => row(true, "model", &render::model(m)),
             None if s.asleep.is_some() => row(true, "model", &format!("{} is asleep; it loads when you ask", s.asleep.as_deref().unwrap_or_default())),
-            _ => row(false, "model", "none running. Choose one with: omakai model"),
+            _ => row(false, "model", "none running. Choose one with: omakai model. To set up a local one: omakai model setup"),
         },
         Err(_) => row(false, "model", "unknown while the daemon is down"),
     }

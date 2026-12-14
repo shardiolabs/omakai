@@ -7,6 +7,15 @@ The `omakai` binary: commands (`src/commands.rs`), one-shot `ask` (`src/oneshot.
 - The CLI is a client. It never decides risk or changes asking; it sends the request and shows what the daemon answers.
 - A slash command in the chat runs the matching `omakai` command (the table is in `src/tui/app.rs`), and the widget does the same. A new command should be reachable from all three.
 - A trigger is one file, `triggers/<name>.toml` in the config directory. A prompt trigger runs unattended: only the commands in its `allow` list may run, nobody is asked, and yolo does not widen the list.
+- `omakai model setup` (`src/setup.rs`) is the one command that installs things from outside: CapyCTL, a llama.cpp build, the model. Its rules:
+  - Every step looks first and does nothing when its part is there, so it can be run again at any time. `--check` changes nothing at all.
+  - Nothing is downloaded, built, started or registered without a yes. A download or a build defaults to no on an empty answer. With no terminal and no `--yes` it only checks.
+  - A download is never piped into a shell: the installer is written to a private file, then that file is run.
+  - It never installs a system package and never runs `sudo`. A missing tool is named with the command that installs it, and the step stops.
+  - llama.cpp is built from a pinned release tag whose commit is checked, never from `master`. The comment at `LLAMA_CPP_TAG` says how to move it.
+  - The engine is registered before the service is started: CapyCTL's standalone role refuses to start with no engine.
+  - `config.toml` only gains keys under `[capyctl]` that it does not have. A value the user wrote stays, and a file that would not read back as the old settings plus the new lines is not written.
+  - Everything outside the process goes through the `World` trait, and `src/setup/tests.rs` runs the whole flow against a described machine. `tests/cli.rs` runs it against stub programs on a `PATH` that holds nothing else, so a test cannot reach a real `curl`, `git` or `cmake`. Keep both true: no test may install, download or build.
 - `ask --unattended --pretend` exists for the benchmark: changes are accepted and not run. It is hidden from the help; never make it a default.
 
 Test: `cargo test -p omakai-cli`. `tests/cli.rs` runs the real binary against a fake daemon.
