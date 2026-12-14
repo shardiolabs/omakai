@@ -8,6 +8,7 @@ The OpenAI-compatible streaming client and the model sources: CapyCTL recipes, O
 - The external tools change their output between versions. CapyCTL 0.2 changed its deployment listing; both shapes are kept as fixtures in `tests/fixtures/` and both must keep parsing. When a tool's output changes, add a fixture; do not replace one.
 - Fixtures are trimmed real output with every home directory, hostname and address removed.
 - An endpoint's API key is read from a file and never logged.
+- An endpoint is a model Omakai does not start, so being chosen does not make it the running model: `Provider::answers` asks its server (`GET <base>/models`, any answer counts, two seconds at most). `probe` adopts it only when it answers and otherwise falls back to a model that is up; `active` asks again at most every `ASK_EVERY`, dropping one that went away and taking up one that came back. Without this the status said ready after a restart of the machine and the first message failed. A test's fake server must answer that `GET` apart from the model calls it scripts.
 
 Test: `cargo test -p omakai-model`. The tests use fake servers and fixture files; none may need CapyCTL, a GPU or the network.
 

@@ -50,6 +50,11 @@ async fn fake_model() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
                         }
                     }
                 };
+                // The daemon asking whether the server is there: not one of the model calls.
+                if buf.starts_with(b"GET ") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"data\":[]}").await;
+                    return;
+                }
                 bodies.lock().unwrap().push(body);
                 let reply = sse_reply("ok");
                 let head = format!(

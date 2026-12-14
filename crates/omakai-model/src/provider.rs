@@ -113,6 +113,13 @@ pub(crate) trait Provider: Send + Sync {
         true
     }
 
+    /// Whether the model's server answers right now. Asked only of a model Omakai does
+    /// not start itself: nothing else tells whether its server is there. A provider that
+    /// runs its models knows from running them.
+    async fn answers(&self, _name: &str) -> bool {
+        true
+    }
+
     /// Every model on offer, sorted by name, with plain names and `active` unset. A
     /// provider that is not installed lists nothing.
     async fn list(&self) -> Vec<RecipeInfo>;
