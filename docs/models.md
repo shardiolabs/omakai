@@ -8,6 +8,30 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
 
+## The list
+
+```
+omakai model list
+```
+
+```
+  MODEL               SOURCE   CONTEXT  SPEED   TOOLS    SIZE     STATE        ABOUT
+* inkling-2-mini      omarchy  256k     -       -        -        downloaded   Inkling 2 Mini, an Omarchy local model.
+  qwen4-35b-a3b-8gib  capyctl  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs CapyCTL, which is not installed. ...
+10 more do not fit this machine. See them with: omakai model list --all
+To use a model that needs CapyCTL, run: omakai model setup
+```
+
+The columns are the name (`*` marks the one in use), who runs it, the context size, measured tokens a second, the tool-call score from the [benchmark](benchmark.md), the download size, the state, and a description. A `-` means not known.
+
+The model in use comes first, then the recommended one, then those ready to use, then those that still need a download or setup.
+
+- **`needs setup`** means the machine can run the model, but CapyCTL, the program that runs it, is not installed or its server is not running. The description says which. `omakai model setup` fixes both; see [Install](install.md#a-local-model) for the steps by hand. `omakai model use` on such a model downloads nothing and tells you the same.
+- **Models that do not fit this machine** are counted in one line. `omakai model list --all` lists them last, each with the reason. When no model fits, they are listed anyway.
+- When no model can be used yet, the list ends with the command to run.
+
+`omakai model list --json` prints every model, one JSON object per line, neither reordered nor shortened; `needs_setup` is present only on a model that needs it.
+
 ## The recommended model
 
 Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests for your machine in `omakai model`:
@@ -19,13 +43,13 @@ Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests 
 
 The second recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
 
-Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered (`capyctl engine add <path to llama-server> --name llamacpp`).
+Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does that; by hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL the two are still listed, marked `needs setup`, and the first is still the one recommended.
 
 Which model starts when the daemon does:
 
 1. the one you chose last with `omakai model use`,
 2. else `default_recipe` under `[model]` in the configuration,
-3. else the recommended model, when it is already downloaded.
+3. else the recommended model, when it is already downloaded and nothing it needs is missing.
 
 See [Benchmark](benchmark.md) for how the models compare.
 

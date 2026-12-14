@@ -4,8 +4,8 @@
 
 - An Omarchy desktop. Omakai's tools, widget and menu entries are built for it.
 - Rust and `git`, only when building from source.
-- A model source. Any one of:
-  - [CapyCTL](https://github.com/edurdias/capyctl) running with a recipe,
+- A model. Any one of:
+  - a local model run by [CapyCTL](https://github.com/edurdias/capyctl), which `omakai model setup` sets up for you (see [A local model](#a-local-model)),
   - Omarchy's local models (`omarchy models`),
   - an OpenAI-compatible endpoint, local or remote.
 
@@ -38,6 +38,25 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 | `--no-bind` | Add no keybinding |
 | `--no-model` | Skip choosing a model at the end |
 
+## A local model
+
+One command gets a local model working:
+
+```
+omakai model setup
+```
+
+It installs CapyCTL, runs it as a service, sets up llama.cpp and offers the model recommended for your machine. It asks before each step. The installer offers it at the end.
+
+To do the same by hand, in this order:
+
+1. Install CapyCTL, 0.2.3 or later: `curl -fsSL https://edurdias.github.io/capyctl/install.sh | sh -s -- --systemd standalone`
+2. Run it as a service: `systemctl --user enable --now capyctl-standalone`
+3. Register a llama.cpp build: `capyctl engine add <path to llama-server> --name llamacpp`
+4. Download and start the model: `omakai model use qwen4-35b-a3b-8gib`
+
+Until CapyCTL is there, `omakai model list` shows Omakai's own models as `needs setup`, and `omakai doctor` says what is missing. See [Models](models.md).
+
 ## What it puts where
 
 | What | Where |
@@ -56,7 +75,7 @@ A file the installer edits only gains a marked block, and is copied to `<file>.b
 
 ## After installing
 
-- Pick a model: `omakai model`. The one recommended for your machine is marked; see [Models](models.md).
+- Pick a model: `omakai model`. The one recommended for your machine is marked; see [Models](models.md). When none can be used yet, run `omakai model setup`.
 - Optional: reach it from your phone with WhatsApp (`omakai channel add whatsapp`) or Telegram (`omakai channel add telegram --chat-id <ID>`). See [Channels](channels.md).
 
 ## Check
