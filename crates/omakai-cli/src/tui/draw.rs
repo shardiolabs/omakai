@@ -103,14 +103,17 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     }
     let roomy = header_rows > 0;
     let menu = app.menu();
+    let queue_banner = app.queue_banner();
+    let queue_rows: u16 = if queue_banner.is_some() && !approval_always_ask { 1 } else { 0 };
     // The menu never takes the whole of a small window.
-    let menu_rows = menu.as_ref().map_or(0, |m| m.items.len().min(MENU_ROWS).min(usize::from(area.height.saturating_sub(header_rows + 4))));
-    let [header, header_rule, transcript, approval_area, menu_area, rule, input, status] = Layout::vertical([
+    let menu_rows = menu.as_ref().map_or(0, |m| m.items.len().min(MENU_ROWS).min(usize::from(area.height.saturating_sub(header_rows + 4 + queue_rows))));
+    let [header, header_rule, transcript, approval_area, menu_area, queue_area, rule, input, status] = Layout::vertical([
         Constraint::Length(header_rows),
         Constraint::Length(if roomy { 1 } else { 0 }),
         Constraint::Min(1),
         Constraint::Length(prompt_rows),
         Constraint::Length(u16::try_from(menu_rows).unwrap_or(0)),
+        Constraint::Length(queue_rows),
         Constraint::Length(1),
         Constraint::Length(typed_rows),
         Constraint::Length(1),
@@ -200,13 +203,33 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Paragraph::new(menu_lines(menu, menu_area)), menu_area);
     }
 
+    if let Some(banner) = &queue_banner
+        && queue_rows > 0
+    {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                render::truncate(banner, usize::from(queue_area.width)),
+                Style::new().fg(Color::Cyan),
+            )),
+            queue_area,
+        );
+    }
+
     frame.render_widget(Block::new().borders(Borders::TOP).border_style(dim()), rule);
 
-    let typed: Vec<Line> = input_rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| Line::from(vec![Span::styled(if i == 0 { "> " } else { "  " }, dim()), Span::raw(row.clone())]))
-        .collect();
+    let show_steer_hint = app.busy() && app.input.is_empty() && app.approvals.is_empty() && app.secret_requests.is_empty();
+    let typed: Vec<Line> = if show_steer_hint {
+        vec![Line::from(vec![
+            Span::styled("> ", dim()),
+            Span::styled(render::truncate("type to steer, or /command to queue", usize::from(input.width).saturating_sub(2)), dim()),
+        ])]
+    } else {
+        input_rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| Line::from(vec![Span::styled(if i == 0 { "> " } else { "  " }, dim()), Span::raw(row.clone())]))
+            .collect()
+    };
     frame.render_widget(Paragraph::new(typed), input);
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(&app.status_line(), usize::from(status.width)), dim())), status);
 

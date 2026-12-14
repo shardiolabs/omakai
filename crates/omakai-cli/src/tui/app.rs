@@ -1852,6 +1852,32 @@ impl App {
         [format!("Omakai · {model}"), second.join(" · ")]
     }
 
+    /// One-line summary of messages steering the current turn or queued to run after it.
+    /// Shown above the input box while non-empty; clears on cancel or once drained.
+    pub fn queue_banner(&self) -> Option<String> {
+        let steers = self.pending_steers.len() + self.steer_reqs.len();
+        let queued = self.fallback_prompts.len() + self.queued_commands.len();
+        if steers == 0 && queued == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if steers > 0 {
+            parts.push(if steers == 1 { "steering: 1".into() } else { format!("steering: {steers}") });
+        }
+        if queued > 0 {
+            let preview: Vec<String> = self
+                .fallback_prompts
+                .iter()
+                .chain(self.queued_commands.iter())
+                .take(3)
+                .map(|s| render::truncate(s.trim(), 28))
+                .collect();
+            let suffix = if queued > 3 { format!(", +{}", queued - 3) } else { String::new() };
+            parts.push(format!("queued ({queued}): {}{suffix}", preview.join(", ")));
+        }
+        Some(parts.join(" · "))
+    }
+
     /// Model, state and cache use of the last call.
     pub fn status_line(&self) -> String {
         let mut parts = vec![self.model.as_ref().map_or("no model".to_string(), |m| m.recipe.clone())];
@@ -1879,6 +1905,10 @@ impl App {
         }
         if self.scroll > 0 {
             parts.push("scrolled · PgDn".into());
+        }
+        let queued = self.pending_steers.len() + self.steer_reqs.len() + self.fallback_prompts.len() + self.queued_commands.len();
+        if queued > 0 {
+            parts.push(format!("{queued} queued"));
         }
         parts.push(if self.busy() {
             "Esc stops".into()
@@ -2207,6 +2237,27 @@ mod tests {
         assert!(app.status_line().contains("context 16k/32k (50%)"), "{}", app.status_line());
         event(&mut app, 2, Event::Status { status: Status { model: None, ..status(State::ModelDown) } });
         assert!(app.status_line().starts_with("no model · model not running"));
+    }
+
+    #[test]
+    fn queue_banner_and_status_line_reflect_steers_and_queued_commands() {
+        let (mut app, id) = running();
+        assert_eq!(app.queue_banner(), None);
+        // Submitting a plain message while thinking steers the turn; a slash command queues behind it.
+        event(&mut app, id, Event::Session { session: "s1".into() });
+        let _ = type_text(&mut app, "also check memory");
+        assert_eq!(app.queue_banner().as_deref(), Some("steering: 1"));
+        assert!(app.status_line().contains("1 queued"), "{}", app.status_line());
+
+        let _ = type_text(&mut app, "/new");
+        let banner = app.queue_banner().expect("banner shown");
+        assert!(banner.contains("steering: 1") && banner.contains("queued (1): /new"), "{banner}");
+        assert!(app.status_line().contains("2 queued"), "{}", app.status_line());
+
+        // Cancelling clears both pending steers and queued commands.
+        let _ = app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.queue_banner(), None);
+        assert!(!app.status_line().contains("queued"), "{}", app.status_line());
     }
 
     #[test]
