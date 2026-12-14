@@ -168,6 +168,7 @@ async fn disconnect_mid_approval_clears_pending_and_lock_prevents_second_daemon(
                 text: "trigger approval".into(),
                 images: vec![], cwd: Some(home.path().display().to_string()),
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             }),

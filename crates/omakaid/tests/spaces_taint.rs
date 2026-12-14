@@ -257,6 +257,7 @@ impl Rig {
                     text: "go".into(),
                     images: vec![], cwd: Some(self.dir.path().display().to_string()),
                     space: Some("trip".into()),
+                    audio_path: None,
                     unattended,
                     asking,
                 },

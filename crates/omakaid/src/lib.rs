@@ -443,13 +443,13 @@ pub async fn build(config: Config) -> Result<Built> {
     }
     if let Some(ref srv) = artifact_server {
         let daemon_weak = Arc::downgrade(&daemon);
-        srv.set_ask_handler(Arc::new(move |space, text, images| {
+        srv.set_ask_handler(Arc::new(move |space, session, text, images| {
             let daemon_weak = daemon_weak.clone();
             Box::pin(async move {
                 let Some(daemon) = daemon_weak.upgrade() else {
                     return Err("daemon is shutting down".into());
                 };
-                daemon.prompt_from_web(space, text, images).await
+                daemon.prompt_from_web(space, session, text, images).await
             })
         }));
     }

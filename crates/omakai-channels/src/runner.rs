@@ -419,8 +419,11 @@ impl Runner {
         if text.is_empty() && images.is_empty() {
             return;
         }
-        let word = text.to_lowercase();
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+        let control_text = omakai_core::voice::strip_voice_prefix(text).unwrap_or(text);
+        let word_buf = omakai_core::voice::parse_voice_control(control_text)
+            .map(str::to_string)
+            .unwrap_or_else(|| control_text.to_lowercase());
+        let word = word_buf.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
 
         if let Some(running) = turn {
             if let Some(approval) = &running.asking {
@@ -662,6 +665,7 @@ impl Runner {
             images,
             cwd: std::env::var("HOME").ok(),
             space: None,
+            audio_path: None,
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly

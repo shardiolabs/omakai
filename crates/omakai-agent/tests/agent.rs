@@ -181,6 +181,7 @@ fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams
         images: vec![],
         cwd: Some("/tmp".into()),
         space: None,
+        audio_path: None,
         unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
         asking: None,
     }
@@ -464,6 +465,7 @@ async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable(
         text: text.into(),
         images: vec![], cwd: None,
         space: space.map(str::to_string),
+        audio_path: None,
         unattended: None,
         asking: None,
     };
@@ -735,7 +737,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let reply = agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "run".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "run".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -868,14 +870,14 @@ async fn model_slot_serializes_concurrent_turns_and_releases_during_tools() {
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     first_call_started.notified().await;
 
     let a2 = agent.clone();
     let t2 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     // Let t2 queue on model_slot before releasing t1's first model call.
     tokio::task::yield_now().await;
@@ -902,7 +904,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let err = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "check".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "check".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -924,7 +926,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let reply = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1012,7 +1014,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         a1.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "long".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "long".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1026,7 +1028,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let r2 = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         agent.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "quick".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "quick".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         ),
@@ -1134,7 +1136,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx1, _rx1) = tokio::sync::mpsc::channel(32);
     let Reply::Turn { session, .. } = agent1
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1168,7 +1170,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
     agent2
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1284,6 +1286,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                 text: "go".into(),
                 images: vec![], cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Never),
             },
@@ -1312,6 +1315,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: Some(omakai_core::proto::Unattended {
                         allow: vec!["tool:vault__use".into()],
                         pretend,
@@ -1364,7 +1368,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -1440,6 +1444,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 text: "nord".into(),
                 images: vec![], cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Ask),
             },
@@ -1467,6 +1472,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
                 text: "nord again".into(),
                 images: vec![], cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::ReadOnly),
             },
@@ -1580,7 +1586,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     let b = r#"{"name":"web__step","arguments":{"site":"b.example"}}"#;
     let run_as = |session: Option<String>, unattended: Option<Unattended>, asking: Asking| {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let params = PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, unattended, asking: Some(asking) };
+        let params = PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended, asking: Some(asking) };
         agent.run_turn(params, tx, CancellationToken::new())
     };
     let run = |session: Option<String>, unattended: Option<Unattended>| run_as(session, unattended, Asking::Ask);
@@ -1810,7 +1816,7 @@ mod auto {
         pub async fn turn(&self, text: &str, asking: Asking) {
             let (tx, _rx) = tokio::sync::mpsc::channel(64);
             let params =
-                PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, unattended: None, asking: Some(asking) };
+                PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: Some(asking) };
             self.agent.run_turn(params, tx, CancellationToken::new()).await.unwrap();
         }
         pub fn asked(&self) -> Vec<String> {
@@ -2022,6 +2028,7 @@ async fn a_message_sent_into_a_turn_is_never_consent_to_a_judged_step() {
             text: "what theme is on".into(),
             images: vec![], cwd: None,
             space: None,
+            audio_path: None,
             unattended: None,
             asking: Some(Asking::Auto),
         };
@@ -2075,6 +2082,7 @@ async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
             text: "check theme".into(),
             images: vec![], cwd: None,
             space: None,
+            audio_path: None,
             unattended: None,
             asking: None,
         };
@@ -2124,7 +2132,7 @@ async fn turn_beside(
 ) -> (anyhow::Result<Reply>, Vec<Event>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let params =
-        omakai_core::proto::PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, unattended: None, asking: None };
+        omakai_core::proto::PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None };
     let handle = tokio::spawn(async move { agent.run_turn(params, tx, CancellationToken::new()).await });
     let mut events = Vec::new();
     let mut on_session = Some(on_session);
@@ -2381,7 +2389,7 @@ async fn a_stopped_call_that_reports_for_itself_is_heard_and_any_other_is_droppe
             context: Arc::new(|| Box::pin(async { "date".into() })),
             space_context: None,
         });
-        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None };
+        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None };
 
         model.push(vec![Step::Calls(vec![("c1", "linger", "{}")])]);
         let cancel = CancellationToken::new();
@@ -2425,6 +2433,7 @@ async fn attached_image_reaches_model_and_channel_image_taints_session() {
                 }],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             },
@@ -2476,6 +2485,7 @@ async fn relative_image_input_path_resolves_against_params_cwd() {
                 }],
                 cwd: Some(dir.path().display().to_string()),
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             },
@@ -2555,6 +2565,7 @@ async fn tool_output_images_are_attached_to_next_model_step_and_taint_session() 
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             },
@@ -2740,6 +2751,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: None,
                 },
@@ -2803,6 +2815,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: Some(Asking::Auto),
                 },
@@ -2855,6 +2868,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: None,
                 },
@@ -2883,6 +2897,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: Some(omakai_core::proto::Unattended { allow: vec!["*".into()], pretend: true }),
                     asking: None,
                 },
@@ -2907,6 +2922,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: Some(Asking::ReadOnly),
                 },
@@ -2988,6 +3004,7 @@ async fn watermark_image_compaction_only_strips_on_compaction_trigger_and_keeps_
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             },
@@ -3180,6 +3197,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: None,
                 },
@@ -3278,6 +3296,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: None,
                 },
@@ -3301,6 +3320,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: Some(Asking::Auto),
                 },
@@ -3435,6 +3455,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: None,
                 },
@@ -3472,6 +3493,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
                     images: vec![],
                     cwd: None,
                     space: None,
+                    audio_path: None,
                     unattended: None,
                     asking: Some(Asking::Auto),
                 },
@@ -3564,6 +3586,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: None,
             },
@@ -3587,6 +3610,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: Some(Asking::Auto),
             },
@@ -3693,6 +3717,7 @@ async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking: Some(Asking::Ask),
             },
@@ -3801,6 +3826,7 @@ async fn unattended_trigger_refuses_non_shell_tools_naming_omakai() {
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: Some(Unattended { allow: vec!["tool:fs__write".into()], pretend: false }),
                 asking: None,
             },
@@ -3838,6 +3864,7 @@ async fn unattended_trigger_refuses_non_shell_tools_naming_omakai() {
                 images: vec![],
                 cwd: None,
                 space: None,
+                audio_path: None,
                 unattended: Some(Unattended { allow: vec![], pretend: true }),
                 asking: None,
             },

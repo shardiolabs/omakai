@@ -524,17 +524,20 @@ impl Daemon {
 
             // A message from the socket is the desktop's, so it only reaches a turn the
             // desktop started: never a channel's or a trigger's, which run under other rules.
-            Call::Steer { session, text } => match p.agent.steer(&session, &Origin::Desktop, text) {
-                Steer::Taken => Ok(Reply::Ok),
-                Steer::NoTurn => Err(Failure::new(
-                    "not_found",
-                    format!("Session {session} has no running turn to add this to. Send it as a new message."),
-                )),
-                Steer::Full => Err(Failure::new(
-                    "busy",
-                    format!("Session {session} has too many messages waiting for its running turn. Send it again when the turn finishes."),
-                )),
-            },
+            Call::Steer { session, text } => {
+                let text = resolve_voice_text(None, text).await?;
+                match p.agent.steer(&session, &Origin::Desktop, text) {
+                    Steer::Taken => Ok(Reply::Ok),
+                    Steer::NoTurn => Err(Failure::new(
+                        "not_found",
+                        format!("Session {session} has no running turn to add this to. Send it as a new message."),
+                    )),
+                    Steer::Full => Err(Failure::new(
+                        "busy",
+                        format!("Session {session} has too many messages waiting for its running turn. Send it again when the turn finishes."),
+                    )),
+                }
+            }
 
             Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
@@ -675,6 +678,11 @@ impl Daemon {
 
             Call::ChannelsList => Ok(Reply::Channels { channels: self.channels.get().map(|c| c.list()).unwrap_or_default() }),
 
+            Call::Transcribe(params) => {
+                let text = transcribe_params(params).await?;
+                Ok(Reply::Transcribed { text })
+            }
+
             Call::Reload => {
                 p.skills.reload()?;
                 p.mcp.reload().await?;
@@ -729,6 +737,7 @@ impl Daemon {
     pub async fn prompt_from_web(
         self: &Arc<Self>,
         space: Option<String>,
+        session: Option<String>,
         text: String,
         images: Vec<omakai_proto::ImageInput>,
     ) -> Result<(String, String), String> {
@@ -744,11 +753,12 @@ impl Daemon {
             }
         }
         let params = omakai_proto::PromptParams {
-            session: None,
+            session,
             text,
             images,
             cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
             space,
+            audio_path: None,
             unattended: None,
             asking: None,
         };
@@ -932,6 +942,7 @@ impl Daemon {
                 images: Vec::new(),
                 cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
                 space: None,
+                audio_path: None,
                 unattended: None,
                 asking,
             };
@@ -980,24 +991,35 @@ impl Daemon {
         allow_path_autodetect: bool,
     ) -> Result<Reply, Failure> {
         // Only direct Unix-socket desktop `Call::Prompt` turns may auto-attach a dropped
-        // standalone local image path (e.g. `/tmp/shot.png`, `./shot.png`, or `file:///...`).
+        // standalone local image or audio path (e.g. `/tmp/shot.png`, `./memo.ogg`, or `file:///...`).
         // Remote channels, unattended triggers, and Web Preview (`api/ask`) must never read
         // arbitrary host files from prompt text.
-        if allow_path_autodetect && matches!(origin, Origin::Desktop) && params.images.is_empty() && params.unattended.is_none() {
-            let candidate = params.text.clone();
-            let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
-            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
-                omakai_core::image::detect_image_path_in(&candidate, base_dir.as_deref())
-            })
-            .await
-            {
-                params.images.push(omakai_proto::ImageInput {
-                    path: Some(path.display().to_string()),
-                    data_base64: None,
-                    mime: None,
-                });
-                params.text.clear();
+        let audio_path = params.audio_path.take();
+        if audio_path.is_some() && !(allow_path_autodetect && matches!(origin, Origin::Desktop)) {
+            return Err(Failure::new("bad_request", "Audio file paths are only accepted from local desktop clients."));
+        }
+        if allow_path_autodetect && matches!(origin, Origin::Desktop) && params.unattended.is_none() {
+            if params.images.is_empty() && audio_path.is_none() {
+                let candidate = params.text.clone();
+                let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
+                if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                    omakai_core::image::detect_image_path_in(&candidate, base_dir.as_deref())
+                })
+                .await
+                {
+                    params.images.push(omakai_proto::ImageInput {
+                        path: Some(path.display().to_string()),
+                        data_base64: None,
+                        mime: None,
+                    });
+                    params.text.clear();
+                }
             }
+            if audio_path.is_some() || omakai_core::voice::detect_audio_path(&params.text).is_some() {
+                params.text = resolve_voice_text(audio_path.as_deref(), params.text).await?;
+            }
+        } else if let Some(raw_audio) = audio_path {
+            params.text = resolve_voice_text(Some(&raw_audio), params.text).await?;
         }
         let p = &self.parts;
         let _work = p.hub.track_work();
@@ -1248,6 +1270,7 @@ impl Daemon {
                 images: Vec::new(),
                 cwd: follow.cwd,
                 space: follow.space,
+                audio_path: None,
                 unattended: None,
                 asking: follow.asking,
             };
@@ -1289,6 +1312,43 @@ fn skills_reply(config: &Config, mut skills: Vec<omakai_proto::SkillInfo>) -> Re
 
 /// Bind the socket under an exclusive lockfile: private directory, private socket, and
 /// take over a stale file left by a crash without racing another daemon.
+async fn transcribe_params(params: omakai_proto::TranscribeParams) -> Result<String, Failure> {
+    if let Some(raw_path) = params.path {
+        let path = omakai_core::voice::normalize_audio_path(&raw_path)
+            .ok_or_else(|| Failure::new("bad_request", "Invalid audio file path."))?;
+        return omakai_core::voice::transcribe_file(None, &path)
+            .await
+            .map_err(|msg| Failure::new("transcribe_failed", msg));
+    }
+    if let Some(b64) = params.audio_base64 {
+        let bytes = omakai_core::voice::decode_base64_bounded(&b64, omakai_core::voice::MAX_AUDIO_BYTES)
+            .map_err(|msg| Failure::new("bad_request", msg))?;
+        let ext = omakai_core::voice::ext_from_mime_or_path(params.mime.as_deref(), params.filename.as_deref());
+        return omakai_core::voice::transcribe_bytes(None, &bytes, ext)
+            .await
+            .map_err(|msg| Failure::new("transcribe_failed", msg));
+    }
+    Err(Failure::new("bad_request", "Provide either an audio file `path` or `audio_base64` bytes to transcribe."))
+}
+
+async fn resolve_voice_text(audio_path: Option<&str>, text: String) -> Result<String, Failure> {
+    if let Some(raw_path) = audio_path {
+        let path = omakai_core::voice::normalize_audio_path(raw_path)
+            .ok_or_else(|| Failure::new("bad_request", "Invalid audio file path."))?;
+        let transcript = omakai_core::voice::transcribe_file(None, &path)
+            .await
+            .map_err(|msg| Failure::new("transcribe_failed", msg))?;
+        return Ok(omakai_core::voice::format_voice_inbound(&transcript, Some(&text)));
+    }
+    if let Some(path) = omakai_core::voice::detect_audio_path(&text) {
+        let transcript = omakai_core::voice::transcribe_file(None, &path)
+            .await
+            .map_err(|msg| Failure::new("transcribe_failed", msg))?;
+        return Ok(omakai_core::voice::format_voice_inbound(&transcript, None));
+    }
+    Ok(text)
+}
+
 async fn bind(socket: &Path) -> Result<(UnixListener, std::fs::File)> {
     let dir = socket.parent().context("socket path has no parent directory")?;
     std::fs::DirBuilder::new()

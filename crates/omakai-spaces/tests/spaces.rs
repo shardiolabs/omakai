@@ -856,7 +856,7 @@ async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
 
     let tmp = tempfile::tempdir().unwrap();
     let srv = ArtifactServer::start_spaces(tmp.path().join("spaces"), 0).await.unwrap();
-    srv.set_ask_handler(Arc::new(|space, text, images| {
+    srv.set_ask_handler(Arc::new(|space, _session, text, images| {
         Box::pin(async move {
             Ok((
                 "sess-1".to_string(),
@@ -975,4 +975,67 @@ async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
         assert!(html.contains("file.size > MAX_IMAGE_BYTES"), "missing file.size check");
         assert!(html.contains("await res.text()"), "missing safe text-then-JSON error parsing");
     }
+}
+
+#[tokio::test]
+async fn web_api_transcribes_voice_notes_and_answers_prompts_with_origin_checks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("fake-superwhisper");
+    omakai_testkit::write_executable(
+        &bin,
+        "#!/bin/sh\n[ \"$1\" = \"transcribe\" ] && [ -s \"$2\" ] && echo '{\"text\":\"show disk usage\"}'\n",
+    );
+    let server = ArtifactServer::start_spaces_with_transcriber(dir.path().join("spaces"), 0, Some(bin)).await.unwrap();
+    server.set_ask_handler(std::sync::Arc::new(|_space, _session, text, _images| {
+        Box::pin(async move { Ok(("s-web-1".to_string(), format!("Echo: {text}"))) })
+    }));
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    async fn post_raw(addr: std::net::SocketAddr, path: &str, headers: &str, body: &[u8]) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    // Cross-origin POST is rejected before touching the transcriber.
+    let bad = post_raw(
+        addr,
+        &format!("/t/{token}/api/transcribe?filename=note.ogg"),
+        "Origin: https://evil.example\r\nContent-Type: audio/ogg\r\n",
+        b"OggSdata",
+    )
+    .await;
+    assert!(bad.starts_with("HTTP/1.1 403 Forbidden"), "{bad}");
+
+    // Authenticated loopback POST transcribes binary audio bytes.
+    let ok = post_raw(
+        addr,
+        &format!("/t/{token}/api/transcribe?filename=note.ogg"),
+        &format!("X-Omakai-Token: {token}\r\nContent-Type: audio/ogg\r\n"),
+        b"\x4f\x67\x67\x53\x00\xff\x80fakeopus",
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+    assert!(ok.contains(r#""text":"show disk usage""#), "{ok}");
+
+    // Authenticated loopback POST /api/ask forwards the voice prompt to the desktop handler.
+    let ask_body = br#"{"text":"[Voice note] show disk usage"}"#;
+    let asked = post_raw(
+        addr,
+        &format!("/t/{token}/api/ask"),
+        &format!("X-Omakai-Token: {token}\r\nContent-Type: application/json\r\n"),
+        ask_body,
+    )
+    .await;
+    assert!(asked.starts_with("HTTP/1.1 200 OK"), "{asked}");
+    assert!(asked.contains(r#""session":"s-web-1""#) && asked.contains("Echo: [Voice note] show disk usage"), "{asked}");
 }

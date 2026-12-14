@@ -3193,3 +3193,14 @@ async fn whatsapp_audio_messages_download_transcribe_and_reject_untrusted_media_
         .expect("refusal message posted");
     assert!(contains(&last_post.1, b"unexpected host"), "{}", String::from_utf8_lossy(&last_post.1));
 }
+
+#[tokio::test]
+async fn a_spoken_voice_note_answers_a_pending_approval() {
+    let mut s = start(false);
+    s.say("[Voice note] change it");
+    let question = s.next().await;
+    assert!(question.contains("rm x"), "{question}");
+    s.say("[Voice note] Yes.");
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
+}
