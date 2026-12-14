@@ -14,7 +14,7 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 
 | Command | Does |
 |---|---|
-| `/model` | pick another model (`/model use <name>`, `/model stop`) |
+| `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
 | `/new` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/status` | what is running |

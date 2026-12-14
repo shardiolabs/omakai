@@ -20,7 +20,8 @@ import qs.Ui
 //                                          is `approval_mode` in the state (`yolo`
 //                                          alone from an older daemon)
 //   models    omakai model list --json     one RecipeInfo object per line, from
-//                                          every provider (capyctl, omarchy, endpoint)
+//                                          every provider (capyctl, omarchy, endpoint);
+//                                          `needs_setup` says what a model waits for
 //   switch    omakai model use <name>      the listed name, whichever provider runs it
 //   stop      end the `omakai ask` process; the daemon cancels its turn
 //   chat      omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai
@@ -565,6 +566,8 @@ BarWidget {
       parts.push(String(model.unfit_reason))
       return parts.join(" · ")
     }
+    // Fits this machine, but the program that runs it is missing or down.
+    if (model.needs_setup) parts.push(String(model.needs_setup))
     if (model.context_tokens) parts.push(Math.round(model.context_tokens / 1024) + "k context")
     if (model.tokens_per_second) parts.push(Math.round(model.tokens_per_second) + " tok/s")
     if (model.downloaded === false) parts.push("not downloaded")
@@ -574,6 +577,13 @@ BarWidget {
   function useModel(name) {
     if (useProc.running || String(name || "") === "") return
     modelError = ""
+    // The daemon would refuse with these same words; say them here, where they show.
+    for (var i = 0; i < models.length; i++) {
+      if (models[i].name === name && models[i].needs_setup) {
+        modelError = String(name) + " " + String(models[i].needs_setup) + ". Run: omakai model setup"
+        return
+      }
+    }
     switchingTo = String(name)
     useProc.command = cli(["model", "use", String(name)])
     useProc.running = true

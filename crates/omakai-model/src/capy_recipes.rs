@@ -93,8 +93,14 @@ impl Provider for CapyRecipes {
         "capyctl"
     }
 
+    /// Recipes are files on disk, so they are listed whether or not CapyCTL is there:
+    /// a new user must see the models Omakai ships before anything is installed.
     async fn list(&self) -> Vec<RecipeInfo> {
         self.recipes().iter().map(|r| r.info(&self.hardware, false)).collect()
+    }
+
+    async fn needs_setup(&self) -> Option<String> {
+        self.capyctl.missing().await.map(|m| m.needs().to_string())
     }
 
     /// Only our recipes: other people's deployments are left alone.
@@ -116,6 +122,11 @@ impl Provider for CapyRecipes {
         let recipe = self.recipe(name)?;
         if let Some(reason) = recipe.unfit_reason(&self.hardware) {
             bail!("The recipe {name} does not fit this machine: it {reason}.");
+        }
+        // Before the download: twenty gigabytes fetched for a model nothing can run yet
+        // would be the wrong first thing to happen to a new user.
+        if let Some(missing) = self.capyctl.missing().await {
+            bail!("{name} {}. {}. Then run `omakai model use {name}` again.", missing.needs(), missing.fix());
         }
         self.download(&recipe, progress).await
     }

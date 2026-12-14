@@ -255,6 +255,7 @@ impl Provider for Endpoints {
                     provider: self.id().into(),
                     recommended: false,
                     optional: false,
+                    needs_setup: None,
                     ..Default::default()
                 }
             })

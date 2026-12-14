@@ -4,8 +4,8 @@
 
 - An Omarchy desktop. Omakai's tools, widget and menu entries are built for it.
 - Rust and `git`, only when building from source.
-- A model source. Any one of:
-  - [CapyCTL](https://github.com/edurdias/capyctl) running with a recipe,
+- A model. Any one of:
+  - a local model run by [CapyCTL](https://github.com/edurdias/capyctl), which `omakai model setup` sets up for you (see [A local model](#a-local-model)),
   - Omarchy's local models (`omarchy models`),
   - an OpenAI-compatible endpoint, local or remote.
 
@@ -36,7 +36,27 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 | `--from-release <url-or-file>` | Install a release tarball, from an `https://` URL or a local file |
 | `--bind "<keys>"` | Use other keys for the chat (default `SUPER + ALT + O`) |
 | `--no-bind` | Add no keybinding |
-| `--no-model` | Skip choosing a model at the end |
+| `--with-capyctl` | When no model can be used yet, run `omakai model setup` without offering it first. It still asks before each of its steps |
+| `--no-model` | Skip choosing or setting up a model at the end |
+
+## A local model
+
+One command gets a local model working:
+
+```
+omakai model setup
+```
+
+It installs CapyCTL, runs it as a service, sets up llama.cpp and offers the model recommended for your machine. It asks before each step. The installer offers it at the end.
+
+To do the same by hand, in this order:
+
+1. Install CapyCTL, 0.2.3 or later: `curl -fsSL https://edurdias.github.io/capyctl/install.sh | sh -s -- --systemd standalone`
+2. Register a llama.cpp build: `capyctl engine add <path to llama-server> --name llamacpp`. This comes before the service: CapyCTL does not start with no engine.
+3. Run it as a service: `systemctl --user enable --now capyctl-standalone`
+4. Download and start the model: `omakai model use qwen4-35b-a3b-8gib`
+
+Until CapyCTL is there, `omakai model list` shows Omakai's own models as `needs setup`, and `omakai doctor` says what is missing. See [Models](models.md).
 
 ## What it puts where
 
@@ -57,6 +77,7 @@ A file the installer edits only gains a marked block, and is copied to `<file>.b
 ## After installing
 
 - Pick a model: `omakai model`. The one recommended for your machine is marked; see [Models](models.md).
+- When no model can be used yet, the installer offers to set up a local one, and `omakai model setup` does the same later: CapyCTL, a llama.cpp engine and the model, asking before each step. See [Set up a local model](models.md#set-up-a-local-model). `--check` lists what it would find missing.
 - Optional: reach it from your phone with WhatsApp (`omakai channel add whatsapp`) or Telegram (`omakai channel add telegram --chat-id <ID>`). See [Channels](channels.md).
 
 ## Check

@@ -274,9 +274,25 @@ pub fn recipe_cells(r: &RecipeInfo) -> Vec<String> {
     let unknown = || "-".to_string();
     let note = match &r.unfit_reason {
         Some(reason) => format!("does not fit: {reason}"),
-        None if r.recommended && r.description.is_empty() => "recommended for this machine".to_string(),
-        None if r.recommended => format!("recommended for this machine. {}", r.description),
-        None => r.description.clone(),
+        None => {
+            // What to know before choosing it comes before what its author wrote.
+            let mut parts = vec![];
+            if r.recommended {
+                parts.push("recommended for this machine".to_string());
+            }
+            parts.extend(r.needs_setup.clone());
+            let lead = parts.join(". ");
+            match (lead.is_empty(), r.description.is_empty()) {
+                (true, _) => r.description.clone(),
+                (false, true) => lead,
+                (false, false) => format!("{lead}. {}", r.description),
+            }
+        }
+    };
+    let state = match (&r.needs_setup, r.downloaded) {
+        (Some(_), _) => "needs setup",
+        (None, true) => "downloaded",
+        (None, false) => "not downloaded",
     };
     vec![
         format!("{} {}", if r.active { "*" } else { " " }, r.name),
@@ -286,13 +302,73 @@ pub fn recipe_cells(r: &RecipeInfo) -> Vec<String> {
         r.tokens_per_second.map_or_else(unknown, |t| format!("{t:.0} t/s")),
         r.tool_call_score.clone().unwrap_or_else(unknown),
         r.download_mib.map_or_else(unknown, size),
-        if r.downloaded { "downloaded".into() } else { "not downloaded".into() },
+        state.into(),
         note,
     ]
 }
 
 pub fn recipe_rows(recipes: &[RecipeInfo]) -> Vec<String> {
     table(&recipes.iter().map(recipe_cells).collect::<Vec<_>>())
+}
+
+/// The command a new user runs to get a local model working.
+pub const MODEL_SETUP: &str = "omakai model setup";
+
+/// A model that can be switched to now without fetching or installing anything.
+pub fn usable_now(r: &RecipeInfo) -> bool {
+    r.active || (r.unfit_reason.is_none() && r.downloaded && r.needs_setup.is_none())
+}
+
+/// The order people read models in, shared by `model list` and the picker: the one in
+/// use, the recommended one, those ready to use, those that fit but need a download or
+/// setup, and last those this machine cannot run. By name within each.
+pub fn recipe_order(recipes: &[RecipeInfo]) -> Vec<RecipeInfo> {
+    let rank = |r: &RecipeInfo| match r {
+        r if r.active => 0,
+        r if r.unfit_reason.is_some() => 4,
+        r if r.recommended => 1,
+        r if r.downloaded && r.needs_setup.is_none() => 2,
+        _ => 3,
+    };
+    let mut ordered = recipes.to_vec();
+    ordered.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    ordered
+}
+
+/// One line of `model list` as people read it; `dim` lines are set back on a terminal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListLine {
+    pub text: String,
+    pub dim: bool,
+}
+
+/// `model list` for people: a heading, the models in [`recipe_order`], and what to do
+/// next. Models this machine cannot run are counted in one line unless `all` is set;
+/// when no model fits they are listed anyway, since an empty table says nothing.
+pub fn recipe_list(recipes: &[RecipeInfo], all: bool) -> Vec<ListLine> {
+    let ordered = recipe_order(recipes);
+    let fits = |r: &RecipeInfo| r.active || r.unfit_reason.is_none();
+    let hidden = if all || !ordered.iter().any(fits) { 0 } else { ordered.iter().filter(|r| !fits(r)).count() };
+    let shown: Vec<&RecipeInfo> = ordered.iter().filter(|r| hidden == 0 || fits(r)).collect();
+
+    let heading = ["  MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"].map(String::from).to_vec();
+    let mut cells = vec![heading];
+    cells.extend(shown.iter().map(|r| recipe_cells(r)));
+    let dim = std::iter::once(true).chain(shown.iter().map(|r| r.unfit_reason.is_some()));
+    let mut lines: Vec<ListLine> = table(&cells).into_iter().zip(dim).map(|(text, dim)| ListLine { text, dim }).collect();
+
+    let mut plain = |text: String| lines.push(ListLine { text, dim: false });
+    match hidden {
+        0 => {}
+        1 => plain("1 more does not fit this machine. See it with: omakai model list --all".into()),
+        n => plain(format!("{n} more do not fit this machine. See them with: omakai model list --all")),
+    }
+    if !recipes.iter().any(usable_now) {
+        plain(format!("No model can be used yet. Set one up with: {MODEL_SETUP}"));
+    } else if shown.iter().any(|r| r.needs_setup.is_some()) {
+        plain(format!("To use a model that needs CapyCTL, run: {MODEL_SETUP}"));
+    }
+    lines
 }
 
 pub fn mcp_rows(servers: &[McpServerInfo]) -> Vec<String> {
@@ -557,6 +633,95 @@ mod tests {
         assert_eq!(recipe_rows(&[r]), ["  x  -  -  -  -  -  not downloaded  recommended for this machine. Fast."]);
         let unfit = RecipeInfo { name: "x".into(), unfit_reason: Some("needs 8 GB".into()), ..Default::default() };
         assert_eq!(recipe_rows(&[unfit]), ["  x  -  -  -  -  -  not downloaded  does not fit: needs 8 GB"]);
+    }
+
+    fn named(name: &str) -> RecipeInfo {
+        RecipeInfo { name: name.into(), downloaded: true, ..Default::default() }
+    }
+
+    fn texts(lines: &[ListLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn the_list_has_headings_as_wide_as_its_rows() {
+        let r = RecipeInfo { provider: "capyctl".into(), context_tokens: Some(32768), description: "Fast.".into(), ..named("a-long-model-name") };
+        let lines = recipe_list(&[r], false);
+        assert_eq!(
+            texts(&lines),
+            ["  MODEL              SOURCE   CONTEXT  SPEED  TOOLS  SIZE  STATE       ABOUT", "  a-long-model-name  capyctl  32k      -      -      -     downloaded  Fast."]
+        );
+        assert_eq!(lines.iter().map(|l| l.dim).collect::<Vec<_>>(), [true, false], "only the heading is set back");
+    }
+
+    #[test]
+    fn the_list_is_ordered_for_someone_choosing() {
+        let rows = [
+            RecipeInfo { unfit_reason: Some("too big".into()), ..named("a-unfit") },
+            RecipeInfo { downloaded: false, ..named("b-to-download") },
+            RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..named("c-waiting") },
+            named("e-ready"),
+            named("d-ready"),
+            RecipeInfo { recommended: true, downloaded: false, ..named("y-recommended") },
+            RecipeInfo { active: true, ..named("z-active") },
+        ];
+        let names: Vec<String> = recipe_order(&rows).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["z-active", "y-recommended", "d-ready", "e-ready", "b-to-download", "c-waiting", "a-unfit"]);
+    }
+
+    #[test]
+    fn models_that_do_not_fit_are_counted_unless_all_are_asked_for() {
+        let unfit = |name: &str| RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..named(name) };
+        let rows = [unfit("big"), named("small"), unfit("huge")];
+        let lines = recipe_list(&rows, false);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].text.starts_with("  small"));
+        assert_eq!(lines[2], ListLine { text: "2 more do not fit this machine. See them with: omakai model list --all".into(), dim: false });
+        assert_eq!(recipe_list(&rows[..2], false)[2].text, "1 more does not fit this machine. See it with: omakai model list --all");
+
+        let lines = recipe_list(&rows, true);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[2].text.starts_with("  big") && lines[2].text.ends_with("does not fit: needs 24 GB") && lines[2].dim);
+        assert!(lines[3].text.starts_with("  huge") && lines[3].dim);
+        assert!(!lines[1].dim);
+    }
+
+    #[test]
+    fn when_no_model_fits_they_are_listed_anyway() {
+        let unfit = |name: &str| RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..named(name) };
+        let lines = recipe_list(&[unfit("big"), unfit("huge")], false);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[1].text.contains("does not fit: needs 24 GB") && lines[1].dim);
+        assert_eq!(lines[3].text, "No model can be used yet. Set one up with: omakai model setup");
+        assert!(!texts(&lines).iter().any(|l| l.contains("--all")));
+    }
+
+    #[test]
+    fn a_model_that_needs_setup_says_so_and_the_list_names_the_command() {
+        let waiting = RecipeInfo {
+            needs_setup: Some("needs CapyCTL, which is not installed".into()),
+            recommended: true,
+            downloaded: false,
+            description: "Quick.".into(),
+            ..named("qwen")
+        };
+        // Something else can be used meanwhile: the line is about the model that waits.
+        let lines = recipe_list(&[waiting.clone(), named("inkling")], false);
+        assert_eq!(
+            texts(&lines),
+            [
+                "  MODEL    SOURCE  CONTEXT  SPEED  TOOLS  SIZE  STATE        ABOUT",
+                "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs CapyCTL, which is not installed. Quick.",
+                "  inkling  -       -        -      -      -     downloaded",
+                "To use a model that needs CapyCTL, run: omakai model setup",
+            ]
+        );
+        // Nothing else: one line for the new user, not two that say the same.
+        let lines = recipe_list(&[waiting], false);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].text, "No model can be used yet. Set one up with: omakai model setup");
+        // No such row shown, no such line.
+        assert_eq!(recipe_list(&[named("inkling")], false).len(), 2);
     }
 
     #[test]

@@ -375,6 +375,7 @@ impl Provider for OmarchyModels {
                     provider: self.id().into(),
                     recommended: false,
                     optional: false,
+                    needs_setup: None,
                     name: r.id,
                     ..Default::default()
                 }

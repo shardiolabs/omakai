@@ -102,6 +102,22 @@ pub fn is_not_installed(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.downcast_ref::<NotInstalled>().is_some())
 }
 
+/// The provider's program is installed, but the server it runs models through is not up.
+#[derive(Debug)]
+pub struct ServerDown(pub String);
+
+impl std::fmt::Display for ServerDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerDown {}
+
+pub fn is_server_down(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<ServerDown>().is_some())
+}
+
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     /// `capyctl`, `omarchy` or `endpoint`: shown in listings and used in `provider:name`.
@@ -121,8 +137,17 @@ pub(crate) trait Provider: Send + Sync {
     }
 
     /// Every model on offer, sorted by name, with plain names and `active` unset. A
-    /// provider that is not installed lists nothing.
+    /// provider whose models are files on disk lists them whether or not its program is
+    /// installed; one that learns its models from its program lists nothing without it.
     async fn list(&self) -> Vec<RecipeInfo>;
+
+    /// What every model of this provider waits for before it can be used, in plain words
+    /// for a listing, or `None` when nothing is known to be missing. Asked once for a
+    /// listing people read, not for the catalog a switch resolves names in: it may have
+    /// to run the provider's program.
+    async fn needs_setup(&self) -> Option<String> {
+        None
+    }
 
     /// The models of this provider that hold memory now.
     async fn up(&self) -> Result<Vec<Up>>;

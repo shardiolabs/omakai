@@ -199,6 +199,7 @@ impl Recipe {
             provider: "capyctl".into(),
             recommended: false,
             optional: self.optional,
+            needs_setup: None,
         }
     }
 }

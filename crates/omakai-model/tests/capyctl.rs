@@ -112,8 +112,24 @@ async fn management_unavailable_names_the_fix() {
     let stub = Stub::new();
     stub.flag("unavailable", "");
     let err = format!("{:#}", capyctl(&stub).list().await.unwrap_err());
-    assert!(err.contains("server role is not running"), "{err}");
-    assert!(err.contains("capyctl start server") && err.contains("capyctl start host"), "{err}");
+    assert!(err.contains("server is not running"), "{err}");
+    assert!(err.contains("omakai model setup") && err.contains("systemctl --user enable --now capyctl-standalone"), "{err}");
+}
+
+#[tokio::test]
+async fn what_is_missing_is_the_program_or_its_server_and_nothing_when_it_answers() {
+    use omakai_model::capyctl::Missing;
+    let stub = Stub::new();
+    assert_eq!(capyctl(&stub).missing().await, None);
+    stub.flag("unavailable", "");
+    assert_eq!(capyctl(&stub).missing().await, Some(Missing::Server));
+    let config = omakai_core::config::CapyctlConfig { binary: "/nonexistent/capyctl".into(), ..Default::default() };
+    assert_eq!(Capyctl::new(&config).missing().await, Some(Missing::Program));
+    // The words a listing shows, and the command each one names.
+    assert_eq!(Missing::Program.needs(), "needs CapyCTL, which is not installed");
+    assert_eq!(Missing::Server.needs(), "needs CapyCTL's server, which is not running");
+    assert!(Missing::Program.fix().contains("omakai model setup"));
+    assert!(Missing::Server.fix().contains("omakai model setup") && Missing::Server.fix().contains("capyctl-standalone"));
 }
 
 #[tokio::test]

@@ -110,6 +110,51 @@ async fn manager_works_without_capyctl() {
     assert_eq!(m.list().await.unwrap().len(), 2);
 }
 
+/// What a new user has: Omakai's recipes on disk and no CapyCTL. The recipes are listed,
+/// each saying what it waits for, and asking for one names the command to run.
+#[tokio::test]
+async fn recipes_are_listed_without_capyctl_and_say_what_they_wait_for() {
+    let mut w = world("http://127.0.0.1:1/v1");
+    w.config.capyctl.binary = "/nonexistent/capyctl".into();
+    let shipped = install_recipe("recipe-indexed", &w.dirs.share.join("recipes"));
+    let m = w.manager().await;
+
+    let list = m.list().await.unwrap();
+    assert_eq!(list.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [FAST, LONG, "tiny-indexed"]);
+    for row in &list {
+        assert_eq!(row.needs_setup.as_deref(), Some("needs CapyCTL, which is not installed"), "{}", row.name);
+        assert_eq!(row.unfit_reason, None, "the machine can run it: that is another matter");
+    }
+    // The shipped recipe is still the one to suggest, and it is never started unasked.
+    let tiny = list.iter().find(|r| r.name == "tiny-indexed").unwrap();
+    assert!(tiny.recommended && tiny.source == "shipped");
+    std::fs::write(shipped.join("model.gguf"), "").unwrap();
+    let list = m.list().await.unwrap();
+    assert!(list.iter().find(|r| r.name == "tiny-indexed").unwrap().downloaded);
+    assert_eq!(omakai_model::built_in_default(&list), None);
+    std::fs::remove_file(shipped.join("model.gguf")).unwrap();
+
+    let (out, progress) = switch(&m, "tiny-indexed").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(!err.contains("There is no model named"), "{err}");
+    assert!(err.contains("tiny-indexed needs CapyCTL, which is not installed") && err.contains("omakai model setup"), "{err}");
+    assert!(progress.is_empty() && !shipped.join("model.gguf").exists(), "nothing was downloaded for a model that cannot run yet");
+}
+
+#[tokio::test]
+async fn recipes_say_when_capyctl_is_installed_and_its_server_is_not_running() {
+    let w = world("http://127.0.0.1:1/v1");
+    let m = w.manager().await;
+    // CapyCTL answers: nothing waits, and the running model least of all.
+    assert!(m.list().await.unwrap().iter().all(|r| r.needs_setup.is_none()));
+
+    w.stub.flag("unavailable", "");
+    let list = m.list().await.unwrap();
+    let waits = |name: &str| list.iter().find(|r| r.name == name).unwrap().needs_setup.clone();
+    assert_eq!(waits(FAST).as_deref(), Some("needs CapyCTL's server, which is not running"));
+    assert_eq!(waits(LONG), None, "the model in use is not waiting for anything");
+}
+
 #[test]
 fn preferred_recipe_is_recorded_then_default() {
     let w = world("http://127.0.0.1:1/v1");
@@ -214,7 +259,9 @@ async fn capyctl_down_is_reported_before_anything_is_touched() {
     let m = w.manager().await;
     w.stub.flag("unavailable", "");
     let (out, _) = switch(&m, FAST).await;
-    assert!(format!("{:#}", out.unwrap_err()).contains("capyctl start server"));
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("needs CapyCTL's server, which is not running"), "{err}");
+    assert!(err.contains("omakai model setup") && err.contains("systemctl --user enable --now capyctl-standalone"), "{err}");
 }
 
 #[tokio::test]

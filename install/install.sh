@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Install the Omakai assistant: daemon, CLI, bar widget, menu entry and keybinding
-# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model]
+# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model|--with-capyctl]
 # omarchy:examples=install.sh | install.sh --check | install.sh --from-dir target/release
 # omarchy:requires-sudo=true
 
@@ -23,7 +23,9 @@
 #      enabled through the shell (which puts it in shell.json's bar layout)
 #   4. the Omakai entries in ~/.config/omarchy/extensions/omarchy-menu.jsonc
 #   5. a window rule and a keybinding in ~/.config/hypr/bindings.lua
-#   6. omakai doctor, then omakai model to pick and start a model
+#   6. omakai doctor, then a model: omakai model to pick one where one can be
+#      used, else the offer of omakai model setup, which sets up a local one
+#      (CapyCTL, a llama.cpp engine, the model) and asks before each of its steps
 #
 # Your files are never clobbered. A file this script edits (the menu, the
 # Hyprland bindings, shell.json) only gains a marked block or one entry, and is
@@ -65,9 +67,11 @@ RELEASE_SHA256=""
 KEYS="$DEFAULT_KEYS"
 BIND="yes"
 RUN_MODEL="yes"
+WITH_CAPYCTL="no"
 
 ASSETS=""
 MISSING=0
+MODEL_ROWS=""
 BINARIES_CHANGED=0
 WORK_DIR=""
 
@@ -95,7 +99,10 @@ Where the binaries come from:
 Desktop:
   --bind <keys>         Keys that open the chat (default: "$DEFAULT_KEYS").
   --no-bind             Do not add a keybinding.
-  --no-model            Skip 'omakai model' at the end.
+  --with-capyctl        When no model can be used yet, run 'omakai model setup' without
+                        offering it first. It still asks before each of its steps:
+                        installing CapyCTL, building llama.cpp, downloading the model.
+  --no-model            Skip choosing or setting up a model at the end.
 USAGE
 }
 
@@ -296,6 +303,7 @@ parse_args() {
       ;;
     --no-bind) BIND="no" ;;
     --no-model) RUN_MODEL="no" ;;
+    --with-capyctl) WITH_CAPYCTL="yes" ;;
     -h | --help)
       usage
       exit 0
@@ -304,6 +312,8 @@ parse_args() {
     esac
     shift
   done
+
+  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and --with-capyctl contradict each other; pass one"
 
   # The keys end up inside a Lua string and a Hyprland config line.
   [[ $KEYS =~ ^[A-Za-z0-9_:\ +]+$ && $KEYS == *+* ]] || die "--bind takes key names joined by +, for example \"SUPER + ALT + O\""
@@ -881,9 +891,39 @@ step_agents_panel() {
   bash "$apply" || warn "Omakai could not be added to the Agents panel; everything else is unaffected"
 }
 
+# Whether a model can be used, as 'omakai model setup --check' sees it. It prints
+# one row per step and changes nothing. 0: a model answers. 1: something is
+# missing. Anything else: this omakai is older than the command.
+model_check() {
+  local code=0
+  MODEL_ROWS=$("$1" model setup --check 2>/dev/null) || code=$?
+  return "$code"
+}
+
+# The model, for --check: what 'omakai model setup --check' reports.
+step_model_check() {
+  local omakai code=0
+  [[ $RUN_MODEL == "no" ]] && return 0
+  # Without the binary the first step has said what is missing.
+  omakai=$(omakai_bin omakai) || return 0
+  say "Model"
+  model_check "$omakai" || code=$?
+  case "$code" in
+  0) ok "a model can be used" ;;
+  1)
+    missing "no model can be used yet. Set one up with: omakai model setup"
+    printf '%s\n' "$MODEL_ROWS" | sed -n -e '/^ok  /s/^/           /p' -e '/^--  /s/^/           /p'
+    ;;
+  *) missing "this omakai has no 'model setup'; update it by running install.sh without --check" ;;
+  esac
+}
+
 step_first_run() {
   local omakai
-  checking && return 0
+  if checking; then
+    step_model_check
+    return 0
+  fi
   omakai=$(omakai_bin omakai) || return 0
 
   # Give a daemon that was just started a moment to open its socket.
@@ -900,15 +940,47 @@ step_first_run() {
   if [[ $RUN_MODEL == "no" ]]; then
     return 0
   fi
-  # Under 'curl | bash' stdin is the script, so the picker reads the terminal.
+  # Under 'curl | bash' stdin is the script, so questions and the picker read the terminal.
+  local terminal="no" code=0 answer=""
   if [[ -t 1 ]] && (: </dev/tty) 2>/dev/null; then
-    say ""
-    say "Choose a model (omakai model)"
-    "$omakai" model </dev/tty || warn "no model was started. Pick one later with: omakai model"
-  else
-    say ""
-    say "Pick and start a model with: omakai model"
+    terminal="yes"
   fi
+  model_check "$omakai" || code=$?
+  say ""
+  if ((code != 1)); then
+    # A model answers already (or this omakai cannot say): choosing one is all there is to do.
+    if [[ $terminal == "yes" ]]; then
+      say "Choose a model (omakai model)"
+      "$omakai" model </dev/tty || warn "no model was started. Pick one later with: omakai model"
+    else
+      say "Pick and start a model with: omakai model"
+    fi
+    return 0
+  fi
+
+  say "No model can be used yet."
+  if [[ $terminal == "no" ]]; then
+    # Nobody to ask: say what is missing, change nothing.
+    printf '%s\n' "$MODEL_ROWS" | sed -n -e '/^ok  /s/^/  /p' -e '/^--  /s/^/  /p'
+    say "Set up a local model with: omakai model setup"
+    say "Or use a model you already have: omakai model"
+    return 0
+  fi
+  if [[ $WITH_CAPYCTL == "no" ]]; then
+    say "Omakai can set up a local one: CapyCTL, a llama.cpp engine and the model for"
+    say "this machine. It asks before each step, and installs nothing where no model fits."
+    printf 'Set one up now (omakai model setup)? [Y/n] '
+    read -r answer </dev/tty || answer="n"
+    case "$answer" in
+    "" | y | Y | yes | Yes | YES) ;;
+    *)
+      say "Set one up later with: omakai model setup"
+      say "Or use a model you already have: omakai model"
+      return 0
+      ;;
+    esac
+  fi
+  "$omakai" model setup </dev/tty || warn "no model is running yet. Go on later with: omakai model setup"
 }
 
 main() {

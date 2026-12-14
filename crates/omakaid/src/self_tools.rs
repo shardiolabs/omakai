@@ -489,9 +489,11 @@ impl Tool for ModelListTool {
             .into_iter()
             .map(|r| {
                 let mark = if r.active { "*" } else { " " };
-                let fit = match &r.unfit_reason {
-                    None => "fits".to_string(),
-                    Some(why) => format!("does not fit: {why}"),
+                let fit = match (&r.unfit_reason, &r.needs_setup) {
+                    (Some(why), _) => format!("does not fit: {why}"),
+                    // Fits, and cannot be used until the user runs `omakai model setup`.
+                    (None, Some(waits)) => format!("fits, {waits} (omakai model setup)"),
+                    (None, None) => "fits".to_string(),
                 };
                 let ctx = match r.context_tokens {
                     Some(n) => format!("{}k ctx", n / 1000),

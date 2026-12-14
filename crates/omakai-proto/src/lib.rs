@@ -584,6 +584,11 @@ pub struct RecipeInfo {
     /// A recipe its author marked as never to be suggested or started unasked.
     #[serde(default)]
     pub optional: bool,
+    /// What must be set up before this model can be used, in plain words ("needs CapyCTL,
+    /// which is not installed"). Not `unfit_reason`: the machine can run it, the program
+    /// that runs it is missing or down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_setup: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -735,6 +740,19 @@ mod tests {
         assert_eq!((r.name.as_str(), r.provider.as_str()), ("fast", ""));
         let new = RecipeInfo { provider: "omarchy".into(), ..r };
         assert_eq!(serde_json::to_value(&new).unwrap()["provider"], "omarchy");
+    }
+
+    #[test]
+    fn recipe_info_says_what_needs_setting_up_only_when_something_does() {
+        let old = r#"{"name":"fast","description":"","context_tokens":null,"tokens_per_second":null,"tool_call_score":null,
+            "gpu_mib":null,"ram_mib":null,"download_mib":null,"downloaded":true,"active":false,"unfit_reason":null,"source":"user"}"#;
+        let r: RecipeInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(r.needs_setup, None);
+        // Absent when there is nothing to set up, so an older client reads what it always read.
+        assert!(serde_json::to_value(&r).unwrap().get("needs_setup").is_none());
+        let waiting = RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..r };
+        let text = serde_json::to_string(&waiting).unwrap();
+        assert_eq!(serde_json::from_str::<RecipeInfo>(&text).unwrap(), waiting);
     }
 
     #[test]

@@ -100,7 +100,7 @@ const TRIGGER_WORDS: &[(&str, &str)] = &[
     ("remove", "remove <name>"),
 ];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
-    ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart")]),
+    ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart"), ("setup", "what a local model still needs; set it up in a terminal with: omakai model setup")]),
     (
         "vault",
         &[
