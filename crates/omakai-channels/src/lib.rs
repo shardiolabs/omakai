@@ -10,6 +10,7 @@ mod multipart;
 pub mod runner;
 pub mod store;
 pub mod telegram;
+pub mod voice;
 pub mod whatsapp;
 
 pub use manager::{

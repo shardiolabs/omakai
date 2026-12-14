@@ -7,7 +7,7 @@
 //! it, and it can only write back to them.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, read_bounded};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, read_bounded, voice};
 use async_trait::async_trait;
 use omakai_proto::{Decision, ImageInput, SecretRequest};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,8 @@ pub struct WhatsApp {
     state: Mutex<State>,
     send_lock: Mutex<()>,
     live_link_sent: AtomicBool,
+    /// Optional speech-to-text executable override (for tests; defaults to `superwhisper`).
+    transcriber: Option<PathBuf>,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -83,6 +85,13 @@ pub struct MediaRef {
     pub caption: Option<String>,
 }
 
+/// An incoming voice note or audio attachment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Audio {
+    pub id: String,
+    pub mime_type: Option<String>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Message {
     pub id: String,
@@ -93,6 +102,8 @@ pub struct Message {
     pub reaction: Option<Reaction>,
     /// Image reference when `kind == "image"`.
     pub image: Option<MediaRef>,
+    /// Audio attachment metadata when `kind == "audio"`.
+    pub audio: Option<Audio>,
     pub kind: String,
 }
 
@@ -123,7 +134,19 @@ pub fn parse_updates(body: &Value) -> Batch {
                 } else {
                     None
                 };
-                batch.messages.push(Message { id: id.into(), from: from.into(), text, reaction, image, kind });
+                let audio = (kind == "audio")
+                    .then(|| {
+                        let media_id = message["audio"]["id"].as_str()?.trim();
+                        if media_id.is_empty() {
+                            return None;
+                        }
+                        Some(Audio {
+                            id: media_id.to_string(),
+                            mime_type: message["audio"]["mime_type"].as_str().map(str::to_string),
+                        })
+                    })
+                    .flatten();
+                batch.messages.push(Message { id: id.into(), from: from.into(), text, reaction, image, audio, kind });
             }
         }
     }
@@ -219,7 +242,61 @@ impl WhatsApp {
             state: Mutex::new(State { cursor, ..State::default() }),
             send_lock: Mutex::new(()),
             live_link_sent: AtomicBool::new(false),
+            transcriber: None,
         }
+    }
+
+    /// Override the speech-to-text binary used for incoming voice/audio messages (for tests).
+    pub fn with_transcriber(mut self, bin: PathBuf) -> Self {
+        self.transcriber = Some(bin);
+        self
+    }
+
+    /// Look up a WhatsApp media id (`GET /{id}`) and download its bytes with the Bearer token
+    /// only when the returned URL matches `base_url` or an HTTPS Meta media host.
+    async fn fetch_audio(&self, audio: &Audio) -> Result<(Vec<u8>, &'static str), String> {
+        if audio.id.is_empty() || !audio.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return Err("WhatsApp returned an invalid media id for the voice note.".into());
+        }
+        let meta_resp = self
+            .http
+            .get(format!("{}/{}", self.base_url, audio.id))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| format!("could not look up WhatsApp voice note: {e}"))?;
+        if !meta_resp.status().is_success() {
+            return Err(format!("WhatsApp refused voice note lookup ({})", meta_resp.status()));
+        }
+        let meta: Value = meta_resp
+            .json()
+            .await
+            .map_err(|e| format!("could not read WhatsApp media info: {e}"))?;
+        let Some(media_url) = meta["url"].as_str().filter(|s| !s.is_empty()) else {
+            return Err("WhatsApp returned no download URL for the voice note.".into());
+        };
+        if !voice::allowed_media_download_url(media_url, &self.base_url) {
+            return Err("Refused to download WhatsApp voice note from an unexpected host.".into());
+        }
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("could not build download client: {e}"))?;
+        let dl = no_redir
+            .get(media_url)
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|e| format!("could not download WhatsApp voice note: {e}"))?;
+        if !dl.status().is_success() {
+            return Err(format!("WhatsApp refused voice note download ({})", dl.status()));
+        }
+        let bytes = voice::read_bounded_bytes(dl).await?;
+        let mime = audio.mime_type.as_deref().or_else(|| meta["mime_type"].as_str());
+        let ext = voice::ext_from_mime_or_path(mime, None);
+        Ok((bytes, ext))
     }
 
     fn save(&self, cursor: &Cursor) {
@@ -444,6 +521,7 @@ impl Channel for WhatsApp {
         enum PendingInbound {
             Ready(Inbound),
             Image(MediaRef),
+            Audio(Audio),
         }
 
         let mut pending: Vec<PendingInbound> = Vec::new();
@@ -465,6 +543,9 @@ impl Channel for WhatsApp {
                 } else if let Some(image) = message.image {
                     state.last_message = Some(message.id);
                     pending.push(PendingInbound::Image(image));
+                } else if let Some(audio) = message.audio {
+                    state.last_message = Some(message.id);
+                    pending.push(PendingInbound::Audio(audio));
                 } else if let Some(reaction) = message.reaction {
                     if state.last_message.is_none() {
                         state.last_message = Some(message.id);
@@ -513,6 +594,17 @@ impl Channel for WhatsApp {
                         image_failed = true;
                     }
                 },
+                PendingInbound::Audio(audio) => match self.fetch_audio(&audio).await {
+                    Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
+                        Ok(transcript) => out.push(Inbound::text(voice::format_voice_inbound(&transcript, None))),
+                        Err(why) => {
+                            let _ = self.send(&why).await;
+                        }
+                    },
+                    Err(why) => {
+                        let _ = self.send(&why).await;
+                    }
+                },
             }
         }
         if image_failed {
@@ -521,7 +613,7 @@ impl Channel for WhatsApp {
                 .await;
         }
         if unreadable {
-            let _ = self.send("I can read text and image messages for now.").await;
+            let _ = self.send("I can read text, image, and voice messages for now.").await;
         }
         Ok(out)
     }
@@ -697,7 +789,7 @@ mod tests {
         });
         let batch = parse_updates(&body);
         assert_eq!(batch.next_offset, Some(1287));
-        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), reaction: None, image: None, kind: "text".into() });
+        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), reaction: None, image: None, audio: None, kind: "text".into() });
         assert_eq!(batch.messages[1].text, None);
         assert_eq!(batch.messages[1].reaction, None);
         assert_eq!(

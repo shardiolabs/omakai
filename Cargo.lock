@@ -1759,6 +1759,7 @@ dependencies = [
  "async-trait",
  "omakai-core",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",

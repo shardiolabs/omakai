@@ -17,5 +17,6 @@ tracing.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
