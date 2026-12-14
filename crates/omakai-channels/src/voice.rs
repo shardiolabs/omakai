@@ -5,6 +5,7 @@
 //! the temporary file immediately afterwards.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,8 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum time a single voice-note transcription may take.
 pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+static TRANSCRIBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 struct TempFileGuard(PathBuf);
 
@@ -122,10 +125,39 @@ pub async fn transcribe_bytes(bin: Option<&Path>, bytes: &[u8], ext: &str) -> Re
     write_private_temp(&path, bytes).map_err(|e| format!("could not stage audio file: {e}"))?;
     let _guard = TempFileGuard(path.clone());
 
+    // Serialize calls so concurrent voice notes do not race on `superwhisper read`.
+    let _lock = TRANSCRIBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let deadline = tokio::time::Instant::now() + TRANSCRIBE_TIMEOUT;
+
     let program = bin.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("superwhisper"));
-    let child = tokio::process::Command::new(&program)
-        .arg("transcribe")
-        .arg(&path)
+    let output = run_cmd_until(&program, &[std::ffi::OsStr::new("transcribe"), path.as_os_str()], deadline).await?;
+    if !output.status.success() {
+        return Err("Voice note could not be transcribed. Try again or send text instead.".into());
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let transcript = match parse_transcribe_stdout(&raw)? {
+        TranscribeReply::Text(t) => t,
+        TranscribeReply::Session(session_id) => poll_superwhisper_read(&program, session_id, deadline).await?,
+    };
+    if transcript.is_empty() {
+        return Err("Voice note had no recognizable speech.".into());
+    }
+    Ok(transcript)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TranscribeReply {
+    Text(String),
+    Session(u64),
+}
+
+async fn run_cmd_until(program: &Path, args: &[&std::ffi::OsStr], deadline: tokio::time::Instant) -> Result<std::process::Output, String> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("Voice note transcription timed out. Send a shorter clip or text instead.".to_string());
+    }
+    let child = tokio::process::Command::new(program)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -138,29 +170,70 @@ pub async fn transcribe_bytes(bin: Option<&Path>, bytes: &[u8], ext: &str) -> Re
                 format!("could not run audio transcriber: {e}")
             }
         })?;
-    let output = tokio::time::timeout(TRANSCRIBE_TIMEOUT, child.wait_with_output())
+    tokio::time::timeout(remaining, child.wait_with_output())
         .await
         .map_err(|_| "Voice note transcription timed out. Send a shorter clip or text instead.".to_string())?
-        .map_err(|e| format!("audio transcriber failed: {e}"))?;
-    if !output.status.success() {
-        return Err("Voice note could not be transcribed. Try again or send text instead.".into());
-    }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let transcript = extract_transcript(&raw);
-    if transcript.is_empty() {
-        return Err("Voice note had no recognizable speech.".into());
-    }
-    Ok(transcript)
+        .map_err(|e| format!("audio transcriber failed: {e}"))
 }
 
-fn extract_transcript(raw: &str) -> String {
+async fn poll_superwhisper_read(program: &Path, session_id: u64, deadline: tokio::time::Instant) -> Result<String, String> {
+    loop {
+        let output = run_cmd_until(program, &[std::ffi::OsStr::new("read")], deadline).await?;
+        if output.status.success() {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            if let Some(text) = parse_read_stdout(raw.trim(), session_id)? {
+                return Ok(text);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Voice note transcription timed out. Send a shorter clip or text instead.".to_string());
+        }
+        tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+fn parse_transcribe_stdout(raw: &str) -> Result<TranscribeReply, String> {
     if raw.starts_with('{')
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
-        && let Some(t) = v.get("text").or_else(|| v.get("transcript")).and_then(|s| s.as_str())
     {
-        return t.trim().to_string();
+        if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+            return Err("Voice note could not be transcribed. Try again or send text instead.".into());
+        }
+        if let Some(t) = v.get("text").or_else(|| v.get("transcript")).and_then(|s| s.as_str()) {
+            return Ok(TranscribeReply::Text(t.trim().to_string()));
+        }
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(true)
+            && let Some(sid) = v.get("session_id").and_then(|n| n.as_u64())
+        {
+            return Ok(TranscribeReply::Session(sid));
+        }
+        return Ok(TranscribeReply::Text(String::new()));
     }
-    raw.trim().to_string()
+    Ok(TranscribeReply::Text(raw.trim().to_string()))
+}
+
+fn parse_read_stdout(raw: &str, expected_session_id: u64) -> Result<Option<String>, String> {
+    if raw.is_empty() || raw == "null" {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(None);
+    };
+    if v.get("session_id").and_then(|n| n.as_u64()) != Some(expected_session_id) {
+        return Ok(None);
+    }
+    if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+        return Err("Voice note could not be transcribed. Try again or send text instead.".into());
+    }
+    let text = v
+        .get("text")
+        .or_else(|| v.get("raw"))
+        .or_else(|| v.get("transcript"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    Ok(Some(text))
 }
 
 fn write_private_temp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -192,9 +265,29 @@ mod tests {
     }
 
     #[test]
-    fn extract_transcript_handles_plain_and_json_output() {
-        assert_eq!(extract_transcript("  hello world \n"), "hello world");
-        assert_eq!(extract_transcript(r#"{"text": "check disk usage"}"#), "check disk usage");
+    fn extract_transcript_handles_plain_json_and_async_session_output() {
+        assert_eq!(parse_transcribe_stdout("  hello world \n").unwrap(), TranscribeReply::Text("hello world".into()));
+        assert_eq!(parse_transcribe_stdout(r#"{"text": "check disk usage"}"#).unwrap(), TranscribeReply::Text("check disk usage".into()));
+        assert_eq!(parse_transcribe_stdout(r#"{"ok":true,"session_id":42}"#).unwrap(), TranscribeReply::Session(42));
+        assert!(parse_transcribe_stdout(r#"{"error":"missing file"}"#).is_err());
+        assert_eq!(parse_read_stdout("null", 42).unwrap(), None);
+        assert_eq!(parse_read_stdout(r#"{"session_id":41,"text":"old"}"#, 42).unwrap(), None);
+        assert_eq!(parse_read_stdout(r#"{"session_id":42,"text":"what is my status?"}"#, 42).unwrap(), Some("what is my status?".into()));
+    }
+
+    #[tokio::test]
+    async fn async_session_id_polls_superwhisper_read_until_matching_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("polls");
+        let bin = dir.path().join("superwhisper");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ]; then\n  [ -s \"$2\" ] || exit 2\n  echo '{{\"ok\":true,\"session_id\":7}}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  if [ ! -f \"{}\" ]; then\n    touch \"{}\"\n    echo 'null'\n  else\n    echo '{{\"session_id\":7,\"text\":\"check my calendar\"}}'\n  fi\n  exit 0\nfi\nexit 1\n",
+            state.display(),
+            state.display()
+        );
+        omakai_testkit::write_executable(&bin, &script);
+        let text = transcribe_bytes(Some(&bin), b"OggSfakeopus", "ogg").await.unwrap();
+        assert_eq!(text, "check my calendar");
     }
 
     #[test]
