@@ -490,6 +490,9 @@ fn what_to_do_next_names_what_is_missing_first() {
 async fn capyctl_is_asked_for_its_engines() {
     assert_eq!(parse_engines(r#"{"engines":[{"profile":"vllm","host":"a"},{"profile":"llamacpp","host":"a"},{"profile":"vllm","host":"b"}]}"#), Some(vec!["llamacpp".into(), "vllm".into()]));
     assert_eq!(parse_engines(r#"[{"name":"llamacpp"}]"#), Some(vec!["llamacpp".into()]));
+    // As CapyCTL 0.2.3 really answers: the engine is called `engine`.
+    let real = r#"{"api_version":"1","engines":[{"custom":true,"deep_park":"disabled","deployments":["qwen4-35b-a3b-8gib"],"engine":"llamacpp","executable":"/opt/llama/bin/llama-server","fingerprint":{"state":"measured","version":"1.1.1"},"host":"box"}]}"#;
+    assert_eq!(parse_engines(real), Some(vec!["llamacpp".into()]));
     assert_eq!(parse_engines(r#"{"engines":[]}"#), Some(vec![]));
     assert_eq!(parse_engines("PROFILE  SOURCE\nvllm  engines.yaml\n"), None, "a table is not an answer");
 

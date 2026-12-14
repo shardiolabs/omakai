@@ -56,10 +56,14 @@ pub fn socket() -> PathBuf {
     runtime_dir().join("omakaid.sock")
 }
 
-/// Read-only files installed by the package: bundled skills and recipes.
+/// Read-only files installed with Omakai: bundled skills and recipes. The installer puts
+/// them under the data directory and tells the daemon so in its unit; a command typed in
+/// a terminal has no such setting and must find the same place by itself, or it does not
+/// see the recipes the daemon lists. A package installs them system-wide instead.
 pub fn system_share_dir() -> PathBuf {
-    env::var_os("OMAKAI_SHARE_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/share/omakai"))
+    if let Some(named) = env::var_os("OMAKAI_SHARE_DIR").filter(|p| !p.is_empty()) {
+        return PathBuf::from(named);
+    }
+    let beside_data = data_dir().join("share");
+    if beside_data.is_dir() { beside_data } else { PathBuf::from("/usr/share/omakai") }
 }
