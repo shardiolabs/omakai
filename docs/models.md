@@ -210,6 +210,8 @@ omakai model keep smart      # the default
 
 The same switch is in the widget's right-click menu. A model you stopped yourself stays stopped until you ask a question or choose one.
 
+A model that is asleep loads again when you ask something. One that could not be loaded is different: `omakai status`, `omakai doctor` and the chat say it is not running and why (its server does not answer, CapyCTL is not started), with what to run. Omakai tries again the next time you ask.
+
 ## Speed
 
 Two things make answers start quickly on a local model:

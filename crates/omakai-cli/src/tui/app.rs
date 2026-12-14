@@ -1813,6 +1813,8 @@ impl App {
         let model = match (&self.model, &self.asleep, self.state) {
             (Some(m), _, _) => format!("{} · {} context · {}", m.recipe, render::tokens(m.context_tokens), m.location),
             (None, Some(name), Some(State::Loading)) => format!("{name} · loading…"),
+            // It was tried and could not be loaded: "asleep" would promise it loads when asked.
+            (None, Some(name), Some(State::ModelDown)) => format!("{name} · not running, `omakai status` says why"),
             (None, Some(name), _) => format!("{name} · asleep, loads when you ask"),
             (None, None, None) => "not connected to the daemon".into(),
             (None, None, _) => "no model · choose one with /model".into(),
@@ -1999,6 +2001,7 @@ mod tests {
             yolo: false,
             approval_mode: Default::default(),
             asleep: None,
+            model_problem: None,
             artifacts_url: None,
             fixed_prompt_tokens: None,
         }
