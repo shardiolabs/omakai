@@ -142,6 +142,7 @@ fn status(state: State) -> Status {
         yolo: false,
         approval_mode: Default::default(),
         asleep: None,
+        model_problem: None,
         artifacts_url: None,
         fixed_prompt_tokens: None,
     }
@@ -237,6 +238,22 @@ fn status_json_is_the_protocol_status() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.stdout, encode(&status(State::Idle)));
     assert_eq!(fake.calls(), [Call::Status]);
+}
+
+#[test]
+fn a_model_that_could_not_be_loaded_is_shown_with_the_reason_not_as_asleep() {
+    let fake = Fake::start(|r| {
+        let mut s = status(State::ModelDown);
+        s.model = None;
+        s.asleep = Some("fast".into());
+        s.model_problem = Some("fast could not be loaded: CapyCTL's server role is not running. Start it with `capyctl start server`".into());
+        vec![ok(r.id, Reply::Status { status: s })]
+    });
+    for command in ["status", "doctor"] {
+        let run = fake.run(&[command]);
+        assert!(run.stdout.contains("not running. fast could not be loaded") && run.stdout.contains("capyctl start server"), "{command}: {}", run.stdout);
+        assert!(!run.stdout.contains("asleep") && !run.stdout.contains("loads when you ask"), "{command}: {}", run.stdout);
+    }
 }
 
 #[test]

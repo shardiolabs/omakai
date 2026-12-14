@@ -480,6 +480,10 @@ pub struct Status {
     /// The model that is asleep and loads on demand, when one is.
     #[serde(default)]
     pub asleep: Option<String>,
+    /// Why the model that should be running is not, when loading it failed: what the
+    /// person reads instead of "asleep" or "none running", with what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_problem: Option<String>,
     /// Loopback base URL (`http://127.0.0.1:<port>`) served by `omakaid` for Space artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts_url: Option<String>,

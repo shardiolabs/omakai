@@ -1199,6 +1199,7 @@ pub async fn doctor() -> Result<i32> {
     match &status {
         Ok(s) => match &s.model {
             Some(m) if s.state != State::ModelDown => row(true, "model", &render::model(m)),
+            None if s.model_problem.is_some() => row(false, "model", &format!("not running. {}", s.model_problem.as_deref().unwrap_or_default())),
             None if s.asleep.is_some() => row(true, "model", &format!("{} is asleep; it loads when you ask", s.asleep.as_deref().unwrap_or_default())),
             _ => {
                 // With nothing running, say which of the two it is: a model to choose, or
