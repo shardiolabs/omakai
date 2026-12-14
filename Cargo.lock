@@ -1838,6 +1838,7 @@ dependencies = [
  "omakai-core",
  "omakai-omarchy",
  "omakai-proto",
+ "omakai-testkit",
  "reqwest",
  "serde",
  "serde_json",
