@@ -460,7 +460,7 @@ impl Daemon {
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
 
             Call::ModelList => Ok(Reply::Models { models: p.models.list().await? }),
-            Call::ModelUse { name } => {
+            Call::ModelUse { name, download_ok } => {
                 let (tx, mut progress) = mpsc::channel::<SwitchProgress>(16);
                 let forward = {
                     let out = out.clone();
@@ -471,7 +471,7 @@ impl Daemon {
                         }
                     })
                 };
-                let result = p.keeper.use_recipe(&name, tx).await;
+                let result = p.keeper.use_recipe(&name, download_ok.as_deref(), tx).await;
                 let _ = forward.await;
                 p.hub.touch();
                 if result.is_ok() {

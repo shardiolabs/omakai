@@ -73,12 +73,22 @@ pub enum Call {
     /// -> `Reply::Models`
     ModelList,
     /// Switch recipe. Streams `Event::Progress`. -> `Reply::Model`
-    ModelUse { name: String },
+    ModelUse {
+        name: String,
+        /// The download command of a recipe that did not ship with Omakai, exactly as the
+        /// person read it and agreed to it in a terminal. The daemon runs such a command
+        /// only when this is the command it is about to run. Absent from every client
+        /// that cannot show the command and ask: then nothing of the kind is run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download_ok: Option<String>,
+    },
     /// Stop the running recipe. -> `Reply::Ok`
     ModelStop,
     /// Choose whether the local model sleeps while unused. -> `Reply::Status`
     ModelKeep { mode: KeepMode },
-    /// Add a recipe directory, file or git URL. -> `Reply::Models`
+    /// Add a recipe directory, file or git URL. A source holding many recipes is refused
+    /// here: the CLI adds by name itself (`omakai model add <source> <name>`), without the
+    /// daemon. Kept for clients from before that. -> `Reply::Models`
     ModelAdd { source: String },
     /// Remember an OpenAI-compatible endpoint as a model to switch to. -> `Reply::Models`
     ModelEndpointAdd(EndpointParams),
@@ -730,6 +740,18 @@ mod tests {
         assert_eq!(v["method"], "prompt");
         assert_eq!(v["params"]["text"], "hi");
         assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn model_use_from_an_older_client_agrees_to_no_download_command() {
+        let old = r#"{"id":1,"method":"model_use","params":{"name":"fast"}}"#;
+        let r: Request = serde_json::from_str(old).unwrap();
+        assert_eq!(r.call, Call::ModelUse { name: "fast".into(), download_ok: None });
+        // Written as it always was when nothing was agreed to, so an older daemon reads it.
+        assert_eq!(serde_json::to_value(&r).unwrap()["params"], serde_json::json!({"name": "fast"}));
+        let agreed = Call::ModelUse { name: "fast".into(), download_ok: Some("bash download.sh".into()) };
+        let text = serde_json::to_string(&Request { id: 2, call: agreed.clone() }).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap().call, agreed);
     }
 
     #[test]

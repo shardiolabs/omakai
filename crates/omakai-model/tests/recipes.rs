@@ -5,7 +5,7 @@ use omakai_model::recipe::{Dirs, Hardware, Recipe, discover, parse_mib, yaml_sca
 use std::path::Path;
 
 fn dirs(root: &Path) -> Dirs {
-    Dirs { config: root.join("config"), data: root.join("data"), share: root.join("share") }
+    Dirs { config: root.join("config"), data: root.join("data"), share: root.join("share"), cache: root.join("cache") }
 }
 
 #[test]
@@ -17,8 +17,10 @@ fn recipe_without_index_reads_deployment_yaml() {
     assert_eq!(r.gpu_mib, Some(7850));
     assert_eq!(r.ram_mib, Some(13 * 1024));
     assert!(r.manifest.is_some());
-    // The rest is unknown.
-    assert_eq!(r.description, "");
+    // Without an index, the comment that opens the deployment says what it is.
+    assert!(r.description.starts_with("Inkling 2 Mini (26.4B looped MoE, 3.4B active) on llama.cpp"), "{}", r.description);
+    assert!(r.description.chars().count() <= 163, "{}", r.description);
+    assert_eq!(r.weights, omakai_model::recipe::Weights::ByHand("Inkling-2-Mini-GGUF".into()));
     assert_eq!((r.tokens_per_second, r.tool_call_score.clone(), r.download_mib), (None, None, None));
     assert!(r.downloaded());
 

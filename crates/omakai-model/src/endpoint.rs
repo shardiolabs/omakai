@@ -279,7 +279,7 @@ impl Provider for Endpoints {
         client.get(url).send().await.is_ok()
     }
 
-    async fn prepare(&self, name: &str, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+    async fn prepare(&self, name: &str, _download_ok: Option<&str>, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
         self.find(name).map(|_| ())
     }
 

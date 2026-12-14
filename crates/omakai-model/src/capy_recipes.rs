@@ -1,8 +1,8 @@
 //! CapyCTL recipes as a model provider: a recipe is a deployment CapyCTL starts and stops.
 
 use crate::capyctl::{Capyctl, Deployment};
-use crate::provider::{FALLBACK_CONTEXT, KeySource, Provider, Serving, Up, say};
-use crate::recipe::{Dirs, Hardware, Recipe, discover};
+use crate::provider::{FALLBACK_CONTEXT, KeySource, Provider, Serving, Up, is_timed_out, say};
+use crate::recipe::{Dirs, Hardware, Recipe, Weights, discover};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use omakai_core::{Config, SwitchProgress};
@@ -44,9 +44,17 @@ impl CapyRecipes {
         }
     }
 
-    async fn download(&self, recipe: &Recipe, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+    async fn download(&self, recipe: &Recipe, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
         if recipe.downloaded() {
             return Ok(());
+        }
+        // A recipe from anywhere but Omakai's own package brings a command nobody here
+        // has read. It runs only when the person was shown exactly this command and
+        // agreed, which the CLI does in a terminal; a picker, the bar or a wake cannot.
+        if let Some(command) = recipe.unread_download()
+            && download_ok != Some(command)
+        {
+            bail!("{}", recipe.download_refusal(command));
         }
         let missing = recipe.check_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let Some(command) = &recipe.download_command else {
@@ -118,7 +126,7 @@ impl Provider for CapyRecipes {
         Ok(self.reach(&self.recipe(name)?, &self.capyctl.list().await?))
     }
 
-    async fn prepare(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+    async fn prepare(&self, name: &str, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
         let recipe = self.recipe(name)?;
         if let Some(reason) = recipe.unfit_reason(&self.hardware) {
             bail!("The recipe {name} does not fit this machine: it {reason}.");
@@ -128,7 +136,7 @@ impl Provider for CapyRecipes {
         if let Some(missing) = self.capyctl.missing().await {
             bail!("{name} {}. {}. Then run `omakai model use {name}` again.", missing.needs(), missing.fix());
         }
-        self.download(&recipe, progress).await
+        self.download(&recipe, download_ok, progress).await
     }
 
     async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
@@ -138,8 +146,18 @@ impl Provider for CapyRecipes {
             say(progress, "start", format!("Registered {name} with CapyCTL.")).await;
         }
         if !deployments.iter().any(|d| d.name == name && d.is_ready()) {
-            say(progress, "start", format!("Starting {name}. Loading a model can take a minute.")).await;
-            self.capyctl.start(name).await?;
+            let fetching = if recipe.weights == Weights::Capyctl { " CapyCTL downloads the model first if it is not there yet, which can take much longer." } else { "" };
+            say(progress, "start", format!("Starting {name}. Loading a model can take a minute.{fetching}")).await;
+            if let Err(e) = self.capyctl.start(name).await {
+                // The first start of such a recipe is a download of many gigabytes, which
+                // the time given to a start is not meant to cover.
+                if recipe.weights == Weights::Capyctl && is_timed_out(&e) {
+                    return Err(e.context(format!(
+                        "CapyCTL may still be downloading the model for {name}, as it does the first time. Run `omakai model use {name}` again later; `capyctl status deployment {name}` shows how far it is"
+                    )));
+                }
+                return Err(e);
+            }
         }
         Ok(self.reach(&recipe, &deployments))
     }

@@ -342,32 +342,110 @@ pub struct ListLine {
     pub dim: bool,
 }
 
-/// `model list` for people: a heading, the models in [`recipe_order`], and what to do
-/// next. Models this machine cannot run are counted in one line unless `all` is set;
-/// when no model fits they are listed anyway, since an empty table says nothing.
-pub fn recipe_list(recipes: &[RecipeInfo], all: bool) -> Vec<ListLine> {
+impl ListLine {
+    fn plain(text: String) -> Self {
+        Self { text, dim: false }
+    }
+}
+
+/// A table of models as people read it, shared by `model list` and `model browse`: the
+/// heading, then the models in [`recipe_order`]. Models this machine cannot run are
+/// counted in one line naming `see_all` unless `all` is set; when no model fits they are
+/// listed anyway, since an empty table says nothing.
+fn model_table(recipes: &[RecipeInfo], all: bool, heading: &[&str], cells: impl Fn(&RecipeInfo) -> Vec<String>, see_all: &str) -> Vec<ListLine> {
     let ordered = recipe_order(recipes);
     let fits = |r: &RecipeInfo| r.active || r.unfit_reason.is_none();
     let hidden = if all || !ordered.iter().any(fits) { 0 } else { ordered.iter().filter(|r| !fits(r)).count() };
     let shown: Vec<&RecipeInfo> = ordered.iter().filter(|r| hidden == 0 || fits(r)).collect();
 
-    let heading = ["  MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"].map(String::from).to_vec();
-    let mut cells = vec![heading];
-    cells.extend(shown.iter().map(|r| recipe_cells(r)));
+    let mut rows = vec![heading.iter().map(|h| h.to_string()).collect()];
+    rows.extend(shown.iter().map(|r| cells(r)));
     let dim = std::iter::once(true).chain(shown.iter().map(|r| r.unfit_reason.is_some()));
-    let mut lines: Vec<ListLine> = table(&cells).into_iter().zip(dim).map(|(text, dim)| ListLine { text, dim }).collect();
-
-    let mut plain = |text: String| lines.push(ListLine { text, dim: false });
+    let mut lines: Vec<ListLine> = table(&rows).into_iter().zip(dim).map(|(text, dim)| ListLine { text, dim }).collect();
     match hidden {
         0 => {}
-        1 => plain("1 more does not fit this machine. See it with: omakai model list --all".into()),
-        n => plain(format!("{n} more do not fit this machine. See them with: omakai model list --all")),
+        1 => lines.push(ListLine::plain(format!("1 more does not fit this machine. See it with: {see_all}"))),
+        n => lines.push(ListLine::plain(format!("{n} more do not fit this machine. See them with: {see_all}"))),
     }
+    lines
+}
+
+/// The command that shows recipes Omakai does not ship.
+pub const MODEL_BROWSE: &str = "omakai model browse";
+
+/// `model list` for people: a heading, the models in [`recipe_order`], and what to do
+/// next. Models this machine cannot run are counted in one line unless `all` is set.
+pub fn recipe_list(recipes: &[RecipeInfo], all: bool) -> Vec<ListLine> {
+    let heading = ["  MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"];
+    let mut lines = model_table(recipes, all, &heading, recipe_cells, "omakai model list --all");
     if !recipes.iter().any(usable_now) {
-        plain(format!("No model can be used yet. Set one up with: {MODEL_SETUP}"));
-    } else if shown.iter().any(|r| r.needs_setup.is_some()) {
-        plain(format!("To use a model that needs CapyCTL, run: {MODEL_SETUP}"));
+        lines.push(ListLine::plain(format!("No model can be used yet. Set one up with: {MODEL_SETUP}")));
+    } else if recipes.iter().any(|r| r.needs_setup.is_some() && (all || r.active || r.unfit_reason.is_none())) {
+        lines.push(ListLine::plain(format!("To use a model that needs CapyCTL, run: {MODEL_SETUP}")));
     }
+    // Someone who has added a recipe knows where they come from; the others are told.
+    if !recipes.iter().any(|r| r.provider == "capyctl" && matches!(r.source.as_str(), "user" | "community")) {
+        lines.push(ListLine::plain(format!("Find more models with: {MODEL_BROWSE}")));
+    }
+    lines
+}
+
+/// One recipe a source offers, for `model browse`: the row of the model list it would
+/// become, and what only an offer has.
+pub struct Offered<'a> {
+    pub info: &'a RecipeInfo,
+    pub engine: Option<&'a str>,
+    /// A recipe of this name is in the model list already.
+    pub in_list: bool,
+}
+
+fn offered_cells(o: &Offered) -> Vec<String> {
+    let r = o.info;
+    let unknown = || "-".to_string();
+    let memory = match (r.gpu_mib, r.ram_mib) {
+        (Some(gpu), Some(ram)) => format!("{} GPU, {} RAM", size(gpu), size(ram)),
+        (Some(gpu), None) => format!("{} GPU", size(gpu)),
+        (None, Some(ram)) => format!("{} RAM", size(ram)),
+        (None, None) => "not stated".into(),
+    };
+    let state = match (&r.unfit_reason, &r.needs_setup) {
+        _ if o.in_list => "in your list",
+        (Some(_), _) => "does not fit",
+        (None, Some(needs)) if needs.contains("engine") => "needs engine",
+        (None, Some(_)) => "needs setup",
+        (None, None) => "can be added",
+    };
+    let about = match (&r.unfit_reason, &r.needs_setup) {
+        (Some(reason), _) => format!("does not fit: {reason}"),
+        // Without CapyCTL every row would open with the same words: the state says it,
+        // and one line under the table names the command.
+        (None, Some(needs)) if !needs.contains("engine") => r.description.clone(),
+        (None, Some(needs)) if r.description.is_empty() => needs.clone(),
+        (None, Some(needs)) => format!("{needs}. {}", r.description),
+        (None, None) => r.description.clone(),
+    };
+    vec![format!("  {}", r.name), o.engine.map_or_else(unknown, str::to_string), r.context_tokens.map_or_else(unknown, tokens), memory, state.into(), about]
+}
+
+/// `model browse` for people: where the recipes are from, the same table and order as
+/// `model list`, `notes` (what was skipped or could not be updated), and last the line
+/// that says how to add one. `source` is as the person would type it; `again` is the
+/// command that gave this listing.
+pub fn offer_list(offers: &[Offered], all: bool, source: &str, again: &str, notes: &[String]) -> Vec<ListLine> {
+    if offers.is_empty() {
+        let mut lines = vec![ListLine::plain(format!("No recipe in {source} matches. See them all with: {MODEL_BROWSE} {source}"))];
+        lines.extend(notes.iter().cloned().map(ListLine::plain));
+        return lines;
+    }
+    let recipes: Vec<RecipeInfo> = offers.iter().map(|o| o.info.clone()).collect();
+    let by_name = |r: &RecipeInfo| offers.iter().find(|o| o.info.name == r.name).map(offered_cells).unwrap_or_default();
+    let mut lines = vec![ListLine { text: format!("Recipes in {source}. None is measured by Omakai."), dim: true }];
+    lines.extend(model_table(&recipes, all, &["  MODEL", "ENGINE", "CONTEXT", "MEMORY", "STATE", "ABOUT"], by_name, &format!("{again} --all")));
+    if recipes.iter().any(|r| r.unfit_reason.is_none() && r.needs_setup.as_deref().is_some_and(|n| n.contains("CapyCTL") && !n.contains("engine"))) {
+        lines.push(ListLine::plain(format!("These need CapyCTL. Set it up with: {MODEL_SETUP}")));
+    }
+    lines.extend(notes.iter().cloned().map(ListLine::plain));
+    lines.push(ListLine::plain(format!("Add one with: omakai model add {source} <NAME>")));
     lines
 }
 
@@ -649,9 +727,13 @@ mod tests {
         let lines = recipe_list(&[r], false);
         assert_eq!(
             texts(&lines),
-            ["  MODEL              SOURCE   CONTEXT  SPEED  TOOLS  SIZE  STATE       ABOUT", "  a-long-model-name  capyctl  32k      -      -      -     downloaded  Fast."]
+            [
+                "  MODEL              SOURCE   CONTEXT  SPEED  TOOLS  SIZE  STATE       ABOUT",
+                "  a-long-model-name  capyctl  32k      -      -      -     downloaded  Fast.",
+                "Find more models with: omakai model browse"
+            ]
         );
-        assert_eq!(lines.iter().map(|l| l.dim).collect::<Vec<_>>(), [true, false], "only the heading is set back");
+        assert_eq!(lines.iter().map(|l| l.dim).collect::<Vec<_>>(), [true, false, false], "only the heading is set back");
     }
 
     #[test]
@@ -674,13 +756,13 @@ mod tests {
         let unfit = |name: &str| RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..named(name) };
         let rows = [unfit("big"), named("small"), unfit("huge")];
         let lines = recipe_list(&rows, false);
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[1].text.starts_with("  small"));
         assert_eq!(lines[2], ListLine { text: "2 more do not fit this machine. See them with: omakai model list --all".into(), dim: false });
         assert_eq!(recipe_list(&rows[..2], false)[2].text, "1 more does not fit this machine. See it with: omakai model list --all");
 
         let lines = recipe_list(&rows, true);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines[2].text.starts_with("  big") && lines[2].text.ends_with("does not fit: needs 24 GB") && lines[2].dim);
         assert!(lines[3].text.starts_with("  huge") && lines[3].dim);
         assert!(!lines[1].dim);
@@ -690,7 +772,7 @@ mod tests {
     fn when_no_model_fits_they_are_listed_anyway() {
         let unfit = |name: &str| RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..named(name) };
         let lines = recipe_list(&[unfit("big"), unfit("huge")], false);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines[1].text.contains("does not fit: needs 24 GB") && lines[1].dim);
         assert_eq!(lines[3].text, "No model can be used yet. Set one up with: omakai model setup");
         assert!(!texts(&lines).iter().any(|l| l.contains("--all")));
@@ -714,14 +796,71 @@ mod tests {
                 "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs CapyCTL, which is not installed. Quick.",
                 "  inkling  -       -        -      -      -     downloaded",
                 "To use a model that needs CapyCTL, run: omakai model setup",
+                "Find more models with: omakai model browse",
             ]
         );
-        // Nothing else: one line for the new user, not two that say the same.
+        // Nothing else about setup: one line for the new user, not two that say the same.
         let lines = recipe_list(&[waiting], false);
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[2].text, "No model can be used yet. Set one up with: omakai model setup");
         // No such row shown, no such line.
-        assert_eq!(recipe_list(&[named("inkling")], false).len(), 2);
+        assert!(!texts(&recipe_list(&[named("inkling")], false)).iter().any(|l| l.contains("setup")));
+    }
+
+    #[test]
+    fn where_more_models_come_from_is_said_until_one_was_added() {
+        let last = |rows: &[RecipeInfo]| recipe_list(rows, false).last().map(|l| l.text.clone()).unwrap_or_default();
+        let shipped = RecipeInfo { provider: "capyctl".into(), source: "shipped".into(), ..named("qwen") };
+        assert_eq!(last(std::slice::from_ref(&shipped)), "Find more models with: omakai model browse");
+        // Omarchy's models and endpoints are not recipes someone went looking for.
+        let omarchy = RecipeInfo { provider: "omarchy".into(), source: "omarchy".into(), ..named("local") };
+        assert_eq!(last(&[shipped.clone(), omarchy]), "Find more models with: omakai model browse");
+        for source in ["community", "user"] {
+            let added = RecipeInfo { provider: "capyctl".into(), source: source.into(), ..named("gemma") };
+            assert!(!last(&[shipped.clone(), added]).contains("browse"), "{source}");
+        }
+    }
+
+    #[test]
+    fn offers_use_the_table_and_order_of_the_model_list() {
+        let info = |name: &str| RecipeInfo { provider: "capyctl".into(), source: "community".into(), ..named(name) };
+        let fits = RecipeInfo { context_tokens: Some(32768), gpu_mib: Some(6656), ram_mib: Some(16384), description: "Small.".into(), ..info("b-fits") };
+        let engine = RecipeInfo { downloaded: false, needs_setup: Some("needs the engine `vllm`, which is not registered with CapyCTL".into()), ..info("a-needs-engine") };
+        let big = RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..info("c-big") };
+        let had = RecipeInfo { gpu_mib: Some(512), ..info("d-had") };
+        let offers = |rows: &'static [RecipeInfo]| -> Vec<Offered<'static>> {
+            rows.iter().map(|info| Offered { info, engine: Some(if info.name == "a-needs-engine" { "vllm" } else { "llamacpp" }), in_list: info.name == "d-had" }).collect()
+        };
+        let rows: &'static [RecipeInfo] = Vec::leak(vec![engine, fits, big, had]);
+
+        let lines = offer_list(&offers(rows), false, "URL", "omakai model browse URL --engine x", &["A note.".into()]);
+        assert_eq!(
+            texts(&lines),
+            [
+                "Recipes in URL. None is measured by Omakai.",
+                "  MODEL           ENGINE    CONTEXT  MEMORY                 STATE         ABOUT",
+                "  b-fits          llamacpp  32k      6.5 GB GPU, 16 GB RAM  can be added  Small.",
+                "  d-had           llamacpp  -        512 MB GPU             in your list",
+                "  a-needs-engine  vllm      -        not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL",
+                "1 more does not fit this machine. See it with: omakai model browse URL --engine x --all",
+                "A note.",
+                "Add one with: omakai model add URL <NAME>",
+            ]
+        );
+        assert_eq!(lines.iter().map(|l| l.dim).collect::<Vec<_>>(), [true, true, false, false, false, false, false, false]);
+
+        let lines = offer_list(&offers(rows), true, "URL", "omakai model browse URL", &[]);
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[5], ListLine { text: "  c-big           llamacpp  -        not stated             does not fit  does not fit: needs 24 GB".into(), dim: true });
+        assert_eq!(lines[6].text, "Add one with: omakai model add URL <NAME>");
+
+        // Without CapyCTL the command that sets it up is named once.
+        let waiting: &'static [RecipeInfo] =
+            Vec::leak(vec![RecipeInfo { downloaded: false, needs_setup: Some("needs CapyCTL, which is not installed".into()), ..info("w") }]);
+        let lines = offer_list(&offers(waiting), false, "URL", "omakai model browse URL", &[]);
+        assert_eq!(texts(&lines)[2..], ["  w      llamacpp  -        not stated  needs setup", "These need CapyCTL. Set it up with: omakai model setup", "Add one with: omakai model add URL <NAME>"]);
+
+        assert_eq!(texts(&offer_list(&[], false, "URL", "omakai model browse URL --match x", &[])), ["No recipe in URL matches. See them all with: omakai model browse URL"]);
     }
 
     #[test]

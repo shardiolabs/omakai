@@ -74,6 +74,13 @@ pub trait ModelManager: Send + Sync {
     /// Switch to `recipe`: download if needed, stop the current one, start, run a tool-call
     /// check, and go back to the previous recipe if the check fails.
     async fn use_recipe(&self, recipe: &str, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel>;
+    /// [`ModelManager::use_recipe`] for a person who was shown `download_ok`, the download
+    /// command of a recipe that did not ship with Omakai, and agreed to it. Only that
+    /// command may then run; without it such a command is never run, and the switch says
+    /// how to agree. A manager that downloads nothing of the kind need not override this.
+    async fn use_recipe_allowing(&self, recipe: &str, _download_ok: Option<&str>, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
+        self.use_recipe(recipe, progress).await
+    }
     async fn stop(&self) -> Result<()>;
     /// Register a recipe from a directory, file or git URL.
     async fn add(&self, source: &str) -> Result<()>;
