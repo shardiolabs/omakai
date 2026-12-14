@@ -321,20 +321,151 @@ fn model_list_json_is_one_recipe_per_line() {
     assert_eq!(fake.calls(), [Call::ModelList]);
 }
 
+/// The new field is only there when something needs setting up, and comes through as it is.
 #[test]
-fn model_list_shows_markers_and_why_a_recipe_does_not_fit() {
+fn model_list_json_carries_what_needs_setup_and_nothing_else_new() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: new_machine() })]);
+    let run = fake.run(&["model", "list", "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    // Every model, one per line, in the daemon's order: no heading, nothing left out.
+    assert_eq!(lines::<RecipeInfo>(&run.stdout), new_machine());
+    let rows = lines::<serde_json::Value>(&run.stdout);
+    assert_eq!(rows[2]["needs_setup"], "needs CapyCTL, which is not installed");
+    assert!(rows[0].get("needs_setup").is_none(), "{}", rows[0]);
+    let known = [
+        "name", "description", "context_tokens", "tokens_per_second", "tool_call_score", "gpu_mib", "ram_mib", "download_mib", "downloaded", "active",
+        "unfit_reason", "source", "provider", "recommended", "optional",
+    ];
+    let mut keys: Vec<&str> = rows[0].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut known = known.to_vec();
+    known.sort_unstable();
+    assert_eq!(keys, known);
+}
+
+/// What `omakai model list` answers on a machine that just got Omakai: Omarchy's models,
+/// most of which it cannot run, and Omakai's own recipes waiting for CapyCTL.
+fn new_machine() -> Vec<RecipeInfo> {
+    let omarchy = |name: &str, unfit: Option<&str>| RecipeInfo {
+        name: name.into(),
+        description: format!("{name}, an Omarchy local model."),
+        context_tokens: Some(262144),
+        downloaded: unfit.is_none(),
+        unfit_reason: unfit.map(str::to_string),
+        source: "omarchy".into(),
+        provider: "omarchy".into(),
+        ..Default::default()
+    };
+    let recipe = |name: &str, about: &str, recommended: bool| RecipeInfo {
+        name: name.into(),
+        description: about.into(),
+        context_tokens: Some(32768),
+        tokens_per_second: Some(40.0),
+        download_mib: Some(20285),
+        source: "shipped".into(),
+        provider: "capyctl".into(),
+        recommended,
+        optional: !recommended,
+        needs_setup: Some("needs CapyCTL, which is not installed".into()),
+        ..Default::default()
+    };
+    vec![
+        omarchy("big-one", Some("runtime vllm can't run on this GPU")),
+        omarchy("inkling-mini", None),
+        recipe("qwen4-35b-a3b-8gib", "Qwen4 35B-A3B for an 8 GB NVIDIA GPU.", true),
+        recipe("gemma4-26b-8gib", "Optional. Gemma 4 26B-A4B.", false),
+        omarchy("huge-one", Some("runtime vllm can't run on this GPU")),
+    ]
+}
+
+#[test]
+fn model_list_has_headings_and_shows_what_is_in_use_first() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
     let run = fake.run(&["model", "list"]);
     assert_eq!(run.code, 0);
     let rows: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(rows.len(), 2, "{}", run.stdout);
-    assert!(rows[0].starts_with("* fast"), "{}", rows[0]);
-    for part in ["capyctl", "32k", "45 t/s", "28/30", "downloaded", "Small and quick"] {
-        assert!(rows[0].contains(part), "missing {part}: {}", rows[0]);
+    assert_eq!(rows.len(), 3, "{}", run.stdout);
+    assert_eq!(rows[0].split_whitespace().collect::<Vec<_>>(), ["MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"]);
+    // Each heading sits over its column.
+    for (heading, cell) in [("SOURCE", "capyctl"), ("CONTEXT", "32k"), ("SPEED", "45 t/s"), ("TOOLS", "28/30"), ("STATE", "downloaded"), ("ABOUT", "Small and quick")] {
+        assert_eq!(rows[0].find(heading), rows[1].find(cell), "{heading}:\n{}", run.stdout);
     }
-    assert!(rows[1].starts_with("  max"), "{}", rows[1]);
-    assert!(rows[1].contains("omarchy") && rows[1].contains("300k"), "{}", rows[1]);
-    assert!(rows[1].contains("needs 24 GB of GPU memory"), "{}", rows[1]);
+    assert!(rows[1].starts_with("* fast"), "{}", rows[1]);
+    // The one that does not fit is counted, not listed; not a terminal, so nothing is dimmed.
+    assert_eq!(rows[2], "1 more does not fit this machine. See it with: omakai model list --all");
+    assert!(!run.stdout.contains('\u{1b}'), "{}", run.stdout);
+}
+
+#[test]
+fn model_list_all_adds_the_models_that_do_not_fit_with_the_reason() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
+    let run = fake.run(&["model", "list", "--all"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 3, "{}", run.stdout);
+    assert!(rows[1].starts_with("* fast"), "{}", rows[1]);
+    assert!(rows[2].starts_with("  max"), "{}", rows[2]);
+    assert!(rows[2].contains("omarchy") && rows[2].contains("300k"), "{}", rows[2]);
+    assert!(rows[2].ends_with("does not fit: needs 24 GB of GPU memory"), "{}", rows[2]);
+}
+
+#[test]
+fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: new_machine() })]);
+    let run = fake.run(&["model", "list"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    let names: Vec<&str> = rows[1..4].iter().map(|r| r.split_whitespace().next().unwrap()).collect();
+    assert_eq!(names, ["qwen4-35b-a3b-8gib", "inkling-mini", "gemma4-26b-8gib"], "recommended, ready, then waiting:\n{}", run.stdout);
+    assert!(rows[1].contains("needs setup") && rows[1].contains("recommended for this machine. needs CapyCTL, which is not installed. Qwen4"), "{}", rows[1]);
+    assert!(rows[2].contains("downloaded") && !rows[2].contains("needs"), "{}", rows[2]);
+    assert_eq!(
+        rows[4..],
+        ["2 more do not fit this machine. See them with: omakai model list --all", "To use a model that needs CapyCTL, run: omakai model setup"],
+        "{}",
+        run.stdout
+    );
+
+    let run = fake.run(&["model", "list", "--all"]);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 7, "{}", run.stdout);
+    assert!(rows[4].starts_with("  big-one") && rows[5].starts_with("  huge-one"), "{}", run.stdout);
+    assert_eq!(rows[6], "To use a model that needs CapyCTL, run: omakai model setup");
+}
+
+#[test]
+fn model_list_with_nothing_to_use_yet_ends_with_what_a_new_user_does() {
+    // Only Omakai's recipes, waiting for CapyCTL.
+    let waiting: Vec<RecipeInfo> = new_machine().into_iter().filter(|r| r.provider == "capyctl").collect();
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: waiting.clone() })]);
+    let run = fake.run(&["model", "list"]);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 4, "{}", run.stdout);
+    assert_eq!(rows[3], "No model can be used yet. Set one up with: omakai model setup");
+
+    // Nothing fits at all: the models are listed anyway, with the reason, and the same line.
+    let unfit: Vec<RecipeInfo> = new_machine().into_iter().filter(|r| r.unfit_reason.is_some()).collect();
+    let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: unfit.clone() })]);
+    let run = fake.run(&["model", "list"]);
+    let rows: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(rows.len(), 4, "{}", run.stdout);
+    assert!(rows[1].starts_with("  big-one") && rows[1].contains("does not fit: runtime vllm"), "{}", rows[1]);
+    assert!(rows[2].starts_with("  huge-one"), "{}", rows[2]);
+    assert_eq!(rows[3], "No model can be used yet. Set one up with: omakai model setup");
+
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: vec![] })]);
+    let run = fake.run(&["model", "list"]);
+    assert_eq!(run.stdout.trim(), "No models found. Set one up with: omakai model setup, or add a recipe with: omakai model add <dir-or-url>");
+}
+
+#[test]
+fn model_use_of_a_recipe_that_needs_capyctl_says_what_to_run() {
+    // The daemon's own words for a recipe whose program is missing: shown as they are.
+    let message = "qwen4-35b-a3b-8gib needs CapyCTL, which is not installed. Set it up with: omakai model setup. Then run `omakai model use qwen4-35b-a3b-8gib` again.";
+    let fake = Fake::start(move |r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: message.into() } }]);
+    let run = fake.run(&["model", "use", "qwen4-35b-a3b-8gib"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr.trim(), message);
 }
 
 #[test]
@@ -342,7 +473,7 @@ fn model_without_a_terminal_lists_instead_of_opening_the_picker() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
     let run = fake.run(&["model"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(run.stdout.contains("fast"));
+    assert!(run.stdout.starts_with("  MODEL") && run.stdout.contains("* fast"), "{}", run.stdout);
 }
 
 #[test]
@@ -1185,6 +1316,62 @@ fn doctor_reports_each_check() {
     assert!(rows[2].starts_with("ok") && rows[2].contains("capyctl"), "{}", rows[2]);
     // "--" where Omarchy is not installed, "ok" on an Omarchy machine.
     assert!((rows[3].starts_with("--") || rows[3].starts_with("ok")) && rows[3].contains("omarchy"), "{}", rows[3]);
+}
+
+#[test]
+fn doctor_says_what_to_run_when_capyctl_is_not_installed() {
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    // /usr/bin may hold a real capyctl; only check the words where it is absent.
+    if !Path::new("/usr/bin/capyctl").exists() && !Path::new("/bin/capyctl").exists() {
+        let row = run.stdout.lines().find(|l| l.contains("capyctl")).unwrap_or_default();
+        assert_eq!(
+            row,
+            "--  capyctl  not found on PATH. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
+        );
+    }
+}
+
+#[test]
+fn doctor_says_when_capyctl_is_installed_and_its_server_is_not_running() {
+    // With the daemon up and with it down: the doctor asks CapyCTL itself.
+    for fake in [Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]), Fake::down()] {
+        fake.stub("capyctl", "echo \"$@\" >> \"$STUB_LOG\"\necho '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
+        let run = fake.run(&["doctor"]);
+        let row = run.stdout.lines().find(|l| l.contains("capyctl")).unwrap_or_default();
+        assert!(row.starts_with("--  capyctl  ") && row.contains("bin/capyctl is installed, but its server is not running"), "{}", run.stdout);
+        assert!(row.contains("Start it with: omakai model setup") && row.contains("systemctl --user enable --now capyctl-standalone"), "{row}");
+        assert_eq!(fake.log().trim(), "list deployments --json", "it only looked");
+    }
+    // A CapyCTL that fails some other way, or hangs, is not said to be down.
+    let fake = Fake::down();
+    fake.stub("capyctl", "echo 'error: something else' >&2\nexit 1");
+    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  capyctl")));
+    fake.stub("capyctl", "exec sleep 30");
+    let started = std::time::Instant::now();
+    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  capyctl")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the doctor waited {:?} for CapyCTL", started.elapsed());
+}
+
+#[test]
+fn doctor_says_when_no_model_can_be_used_yet() {
+    let answer = |models: Vec<RecipeInfo>| {
+        Fake::start(move |r| match r.call {
+            Call::ModelList => vec![ok(r.id, Reply::Models { models: models.clone() })],
+            _ => vec![ok(r.id, Reply::Status { status: Status { model: None, ..status(State::ModelDown) } })],
+        })
+    };
+    // Only models that wait for CapyCTL or do not fit: nothing to choose yet.
+    let fake = answer(new_machine().into_iter().filter(|r| r.name != "inkling-mini").collect());
+    let run = fake.run(&["doctor"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout.lines().nth(1), Some("--  model    none can be used yet. Set one up with: omakai model setup"), "{}", run.stdout);
+    assert_eq!(fake.calls(), [Call::Status, Call::ModelList]);
+
+    // One is ready and simply not running: choosing it is the next step.
+    let run = answer(new_machine()).run(&["doctor"]);
+    assert_eq!(run.stdout.lines().nth(1), Some("--  model    none running. Choose one with: omakai model"), "{}", run.stdout);
 }
 
 #[test]

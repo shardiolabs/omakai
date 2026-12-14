@@ -196,6 +196,9 @@ pub enum ModelCmd {
         /// One JSON RecipeInfo per line
         #[arg(long)]
         json: bool,
+        /// Also list the models this machine cannot run, with the reason
+        #[arg(long)]
+        all: bool,
     },
     /// Switch to a model: a name from the list, or `provider:name` when two share one
     Use { recipe: String },

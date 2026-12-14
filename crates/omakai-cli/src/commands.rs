@@ -83,29 +83,29 @@ pub async fn watch(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn say_recipes(models: &[RecipeInfo], json: bool) {
+/// `all`: also list, one per row, the models this machine cannot run.
+fn say_recipes(models: &[RecipeInfo], json: bool, all: bool) {
     let dim = std::io::stdout().is_terminal();
     let rows = |models: &[RecipeInfo]| {
-        let rows = render::recipe_rows(models);
-        models
-            .iter()
-            .zip(rows)
-            .map(|(m, row)| if dim && m.unfit_reason.is_some() { format!("{DIM}{row}{RESET}") } else { row })
-            .collect()
+        render::recipe_list(models, all).into_iter().map(|line| if dim && line.dim { format!("{DIM}{}{RESET}", line.text) } else { line.text }).collect()
     };
-    say_rows(models, json, rows, "No recipes found. Add one with: omakai model add <dir-or-url>");
+    let empty = format!("No models found. Set one up with: {}, or add a recipe with: omakai model add <dir-or-url>", render::MODEL_SETUP);
+    say_rows(models, json, rows, &empty);
 }
 
 pub async fn model(action: Option<ModelCmd>) -> Result<()> {
     let mut client = Client::connect().await?;
     match action {
         None | Some(ModelCmd::List { .. }) => {
-            let json = matches!(action, Some(ModelCmd::List { json: true }));
+            let (json, all) = match action {
+                Some(ModelCmd::List { json, all }) => (json, all),
+                _ => (false, false),
+            };
             let reply = client.call(Call::ModelList).await?;
             let Reply::Models { models } = reply else { return Err(unexpected(&reply)) };
             let pick = action.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if !pick {
-                say_recipes(&models, json);
+                say_recipes(&models, json, all);
             } else if let Some(model) = tui::pick_model(&mut client, models).await? {
                 say(&format!("Now using {}.", render::model(&model)));
             }
@@ -144,7 +144,7 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
                 })
                 .await?;
             let Reply::Models { models } = reply else { return Err(unexpected(&reply)) };
-            say_recipes(&models, false);
+            say_recipes(&models, false, false);
         }
         Some(ModelCmd::Endpoint { action }) => {
             let (call, done) = match action {
@@ -1147,16 +1147,31 @@ pub fn daemon(action: DaemonCmd) -> Result<i32> {
     Ok(if status.success() { 0 } else { 1 })
 }
 
+/// How long the doctor waits for CapyCTL to say whether its server is up.
+const CAPYCTL_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether the CapyCTL at `path` has its server running. The doctor asks CapyCTL itself,
+/// not the daemon, so the answer is there when the daemon is down too. Only CapyCTL
+/// saying so counts as down: one that is slow or answers something else is not accused.
+async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
+    let asked = tokio::process::Command::new(path).args(["list", "deployments", "--json"]).stdin(Stdio::null()).kill_on_drop(true).output();
+    match tokio::time::timeout(CAPYCTL_ANSWER, asked).await {
+        Ok(Ok(out)) if !out.status.success() => [&out.stdout, &out.stderr].iter().any(|text| String::from_utf8_lossy(text).contains("management_unavailable")),
+        _ => false,
+    }
+}
+
 /// Check what Omakai needs. Only an unreachable daemon is a failure; the rest is advice.
 pub async fn doctor() -> Result<i32> {
     let row = |ok: bool, name: &str, text: &str| say(&format!("{}  {name:<8} {text}", if ok { "ok" } else { "--" }));
-    let status = match Client::connect().await {
-        Ok(mut client) => match client.call(Call::Status).await {
+    let mut client = Client::connect().await;
+    let status = match &mut client {
+        Ok(client) => match client.call(Call::Status).await {
             Ok(Reply::Status { status }) => Ok(status),
             Ok(other) => Err(unexpected(&other)),
             Err(e) => Err(e),
         },
-        Err(e) => Err(e),
+        Err(e) => Err(anyhow!("{e:#}")),
     };
     let mut code = 0;
     match &status {
@@ -1178,7 +1193,23 @@ pub async fn doctor() -> Result<i32> {
         Ok(s) => match &s.model {
             Some(m) if s.state != State::ModelDown => row(true, "model", &render::model(m)),
             None if s.asleep.is_some() => row(true, "model", &format!("{} is asleep; it loads when you ask", s.asleep.as_deref().unwrap_or_default())),
-            _ => row(false, "model", "none running. Choose one with: omakai model"),
+            _ => {
+                // With nothing running, say which of the two it is: a model to choose, or
+                // none that could be chosen yet.
+                let models = match &mut client {
+                    Ok(client) => match client.call(Call::ModelList).await {
+                        Ok(Reply::Models { models }) => Some(models),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                };
+                match models {
+                    Some(models) if !models.iter().any(render::usable_now) => {
+                        row(false, "model", &format!("none can be used yet. Set one up with: {}", render::MODEL_SETUP))
+                    }
+                    _ => row(false, "model", "none running. Choose one with: omakai model"),
+                }
+            }
         },
         Err(_) => row(false, "model", "unknown while the daemon is down"),
     }
@@ -1189,14 +1220,26 @@ pub async fn doctor() -> Result<i32> {
         let (ok, text) = render::context_room(m.context_tokens, fixed);
         row(ok, "context", &text);
     }
-    for (name, missing) in [
-        ("capyctl", "not found on PATH. Local recipes need CapyCTL; an endpoint in config.toml works without it"),
-        ("omarchy", "not found on PATH. Desktop commands only work on Omarchy"),
-    ] {
-        match find_in_path(name) {
-            Some(path) => row(true, name, &path.display().to_string()),
-            None => row(false, name, missing),
-        }
+    match find_in_path("capyctl") {
+        None => row(
+            false,
+            "capyctl",
+            &format!("not found on PATH. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it", render::MODEL_SETUP),
+        ),
+        Some(path) if capyctl_server_is_down(&path).await => row(
+            false,
+            "capyctl",
+            &format!(
+                "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now capyctl-standalone)",
+                path.display(),
+                render::MODEL_SETUP
+            ),
+        ),
+        Some(path) => row(true, "capyctl", &path.display().to_string()),
+    }
+    match find_in_path("omarchy") {
+        Some(path) => row(true, "omarchy", &path.display().to_string()),
+        None => row(false, "omarchy", "not found on PATH. Desktop commands only work on Omarchy"),
     }
     Ok(code)
 }

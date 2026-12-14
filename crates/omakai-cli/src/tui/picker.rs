@@ -1,5 +1,5 @@
-//! The recipe picker's state: a list, a selection that skips recipes that do not fit, and
-//! the progress of a switch. Drawing lives in `draw.rs`.
+//! The recipe picker's state: a list in the order `model list` prints it, a selection that
+//! skips recipes that do not fit, and the progress of a switch. Drawing lives in `draw.rs`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::RecipeInfo;
@@ -34,7 +34,8 @@ impl Picker {
     /// Replace the list, keeping the selection on the same recipe when it is still there.
     pub fn set_recipes(&mut self, recipes: Vec<RecipeInfo>) {
         let wanted = self.recipes.get(self.selected).map(|r| r.name.clone());
-        self.recipes = recipes;
+        // The same order as `model list`, so what does not fit stays out of the way at the end.
+        self.recipes = crate::render::recipe_order(&recipes);
         let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
         self.selected = wanted
             .and_then(|name| self.recipes.iter().position(|r| r.name == name && fits(r)))
@@ -120,14 +121,30 @@ mod tests {
         RecipeInfo { name: name.into(), active, unfit_reason: unfit.then(|| "too big".to_string()), ..Default::default() }
     }
 
+    /// Shown as `c` (in use), `a`, `d`, then `big`, which does not fit.
     fn picker() -> Picker {
         Picker::new(vec![recipe("a", false, false), recipe("big", false, true), recipe("c", true, false), recipe("d", false, false)])
     }
 
+    fn selected(p: &Picker) -> &str {
+        &p.recipes[p.selected].name
+    }
+
+    #[test]
+    fn the_list_is_in_the_order_model_list_prints_with_what_does_not_fit_last() {
+        let waiting = RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), recommended: true, ..recipe("w", false, false) };
+        let ready = RecipeInfo { downloaded: true, ..recipe("r", false, false) };
+        let p = Picker::new(vec![recipe("big", false, true), recipe("a", false, false), ready, waiting]);
+        assert_eq!(p.recipes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["w", "r", "a", "big"]);
+        // A model that waits for CapyCTL can be chosen: the daemon answers with what to run.
+        assert_eq!(selected(&p), "w");
+        assert!(p.can_choose());
+    }
+
     #[test]
     fn starts_on_the_active_recipe() {
-        assert_eq!(picker().selected, 2);
-        assert_eq!(Picker::new(vec![recipe("big", true, true), recipe("b", false, false)]).selected, 1);
+        assert_eq!(selected(&picker()), "c");
+        assert_eq!(selected(&Picker::new(vec![recipe("big", true, true), recipe("b", false, false)])), "b");
         assert_eq!(Picker::new(vec![]).selected, 0);
     }
 
@@ -135,12 +152,12 @@ mod tests {
     fn moving_skips_recipes_that_do_not_fit_and_wraps() {
         let mut p = picker();
         p.on_key(key(KeyCode::Up));
-        assert_eq!(p.selected, 0, "skipped `big`");
+        assert_eq!(selected(&p), "d", "wrapped, and skipped `big`");
         p.on_key(key(KeyCode::Up));
-        assert_eq!(p.selected, 3, "wrapped");
+        assert_eq!(selected(&p), "a");
         p.on_key(key(KeyCode::Down));
         p.on_key(key(KeyCode::Down));
-        assert_eq!(p.selected, 2);
+        assert_eq!(selected(&p), "c", "skipped `big` on the way round");
     }
 
     #[test]
@@ -150,7 +167,7 @@ mod tests {
         assert_eq!(p.switching.as_deref(), Some("c"));
         assert_eq!(p.on_key(key(KeyCode::Enter)), Outcome::Stay, "no second switch while one runs");
         assert_eq!(p.on_key(key(KeyCode::Down)), Outcome::Stay);
-        assert_eq!(p.selected, 2);
+        assert_eq!(selected(&p), "c");
         p.on_progress("start", "Starting c");
         assert_eq!(p.footer(), "start: Starting c");
     }
@@ -186,8 +203,8 @@ mod tests {
     fn a_new_list_keeps_the_selection_by_name() {
         let mut p = picker();
         p.on_key(key(KeyCode::Down));
-        assert_eq!(p.recipes[p.selected].name, "d");
-        p.set_recipes(vec![recipe("d", false, false), recipe("a", true, false)]);
-        assert_eq!(p.selected, 0);
+        assert_eq!(selected(&p), "a");
+        p.set_recipes(vec![recipe("d", false, false), recipe("a", false, false), recipe("c", true, false)]);
+        assert_eq!(selected(&p), "a");
     }
 }
