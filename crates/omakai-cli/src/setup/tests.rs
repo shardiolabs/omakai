@@ -138,7 +138,8 @@ impl Sim {
         self.ran.push(format!("{name} {}", args.join(" ")));
         match (name.as_str(), args) {
             ("capyctl", ["--version"]) => ok(&format!("capyctl {}\n", self.versions[program])),
-            ("capyctl", ["engine", "list", "--json"]) => {
+            // The host's own listing, and the server's: asked second, when the first names no engine.
+            ("capyctl", ["engine", "list", "--json"]) | ("capyctl", ["list", "engines", "--json"]) => {
                 let rows: Vec<String> = self.engines.iter().map(|name| format!(r#"{{"name":"{name}","engine":"llamacpp"}}"#)).collect();
                 ok(&format!("[{}]", rows.join(",")))
             }
@@ -783,6 +784,8 @@ fn an_engine_is_found_by_its_profile_name_in_any_listing() {
     for listing in [
         r#"[{"name":"llamacpp","engine":"llamacpp"}]"#,
         r#"{"engines":[{"profile":"llamacpp","version":"1.1.0"}]}"#,
+        // As CapyCTL 0.2.3 really answers `engine list --json` and `list engines --json`.
+        r#"{"api_version":"1","engines":[{"custom":true,"deployments":["qwen"],"engine":"llamacpp","executable":"/opt/llama/bin/llama-server","host":"box"}]}"#,
         r#"{"hosts":[{"name":"box","engines":{"llamacpp":{"version":"1.1.0"}}}]}"#,
         "PROFILE    ENGINE     VERSION\nllamacpp   llamacpp   1.1.0+17152752\n",
     ] {

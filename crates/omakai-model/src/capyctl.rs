@@ -279,14 +279,15 @@ pub fn parse_deployments(json: &str) -> Result<Vec<Deployment>> {
         .collect())
 }
 
-/// Parse `capyctl list engines --json`: `{"engines": [{"profile": "llamacpp", ...}]}`.
-/// A bare list and a `name` in place of `profile` are read too. `None` when it is not
+/// Parse `capyctl list engines --json`: `{"engines": [{"engine": "llamacpp", ...}]}` in
+/// CapyCTL 0.2.3; `profile` and `name` are read too, for a listing that names it so, and
+/// so is a bare list. `None` when it is not
 /// JSON of that kind, which is "cannot tell", not "no engines".
 pub fn parse_engines(json: &str) -> Option<Vec<String>> {
     let v: Value = serde_json::from_str(json).ok()?;
     let rows = v.get("engines").unwrap_or(&v).as_array()?;
     let mut names: Vec<String> =
-        rows.iter().filter_map(|e| e.get("profile").or_else(|| e.get("name"))?.as_str().map(str::to_string)).collect();
+        rows.iter().filter_map(|e| e.get("profile").or_else(|| e.get("name")).or_else(|| e.get("engine"))?.as_str().map(str::to_string)).collect();
     names.sort();
     names.dedup();
     Some(names)

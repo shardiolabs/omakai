@@ -222,7 +222,10 @@ fn lists_engine(output: &str, name: &str) -> bool {
     fn named(value: &serde_json::Value, name: &str) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                ["name", "profile"].iter().any(|key| map.get(*key).and_then(serde_json::Value::as_str) == Some(name))
+                // A row's own name is `name` or `profile`. CapyCTL 0.2.3 gives neither and
+                // calls it `engine`; beside a name, `engine` is only the kind of engine.
+                let own = ["name", "profile"].iter().find_map(|key| map.get(*key).and_then(serde_json::Value::as_str));
+                own.or_else(|| map.get("engine").and_then(serde_json::Value::as_str)) == Some(name)
                     || map.iter().any(|(key, inner)| (key == name && inner.is_object()) || named(inner, name))
             }
             serde_json::Value::Array(items) => items.iter().any(|item| named(item, name)),
@@ -280,6 +283,14 @@ async fn engine_registered<W: World>(world: &mut W, capy: &Capy) -> bool {
     if json.ok() {
         return lists_engine(&json.stdout, ENGINE);
     }
+    // `engine list` reads the host's own document. Where the settings name a server
+    // document instead (a CapyCTL set up by hand, as a server and a host), it fails, and
+    // the server is the one to ask.
+    let served = capy_run(world, capy, &["list", "engines", "--json"], Duration::from_secs(30)).await;
+    if served.ok() {
+        return lists_engine(&served.stdout, ENGINE);
+    }
+    // Neither could be asked for JSON: an older CapyCTL prints a table.
     let table = capy_run(world, capy, &["engine", "list"], Duration::from_secs(30)).await;
     table.ok() && lists_engine(&table.stdout, ENGINE)
 }
