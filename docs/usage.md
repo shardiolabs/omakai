@@ -10,6 +10,8 @@
 
 A line that starts with `/` is a command, in the chat and in the widget. Every `omakai` command works this way: `/yolo on` runs `omakai yolo on` and shows what it printed. In the chat, typing `/` opens a list of the commands that fit, each with what it does, and after a command the words that may follow it. `↑` and `↓` choose, `Tab` fills in the highlighted one, and `Enter` runs it, or fills it in when it takes more words. `/help` lists them all.
 
+With no list open, `↑` brings back what you sent before, newest first, and `↓` goes forward again, ending at what you were typing. A conversation opened again starts with its own prompts.
+
 | Command | Does |
 |---|---|
 | `/model` | pick another model (`/model use <name>`, `/model stop`) |

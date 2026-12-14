@@ -338,6 +338,13 @@ pub struct App {
     pub approval_hidden: bool,
     /// The menu row chosen with the arrows. Any edit of the input forgets it.
     menu_pick: Option<usize>,
+    /// What was sent from the input, oldest first, for Up to bring back. A conversation
+    /// opened again starts with its own prompts.
+    history: Vec<String>,
+    /// Where Up and Down stand in `history`. Any edit of the input forgets it.
+    history_at: Option<usize>,
+    /// What was typed before Up was pressed, for Down to give back.
+    draft: String,
     /// Follow-up plain messages submitted before `Event::Session` arrived for the running turn.
     pending_steers: Vec<String>,
     /// True once `Event::Session` confirmed the daemon accepted this client's active turn.
@@ -810,18 +817,20 @@ impl App {
             KeyCode::Char(']') if ctrl => self.cycle_sidebar_artifact(1),
             KeyCode::Up if alt => self.cycle_sidebar_artifact(-1),
             KeyCode::Down if alt => self.cycle_sidebar_artifact(1),
-            KeyCode::Up | KeyCode::Down => self.move_in_menu(key.code == KeyCode::Down),
+            KeyCode::Up | KeyCode::Down => self.arrow(key.code == KeyCode::Down),
             KeyCode::Esc => return self.cancel_turn(),
             KeyCode::Enter => return self.enter(),
             KeyCode::Tab => self.complete(),
             KeyCode::Backspace => {
                 self.input.pop();
+                self.history_at = None;
                 self.menu_pick = None;
             }
             KeyCode::PageUp => self.scroll += SCROLL_STEP,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(SCROLL_STEP),
             KeyCode::Char('u') if ctrl => {
                 self.input.clear();
+                self.history_at = None;
                 self.menu_pick = None;
             }
             // While an approval or secret card waits, the keyboard answers it; do not type into the box.
@@ -832,6 +841,7 @@ impl App {
                     && self.secret_requests.is_empty() =>
             {
                 self.input.push(c);
+                self.history_at = None;
                 self.menu_pick = None;
             }
             _ => {}
@@ -860,6 +870,7 @@ impl App {
                 return;
             }
             self.input.extend(text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
+            self.history_at = None;
             self.menu_pick = None;
         }
     }
@@ -970,6 +981,7 @@ impl App {
         if text.is_empty() {
             return vec![];
         }
+        self.remember(text.clone());
         if let Some(command) = text.strip_prefix('/') {
             let name = command.split_whitespace().next().unwrap_or_default();
             let known = COMMANDS.iter().any(|(n, _, _)| *n == name) || matches!(name, "models" | "q" | "exit");
@@ -1046,6 +1058,47 @@ impl App {
         }
         let selected = self.menu_pick.map(|pick| pick.min(items.len() - 1)).or(default);
         Some(Menu { items, selected })
+    }
+
+    /// Keep what was sent for Up to bring back. Sending the same thing twice keeps one.
+    fn remember(&mut self, text: String) {
+        self.history_at = None;
+        self.draft.clear();
+        if self.history.last() != Some(&text) {
+            self.history.push(text);
+        }
+    }
+
+    /// Up and Down walk the command menu when it is open, and what was sent before otherwise.
+    /// A command brought back opens the menu; the arrows stay with the history until an edit.
+    fn arrow(&mut self, down: bool) {
+        if self.history_at.is_none() && self.menu().is_some() {
+            return self.move_in_menu(down);
+        }
+        // An approval or a secret card has the keyboard: filling the input would hide its keys.
+        if !self.approvals.is_empty() || !self.secret_requests.is_empty() {
+            return;
+        }
+        let at = match (self.history_at, down) {
+            (None, true) => return,
+            (None, false) if self.history.is_empty() => return,
+            (None, false) => {
+                self.draft = std::mem::take(&mut self.input);
+                self.history.len() - 1
+            }
+            (Some(at), false) => at.saturating_sub(1),
+            (Some(at), true) if at + 1 < self.history.len() => at + 1,
+            // Past the newest: back to what was being typed.
+            (Some(_), true) => {
+                self.input = std::mem::take(&mut self.draft);
+                self.history_at = None;
+                self.menu_pick = None;
+                return;
+            }
+        };
+        self.input = self.history[at].clone();
+        self.history_at = Some(at);
+        self.menu_pick = None;
     }
 
     /// Up and Down walk the menu, round and round.
@@ -1617,6 +1670,13 @@ impl App {
                     self.space = session.space;
                 }
                 self.entries = entries.into_iter().map(from_transcript).collect();
+                // Up reaches this conversation's prompts first, then what was sent since the chat opened.
+                let mut history: Vec<String> =
+                    self.entries.iter().filter_map(|e| if let Entry::User(text) = e { Some(text.clone()) } else { None }).collect();
+                let sent: Vec<String> = std::mem::take(&mut self.history).into_iter().filter(|text| !history.contains(text)).collect();
+                history.extend(sent);
+                self.history = history;
+                self.history_at = None;
                 self.approvals.clear();
                 self.cache = None;
                 self.context_used = None;
@@ -2221,6 +2281,19 @@ mod tests {
     }
 
     #[test]
+    fn up_reaches_the_prompts_of_a_conversation_opened_again() {
+        let mut app = App::new(false, None);
+        let sent = type_text(&mut app, "/sessions");
+        app.on_frame(Frame::Result { id: sent[0].id, result: Reply::Sessions { sessions: sessions() } });
+        let sent = app.on_key(key(KeyCode::Enter));
+        app.on_frame(Frame::Result { id: sent[0].id, result: transcript("s2") });
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "/sessions");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "theme?");
+    }
+
+    #[test]
     fn slash_sessions_lists_and_loads_one() {
         let mut app = App::new(false, None);
         let sent = type_text(&mut app, "/sessions");
@@ -2376,6 +2449,52 @@ mod tests {
 
     fn menu_names(app: &App) -> Vec<String> {
         app.menu().map(|m| m.items.into_iter().map(|(text, _)| text).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn up_brings_back_what_was_sent_and_down_returns_to_what_was_typed() {
+        let mut app = App::new(false, None);
+        // Nothing sent yet: the arrows leave the input alone.
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "");
+        type_text(&mut app, "first");
+        type_text(&mut app, "/yolo on");
+        type_text(&mut app, "/yolo on");
+        for c in "half".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "/yolo on");
+        // A command brought back opens the menu, and the arrows still walk the history.
+        assert!(app.menu().is_some());
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "first", "the same line sent twice is kept once");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "first", "the oldest is where it stops");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.input, "/yolo on");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.input, "half");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.input, "half");
+        // An edit of a line brought back makes it the line being typed.
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Char('!')));
+        assert_eq!(app.input, "first!");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "/yolo on");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.input, "first!");
+    }
+
+    #[test]
+    fn up_does_not_fill_the_input_while_an_approval_waits() {
+        let mut app = App::new(false, None);
+        type_text(&mut app, "first");
+        app.approvals.push_back(approval("a"));
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.input, "", "the keys must still answer the approval");
     }
 
     #[test]
