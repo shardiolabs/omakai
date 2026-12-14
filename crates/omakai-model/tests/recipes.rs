@@ -252,3 +252,13 @@ fn nothing_is_started_by_default_that_would_have_to_be_downloaded() {
     assert_eq!(built_in_default(&[row("mine", "capyctl", "user", true, true)]), None, "never the user's own without being told");
     assert_eq!(built_in_default(&[]), None);
 }
+
+#[test]
+fn a_recipe_that_waits_for_capyctl_is_suggested_and_never_started() {
+    use omakai_model::{built_in_default, recommended};
+    let waiting = omakai_core::proto::RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..row("qwen", "capyctl", "shipped", true, true) };
+    let omarchy = row("inkling", "omarchy", "shipped", true, true);
+    assert_eq!(recommended(&[omarchy.clone(), waiting.clone()]), Some(1), "it is what this machine should run once CapyCTL is there");
+    assert_eq!(built_in_default(&[omarchy, waiting.clone()]).as_deref(), Some("omarchy:inkling"), "what can start now is started instead");
+    assert_eq!(built_in_default(&[waiting]), None);
+}

@@ -68,6 +68,8 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
 /// Omakai that fits it, else one of Omarchy's local models that is already set up.
 /// Among several, one that is downloaded comes first, then the first by name. A recipe
 /// marked `optional` is never suggested: it is there for whoever asks for it by name.
+/// A recipe that only waits for CapyCTL (`needs_setup`) is still the one to suggest: it
+/// is what the machine should run once that is set up.
 pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
     let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
     let pick = |wanted: &dyn Fn(&RecipeInfo) -> bool| {
@@ -80,9 +82,10 @@ pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
 
 /// The model to start when none was chosen and the configuration names none: the
 /// recommended one, or failing that one of Omarchy's models that is set up. Only ever a
-/// model that is already downloaded: nothing is fetched without being asked for.
+/// model that is already downloaded: nothing is fetched without being asked for. And
+/// never one whose program is missing or down (`needs_setup`): it could not start.
 pub fn built_in_default(rows: &[RecipeInfo]) -> Option<String> {
-    let ready = |r: &&RecipeInfo| r.downloaded && r.unfit_reason.is_none();
+    let ready = |r: &&RecipeInfo| r.downloaded && r.unfit_reason.is_none() && r.needs_setup.is_none();
     let row = recommended(rows).map(|i| &rows[i]).filter(ready).or_else(|| {
         let mut omarchy: Vec<&RecipeInfo> = rows.iter().filter(|r| r.provider == "omarchy").filter(ready).collect();
         omarchy.sort_by(|a, b| a.name.cmp(&b.name));
@@ -386,12 +389,23 @@ impl Manager {
 impl ModelManager for Manager {
     async fn list(&self) -> Result<Vec<RecipeInfo>> {
         let active = self.was_active();
-        let mut rows: Vec<RecipeInfo> = self
-            .catalog()
-            .await
+        let catalog = self.catalog().await;
+        // Asked only of a provider that has models to show.
+        let mut waits_for: Vec<Option<String>> = vec![None; self.providers.len()];
+        for (index, provider) in self.providers.iter().enumerate() {
+            if catalog.rows.iter().any(|(c, _)| c.provider == index) {
+                waits_for[index] = provider.needs_setup().await;
+            }
+        }
+        let mut rows: Vec<RecipeInfo> = catalog
             .rows
             .into_iter()
-            .map(|(choice, info)| RecipeInfo { active: active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name), ..info })
+            .map(|(choice, info)| {
+                let is_active = active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name);
+                // A model that is serving waits for nothing, whatever a slow answer suggested.
+                let needs_setup = waits_for[choice.provider].clone().filter(|_| !is_active);
+                RecipeInfo { active: is_active, needs_setup, ..info }
+            })
             .collect();
         if let Some(index) = recommended(&rows) {
             rows[index].recommended = true;

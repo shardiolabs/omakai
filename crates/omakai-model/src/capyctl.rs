@@ -1,7 +1,7 @@
 //! Drives the `capyctl` command line: list, start, stop and create deployments.
 //! Commands and JSON as verified against CapyCTL 0.1.12 and 0.2.2.
 
-use crate::provider::{read_key_file, run_command};
+use crate::provider::{ServerDown, is_not_installed, is_server_down, read_key_file, run_command};
 use crate::recipe::{Recipe, yaml_scalars};
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::config::CapyctlConfig;
@@ -27,6 +27,37 @@ impl Deployment {
         self.ready_instances > 0 || self.observed_state != "stopped"
     }
 }
+
+/// What a recipe waits for before CapyCTL can run it. The hardware is not in question.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Missing {
+    /// The `capyctl` program is not on this machine.
+    Program,
+    /// It is installed, and its server role is not running.
+    Server,
+}
+
+impl Missing {
+    /// For a listing, after the model's name.
+    pub fn needs(self) -> &'static str {
+        match self {
+            Missing::Program => "needs CapyCTL, which is not installed",
+            Missing::Server => "needs CapyCTL's server, which is not running",
+        }
+    }
+
+    /// What to run about it.
+    pub fn fix(self) -> &'static str {
+        match self {
+            Missing::Program => "Set it up with: omakai model setup",
+            Missing::Server => "Start it with: omakai model setup (or, if you set CapyCTL up by hand: systemctl --user enable --now capyctl-standalone)",
+        }
+    }
+}
+
+/// How long a listing waits to learn whether CapyCTL is there. A list is shown to
+/// someone who is waiting, so a CapyCTL that hangs must not hold it.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Output {
@@ -81,15 +112,17 @@ impl Capyctl {
             extra.push("--config".as_ref());
             extra.push(config.as_os_str());
         }
-        let missing =
-            format!("CapyCTL was not found (looked for `{}`). Install CapyCTL, or set [capyctl] binary in config.toml to its path.", self.binary);
+        let missing = format!(
+            "CapyCTL was not found (looked for `{}`). Set it up with `omakai model setup`, or set [capyctl] binary in config.toml to its path.",
+            self.binary
+        );
         let hint = " Raise [capyctl] start_timeout_secs in config.toml if the model needs longer to load.";
         let (code, stdout, stderr) = run_command(&self.binary, args, &extra, timeout, &missing, hint).await?;
         let out = Output { code, stdout, stderr };
         if !out.ok() && out.mentions("management_unavailable") {
-            bail!(
-                "CapyCTL's server role is not running (management_unavailable), so models cannot be listed or started. Start it with `capyctl start server` (and `capyctl start host` on the machine with the GPU), then try again."
-            );
+            return Err(anyhow::Error::new(ServerDown(
+                "CapyCTL's server is not running (management_unavailable), so its models cannot be started. Start it with `omakai model setup`, or, if you set CapyCTL up by hand, with `systemctl --user enable --now capyctl-standalone`. Then try again.".into(),
+            )));
         }
         Ok(out)
     }
@@ -97,6 +130,17 @@ impl Capyctl {
     fn fail(&self, what: &str, out: &Output) -> anyhow::Error {
         let code = out.code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed by a signal".into());
         anyhow!("{what} failed ({code}). CapyCTL said:\n{}", out.said())
+    }
+
+    /// Whether CapyCTL can be asked to run a model at all, and if not, what is missing.
+    /// Anything else that goes wrong (a slow answer, an odd one) is not a known lack:
+    /// like unknown hardware, it never rules a recipe out.
+    pub async fn missing(&self) -> Option<Missing> {
+        match self.run(&["list", "deployments", "--json"], LOOK_TIMEOUT).await {
+            Err(e) if is_not_installed(&e) => Some(Missing::Program),
+            Err(e) if is_server_down(&e) => Some(Missing::Server),
+            _ => None,
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Deployment>> {
