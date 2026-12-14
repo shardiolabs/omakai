@@ -213,6 +213,31 @@ fn the_shipped_qwen4_recipe_fits_an_8_gb_gpu_and_no_smaller_one() {
     assert!(r.unfit_reason(&Hardware { gpu_mib: Some(8192), ram_mib: Some(16 * 1024) }).is_some());
 }
 
+#[test]
+fn the_shipped_qwen4_12gib_recipe_fits_a_12_gb_gpu_and_is_recommended_over_8gib_there() {
+    use omakai_model::recommended;
+    let load = |dir: &str| Recipe::load(&Path::new(SHIPPED).join(dir), "shipped").unwrap();
+    let r12 = load("qwen4-35b-a3b-iq1s-12gib");
+    let r8 = load("qwen4-35b-a3b-iq1s-8gib");
+    assert_eq!(r12.name, "qwen4-35b-a3b-12gib");
+    assert_eq!(r12.engine.as_deref(), Some("llamacpp"));
+    assert_eq!(r12.context_tokens, Some(32768));
+    assert!(!r12.optional);
+    let hw12 = Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(16 * 1024) };
+    let hw8 = Hardware { gpu_mib: Some(8 * 1024), ram_mib: Some(24 * 1024) };
+    assert!(r12.unfit_reason(&hw12).is_none());
+    assert!(r12.unfit_reason(&hw8).is_some());
+    assert!(r12.unfit_reason(&Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(12 * 1024) }).is_some());
+
+    // On a 12 GB+ GPU where both fit, the 12 GiB recipe is recommended over the 8 GiB one.
+    let hw16 = Hardware { gpu_mib: Some(16 * 1024), ram_mib: Some(32 * 1024) };
+    let rows16 = vec![r8.info(&hw16, false), r12.info(&hw16, false)];
+    assert_eq!(recommended(&rows16), Some(1));
+    // On an 8 GB GPU, the 12 GiB recipe does not fit and the 8 GiB recipe is recommended.
+    let rows8 = vec![r8.info(&hw8, false), r12.info(&hw8, false)];
+    assert_eq!(recommended(&rows8), Some(0));
+}
+
 fn row(name: &str, provider: &str, source: &str, downloaded: bool, fits: bool) -> omakai_core::proto::RecipeInfo {
     omakai_core::proto::RecipeInfo {
         name: name.into(),
