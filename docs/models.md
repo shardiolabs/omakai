@@ -43,7 +43,7 @@ Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests 
 
 The second recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
 
-Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does that; by hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL the two are still listed, marked `needs setup`, and the first is still the one recommended.
+Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL the two are still listed, marked `needs setup`, and the first is still the one recommended.
 
 Which model starts when the daemon does:
 
@@ -52,6 +52,50 @@ Which model starts when the daemon does:
 3. else the recommended model, when it is already downloaded and nothing it needs is missing.
 
 See [Benchmark](benchmark.md) for how the models compare.
+
+## Set up a local model
+
+On a machine with an NVIDIA GPU and no model yet, one command sets up everything a shipped recipe needs:
+
+```
+omakai model setup
+```
+
+It runs in your terminal, as you and never as root. Each step first looks at what is already there and skips what is done. Before it changes anything it says what it will do, where that comes from and how big or how long it is, and asks. Run it again at any time: it goes on where it stopped.
+
+| Step | What it does | What it leaves where |
+|---|---|---|
+| Hardware | Reads the GPU and the memory. Where no shipped recipe fits, it installs nothing and names what works instead: one of Omarchy's local models, or an endpoint. | nothing |
+| CapyCTL | Downloads [CapyCTL's installer](https://edurdias.github.io/capyctl/install.sh) to a private file, then runs that file. The installer checks the release against its checksums. A CapyCTL older than 0.2.3 is offered the same. | `~/.local/bin/capyctl`, and the user service `capyctl-standalone` in `~/.config/systemd/user`, not started |
+| Engine | Registers a `llama-server` with CapyCTL as the engine `llamacpp`: one on your `PATH`, else one it builds from llama.cpp v1.1.0 with CUDA. The build takes 10 to 30 minutes and about 3 GB, and shows its output as it runs. | `~/.local/share/omakai/llama.cpp/v1.1.0` |
+| Service | Starts CapyCTL now and at every login (`systemctl --user enable --now capyctl-standalone`) and waits until it answers. A CapyCTL server that already answers is left alone. | nothing |
+| Settings | Adds what the daemon needs to reach CapyCTL and is not in your settings: the file with its API key, and its path when it is not the first `capyctl` on your `PATH`. A value you set yourself is never changed. Then restarts the daemon. | lines under `[capyctl]` in `~/.config/omakai/config.toml` |
+| Model | Downloads the model recommended for the machine, about 20 GB, and starts it, as `omakai model use` does. | `~/models` |
+
+The engine comes before the service because CapyCTL does not start with no engine registered.
+
+It never installs a system package. When the build lacks `git`, `cmake`, a C++ compiler, `make` or the CUDA toolkit, or the download lacks the Hugging Face command, it names the command that installs it (`sudo pacman -S cuda`, `sudo pacman -S uv`) and stops there.
+
+An empty answer is no for a download or the build, and yes for starting or registering what is already on the machine. Ctrl-C stops a step; what was finished stays.
+
+```
+omakai model setup --check   # change nothing: one row per step, with the command that fixes it
+omakai model setup --yes     # answer yes to every question
+```
+
+`--check` exits 0 when a model can be used and 1 when not. `--yes` is for scripts: it downloads and builds without asking. Where there is no terminal to ask in, and no `--yes`, the command only does what `--check` does.
+
+To undo, part by part:
+
+```
+omakai model stop                                   # stop the model
+rm -r ~/models/Qwen4-35B-A3B-UD-IQ1_S               # delete the downloaded model
+capyctl engine remove llamacpp                      # forget the engine
+rm -r ~/.local/share/omakai/llama.cpp               # delete the build
+systemctl --user disable --now capyctl-standalone   # stop the service
+```
+
+To remove CapyCTL itself, follow [its install guide](https://github.com/edurdias/capyctl/blob/main/docs/operations/install.md): its installer takes `--uninstall`. Then delete the lines the setup added under `[capyctl]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`.
 
 ## Switch
 

@@ -93,7 +93,12 @@ fn say_recipes(models: &[RecipeInfo], json: bool, all: bool) {
     say_rows(models, json, rows, &empty);
 }
 
-pub async fn model(action: Option<ModelCmd>) -> Result<()> {
+pub async fn model(action: Option<ModelCmd>) -> Result<i32> {
+    // The one model command that has work to do before there is a daemon to talk to.
+    let action = match action {
+        Some(ModelCmd::Setup { yes, check }) => return crate::setup::run(crate::setup::Options { yes, check }).await,
+        other => other,
+    };
     let mut client = Client::connect().await?;
     match action {
         None | Some(ModelCmd::List { .. }) => {
@@ -164,8 +169,10 @@ pub async fn model(action: Option<ModelCmd>) -> Result<()> {
             let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
             say(&done);
         }
+        // Handled before the daemon was reached.
+        Some(ModelCmd::Setup { .. }) => {}
     }
-    Ok(())
+    Ok(0)
 }
 
 fn say_servers(reply: Reply, json: bool) -> Result<()> {

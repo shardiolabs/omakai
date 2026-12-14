@@ -7,6 +7,7 @@ mod client;
 mod commands;
 mod oneshot;
 mod render;
+mod setup;
 mod sudo;
 mod triggers;
 mod tui;
@@ -209,6 +210,16 @@ pub enum ModelCmd {
     Keep { mode: Option<String> },
     /// Add a recipe directory, file or git URL
     Add { source: String },
+    /// Set up a local model on a machine that has none: CapyCTL, a llama.cpp engine, the
+    /// service and the recommended model. Looks first and asks before each step
+    Setup {
+        /// Answer yes to every question, downloads and the build included
+        #[arg(long, conflicts_with = "check")]
+        yes: bool,
+        /// Change nothing: say what is there and what is missing; exit 1 while no model can be used
+        #[arg(long)]
+        check: bool,
+    },
     /// Add or remove an OpenAI-compatible endpoint, on this machine or elsewhere
     Endpoint {
         #[command(subcommand)]
@@ -746,7 +757,7 @@ async fn run(cli: Cli) -> Result<i32> {
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
-        Cmd::Model { action } => commands::model(action).await?,
+        Cmd::Model { action } => return commands::model(action).await,
         Cmd::Mcp { action } => commands::mcp(action).await?,
         Cmd::Skill { action } => commands::skill(action).await?,
         Cmd::Sessions { json, limit, all } => commands::sessions(json, limit, all).await?,

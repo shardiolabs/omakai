@@ -34,6 +34,7 @@ Omakai asks before it changes anything. Answer in the popup, the chat, or the no
 ```
 omakai status                     what is running
 omakai model                      pick a model
+omakai model setup                set up a local model where there is none, asking before each step
 omakai model keep always|smart    keep the model loaded, or let it sleep while unused
 omakai yolo on|off                stop or resume asking for approval
 omakai mode ask|auto|yolo         or let a decision model answer the plain steps (auto)
