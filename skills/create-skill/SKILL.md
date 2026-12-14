@@ -24,79 +24,55 @@ Missing a command or a path? Ask one short question. Do not invent commands.
 Lowercase words joined by hyphens: `deploy-blog`, `backup-photos`. One job per skill. See what exists first:
 
 ```
-shell: omakai skill list
+call_tool: {"name": "skill__list", "arguments": {}}
 ```
 
-Same name as a bundled skill replaces it for this user. Do that only when the user asks to change that skill.
+Same name as a bundled skill replaces it for this user. Do that only when the user asks to change that skill (pass `"force": true`).
 
-## 3. Write the file
+## 3. Write the skill
 
-One command writes it. The line `SKILL_END` must stay alone on the last line, and `'SKILL_END'` keeps its quotes so nothing in the text is changed by the shell.
+Call `skill__write` (with `name`, `description`, and `body` inside `arguments`). It writes `~/.config/omakai/skills/<name>/SKILL.md` atomically, validates the frontmatter, and reloads skills:
 
 ```
-shell: mkdir -p ~/.config/omakai/skills/<name> && cat > ~/.config/omakai/skills/<name>/SKILL.md <<'SKILL_END'
----
-name: <name>
-description: <what it does and the words a user would say to ask for it>
----
-
-# <Title>
-
-## Look first
-
-<commands that only read, to see the current state>
-
-## Do it
-
-1. <step, with the exact command>
-2. <step>
-
-## Then
-
-<what to check, and what to tell the user>
-SKILL_END
+call_tool: {"name": "skill__write", "arguments": {"name": "deploy-blog", "description": "Deploy the blog when asked to publish or deploy it.", "body": "# Deploy blog\n\n## Do it\n\n1. shell: cd ~/blog && make publish\n\n## Then\n\nReport the published URL."}}
 ```
 
 Rules for a skill that works:
 
-- The first line is `---`. Then `name:` (the same as the folder), `description:`, and `---` again.
-- Description: one line, under 160 characters, no line breaks. Say when to use it, with the user's own words ("deploy", "publish my blog").
-- Body: short imperative steps, under 1,000 words. You will read it with little context, so say everything needed.
-- Write each command as a tool call on its own line: `shell: ls ~/Downloads`, `omarchy: theme set nord`, `hyprctl: -j clients`.
+- `name`: lowercase words joined by hyphens, matching the folder.
+- `description`: one line, under 160 characters, no line breaks. Say when to use it, with the user's own words ("deploy", "publish my blog").
+- `body`: short imperative steps, under 1,000 words. You will read it with little context, so say everything needed.
+- Write each command in the body as a tool call on its own line: `shell: ls ~/Downloads`, `omarchy: theme set nord`, `hyprctl: -j clients`.
 - Put real paths and names in. `<...>` only for what changes each time.
 - Never put passwords, tokens or keys in a skill. Name the place they live instead (a file path, an environment variable).
 - Say what must never be done, when something is risky.
 
-## 4. Load it and check
+## 4. Check and tell the user
+
+`skill__write` reloads automatically. Confirm it appears in the list:
 
 ```
-shell: omakai skill reload
-shell: omakai skill list
+call_tool: {"name": "skill__list", "arguments": {}}
 ```
 
-The new name must be in the list with its description. Not there? The top of the file is wrong: read it and fix it.
-
-```
-shell: head -5 ~/.config/omakai/skills/<name>/SKILL.md
-```
-
-Then tell the user: the skill's name, the file path, and that it is used in a new chat (this chat still has the old list).
+Then tell the user: the skill's name, its path (`~/.config/omakai/skills/<name>/SKILL.md`), and that it is used in a new chat (this chat still has the old list).
 
 ## Edit a skill
 
-Read it, then write the whole file again with the command of step 3, then reload.
+Read it first, then call `skill__write` with the updated `description` and `body`:
 
 ```
-shell: cat ~/.config/omakai/skills/<name>/SKILL.md
+call_tool: {"name": "skill__show", "arguments": {"name": "<name>"}}
 ```
 
-Only skills in `~/.config/omakai/skills/` are the user's. To change a bundled skill, write a new file with the same name there; leave the bundled one alone.
+Only skills in `~/.config/omakai/skills/` are the user's. To override a bundled skill, pass `"force": true` to `skill__write`; leave the bundled copy alone. After hand-editing a skill file, call `call_tool: {"name": "skill__reload", "arguments": {}}`.
 
 ## Remove a skill
 
-Only when the user asks, and only from `~/.config/omakai/skills/`:
+Only when the user asks, and only user skills:
 
 ```
-shell: rm -r ~/.config/omakai/skills/<name>
-shell: omakai skill reload
+call_tool: {"name": "skill__remove", "arguments": {"name": "<name>"}}
 ```
+
+To turn a bundled skill off or back on: `skill__disable` / `skill__enable` with `{"name": "<name>"}`.
