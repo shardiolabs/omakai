@@ -4,7 +4,7 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two ship with Omakai, one of them optional; add more with `omakai model add <directory-or-git-url>` |
+| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
 
@@ -20,6 +20,7 @@ omakai model list
   qwen4-35b-a3b-8gib  capyctl  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs CapyCTL, which is not installed. ...
 10 more do not fit this machine. See them with: omakai model list --all
 To use a model that needs CapyCTL, run: omakai model setup
+Find more models with: omakai model browse
 ```
 
 The columns are the name (`*` marks the one in use), who runs it, the context size, measured tokens a second, the tool-call score from the [benchmark](benchmark.md), the download size, the state, and a description. A `-` means not known.
@@ -29,6 +30,7 @@ The model in use comes first, then the recommended one, then those ready to use,
 - **`needs setup`** means the machine can run the model, but CapyCTL, the program that runs it, is not installed or its server is not running. The description says which. `omakai model setup` fixes both; see [Install](install.md#a-local-model) for the steps by hand. `omakai model use` on such a model downloads nothing and tells you the same.
 - **Models that do not fit this machine** are counted in one line. `omakai model list --all` lists them last, each with the reason. When no model fits, they are listed anyway.
 - When no model can be used yet, the list ends with the command to run.
+- Until you have added a recipe of your own, the last line names `omakai model browse`, which shows more.
 
 `omakai model list --json` prints every model, one JSON object per line, neither reordered nor shortened; `needs_setup` is present only on a model that needs it.
 
@@ -52,6 +54,80 @@ Which model starts when the daemon does:
 3. else the recommended model, when it is already downloaded and nothing it needs is missing.
 
 See [Benchmark](benchmark.md) for how the models compare.
+
+## More models
+
+A recipe is a directory with a CapyCTL `deployment.yaml`: which engine runs the model, how much memory it takes, and where the model comes from. The author of CapyCTL keeps a public repository of them, <https://github.com/edurdias/capyctl-recipes>, with recipes for several engines and for cards from 8 GB up. `omakai model browse` shows what is in it:
+
+```
+omakai model browse                       # the repository above
+omakai model browse --engine llamacpp     # one engine
+omakai model browse --match gemma         # a word in the name, engine or description
+omakai model browse <git-url-or-directory>
+```
+
+With `--match gemma4-26b`, on a machine with an 8 GB card, CapyCTL and its `llamacpp` engine:
+
+```
+Recipes in https://github.com/edurdias/capyctl-recipes. None is measured by Omakai.
+  MODEL                                ENGINE    CONTEXT  MEMORY                 STATE         ABOUT
+  gemma4-26b-8gib                      llamacpp  32k      6.5 GB GPU, 16 GB RAM  in your list  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (1×32k C1). CapyCTL downloads the model the first time it starts.
+  gemma4-26b-8gib-8x16k                llamacpp  16k      6.5 GB GPU, 18 GB RAM  can be added  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (8×16k C8). CapyCTL downloads the model the first time it starts.
+  gemma4-26b-a4b-capyctl-nvfp4-sglang  sglang    128k     not stated             needs engine  needs the engine `sglang`, which is not registered with CapyCTL. ...
+  ...
+5 more do not fit this machine. See them with: omakai model browse --match gemma4-26b --all
+Add one with: omakai model add https://github.com/edurdias/capyctl-recipes <NAME>
+```
+
+The columns are the name to add it by, the engine that runs it, the context size, the memory the recipe states, the state, and a description: the recipe's own, else the title of its README. The states: `can be added`, `in your list` (a recipe of that name is there already), `needs engine`, `needs setup` (no CapyCTL) and, with `--all`, `does not fit`.
+
+Browsing adds nothing and runs nothing from the repository. A git URL is fetched into `~/.cache/omakai`, text files only, and brought up to date each time you look; without a network the copy from last time is shown. The order is that of `omakai model list`: recipes this machine can run first, then those that lack something, and those that do not fit counted in one line (`--all` lists them with the reason). `--json` prints one object per line: the fields of `omakai model list --json`, plus `engine`, `path`, `weights` (`capyctl`, `command`, `by_hand` or `unknown`: who fetches the model) and `in_list`.
+
+What a recipe needs before it runs:
+
+- **CapyCTL.** Without it every recipe says `needs setup`; `omakai model setup` installs it.
+- **Its engine.** A recipe names an engine (`llamacpp`, `vllm`, `sglang`, ...) that must be registered with CapyCTL. `needs engine` means it is not; the recipe's README says which version to install, and `capyctl engine add <path> --name <engine>` registers it. `omakai model setup` registers `llamacpp` only.
+- **Memory.** The GPU and RAM the recipe states. Many recipes state none (`not stated`): Omakai cannot tell whether they fit, and does not rule them out.
+- **The model files.** Most recipes name the model on Hugging Face, and CapyCTL downloads it the first time the model starts; a large one takes longer than a start waits, and then `omakai model use` says to run it again when the download is done. Some expect the files to be in CapyCTL's model store already and do not say how to fetch them in a way Omakai can follow: the listing says so, and the recipe's README or the comments in its `deployment.yaml` have the command. Decision models (`api: decisions`) are listed as not fitting: they do not chat.
+
+Add the ones you want by name:
+
+```
+omakai model add https://github.com/edurdias/capyctl-recipes gemma4-26b-8gib-8x16k
+```
+
+```
+Added gemma4-26b-8gib-8x16k.
+  CapyCTL downloads its model the first time it starts, which can take a long while.
+  Use it with: omakai model use gemma4-26b-8gib-8x16k
+```
+
+What is printed after `Added` is what that recipe still needs on this machine: CapyCTL, its engine, or model files nothing fetches for you.
+
+Only the recipes named are copied (the files directly in each recipe's directory), from a git URL into `~/.local/share/omakai/recipes` and from a directory of yours into `~/.config/omakai/recipes`. A name is what the listing shows, or the recipe's path in the repository when two share a name. A source with more than five recipes is not added whole unless you say `--all`; a single recipe directory or `deployment.yaml` needs no name. A name that is not there lists the closest ones. A recipe of a name that is in your list already is not added again, and one that Omakai ships is not replaced by a repository's.
+
+Recipes from elsewhere are not measured by Omakai: they have no tool-call score. Omakai never recommends one and never starts one unasked; it runs only after `omakai model use <name>`, and the tool-call check that follows every switch still applies.
+
+A recipe may bring its own download command (in an `omakai.toml`, like the recipes Omakai ships). Such a command did not ship with Omakai, so `omakai model use` shows it and asks before running it:
+
+```
+The model for scripted is not downloaded. Its recipe did not ship with Omakai, and it fetches the model with this command, run in ~/.local/share/omakai/recipes/scripted:
+
+  bash download.sh
+
+Read it, and any script it names, before you agree: it runs as you.
+Run it now? [y/N]
+```
+
+That takes a terminal. From the picker, the chat or the bar the switch is refused with the same explanation, and the model in use stays as it is.
+
+Remove a recipe you added:
+
+```
+omakai model remove gemma4-26b-8gib-8x16k
+```
+
+It deletes the recipe, not the model files that were downloaded for it. The recipes Omakai ships cannot be removed, nor the model in use. To update a recipe, remove it and add it again.
 
 ## Switch
 

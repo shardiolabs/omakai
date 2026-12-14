@@ -128,6 +128,8 @@ Three older settings are still read, so that a file written for an earlier versi
 | Endpoints added with `omakai model endpoint add` | `~/.config/omakai/endpoints.toml` |
 | Your skills | `~/.config/omakai/skills/` |
 | Your model recipes | `~/.config/omakai/recipes/` |
+| Model recipes added from a repository | `~/.local/share/omakai/recipes/` |
+| Recipe repositories fetched by `omakai model browse` (safe to delete) | `~/.cache/omakai/recipe-sources/` |
 | Your triggers | `~/.config/omakai/triggers/` |
 | Your channels and their keys | `~/.config/omakai/channels/` |
 | Vault metadata (no secrets) | `~/.config/omakai/vault.toml` |
