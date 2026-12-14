@@ -494,7 +494,6 @@ async fn a_call_that_was_never_sent_runs_once_after_reconnecting() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_sandboxed_server_is_reconnected_inside_the_sandbox() {
-    use std::os::unix::fs::PermissionsExt;
 
     let fx = Fixture::new();
     let args_log = fx.file("bwrap.args");
@@ -504,8 +503,9 @@ async fn a_sandboxed_server_is_reconnected_inside_the_sandbox() {
         "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> {log:?}\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then\n    shift\n    exec \"$@\"\n  fi\n  shift\ndone\nexit 2\n",
         log = args_log.to_str().unwrap()
     );
-    std::fs::write(&fake_bwrap, script).unwrap();
-    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a script written here could still be open in a
+    // process another test just started, and running it then fails with "Text file busy".
+    omakai_testkit::write_executable(&fake_bwrap, &script);
     // Another test starting a process at the moment the script was written keeps it open for
     // writing for an instant, and it cannot be run meanwhile. Wait until it can.
     while std::process::Command::new(&fake_bwrap).args(["--", "true"]).status().is_err() {

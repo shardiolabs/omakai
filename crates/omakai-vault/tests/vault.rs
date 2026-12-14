@@ -126,7 +126,6 @@ async fn origin_binding_enforces_exact_scheme_host_and_port() {
 #[cfg(unix)]
 #[tokio::test]
 async fn secret_tool_store_and_keyring_fallback() {
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let fake_store_dir = dir.path().join("fake-keyring");
@@ -172,8 +171,9 @@ esac
         args = args_log.display(),
         dir = fake_store_dir.display(),
     );
-    std::fs::write(&script_path, script).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a script written here could still be open in a
+    // process another test just started, and running it then fails with "Text file busy".
+    omakai_testkit::write_executable(&script_path, &script);
 
     let keyring = SecretToolStore::with_binary(&script_path);
     keyring.save("demo", "keyring-secret-value").await.unwrap();
@@ -186,8 +186,9 @@ esac
 
     // Failing keyring falls back cleanly to FileSecretStore.
     let failing_script = dir.path().join("failing-secret-tool");
-    std::fs::write(&failing_script, "#!/usr/bin/env bash\necho 'keyring locked' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&failing_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a script written here could still be open in a
+    // process another test just started, and running it then fails with "Text file busy".
+    omakai_testkit::write_executable(&failing_script, "#!/usr/bin/env bash\necho 'keyring locked' >&2\nexit 1\n");
 
     let fallback_dir = dir.path().join("fallback");
     let combined = KeyringOrFile::new(
@@ -443,7 +444,6 @@ async fn vault_request_emits_events_supports_session_only_and_refuses_unattended
 #[cfg(unix)]
 #[tokio::test]
 async fn security_keychain_store_uses_stdin_mode_and_falls_back() {
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let fake_store_dir = dir.path().join("fake-keychain");
@@ -509,8 +509,9 @@ esac
         args = args_log.display(),
         dir = fake_store_dir.display(),
     );
-    std::fs::write(&script_path, script).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a script written here could still be open in a
+    // process another test just started, and running it then fails with "Text file busy".
+    omakai_testkit::write_executable(&script_path, &script);
 
     let keychain = SecurityKeychainStore::with_binary(&script_path);
     let secret = "kchain secret! with spaces & symbols";
@@ -528,8 +529,9 @@ esac
 
     // Failing keychain falls back cleanly to FileSecretStore.
     let failing = dir.path().join("failing-security");
-    std::fs::write(&failing, "#!/usr/bin/env bash\necho 'User interaction is not allowed.' >&2\nexit 36\n").unwrap();
-    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a script written here could still be open in a
+    // process another test just started, and running it then fails with "Text file busy".
+    omakai_testkit::write_executable(&failing, "#!/usr/bin/env bash\necho 'User interaction is not allowed.' >&2\nexit 36\n");
 
     let fallback_dir = dir.path().join("fallback");
     let combined = KeyringOrFile::new(
