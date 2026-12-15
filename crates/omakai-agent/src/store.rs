@@ -379,8 +379,13 @@ impl Store {
         if title.is_empty() && message.role == Role::User && !is_synthetic_tool_screenshot(message) {
             let text = prompt::strip_context(&message.content);
             let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            let title_text = if first_line.is_empty() && !message.images.is_empty() {
-                "[Image]"
+            let title_text = if first_line.is_empty() {
+                match (!message.images.is_empty(), !message.audio.is_empty()) {
+                    (true, true) => "[Image] [Audio]",
+                    (true, false) => "[Image]",
+                    (false, true) => "[Audio]",
+                    (false, false) => "",
+                }
             } else {
                 first_line
             };
@@ -495,12 +500,23 @@ impl Store {
                     }
                     turns += 1;
                     let clean = prompt::strip_context(&m.content);
-                    let text = match m.images.len() {
-                        0 => clean.to_string(),
-                        1 if clean.trim().is_empty() => "[Image]".to_string(),
-                        1 => format!("[Image] {clean}"),
-                        n if clean.trim().is_empty() => format!("[{n} Images]"),
-                        n => format!("[{n} Images] {clean}"),
+                    let mut badges = Vec::new();
+                    match m.images.len() {
+                        0 => {}
+                        1 => badges.push("[Image]".to_string()),
+                        n => badges.push(format!("[{n} Images]")),
+                    }
+                    match m.audio.len() {
+                        0 => {}
+                        1 => badges.push("[Audio]".to_string()),
+                        n => badges.push(format!("[{n} Audio]")),
+                    }
+                    let text = if badges.is_empty() {
+                        clean.to_string()
+                    } else if clean.trim().is_empty() {
+                        badges.join(" ")
+                    } else {
+                        format!("{} {clean}", badges.join(" "))
                     };
                     entries.push(TranscriptEntry {
                         role: "user".into(),

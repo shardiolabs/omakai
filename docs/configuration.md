@@ -130,6 +130,21 @@ tts_api_key_env = ""           # optional env var holding the Bearer key for `tt
 tts_api_key_file = ""          # optional private file holding the Bearer key for `tts_url`
 tts_ref_audio = ""             # optional reference audio path or data URI for zero-shot voice cloning (e.g. Fish Audio S2-Pro)
 tts_ref_text = ""              # transcript of `tts_ref_audio` when required by the TTS server
+
+[voice]
+native_audio = false           # set true to forward channel voice notes & dropped audio paths natively via `input_audio` instead of `superwhisper`
+
+[voice.tts]
+enabled = false                # set true to synthesize spoken replies via an OpenAI `/v1/audio/speech` server (e.g. Fish Audio S2-Pro)
+base_url = "http://127.0.0.1:8091/v1"
+model = "fishaudio/s2-pro"
+voice = ""                     # optional voice name
+api_key_env = ""               # optional env var holding the bearer key
+# api_key_file = "~/.config/omakai/fish.key"
+stream_format = "audio"        # required by vLLM-Omni 0.35.0 S2-Pro to stream raw PCM instead of SSE JSON
+sample_rate = 44100            # PCM16 output sample rate in Hz
+reply_on_voice = true          # send an OGG/Opus voice reply when a channel message carried voice/audio
+timeout_secs = 60
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.

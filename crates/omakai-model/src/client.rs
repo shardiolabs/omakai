@@ -113,10 +113,23 @@ impl OpenAiClient {
             let text = response.text().await.unwrap_or_default();
             let detail = server_message(&text);
             let has_images = request.messages.iter().any(|m| !m.images.is_empty());
-            if has_images && status.as_u16() == 400 {
-                bail!(
-                    "the model endpoint returned HTTP 400: {detail}. The active model may not support image input; switch to a vision-capable model with `omakai model list`."
-                );
+            let has_audio = request.messages.iter().any(|m| !m.audio.is_empty());
+            if status.as_u16() == 400 {
+                if has_images && has_audio {
+                    bail!(
+                        "the model endpoint returned HTTP 400: {detail}. The active model may not support both image and native `input_audio` input; switch models with `omakai model list`."
+                    );
+                }
+                if has_images {
+                    bail!(
+                        "the model endpoint returned HTTP 400: {detail}. The active model may not support image input; switch to a vision-capable model with `omakai model list`."
+                    );
+                }
+                if has_audio {
+                    bail!(
+                        "the model endpoint returned HTTP 400: {detail}. The active model may not support native `input_audio`; switch to an audio-capable model (such as Fish Audio Realtime1-Mini Thinker via `omakai model browse --match fish`)."
+                    );
+                }
             }
             bail!("the model endpoint returned HTTP {}: {detail}", status.as_u16());
         }
@@ -203,8 +216,8 @@ struct StreamOptions {
 
 /// Field order is the wire order. For text-only messages, `content` is always a plain
 /// JSON string (never null, never an array), so existing prompt prefixes stay byte-identical.
-/// When a user message carries images, `content` is an OpenAI multimodal parts array with
-/// the text first and each image as a `data:<mime>;base64,...` `image_url`.
+/// When a user message carries images and/or audio clips, `content` is an OpenAI multimodal
+/// parts array with the text first, then any `image_url` parts, then any `input_audio` parts.
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'static str,
@@ -227,6 +240,7 @@ enum WireContent<'a> {
 enum WireContentPart<'a> {
     Text { text: &'a str },
     ImageUrl { image_url: WireImageUrl },
+    InputAudio { input_audio: WireInputAudio<'a> },
 }
 
 #[derive(Serialize)]
@@ -234,18 +248,29 @@ struct WireImageUrl {
     url: String,
 }
 
+#[derive(Serialize)]
+struct WireInputAudio<'a> {
+    data: &'a str,
+    format: &'a str,
+}
+
 impl<'a> From<&'a Message> for WireMessage<'a> {
     fn from(m: &'a Message) -> Self {
-        let content = if m.images.is_empty() {
+        let content = if m.images.is_empty() && m.audio.is_empty() {
             WireContent::Text(&m.content)
         } else {
-            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            let mut parts = Vec::with_capacity(m.images.len() + m.audio.len() + 1);
             parts.push(WireContentPart::Text { text: &m.content });
             for img in &m.images {
                 parts.push(WireContentPart::ImageUrl {
                     image_url: WireImageUrl {
                         url: format!("data:{};base64,{}", img.mime, img.data_base64),
                     },
+                });
+            }
+            for clip in &m.audio {
+                parts.push(WireContentPart::InputAudio {
+                    input_audio: WireInputAudio { data: &clip.data_base64, format: &clip.format },
                 });
             }
             WireContent::Parts(parts)

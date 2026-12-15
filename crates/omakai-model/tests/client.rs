@@ -296,3 +296,94 @@ async fn multimodal_user_message_serializes_openai_image_url_parts() {
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("vision-capable model") && err.contains("omakai model list"), "{err}");
 }
+
+#[tokio::test]
+async fn multimodal_user_audio_and_combined_media_serialize_and_tts_wraps_pcm16() {
+    let client = OpenAiClient::new("http://127.0.0.1:1/v1", None, "fish-realtime1-mini-thinker");
+    let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
+    let clip = omakai_core::AudioPart { format: "wav".into(), data_base64: "UklGRg==".into() };
+    let body = client.request_body(&ChatRequest {
+        messages: vec![
+            Message::system("be brief"),
+            Message::user_with_audio("listen", vec![clip.clone()]),
+            Message::user_with_media("both", vec![img], vec![clip]),
+        ],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        reasoning_effort: None,
+    });
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["messages"][0]["content"], "be brief");
+    assert_eq!(
+        parsed["messages"][1]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "listen" },
+            { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } }
+        ])
+    );
+    assert_eq!(
+        parsed["messages"][2]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "both" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0=" } },
+            { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } }
+        ])
+    );
+
+    // Non-audio model returning HTTP 400 gets a Fish Audio hint.
+    let fake_err = serve(vec![Resp {
+        status: 400,
+        content_type: "application/json",
+        steps: vec![Step::Send(r#"{"error":{"message":"input_audio is not supported"}}"#.into())],
+    }])
+    .await;
+    let clip = omakai_core::AudioPart { format: "wav".into(), data_base64: "UklGRg==".into() };
+    let req = ChatRequest {
+        messages: vec![Message::user_with_audio("listen", vec![clip])],
+        tools: vec![],
+        max_tokens: Some(32),
+        temperature: None,
+        reasoning_effort: None,
+    };
+    let (res, _) = run(&fake_err.url, req).await;
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains("input_audio") && err.contains("omakai model browse --match fish"), "{err}");
+
+    // TtsClient sends stream_format="audio" and wraps raw PCM16 from Fish Audio S2-Pro as WAV.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_srv = seen.clone();
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        *seen_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let pcm = [0u8; 16];
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pcm.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&pcm).await.unwrap();
+    });
+
+    let cfg = omakai_core::config::TtsConfig {
+        enabled: true,
+        base_url: format!("http://{addr}/v1"),
+        model: "fishaudio/s2-pro".into(),
+        ..Default::default()
+    };
+    let tts = omakai_model::TtsClient::from_config_async(&cfg).await.unwrap().unwrap();
+    let wav = tts.synthesize_wav("Hello from Fish Audio.").await.unwrap();
+    let _ = srv.await;
+
+    assert_eq!(omakai_core::audio::detect_audio_format(&wav), Some("wav"));
+    assert_eq!(wav.len(), 44 + 16);
+    let sent = seen.lock().unwrap();
+    assert!(sent.contains("/v1/audio/speech"), "{sent}");
+    assert!(sent.contains("\"stream_format\":\"audio\""), "{sent}");
+    assert!(sent.contains("\"model\":\"fishaudio/s2-pro\""), "{sent}");
+}

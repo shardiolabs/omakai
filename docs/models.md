@@ -55,6 +55,8 @@ To use image input (`--image`, `/image`, channel photos, or Preview Panel upload
 
 The shipped 8 GB recipes leave under 600 MiB of free VRAM headroom, so on an 8 GB card also add `--no-mmproj-offload` under `engine_config.extra_args` to keep the vision projector on CPU. Endpoints that accept OpenAI `image_url` content parts work without extra setup.
 
+For native audio input (`--audio`, `/audio`, and channel voice notes without a separate transcription pass), browse CapyCTL's public catalog for Fish Audio Realtime1-Mini Thinker (`omakai model browse --match fish`) or point an endpoint at a remote CapyCTL host; see [Voice and Fish Audio](voice.md).
+
 Which model starts when the daemon does:
 
 1. the one you chose last with `omakai model use`,

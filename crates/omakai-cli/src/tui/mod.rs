@@ -28,9 +28,10 @@ pub async fn chat(mut client: Client, continue_last: bool, resume: Option<String
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
     let mut app = App::new(continue_last, cwd).with_space(space);
     app.resume = resume;
-    let vault_enabled = omakai_core::Config::load().map(|c| c.vault.enabled).unwrap_or(false);
+    let cfg = omakai_core::Config::load().unwrap_or_default();
     let vault_count = Vault::default_paths().list().map(|entries| entries.len()).unwrap_or(0);
-    app.set_vault_status(vault_count, vault_enabled);
+    app.set_vault_status(vault_count, cfg.vault.enabled);
+    app.set_native_audio(cfg.voice.native_audio);
     for request in app.start() {
         client.send_request(&request).await?;
     }

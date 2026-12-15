@@ -18,7 +18,7 @@ pub fn allowed_media_download_url(media_url: &str, api_base: &str) -> bool {
     {
         return true;
     }
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
         return false;
     }
     let Some(host) = url.host_str() else { return false };
@@ -59,5 +59,6 @@ mod tests {
         assert!(!allowed_media_download_url("http://lookaside.fbsbx.com/a", "https://api.whatsapp.com/agent/v1"));
         assert!(!allowed_media_download_url("https://evil.example/steal", "https://api.whatsapp.com/agent/v1"));
         assert!(!allowed_media_download_url("https://user:pass@lookaside.fbsbx.com/a", "https://api.whatsapp.com/agent/v1"));
+        assert!(!allowed_media_download_url("https://lookaside.fbsbx.com:8443/a", "https://api.whatsapp.com/agent/v1"));
     }
 }

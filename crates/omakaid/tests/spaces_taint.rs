@@ -255,7 +255,7 @@ impl Rig {
                 PromptParams {
                     session: session.map(str::to_string),
                     text: "go".into(),
-                    images: vec![], cwd: Some(self.dir.path().display().to_string()),
+                    images: vec![], audio: vec![], cwd: Some(self.dir.path().display().to_string()),
                     space: Some("trip".into()),
                     audio_path: None,
                     unattended,

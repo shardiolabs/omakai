@@ -159,6 +159,20 @@ pub struct ImageInput {
     pub mime: Option<String>,
 }
 
+/// One audio clip attached to a prompt, either as a local file path or inline base64 data.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioInput {
+    /// Local audio path on the machine running the daemon (used by CLI and TUI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Raw base64 or `data:<mime>;base64,...` audio bytes (used by channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Optional format hint (e.g. `wav`, `ogg`); the daemon always verifies magic bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PromptParams {
     /// Continue this session; `None` starts a new one.
@@ -167,6 +181,9 @@ pub struct PromptParams {
     /// Optional images attached to this turn (PNG, JPEG, WebP, or GIF).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageInput>,
+    /// Optional audio clips attached to this turn (normalized to WAV for native audio models).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioInput>,
     /// Working directory of the client, for the shell tool.
     pub cwd: Option<String>,
     /// Optional Space name to attach to this turn/session (injects space instructions & artifacts).
@@ -874,7 +891,7 @@ mod tests {
 
     #[test]
     fn request_wire_shape() {
-        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None }) };
+        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), images: vec![], audio: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None }) };
         let v: serde_json::Value = serde_json::from_str(&encode(&r)).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "prompt");
@@ -1183,21 +1200,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_images_roundtrip_and_stay_backwards_compatible() {
-        // Older clients omit `images`; deserializing defaults to empty.
+    fn prompt_images_and_audio_roundtrip_and_stay_backwards_compatible() {
+        // Older clients omit `images` and `audio`; deserializing defaults to empty.
         let old = r#"{"id":3,"method":"prompt","params":{"session":null,"text":"hi","cwd":null}}"#;
         let decoded: Request = serde_json::from_str(old).unwrap();
         let Call::Prompt(params) = decoded.call else { panic!("expected prompt") };
         assert!(params.images.is_empty());
+        assert!(params.audio.is_empty());
 
-        // Empty `images` is omitted on the wire so older daemons keep accepting text turns.
+        // Empty `images` and `audio` are omitted on the wire so older daemons keep accepting text turns.
         let text_only = Request {
             id: 4,
             call: Call::Prompt(PromptParams { text: "hello".into(), ..PromptParams::default() }),
         };
-        assert!(!encode(&text_only).contains("\"images\""));
+        let encoded_plain = encode(&text_only);
+        assert!(!encoded_plain.contains("\"images\""));
+        assert!(!encoded_plain.contains("\"audio\""));
 
-        // Non-empty `images` round-trips cleanly.
+        // Non-empty `images` and `audio` round-trip cleanly.
         let with_img = Request {
             id: 5,
             call: Call::Prompt(PromptParams {
@@ -1209,6 +1229,18 @@ mod tests {
         let encoded = encode(&with_img);
         assert!(encoded.contains("\"images\""));
         assert_eq!(serde_json::from_str::<Request>(&encoded).unwrap(), with_img);
+
+        let with_audio = Request {
+            id: 6,
+            call: Call::Prompt(PromptParams {
+                text: "summarize".into(),
+                audio: vec![AudioInput { path: Some("/tmp/note.wav".into()), data_base64: None, format: None }],
+                ..PromptParams::default()
+            }),
+        };
+        let encoded_audio = encode(&with_audio);
+        assert!(encoded_audio.contains("\"audio\""));
+        assert_eq!(serde_json::from_str::<Request>(&encoded_audio).unwrap(), with_audio);
     }
 
     #[test]

@@ -42,8 +42,15 @@ const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 /// Fixed short placeholder replacing older tool screenshot messages once watermark
 /// compaction advances past them, keeping text tool history intact.
 const COMPACTED_SCREENSHOT_TEXT: &str = "[Earlier tool screenshot omitted]";
+/// Fixed short placeholder replacing older audio clip payloads once watermark
+/// compaction advances past them, keeping text history and prompt-cache prefix stability.
+const COMPACTED_AUDIO_TEXT: &str = "[Earlier audio clip omitted]";
 /// Fallback byte-equivalent estimate for an image whose dimensions cannot be decoded (~1400 tokens).
 const FALLBACK_IMAGE_BYTES: usize = 5600;
+/// Fallback byte-equivalent estimate for an audio clip whose WAV header cannot be decoded (~1024 tokens).
+const FALLBACK_AUDIO_BYTES: usize = 4096;
+/// Maximum raw base64 audio bytes retained from earlier turns before monotonic audio compaction runs.
+const RECENT_AUDIO_RAW_BUDGET: usize = 1024 * 1024;
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
 const CUT_OFF_NOTE: &str = "[Your last answer did not fit and was cut off before it was complete, so nothing ran. Try again with a much \
 shorter tool call: write a long script to a file in several small steps, then run the file.]";
@@ -108,6 +115,10 @@ pub struct Agent {
     /// are rendered as `COMPACTED_SCREENSHOT_TEXT`. Only advances when compaction triggers, so
     /// the request prefix stays byte-stable between normal steps.
     image_cuts: Mutex<HashMap<String, i64>>,
+    /// Per session: monotonic watermark sequence number below which raw `input_audio` WAV
+    /// blobs are replaced with `COMPACTED_AUDIO_TEXT` so multi-megabyte base64 audio clips
+    /// are not re-sent on every subsequent step/turn.
+    audio_cuts: Mutex<HashMap<String, i64>>,
     /// Per session with a running turn: the messages sent to steer that turn.
     steers: Mutex<HashMap<String, Inbox>>,
     next_approval: AtomicU64,
@@ -223,6 +234,7 @@ impl Agent {
             allowed: Mutex::default(),
             computer_sessions: Mutex::default(),
             image_cuts: Mutex::default(),
+            audio_cuts: Mutex::default(),
             steers: Mutex::default(),
             next_approval: AtomicU64::new(1),
             next_turn: AtomicU64::new(1),
@@ -352,18 +364,31 @@ impl Agent {
         inbox: &mut Option<SteerGuard<'a>>,
         sub: Option<SubTurn>,
     ) -> Result<Reply> {
+        let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
         let images = if params.images.is_empty() {
             Vec::new()
         } else {
             let raw = params.images.clone();
-            let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
-            tokio::task::spawn_blocking(move || omakai_core::image::resolve_image_inputs_in(&raw, base_dir.as_deref()))
+            let dir = base_dir.clone();
+            tokio::task::spawn_blocking(move || omakai_core::image::resolve_image_inputs_in(&raw, dir.as_deref()))
                 .await
                 .context("image validation task failed")??
         };
+        let audio = if params.audio.is_empty() {
+            Vec::new()
+        } else {
+            let raw = params.audio.clone();
+            let dir = base_dir.clone();
+            tokio::task::spawn_blocking(move || omakai_core::audio::resolve_audio_inputs_in(&raw, dir.as_deref()))
+                .await
+                .context("audio validation task failed")??
+        };
         let has_images = !images.is_empty();
+        let has_audio = !audio.is_empty();
         let text = match params.text.trim() {
+            "" if has_images && has_audio => "Inspect the attached image and listen carefully to the audio, then respond.",
             "" if has_images => omakai_core::image::DEFAULT_IMAGE_PROMPT,
+            "" if has_audio => omakai_core::audio::DEFAULT_AUDIO_PROMPT,
             "" => bail!("The prompt is empty. Type what you want Omakai to do."),
             other => other,
         };
@@ -417,11 +442,21 @@ impl Agent {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
-        let user = Message::user_with_images(prompt::user_message_with(&full_context, text, &commands), images);
+        let user = Message::user_with_media(prompt::user_message_with(&full_context, text, &commands), images, audio);
         let turn_start_seq = store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
         let mut image_cut_seq = self.image_cut_seq(&session.id);
+        let mut audio_cut_seq = self.audio_cut_seq(&session.id);
+        if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, false) {
+            audio_cut_seq = next_audio_cut;
+            self.set_audio_cut_seq(&session.id, audio_cut_seq);
+            tracing::info!(
+                session = %session.id,
+                audio_cut_seq,
+                "audio history compacted: older audio clips replaced with compact placeholders"
+            );
+        }
 
         let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
         let turn = Turn {
@@ -449,10 +484,11 @@ impl Agent {
         {
             self.mark_tainted(&turn);
         }
-        // Images or transcribed voice notes arriving from an external chat channel may contain
-        // untrusted prompt-injection content, so mark the session tainted before the model reads them.
+        // Images, native audio clips, or transcribed voice notes arriving from an external chat
+        // channel may contain untrusted prompt-injection content, so mark the session tainted
+        // before the model reads or listens to them.
         if matches!(origin, Origin::Channel(_))
-            && (has_images || text.contains(omakai_core::voice::VOICE_PREFIX))
+            && (has_images || has_audio || text.contains(omakai_core::voice::VOICE_PREFIX))
         {
             self.mark_tainted(&turn);
         }
@@ -489,9 +525,10 @@ impl Agent {
             // limit set as high as the window would otherwise read every prompt as full.
             let answer_room = self.deps.config.agent.max_output_tokens.min(context_tokens / 4);
             let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
-            let over_budget = exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, image_cut_seq);
+            let over_budget =
+                exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
             if make_room || full || over_budget {
-                let mut stripped_screenshots = false;
+                let mut stripped_media = false;
                 if let Some(next_image_cut) = choose_image_cut(&history, image_cut_seq) {
                     let stripped = history
                         .iter()
@@ -499,7 +536,7 @@ impl Agent {
                         .count();
                     image_cut_seq = next_image_cut;
                     self.set_image_cut_seq(&session.id, image_cut_seq);
-                    stripped_screenshots = stripped > 0;
+                    stripped_media |= stripped > 0;
                     tracing::info!(
                         session = %session.id,
                         stripped_screenshots = stripped,
@@ -507,16 +544,33 @@ impl Agent {
                         "image history compacted: older tool screenshots replaced with placeholders while keeping the latest screenshot"
                     );
                 }
+                if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, true) {
+                    let stripped = history
+                        .iter()
+                        .filter(|(seq, m)| *seq >= audio_cut_seq && *seq < next_audio_cut && !m.audio.is_empty())
+                        .count();
+                    audio_cut_seq = next_audio_cut;
+                    self.set_audio_cut_seq(&session.id, audio_cut_seq);
+                    stripped_media |= stripped > 0;
+                    tracing::info!(
+                        session = %session.id,
+                        stripped_audio = stripped,
+                        audio_cut_seq,
+                        "audio history compacted: older audio clips replaced with placeholders"
+                    );
+                }
                 let cut = if make_room || full {
                     make_room = false;
                     last_prompt_tokens = None;
-                    if !stripped_screenshots || window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq) {
+                    if !stripped_media
+                        || window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq)
+                    {
                         cut_to_this_turn(&history, turn_start_seq)
                     } else {
                         None
                     }
                 } else {
-                    choose_turn_cut(&history, fixed_bytes, context_tokens, turn_start_seq, image_cut_seq)
+                    choose_turn_cut(&history, fixed_bytes, context_tokens, turn_start_seq, image_cut_seq, audio_cut_seq)
                 };
                 if let Some(cut) = cut {
                     store.set_cut(&session.id, cut)?;
@@ -533,7 +587,7 @@ impl Agent {
             }
 
             let request = ChatRequest {
-                messages: request_messages(&session.system_prompt, compacted, &history, image_cut_seq),
+                messages: request_messages(&session.system_prompt, compacted, &history, image_cut_seq, audio_cut_seq),
                 tools: session.tools.clone(),
                 max_tokens: Some(self.deps.config.agent.max_output_tokens),
                 temperature: None,
@@ -589,7 +643,7 @@ impl Agent {
                 Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
                     cut_off_recoveries += 1;
                     tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {e:#}");
-                    make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq);
+                    make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
                     let note = Message::user(CUT_OFF_NOTE);
                     let seq = store.append(&session.id, &note)?;
                     history.push((seq, note));
@@ -650,7 +704,7 @@ impl Agent {
             if cut_short && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step {
                 cut_off_recoveries += 1;
                 tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call stopped at the token limit; trying again");
-                make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq);
+                make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
                 let note = Message::user(CUT_OFF_NOTE);
                 let seq = store.append(&session.id, &note)?;
                 history.push((seq, note));
@@ -773,8 +827,9 @@ impl Agent {
                     return Ok(()); // a turn is open; the next request is not a new question
                 }
                 let image_cut_seq = self.image_cut_seq(&session.id);
+                let audio_cut_seq = self.audio_cut_seq(&session.id);
                 (
-                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, image_cut_seq),
+                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, image_cut_seq, audio_cut_seq),
                     session.tools,
                     session.space,
                 )
@@ -1359,6 +1414,24 @@ impl Agent {
         }
     }
 
+    fn audio_cut_seq(&self, session: &str) -> i64 {
+        self.audio_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
+    }
+
+    fn set_audio_cut_seq(&self, session: &str, seq: i64) {
+        let mut cuts = self.audio_cuts.lock().unwrap_or_else(|p| p.into_inner());
+        if !cuts.contains_key(session)
+            && cuts.len() >= MAX_ALLOWED_SESSIONS
+            && let Some(evict) = cuts.keys().next().cloned()
+        {
+            cuts.remove(&evict);
+        }
+        let entry = cuts.entry(session.to_string()).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
     fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
         turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
     }
@@ -1753,15 +1826,28 @@ fn is_tool_screenshot(message: &Message) -> bool {
     message.role == Role::User && !message.images.is_empty() && message.content == TOOL_SCREENSHOT_TEXT
 }
 
+fn compact_audio_message(message: &Message) -> Message {
+    let mut compacted = message.clone();
+    compacted.audio.clear();
+    if compacted.content.trim().is_empty() {
+        compacted.content = COMPACTED_AUDIO_TEXT.to_string();
+    } else {
+        compacted.content.push('\n');
+        compacted.content.push_str(COMPACTED_AUDIO_TEXT);
+    }
+    compacted
+}
+
 /// The messages of a request: the stored system prompt (plus the constant compaction
 /// note once turns were dropped), then the stored history, untouched except for tool
-/// screenshot attachments older than `image_cut_seq` which are replaced with a fixed
-/// short placeholder.
+/// screenshot attachments older than `image_cut_seq` and audio clip attachments older
+/// than `audio_cut_seq` which are replaced with fixed short placeholders.
 fn request_messages(
     system_prompt: &str,
     compacted: bool,
     history: &[(i64, Message)],
     image_cut_seq: i64,
+    audio_cut_seq: i64,
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(Message::system(if compacted {
@@ -1772,6 +1858,8 @@ fn request_messages(
     messages.extend(history.iter().map(|(seq, m)| {
         if *seq < image_cut_seq && is_tool_screenshot(m) {
             Message::user(COMPACTED_SCREENSHOT_TEXT)
+        } else if *seq < audio_cut_seq && !m.audio.is_empty() {
+            compact_audio_message(m)
         } else {
             m.clone()
         }
@@ -1932,24 +2020,58 @@ fn estimate_image_bytes(image: &omakai_core::ImagePart) -> usize {
     }
 }
 
+/// Estimate the context cost of one audio clip in byte-equivalents (4 bytes per token)
+/// from its WAV duration and raw decoded payload size.
+fn estimate_audio_bytes(clip: &omakai_core::AudioPart) -> usize {
+    let raw_bytes = clip.data_base64.len().saturating_mul(3) / 4;
+    let head = decode_base64_prefix(&clip.data_base64, 128);
+    if let Some(info) = omakai_core::audio::parse_wav_info(&head) {
+        let data_bytes = (info.data_bytes as usize).min(raw_bytes.saturating_sub(44));
+        let secs = data_bytes as f64 / f64::from(info.byte_rate);
+        // Native audio models consume roughly ~50 tokens/sec (~200 byte-equivalents/sec);
+        // also keep a floor proportional to raw size so large high-rate blobs exert compaction pressure.
+        let duration_equiv = (secs * 200.0).ceil() as usize;
+        duration_equiv.max(raw_bytes / 64).max(1024)
+    } else {
+        (raw_bytes / 16).max(FALLBACK_AUDIO_BYTES)
+    }
+}
+
 fn message_bytes(message: &Message) -> usize {
-    // Close to what goes on the wire: content, tool-call text, vision tokens and a little framing.
+    // Close to what goes on the wire: content, tool-call text, vision/audio tokens and a little framing.
     32 + message.content.len()
         + message.images.iter().map(estimate_image_bytes).sum::<usize>()
+        + message.audio.iter().map(estimate_audio_bytes).sum::<usize>()
         + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
         + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
 }
 
-fn effective_message_bytes(seq: i64, message: &Message, image_cut_seq: i64) -> usize {
+fn effective_message_bytes(seq: i64, message: &Message, image_cut_seq: i64, audio_cut_seq: i64) -> usize {
     if seq < image_cut_seq && is_tool_screenshot(message) {
         32 + COMPACTED_SCREENSHOT_TEXT.len()
+    } else if seq < audio_cut_seq && !message.audio.is_empty() {
+        32 + message.content.len()
+            + 1
+            + COMPACTED_AUDIO_TEXT.len()
+            + message.images.iter().map(estimate_image_bytes).sum::<usize>()
+            + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
+            + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
     } else {
         message_bytes(message)
     }
 }
 
-fn total_effective_bytes(history: &[(i64, Message)], fixed_bytes: usize, image_cut_seq: i64) -> usize {
-    fixed_bytes + history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq)).sum::<usize>()
+fn total_effective_bytes(
+    history: &[(i64, Message)],
+    fixed_bytes: usize,
+    image_cut_seq: i64,
+    audio_cut_seq: i64,
+) -> usize {
+    fixed_bytes
+        + history
+            .iter()
+            .map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq, audio_cut_seq))
+            .sum::<usize>()
 }
 
 fn exceeds_compaction_threshold(
@@ -1957,9 +2079,11 @@ fn exceeds_compaction_threshold(
     fixed_bytes: usize,
     context_tokens: u32,
     image_cut_seq: i64,
+    audio_cut_seq: i64,
 ) -> bool {
     let context_bytes = context_tokens as f64 * 4.0;
-    (total_effective_bytes(history, fixed_bytes, image_cut_seq) as f64) > context_bytes * COMPACT_ABOVE
+    (total_effective_bytes(history, fixed_bytes, image_cut_seq, audio_cut_seq) as f64)
+        > context_bytes * COMPACT_ABOVE
 }
 
 /// Find the sequence number of the newest tool screenshot when at least one earlier
@@ -1973,6 +2097,36 @@ fn choose_image_cut(history: &[(i64, Message)], current_image_cut: i64) -> Optio
     (newest > first_unstripped).then_some(newest)
 }
 
+/// Monotonic watermark cut for raw `input_audio` WAV blobs:
+/// - Keeps at most the single newest audio message when multiple audio turns exist.
+/// - When an earlier turn's audio exceeds `RECENT_AUDIO_RAW_BUDGET` (or when context
+///   compaction triggers with `force_compact`), advances the watermark to `turn_start_seq`
+///   so older turns' multi-megabyte base64 audio payloads are replaced by compact placeholders.
+fn choose_audio_cut(
+    history: &[(i64, Message)],
+    current_audio_cut: i64,
+    turn_start_seq: i64,
+    force_compact: bool,
+) -> Option<i64> {
+    let uncompacted: Vec<(i64, usize)> = history
+        .iter()
+        .filter(|(seq, m)| *seq >= current_audio_cut && !m.audio.is_empty())
+        .map(|(seq, m)| (*seq, m.audio.iter().map(|a| a.data_base64.len()).sum::<usize>()))
+        .collect();
+    let &(first_seq, _) = uncompacted.first()?;
+    let &(newest_seq, _) = uncompacted.last()?;
+    if newest_seq > first_seq {
+        return Some(newest_seq);
+    }
+    if first_seq < turn_start_seq {
+        let earlier_bytes: usize = uncompacted.iter().map(|(_, len)| *len).sum();
+        if force_compact || earlier_bytes > RECENT_AUDIO_RAW_BUDGET {
+            return Some(turn_start_seq);
+        }
+    }
+    None
+}
+
 /// Drop whole earlier turns until estimated size is at or below `COMPACT_TO`.
 /// Only whole turns are dropped, oldest first; nothing from `turn_start_seq` onward
 /// (including mid-turn steers and tool results) is ever dropped.
@@ -1982,9 +2136,13 @@ fn choose_turn_cut(
     context_tokens: u32,
     turn_start_seq: i64,
     image_cut_seq: i64,
+    audio_cut_seq: i64,
 ) -> Option<i64> {
     let context_bytes = context_tokens as f64 * 4.0;
-    let sizes: Vec<usize> = history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq)).collect();
+    let sizes: Vec<usize> = history
+        .iter()
+        .map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq, audio_cut_seq))
+        .collect();
     let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
     let target = (context_bytes * COMPACT_TO) as usize;
     if total <= target {
@@ -2007,13 +2165,13 @@ fn choose_turn_cut(
     best
 }
 
-/// Decide whether to compact whole turns when no image cut is active.
+/// Decide whether to compact whole turns when no image/audio cut is active.
 #[cfg(test)]
 fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
-    if !exceeds_compaction_threshold(history, fixed_bytes, context_tokens, 0) {
+    if !exceeds_compaction_threshold(history, fixed_bytes, context_tokens, 0, 0) {
         return None;
     }
-    choose_turn_cut(history, fixed_bytes, context_tokens, turn_start_seq, 0)
+    choose_turn_cut(history, fixed_bytes, context_tokens, turn_start_seq, 0, 0)
 }
 
 /// The cut that leaves only the running turn: the sequence number of its first message,
@@ -2038,8 +2196,14 @@ fn is_cut_off_call(error: &anyhow::Error) -> bool {
 /// cut-off most likely came from the window, and dropping the earlier turns helps; below
 /// that it came from the answer limit, and dropping them would lose the conversation for
 /// nothing.
-fn window_is_tight(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, image_cut_seq: i64) -> bool {
-    let total = total_effective_bytes(history, fixed_bytes, image_cut_seq);
+fn window_is_tight(
+    history: &[(i64, Message)],
+    fixed_bytes: usize,
+    context_tokens: u32,
+    image_cut_seq: i64,
+    audio_cut_seq: i64,
+) -> bool {
+    let total = total_effective_bytes(history, fixed_bytes, image_cut_seq, audio_cut_seq);
     total as f64 > context_tokens as f64 * 4.0 * COMPACT_TO
 }
 
@@ -2217,7 +2381,7 @@ mod tests {
         // Once at 5, no earlier unstripped tool screenshot remains.
         assert_eq!(choose_image_cut(&history, 5), None);
 
-        let rendered = request_messages("sys", false, &history, 5);
+        let rendered = request_messages("sys", false, &history, 5, 0);
         // User-attached image at seq 1 is untouched.
         assert_eq!(rendered[1].images.len(), 1);
         assert_eq!(rendered[1].content, "look at my photo");
@@ -2227,6 +2391,67 @@ mod tests {
         // Latest tool screenshot at seq 5 stays intact.
         assert_eq!(rendered[5].images.len(), 1);
         assert_eq!(rendered[5].content, TOOL_SCREENSHOT_TEXT);
+    }
+
+    #[test]
+    fn message_bytes_estimates_audio_cost_from_wav_duration_and_size() {
+        // 1 second of 16 kHz mono PCM16 = 32,000 bytes -> ~200 byte-equivalents (floored at 1024).
+        let short_wav = omakai_core::audio::pcm16_to_wav(&vec![0u8; 32_000], 16_000, 1);
+        let short_clip = omakai_core::AudioPart {
+            format: "wav".into(),
+            data_base64: omakai_core::audio::encode_base64(&short_wav),
+        };
+        // 30 seconds of 16 kHz mono PCM16 = 960,000 bytes -> 30 * 200 = 6000 byte-equivalents (~1500 tokens).
+        let long_wav = omakai_core::audio::pcm16_to_wav(&vec![0u8; 960_000], 16_000, 1);
+        let long_clip = omakai_core::AudioPart {
+            format: "wav".into(),
+            data_base64: omakai_core::audio::encode_base64(&long_wav),
+        };
+        let short_est = estimate_audio_bytes(&short_clip);
+        let long_est = estimate_audio_bytes(&long_clip);
+        assert!(long_est > short_est * 4, "30s audio ({long_est}) must weigh much more than 1s audio ({short_est})");
+        assert!(long_est >= 6000, "30s WAV should be at least 6000 byte-equivalents, got {long_est}");
+
+        // Unparseable audio payload scales with decoded size (min FALLBACK_AUDIO_BYTES).
+        let unknown = omakai_core::AudioPart { format: "wav".into(), data_base64: "AAAA".into() };
+        assert_eq!(estimate_audio_bytes(&unknown), FALLBACK_AUDIO_BYTES);
+    }
+
+    #[test]
+    fn watermark_audio_cut_compacts_older_audio_and_keeps_latest_within_budget() {
+        let wav = omakai_core::audio::pcm16_to_wav(&[0u8; 3200], 16_000, 1);
+        let clip = omakai_core::AudioPart {
+            format: "wav".into(),
+            data_base64: omakai_core::audio::encode_base64(&wav),
+        };
+        let history = vec![
+            (1, Message::user_with_audio("first note", vec![clip.clone()])),
+            (2, Message::assistant("heard first", vec![])),
+            (3, Message::user_with_audio("second note", vec![clip.clone()])),
+        ];
+        // Multiple audio clips advance the watermark to seq 3 so seq 1 is compacted and seq 3 stays intact.
+        assert_eq!(choose_audio_cut(&history, 0, 3, false), Some(3));
+        assert_eq!(choose_audio_cut(&history, 3, 3, false), None);
+
+        let rendered = request_messages("sys", false, &history, 0, 3);
+        assert!(rendered[1].audio.is_empty());
+        assert!(rendered[1].content.contains("first note"));
+        assert!(rendered[1].content.contains(COMPACTED_AUDIO_TEXT));
+        assert_eq!(rendered[3].audio.len(), 1);
+        assert_eq!(rendered[3].content, "second note");
+
+        // Oversized audio from an earlier turn (> RECENT_AUDIO_RAW_BUDGET) compacts on the next turn.
+        let huge_clip = omakai_core::AudioPart {
+            format: "wav".into(),
+            data_base64: "A".repeat(RECENT_AUDIO_RAW_BUDGET + 64),
+        };
+        let huge_history = vec![
+            (1, Message::user_with_audio("long voice", vec![huge_clip])),
+            (2, Message::assistant("summary", vec![])),
+            (3, Message::user("follow up")),
+        ];
+        assert_eq!(choose_audio_cut(&huge_history, 0, 3, false), Some(3));
+        assert!(effective_message_bytes(1, &huge_history[0].1, 0, 3) < 256);
     }
 
     #[test]
