@@ -1785,6 +1785,7 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
     let params = omakai_proto::PromptParams {
         session: None,
         text: prompt.to_string(),
+        images: Vec::new(),
         cwd: std::env::var("HOME").ok(),
         space: space.map(str::to_string),
         unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),

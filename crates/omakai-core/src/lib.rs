@@ -2,13 +2,14 @@
 //! the skill and approval traits, and configuration. No IO beyond reading config files.
 
 pub mod config;
+pub mod image;
 pub mod message;
 pub mod model;
 pub mod skill;
 pub mod tool;
 
 pub use config::Config;
-pub use message::{Message, Role, ToolCall, ToolSpec};
+pub use message::{ImagePart, Message, Role, ToolCall, ToolSpec};
 pub use model::{Agreement, ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
 pub use omakai_proto as proto;
 pub use omakai_proto::paths;

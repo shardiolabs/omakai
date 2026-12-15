@@ -171,7 +171,7 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
 
     // 2. Start session S1 while both skills are enabled.
     let Reply::Turn { session: s1, stopped: StopReason::Done, .. } = client
-        .call_result(3, Call::Prompt(PromptParams { session: None, text: "first turn".into(), cwd: None, space: None, unattended: None, asking: None }))
+        .call_result(3, Call::Prompt(PromptParams { session: None, text: "first turn".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }))
         .await
         .unwrap()
     else {
@@ -202,7 +202,7 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
 
     // 4. Continue existing session S1: system prompt MUST stay byte-identical (prompt cache untouched).
     let Reply::Turn { stopped: StopReason::Done, .. } = client
-        .call_result(6, Call::Prompt(PromptParams { session: Some(s1), text: "second turn".into(), cwd: None, space: None, unattended: None, asking: None }))
+        .call_result(6, Call::Prompt(PromptParams { session: Some(s1), text: "second turn".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }))
         .await
         .unwrap()
     else {
@@ -211,7 +211,7 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
 
     // 5. Start new session S2: picks up `hot-skill` automatically and omits disabled `shipped`.
     let Reply::Turn { stopped: StopReason::Done, .. } = client
-        .call_result(7, Call::Prompt(PromptParams { session: None, text: "new chat".into(), cwd: None, space: None, unattended: None, asking: None }))
+        .call_result(7, Call::Prompt(PromptParams { session: None, text: "new chat".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }))
         .await
         .unwrap()
     else {
@@ -268,7 +268,7 @@ async fn skills_rpc_hot_reload_and_prompt_cache_isolation() {
     let Reply::Skills { skills, .. } = client.call_result(1, Call::SkillsList).await.unwrap() else { panic!() };
     assert!(skills.iter().any(|s| s.name == "vault" && s.enabled && s.source == "bundled"), "{skills:?}");
     let Reply::Turn { stopped: StopReason::Done, .. } = client
-        .call_result(2, Call::Prompt(PromptParams { session: None, text: "with the vault".into(), cwd: None, space: None, unattended: None, asking: None }))
+        .call_result(2, Call::Prompt(PromptParams { session: None, text: "with the vault".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }))
         .await
         .unwrap()
     else {

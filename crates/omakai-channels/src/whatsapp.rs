@@ -7,9 +7,9 @@
 //! it, and it can only write back to them.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown};
+use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, read_bounded};
 use async_trait::async_trait;
-use omakai_proto::{Decision, SecretRequest};
+use omakai_proto::{Decision, ImageInput, SecretRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -53,6 +53,7 @@ struct State {
 
 pub struct WhatsApp {
     http: reqwest::Client,
+    media_http: reqwest::Client,
     base_url: String,
     key: String,
     cursor_file: PathBuf,
@@ -75,6 +76,13 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// An inbound image attachment reference from WhatsApp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRef {
+    pub id: String,
+    pub caption: Option<String>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Message {
     pub id: String,
@@ -83,6 +91,8 @@ pub struct Message {
     pub text: Option<String>,
     /// Target message and emoji when `kind == "reaction"`.
     pub reaction: Option<Reaction>,
+    /// Image reference when `kind == "image"`.
+    pub image: Option<MediaRef>,
     pub kind: String,
 }
 
@@ -99,7 +109,21 @@ pub fn parse_updates(body: &Value) -> Batch {
                     message_id: message["reaction"]["message_id"].as_str().unwrap_or_default().to_string(),
                     emoji: message["reaction"]["emoji"].as_str().unwrap_or_default().to_string(),
                 });
-                batch.messages.push(Message { id: id.into(), from: from.into(), text, reaction, kind });
+                let image = if kind == "image" {
+                    message["image"]["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|media_id| MediaRef {
+                            id: media_id.to_string(),
+                            caption: message["image"]["caption"]
+                                .as_str()
+                                .map(|c| c.trim().to_string())
+                                .filter(|c| !c.is_empty()),
+                        })
+                } else {
+                    None
+                };
+                batch.messages.push(Message { id: id.into(), from: from.into(), text, reaction, image, kind });
             }
         }
     }
@@ -181,8 +205,14 @@ async fn pace(times: impl Fn(&mut State) -> &mut VecDeque<Instant>, state: &Mute
 impl WhatsApp {
     pub fn new(key: String, base_url: &str, cursor_file: PathBuf) -> Self {
         let cursor = std::fs::read_to_string(&cursor_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let media_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
         Self {
             http: reqwest::Client::new(),
+            media_http,
             base_url: if base_url.is_empty() { BASE_URL.into() } else { base_url.trim_end_matches('/').into() },
             key,
             cursor_file,
@@ -286,6 +316,72 @@ impl WhatsApp {
                 .ok_or_else(|| ChannelError::Temporary("WhatsApp took the file but gave no id for it".into()));
         }
     }
+
+    async fn download_image(&self, media_id: &str) -> Result<ImageInput, String> {
+        if media_id.is_empty()
+            || !media_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid WhatsApp media id".into());
+        }
+        let meta_resp = self
+            .media_http
+            .get(format!("{}/{media_id}", self.base_url))
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|e| format!("cannot fetch WhatsApp media info: {e}"))?;
+        let status = meta_resp.status().as_u16();
+        let meta_text = meta_resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(format!("WhatsApp media lookup returned HTTP {status}"));
+        }
+        let download_url = serde_json::from_str::<Value>(&meta_text)
+            .ok()
+            .and_then(|v| v["url"].as_str().map(str::to_string))
+            .ok_or_else(|| "WhatsApp media response had no download URL".to_string())?;
+        if !allowed_media_download_url(&self.base_url, &download_url) {
+            return Err("refused untrusted WhatsApp media download URL".into());
+        }
+        let resp = self
+            .media_http
+            .get(&download_url)
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|e| format!("cannot download WhatsApp image: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("WhatsApp image download returned HTTP {}", resp.status().as_u16()));
+        }
+        let bytes = read_bounded(resp, omakai_core::image::MAX_IMAGE_BYTES).await?;
+        let part = omakai_core::image::load_image_bytes(&bytes).map_err(|e| format!("{e:#}"))?;
+        Ok(ImageInput { path: None, data_base64: Some(part.data_base64), mime: Some(part.mime) })
+    }
+}
+
+/// Only allow media downloads from Meta/WhatsApp HTTPS hosts, or from the exact same
+/// local origin when `base_url` points to a loopback test server.
+fn allowed_media_download_url(base_url: &str, url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    let Ok(base) = reqwest::Url::parse(base_url) else { return false };
+    let Some(host) = parsed.host_str() else { return false };
+    let host_lc = host.to_ascii_lowercase();
+    if parsed.scheme() == "http" {
+        return matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && parsed.host_str() == base.host_str()
+            && parsed.port_or_known_default() == base.port_or_known_default();
+    }
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if base.host_str().is_some_and(|bh| bh.eq_ignore_ascii_case(&host_lc)) {
+        return true;
+    }
+    host_lc == "api.whatsapp.com"
+        || host_lc == "graph.facebook.com"
+        || host_lc.ends_with(".fbsbx.com")
+        || host_lc.ends_with(".fbcdn.net")
+        || host_lc.ends_with(".whatsapp.net")
+        || host_lc.ends_with(".whatsapp.com")
 }
 
 impl WhatsApp {
@@ -347,6 +443,7 @@ impl Channel for WhatsApp {
 
         let mut out = Vec::new();
         let mut unreadable = false;
+        let mut pending_images: Vec<MediaRef> = Vec::new();
         let cursor = {
             let mut state = self.state.lock().await;
             for message in batch.messages {
@@ -361,6 +458,9 @@ impl Channel for WhatsApp {
                 if let Some(text) = message.text {
                     state.last_message = Some(message.id);
                     out.push(Inbound::text(text));
+                } else if let Some(image) = message.image {
+                    state.last_message = Some(message.id);
+                    pending_images.push(image);
                 } else if let Some(reaction) = message.reaction {
                     if state.last_message.is_none() {
                         state.last_message = Some(message.id);
@@ -378,6 +478,7 @@ impl Channel for WhatsApp {
                         if let Some(decision) = reaction_decision(emoji) {
                             out.push(Inbound {
                                 text: String::new(),
+                                images: Vec::new(),
                                 approval_reply: Some((approval_id, decision)),
                                 menu_command: None,
                             });
@@ -396,8 +497,23 @@ impl Channel for WhatsApp {
             state.cursor.clone()
         };
         self.save(&cursor);
+        let mut image_failed = false;
+        for media in pending_images {
+            match self.download_image(&media.id).await {
+                Ok(image) => out.push(Inbound::with_images(media.caption.unwrap_or_default(), vec![image])),
+                Err(why) => {
+                    tracing::warn!("could not download WhatsApp image: {why}");
+                    image_failed = true;
+                }
+            }
+        }
+        if image_failed {
+            let _ = self
+                .send("Could not read that image. Send a PNG, JPEG, WebP, or GIF under 10 MiB.")
+                .await;
+        }
         if unreadable {
-            let _ = self.send("I can only read text messages for now.").await;
+            let _ = self.send("I can read text and image messages for now.").await;
         }
         Ok(out)
     }
@@ -573,7 +689,7 @@ mod tests {
         });
         let batch = parse_updates(&body);
         assert_eq!(batch.next_offset, Some(1287));
-        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), reaction: None, kind: "text".into() });
+        assert_eq!(batch.messages[0], Message { id: "wamid.A".into(), from: "user:50972923564215".into(), text: Some("Hello agent".into()), reaction: None, image: None, kind: "text".into() });
         assert_eq!(batch.messages[1].text, None);
         assert_eq!(batch.messages[1].reaction, None);
         assert_eq!(

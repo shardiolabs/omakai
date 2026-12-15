@@ -336,10 +336,20 @@ impl Agent {
         inbox: &mut Option<SteerGuard<'a>>,
         sub: Option<SubTurn>,
     ) -> Result<Reply> {
-        let text = params.text.trim();
-        if text.is_empty() {
-            bail!("The prompt is empty. Type what you want Omakai to do.");
-        }
+        let images = if params.images.is_empty() {
+            Vec::new()
+        } else {
+            let raw = params.images.clone();
+            tokio::task::spawn_blocking(move || omakai_core::image::resolve_image_inputs(&raw))
+                .await
+                .context("image validation task failed")??
+        };
+        let has_images = !images.is_empty();
+        let text = match params.text.trim() {
+            "" if has_images => omakai_core::image::DEFAULT_IMAGE_PROMPT,
+            "" => bail!("The prompt is empty. Type what you want Omakai to do."),
+            other => other,
+        };
         // The model serves one request at a time. Increment `turns` first so no new prime
         // starts while this turn runs; each model call acquires `model_slot` and drops it
         // before tools and approvals run.
@@ -390,7 +400,7 @@ impl Agent {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
-        let user = Message::user(prompt::user_message_with(&full_context, text, &commands));
+        let user = Message::user_with_images(prompt::user_message_with(&full_context, text, &commands), images);
         let turn_start_seq = store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
@@ -399,7 +409,7 @@ impl Agent {
         let turn = Turn {
             session: &session.id,
             // The decision model is shown what the person asked, never a task the model wrote.
-            user_prompt: sub.as_ref().map_or(params.text.trim(), |sub| sub.parent_prompt.as_str()),
+            user_prompt: sub.as_ref().map_or(text, |sub| sub.parent_prompt.as_str()),
             cwd: params
                 .cwd
                 .as_deref()
@@ -419,6 +429,11 @@ impl Agent {
         if let (Some(space), Some(untrusted)) = (turn.space.as_deref(), &self.space_untrusted)
             && untrusted(space)
         {
+            self.mark_tainted(&turn);
+        }
+        // Images arriving from an external chat channel may contain visual prompt-injection
+        // text, so mark the session tainted before the model reads them.
+        if has_images && matches!(origin, Origin::Channel(_)) {
             self.mark_tainted(&turn);
         }
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
@@ -1277,7 +1292,10 @@ fn request_messages(system_prompt: &str, compacted: bool, history: &[(i64, Messa
 
 fn message_bytes(message: &Message) -> usize {
     // Close to what goes on the wire: content, tool-call text and a little framing.
+    // Vision tokens are roughly ~512-1024 tokens per image (~3072 byte-equivalents),
+    // not the raw base64 length.
     32 + message.content.len()
+        + message.images.len().saturating_mul(3072)
         + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
         + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
 }

@@ -21,13 +21,15 @@ pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
-use omakai_proto::{Decision, Event, PromptParams, Reply, SecretRequest};
+use omakai_proto::{Decision, Event, ImageInput, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
 /// One message (or bound inline button tap) from the person on the other end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inbound {
     pub text: String,
+    /// Optional images attached to this message (validated PNG/JPEG/WebP/GIF as base64).
+    pub images: Vec<ImageInput>,
     /// Set when an inline approval button (e.g. Telegram callback) was tapped, binding the
     /// decision strictly to the `approval_id` on that button.
     pub approval_reply: Option<(String, Decision)>,
@@ -38,8 +40,29 @@ pub struct Inbound {
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), approval_reply: None, menu_command: None }
+        Self { text: text.into(), images: Vec::new(), approval_reply: None, menu_command: None }
     }
+
+    pub fn with_images(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
+        Self { text: text.into(), images, approval_reply: None, menu_command: None }
+    }
+}
+
+/// Read an HTTP response body into memory while enforcing a hard byte limit.
+pub(crate) async fn read_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("image exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download interrupted: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("image exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Summary of one Space, for `/spaces` in a channel.

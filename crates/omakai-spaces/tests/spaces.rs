@@ -849,3 +849,52 @@ async fn a_link_in_a_space_is_never_read_listed_or_kept_as_a_revision() {
     assert_eq!(store.get_space("trip").unwrap().unwrap().instructions, "");
     assert!(!store.context_block("trip").unwrap().contains("TOP SECRET"));
 }
+
+#[tokio::test]
+async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let srv = ArtifactServer::start_spaces(tmp.path().join("spaces"), 0).await.unwrap();
+    srv.set_ask_handler(Arc::new(|space, text, images| {
+        Box::pin(async move {
+            Ok((
+                "sess-1".to_string(),
+                format!("space={} text={} images={}", space.unwrap_or_default(), text, images.len()),
+            ))
+        })
+    }));
+
+    let png_b64 = omakai_core::image::encode_base64(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0D");
+    async fn post(addr: std::net::SocketAddr, tok: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /t/{tok}/api/ask HTTP/1.1\r\nHost: {addr}\r\nX-Omakai-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    let ok_body = serde_json::json!({
+        "space": "demo",
+        "text": "what color is this?",
+        "images": [{ "data_base64": format!("data:image/png;base64,{png_b64}"), "mime": "image/png" }]
+    })
+    .to_string();
+    let resp = post(srv.addr(), srv.token(), &ok_body).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("space=demo text=what color is this? images=1"), "{resp}");
+
+    // Server-side `path` attachments must be rejected from the web API.
+    let bad_body = serde_json::json!({
+        "text": "read",
+        "images": [{ "path": "/etc/passwd" }]
+    })
+    .to_string();
+    let resp = post(srv.addr(), srv.token(), &bad_body).await;
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+}

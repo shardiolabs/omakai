@@ -630,6 +630,35 @@ impl Daemon {
         }
     }
 
+    /// Run a desktop turn initiated from the loopback Artifact Preview Panel (`POST /t/<token>/api/ask`).
+    pub async fn prompt_from_web(
+        self: &Arc<Self>,
+        space: Option<String>,
+        text: String,
+        images: Vec<omakai_proto::ImageInput>,
+    ) -> Result<(String, String), String> {
+        let params = omakai_proto::PromptParams {
+            session: None,
+            text,
+            images,
+            cwd: std::env::var("HOME").ok(),
+            space,
+            unattended: None,
+            asking: None,
+        };
+        let (tx, mut rx) = mpsc::channel::<Frame>(256);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let cancel = self.shutdown_token.child_token();
+        let reply = self.prompt(0, Origin::Desktop, params, &tx, cancel).await;
+        drop(tx);
+        let _ = drain.await;
+        match reply {
+            Ok(Reply::Turn { session, text, .. }) => Ok((session, text)),
+            Ok(_) => Err("unexpected daemon reply".into()),
+            Err(f) => Err(f.message),
+        }
+    }
+
     /// Run a turn. `origin` is where it came from, as the caller inside the daemon knows
     /// it: a session the turn starts keeps it for good.
     async fn prompt(
@@ -640,6 +669,21 @@ impl Daemon {
         out: &mpsc::Sender<Frame>,
         closed: CancellationToken,
     ) -> Result<Reply, Failure> {
+        // If an interactive caller dropped a standalone local image path (e.g. `/tmp/shot.png`
+        // or `file:///...`) without explicit `--image` attachments, attach it automatically.
+        if params.images.is_empty() && params.unattended.is_none() {
+            let candidate = params.text.clone();
+            if let Ok(Some(path)) =
+                tokio::task::spawn_blocking(move || omakai_core::image::detect_image_path(&candidate)).await
+            {
+                params.images.push(omakai_proto::ImageInput {
+                    path: Some(path.display().to_string()),
+                    data_base64: None,
+                    mime: None,
+                });
+                params.text.clear();
+            }
+        }
         let p = &self.parts;
         let _work = p.hub.track_work();
         {
@@ -840,6 +884,7 @@ impl Daemon {
             let params = omakai_proto::PromptParams {
                 session: Some(pending.session.clone()),
                 text: note,
+                images: Vec::new(),
                 cwd: follow.cwd,
                 space: follow.space,
                 unattended: None,

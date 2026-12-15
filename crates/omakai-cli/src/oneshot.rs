@@ -14,6 +14,7 @@ const NOTE_COLUMNS: usize = 200;
 
 pub struct Turn {
     pub text: String,
+    pub images: Vec<omakai_proto::ImageInput>,
     pub session: Option<String>,
     pub space: Option<String>,
     pub json: bool,
@@ -24,7 +25,17 @@ pub struct Turn {
 /// Run the turn and return the process exit code.
 pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-    let id = client.send(Call::Prompt(PromptParams { session: turn.session, text: turn.text, cwd, space: turn.space, unattended: turn.unattended, asking: None })).await?;
+    let id = client
+        .send(Call::Prompt(PromptParams {
+            session: turn.session,
+            text: turn.text,
+            images: turn.images,
+            cwd,
+            space: turn.space,
+            unattended: turn.unattended,
+            asking: None,
+        }))
+        .await?;
     let mut out = Output { mid_line: false, printed: false, colour: std::io::stderr().is_terminal() };
     let interactive = !turn.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut answers: Option<mpsc::UnboundedReceiver<String>> = None;

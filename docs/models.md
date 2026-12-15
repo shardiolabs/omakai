@@ -48,6 +48,8 @@ The third recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q
 
 All three need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL they are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
+To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in CapyCTL, place the matching multimodal projector (for example `mmproj-F16.gguf`) in the model directory and set `mmproj_file` under `engine_config.llamacpp` in `deployment.yaml`. Endpoints that accept OpenAI `image_url` content parts work without extra setup.
+
 Which model starts when the daemon does:
 
 1. the one you chose last with `omakai model use`,
