@@ -1159,7 +1159,7 @@ async fn serve_all_spaces(
         let sandbox_url = format!("http://{sandbox_addr}/s/{sp_tok}");
         let html = render_viewer_shell(space, file_rel, panel_id, token, &sandbox_url);
         let shell_csp = format!(
-            "default-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:{} http://localhost:{}; connect-src 'self'; form-action 'none'; base-uri 'none'",
+            "default-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src http://127.0.0.1:{} http://localhost:{}; connect-src 'self'; form-action 'none'; base-uri 'none'",
             sandbox_addr.port(),
             sandbox_addr.port()
         );
