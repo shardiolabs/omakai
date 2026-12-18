@@ -5,7 +5,7 @@ use crate::provider::{FALLBACK_CONTEXT, KeySource, Provider, Serving, Up, is_tim
 use crate::recipe::{Dirs, Hardware, Recipe, Weights, discover};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use omakai_core::{Config, SwitchProgress};
+use omakai_core::{Agreement, Config, SwitchProgress};
 use omakai_proto::RecipeInfo;
 use tokio::sync::mpsc;
 
@@ -14,11 +14,15 @@ pub(crate) struct CapyRecipes {
     pub dirs: Dirs,
     pub hardware: Hardware,
     pub capyctl: Capyctl,
+    /// The custom engine digest each recipe's switch was agreed to with, set by `prepare`
+    /// and read by `start`, which registers the engine. `start` reads the manifest again,
+    /// so one changed in between is refused there too.
+    engines_agreed: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl CapyRecipes {
     pub fn new(config: &Config, dirs: Dirs, hardware: Hardware) -> Self {
-        Self { capyctl: Capyctl::new(&config.capyctl), config: config.clone(), dirs, hardware }
+        Self { capyctl: Capyctl::new(&config.capyctl), config: config.clone(), dirs, hardware, engines_agreed: Default::default() }
     }
 
     fn recipes(&self) -> Vec<Recipe> {
@@ -42,6 +46,23 @@ impl CapyRecipes {
             context_tokens,
             location: "local".into(),
         }
+    }
+
+    /// Refuse a switch that would register a custom engine nobody agreed to: one from a
+    /// recipe that did not ship with Omakai, whose deployment CapyCTL does not have yet.
+    /// Settled here, before the running model is stopped.
+    async fn agree_engine(&self, recipe: &Recipe, engine_ok: Option<&str>) -> Result<()> {
+        let Some(engine) = recipe.unread_engine()? else { return Ok(()) };
+        // A deployment that exists registers nothing. When CapyCTL cannot say, it might.
+        let deployed = self.capyctl.list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+        if deployed {
+            return Ok(());
+        }
+        if engine_ok != Some(engine.digest.as_str()) {
+            bail!("{}", recipe.engine_refusal(&engine));
+        }
+        self.engines_agreed.lock().unwrap_or_else(|e| e.into_inner()).insert(recipe.name.clone(), engine.digest);
+        Ok(())
     }
 
     async fn download(&self, recipe: &Recipe, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
@@ -126,7 +147,7 @@ impl Provider for CapyRecipes {
         Ok(self.reach(&self.recipe(name)?, &self.capyctl.list().await?))
     }
 
-    async fn prepare(&self, name: &str, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+    async fn prepare(&self, name: &str, agreed: &Agreement, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
         let recipe = self.recipe(name)?;
         if let Some(reason) = recipe.unfit_reason(&self.hardware) {
             bail!("The recipe {name} does not fit this machine: it {reason}.");
@@ -136,13 +157,15 @@ impl Provider for CapyRecipes {
         if let Some(missing) = self.capyctl.missing().await {
             bail!("{name} {}. {}. Then run `omakai model use {name}` again.", missing.needs(), missing.fix());
         }
-        self.download(&recipe, download_ok, progress).await
+        self.agree_engine(&recipe, agreed.engine.as_deref()).await?;
+        self.download(&recipe, agreed.download.as_deref(), progress).await
     }
 
     async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
         let recipe = self.recipe(name)?;
         let deployments = self.capyctl.list().await?;
-        if self.capyctl.ensure_deployed(&recipe, &deployments).await? {
+        let engine_ok = self.engines_agreed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
+        if self.capyctl.ensure_deployed(&recipe, &deployments, engine_ok.as_deref()).await? {
             say(progress, "start", format!("Registered {name} with CapyCTL.")).await;
         }
         if !deployments.iter().any(|d| d.name == name && d.is_ready()) {

@@ -391,7 +391,7 @@ impl Provider for OmarchyModels {
         self.reach(&self.model(name).await?).await
     }
 
-    async fn prepare(&self, name: &str, _download_ok: Option<&str>, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
+    async fn prepare(&self, name: &str, _agreed: &omakai_core::Agreement, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
         if self.status().await?.iter().any(|m| m.recipe == name) {
             return Ok(());
         }

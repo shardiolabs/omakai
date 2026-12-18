@@ -163,7 +163,25 @@ Read it, and any script it names, before you agree: it runs as you.
 Run it now? [y/N]
 ```
 
-That takes a terminal. From the picker, the chat or the bar the switch is refused with the same explanation, and the model in use stays as it is.
+A recipe may also bring its own engine: a `manifest.yaml` next to its deployment, which CapyCTL registers as a program it runs, with the arguments the manifest gives, before the model is first deployed. An engine from a recipe that did not ship with Omakai is shown and asked about the same way, before anything is registered:
+
+```
+custom brings its own engine. Its recipe did not ship with Omakai. CapyCTL would register it and run it as you:
+
+  engine:   my-engine
+  program:  /opt/llama.cpp/build/bin/llama-server
+  manifest: ~/.local/share/omakai/recipes/custom/manifest.yaml
+
+    kind: custom_engine
+    ...
+
+Read the program path and the arguments before you agree.
+Register this engine? [y/N]
+```
+
+What you agree to is that program and that manifest, byte for byte: if the manifest changes before the switch runs, the switch is refused. Once CapyCTL has the deployment, nothing is registered and nothing is asked.
+
+Both questions take a terminal. From the picker, the chat or the bar the switch is refused with the same explanation, and the model in use stays as it is.
 
 Remove a recipe you added:
 

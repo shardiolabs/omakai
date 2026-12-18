@@ -151,18 +151,18 @@ impl Keeper {
     }
 
     /// Switch to `name` serialized against sleep/wake, reporting `loading` state.
-    /// `download_ok` is the download command the person agreed to, if they were asked.
+    /// `agreed` is what the person read and agreed to, if they were asked.
     pub async fn use_recipe(
         &self,
         name: &str,
-        download_ok: Option<&str>,
+        agreed: &omakai_core::Agreement,
         progress: mpsc::Sender<SwitchProgress>,
     ) -> Result<omakai_proto::ActiveModel> {
         self.touch();
         let _one_at_a_time = self.waking.lock().await;
         self.touch();
         self.set_loading(true);
-        let outcome = self.models.use_recipe_allowing(name, download_ok, progress).await;
+        let outcome = self.models.use_recipe_allowing(name, agreed, progress).await;
         match &outcome {
             Ok(_) => self.started().await,
             Err(_) => self.set_loading(false),

@@ -2,7 +2,7 @@
 //! Commands and JSON as verified against CapyCTL 0.1.12 and 0.2.2.
 
 use crate::provider::{ServerDown, is_not_installed, is_server_down, read_key_file, run_command};
-use crate::recipe::{Recipe, yaml_scalars};
+use crate::recipe::Recipe;
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::config::CapyctlConfig;
 use serde_json::Value;
@@ -221,27 +221,25 @@ impl Capyctl {
 
     /// Create the recipe's deployment when CapyCTL does not have it yet: register the
     /// custom engine first when the recipe has a `manifest.yaml`, then deploy.
-    /// `known` is the current deployment list. Returns whether anything was created.
-    pub async fn ensure_deployed(&self, recipe: &Recipe, known: &[Deployment]) -> Result<bool> {
+    /// `known` is the current deployment list. `engine_ok` is the digest of the custom
+    /// engine the person agreed to: an engine from a recipe that did not ship with Omakai
+    /// is registered only when it is the one about to be registered. Returns whether
+    /// anything was created.
+    pub async fn ensure_deployed(&self, recipe: &Recipe, known: &[Deployment], engine_ok: Option<&str>) -> Result<bool> {
         if known.iter().any(|d| d.name == recipe.name) {
             return Ok(false);
         }
-        if let Some(manifest) = &recipe.manifest {
-            let engine = recipe.engine.as_deref().ok_or_else(|| {
-                anyhow!("recipe {} has a manifest.yaml but no `engine:` in deployment.yaml to name the custom engine", recipe.name)
-            })?;
-            let text = std::fs::read_to_string(manifest).with_context(|| format!("cannot read {}", manifest.display()))?;
-            let environment = yaml_scalars(&text).get("environment").cloned().ok_or_else(|| {
-                anyhow!("{} has no `environment:` (the directory holding llama-server), so the engine cannot be registered", manifest.display())
-            })?;
-            let executable = format!("{}/llama-server", environment.trim_end_matches('/'));
-            let manifest = manifest.to_string_lossy();
+        if let Some(engine) = recipe.custom_engine()? {
+            if recipe.source != "shipped" && engine_ok != Some(engine.digest.as_str()) {
+                bail!("{}", recipe.engine_refusal(&engine));
+            }
+            let manifest = engine.manifest.to_string_lossy();
             let out = self
-                .run(&["engine", "add", "--custom", &executable, "--name", engine, "--manifest", &manifest, "--yes"], Duration::from_secs(120))
+                .run(&["engine", "add", "--custom", &engine.executable, "--name", &engine.name, "--manifest", &manifest, "--yes"], Duration::from_secs(120))
                 .await?;
             // An engine left from an earlier attempt is fine.
             if !out.ok() && !out.mentions("already") {
-                return Err(self.fail(&format!("registering the engine {engine} for recipe {}", recipe.name), &out));
+                return Err(self.fail(&format!("registering the engine {} for recipe {}", engine.name, recipe.name), &out));
             }
         }
         let file = recipe.deployment_file.to_string_lossy();
