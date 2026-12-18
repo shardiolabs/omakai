@@ -15,6 +15,8 @@ The OpenAI-compatible streaming client and the model sources: CapyCTL recipes, O
 - An endpoint's API key is read from a file and never logged.
 - An endpoint is a model Omakai does not start, so being chosen does not make it the running model: `Provider::answers` asks its server (`GET <base>/models`, any answer counts, two seconds at most). `probe` adopts it only when it answers and otherwise falls back to a model that is up; `active` asks again at most every `ASK_EVERY`, dropping one that went away and taking up one that came back. Without this the status said ready after a restart of the machine and the first message failed. A test's fake server must answer that `GET` apart from the model calls it scripts.
 
+- `create.rs` writes a recipe the model asked for: a llama.cpp deployment for one GGUF file on Hugging Face, pinned to a 40-character commit, into the user's recipes, under a name no recipe has, whole or not at all. It never writes a `[download]` command, a `manifest.yaml` or a `tool_call_score`, it marks the recipe `optional`, and llama-server gets only `ALLOWED_OPTIONS` with checked values. Memory comes from `plan`'s rule (documented there and in `docs/models.md`); a GPU it cannot measure is refused rather than guessed. `hf.rs` asks the Hugging Face API once, bounded by a timeout, and keeps only plain `.gguf` paths.
+
 Test: `cargo test -p omakai-model`. The tests use fake servers and fixture files; none may need CapyCTL, a GPU or the network.
 
 When a source, a recipe field, the choice order or what `browse`, `add` and `remove` do changes, update `docs/models.md`.
