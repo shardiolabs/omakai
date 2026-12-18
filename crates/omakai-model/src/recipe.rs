@@ -127,8 +127,8 @@ impl Weights {
     pub fn note(&self) -> Option<String> {
         match self {
             Weights::Command => None,
-            Weights::Capyctl => Some("CapyCTL downloads the model the first time it starts".into()),
-            Weights::ByHand(model) => Some(format!("This recipe does not say how to fetch its model (`{model}` in CapyCTL's model store); see its README or deployment.yaml")),
+            Weights::Capyctl => Some("Keystone downloads the model the first time it starts".into()),
+            Weights::ByHand(model) => Some(format!("This recipe does not say how to fetch its model (`{model}` in Keystone's model store, ~/models); see its README or deployment.yaml")),
             Weights::Unknown => Some("This recipe does not say how to fetch its model; see its README or deployment.yaml".into()),
         }
     }

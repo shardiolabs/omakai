@@ -146,7 +146,7 @@ async fn model_browse(source: Option<String>, engine: Option<String>, text: Opti
     }
     notes.extend(checkout.note);
     if found.offers.is_empty() {
-        say(&format!("No recipe found in {source}: a recipe is a directory with a CapyCTL deployment.yaml, at most three directories down."));
+        say(&format!("No recipe found in {source}: a recipe is a directory with a Keystone (or CapyCTL) deployment.yaml, at most three directories down."));
         notes.iter().for_each(|n| say(n));
         return Ok(());
     }
@@ -1331,12 +1331,12 @@ pub fn daemon(action: DaemonCmd) -> Result<i32> {
     Ok(if status.success() { 0 } else { 1 })
 }
 
-/// How long the doctor waits for CapyCTL to say whether its server is up.
+/// How long the doctor waits for Keystone to say whether its server is up.
 const CAPYCTL_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether the CapyCTL at `path` has its server running. The doctor asks CapyCTL itself,
-/// not the daemon, so the answer is there when the daemon is down too. Only CapyCTL
-/// saying so counts as down: one that is slow or answers something else is not accused.
+/// Whether the Keystone (or CapyCTL) at `path` has its server running. The doctor asks the
+/// program itself, not the daemon, so the answer is there when the daemon is down too. Only
+/// the program saying so counts as down: one that is slow or answers something else is not accused.
 async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
     let asked = tokio::process::Command::new(path).args(["list", "deployments", "--json"]).stdin(Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(CAPYCTL_ANSWER, asked).await {
@@ -1405,22 +1405,32 @@ pub async fn doctor() -> Result<i32> {
         let (ok, text) = render::context_room(m.context_tokens, fixed);
         row(ok, "context", &text);
     }
-    match find_in_path("capyctl") {
+    // Found as the daemon finds it: Keystone, else CapyCTL, on PATH or in ~/.local/bin, or
+    // where the settings say. The row is named after the one found.
+    let binary = Config::load().unwrap_or_default().capyctl.binary;
+    match omakai_model::capyctl::locate(&binary, &omakai_proto::paths::home_dir()) {
         None => row(
             false,
-            "capyctl",
-            &format!("not found on PATH. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it", render::MODEL_SETUP),
-        ),
-        Some(path) if capyctl_server_is_down(&path).await => row(
-            false,
-            "capyctl",
+            "keystone",
             &format!(
-                "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now capyctl-standalone)",
-                path.display(),
+                "Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it",
                 render::MODEL_SETUP
             ),
         ),
-        Some(path) => row(true, "capyctl", &path.display().to_string()),
+        Some(path) => {
+            let program = omakai_model::capyctl::Program::of(&path);
+            if capyctl_server_is_down(&path).await {
+                let text = format!(
+                    "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now {})",
+                    path.display(),
+                    render::MODEL_SETUP,
+                    program.unit()
+                );
+                row(false, program.command(), &text);
+            } else {
+                row(true, program.command(), &path.display().to_string());
+            }
+        }
     }
     match find_in_path("omarchy") {
         Some(path) => row(true, "omarchy", &path.display().to_string()),

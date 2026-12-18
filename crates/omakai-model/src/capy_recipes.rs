@@ -122,7 +122,7 @@ impl Provider for CapyRecipes {
         "capyctl"
     }
 
-    /// Recipes are files on disk, so they are listed whether or not CapyCTL is there:
+    /// Recipes are files on disk, so they are listed whether or not Keystone is there:
     /// a new user must see the models Omakai ships before anything is installed.
     async fn list(&self) -> Vec<RecipeInfo> {
         self.recipes().iter().map(|r| r.info(&self.hardware, false)).collect()
@@ -166,17 +166,24 @@ impl Provider for CapyRecipes {
         let deployments = self.capyctl.list().await?;
         let engine_ok = self.engines_agreed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
         if self.capyctl.ensure_deployed(&recipe, &deployments, engine_ok.as_deref()).await? {
-            say(progress, "start", format!("Registered {name} with CapyCTL.")).await;
+            say(progress, "start", format!("Registered {name} with {}.", self.capyctl.program().name())).await;
         }
         if !deployments.iter().any(|d| d.name == name && d.is_ready()) {
-            let fetching = if recipe.weights == Weights::Capyctl { " CapyCTL downloads the model first if it is not there yet, which can take much longer." } else { "" };
+            let program = self.capyctl.program();
+            let fetching = if recipe.weights == Weights::Capyctl {
+                format!(" {} downloads the model first if it is not there yet, which can take much longer.", program.name())
+            } else {
+                String::new()
+            };
             say(progress, "start", format!("Starting {name}. Loading a model can take a minute.{fetching}")).await;
             if let Err(e) = self.capyctl.start(name).await {
                 // The first start of such a recipe is a download of many gigabytes, which
                 // the time given to a start is not meant to cover.
                 if recipe.weights == Weights::Capyctl && is_timed_out(&e) {
                     return Err(e.context(format!(
-                        "CapyCTL may still be downloading the model for {name}, as it does the first time. Run `omakai model use {name}` again later; `capyctl status deployment {name}` shows how far it is"
+                        "{} may still be downloading the model for {name}, as it does the first time. Run `omakai model use {name}` again later; `{} status deployment {name}` shows how far it is",
+                        program.name(),
+                        program.command()
                     )));
                 }
                 return Err(e);

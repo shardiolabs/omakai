@@ -88,6 +88,8 @@ impl Fake {
             .env("OMAKAI_CACHE_DIR", self.dir.path().join("cache"))
             .env("OMAKAI_SHARE_DIR", self.dir.path().join("share"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
+            // Keystone is also looked for in ~/.local/bin: a home of its own keeps a real one out.
+            .env("HOME", self.dir.path().join("home"))
             .env("STUB_LOG", self.dir.path().join("log"))
             .current_dir(self.dir.path());
         cmd
@@ -357,7 +359,7 @@ fn model_list_json_carries_what_needs_setup_and_nothing_else_new() {
     // Every model, one per line, in the daemon's order: no heading, nothing left out.
     assert_eq!(lines::<RecipeInfo>(&run.stdout), new_machine());
     let rows = lines::<serde_json::Value>(&run.stdout);
-    assert_eq!(rows[2]["needs_setup"], "needs CapyCTL, which is not installed");
+    assert_eq!(rows[2]["needs_setup"], "needs Keystone (formerly CapyCTL), which is not installed");
     assert!(rows[0].get("needs_setup").is_none(), "{}", rows[0]);
     let known = [
         "name", "description", "context_tokens", "tokens_per_second", "tool_call_score", "gpu_mib", "ram_mib", "download_mib", "downloaded", "active",
@@ -393,7 +395,7 @@ fn new_machine() -> Vec<RecipeInfo> {
         provider: "capyctl".into(),
         recommended,
         optional: !recommended,
-        needs_setup: Some("needs CapyCTL, which is not installed".into()),
+        needs_setup: Some("needs Keystone (formerly CapyCTL), which is not installed".into()),
         ..Default::default()
     };
     vec![
@@ -446,13 +448,13 @@ fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run(
     let rows: Vec<&str> = run.stdout.lines().collect();
     let names: Vec<&str> = rows[1..4].iter().map(|r| r.split_whitespace().next().unwrap()).collect();
     assert_eq!(names, ["qwen4-35b-a3b-8gib", "inkling-mini", "gemma4-26b-8gib"], "recommended, ready, then waiting:\n{}", run.stdout);
-    assert!(rows[1].contains("needs setup") && rows[1].contains("recommended for this machine. needs CapyCTL, which is not installed. Qwen4"), "{}", rows[1]);
+    assert!(rows[1].contains("needs setup") && rows[1].contains("recommended for this machine. needs Keystone (formerly CapyCTL), which is not installed. Qwen4"), "{}", rows[1]);
     assert!(rows[2].contains("downloaded") && !rows[2].contains("needs"), "{}", rows[2]);
     assert_eq!(
         rows[4..],
         [
             "2 more do not fit this machine. See them with: omakai model list --all",
-            "To use a model that needs CapyCTL, run: omakai model setup",
+            "To use a model that needs Keystone, run: omakai model setup",
             "Find more models with: omakai model browse"
         ],
         "{}",
@@ -463,7 +465,7 @@ fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run(
     let rows: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(rows.len(), 8, "{}", run.stdout);
     assert!(rows[4].starts_with("  big-one") && rows[5].starts_with("  huge-one"), "{}", run.stdout);
-    assert_eq!(rows[6], "To use a model that needs CapyCTL, run: omakai model setup");
+    assert_eq!(rows[6], "To use a model that needs Keystone, run: omakai model setup");
 }
 
 #[test]
@@ -501,7 +503,7 @@ fn model_list_with_nothing_to_use_yet_ends_with_what_a_new_user_does() {
 #[test]
 fn model_use_of_a_recipe_that_needs_capyctl_says_what_to_run() {
     // The daemon's own words for a recipe whose program is missing: shown as they are.
-    let message = "qwen4-35b-a3b-8gib needs CapyCTL, which is not installed. Set it up with: omakai model setup. Then run `omakai model use qwen4-35b-a3b-8gib` again.";
+    let message = "qwen4-35b-a3b-8gib needs Keystone (formerly CapyCTL), which is not installed. Set it up with: omakai model setup. Then run `omakai model use qwen4-35b-a3b-8gib` again.";
     let fake = Fake::start(move |r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: message.into() } }]);
     let run = fake.run(&["model", "use", "qwen4-35b-a3b-8gib"]);
     assert_eq!(run.code, 1);
@@ -605,11 +607,11 @@ fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
         [
             format!("Recipes in {up}. None is measured by Omakai.").as_str(),
             "  MODEL        ENGINE    CONTEXT  MEMORY                STATE         ABOUT",
-            "  by-hand      llamacpp  -        not stated            can be added  This recipe does not say how to fetch its model (`Some-GGUF` in CapyCTL's model store); see its README or deployment.yaml.",
-            "  gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads the model the first time it starts.",
+            "  by-hand      llamacpp  -        not stated            can be added  This recipe does not say how to fetch its model (`Some-GGUF` in Keystone's model store, ~/models); see its README or deployment.yaml.",
+            "  gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. Keystone downloads the model the first time it starts.",
             "  scripted     llamacpp  -        not stated            can be added  Fetched by a script.",
-            "  gemma-fp8    vllm      64k      not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. CapyCTL downloads the model the first time it starts.",
-            "  qwen         vllm      -        not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. CapyCTL downloads the model the first time it starts.",
+            "  gemma-fp8    vllm      64k      not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. Keystone downloads the model the first time it starts.",
+            "  qwen         vllm      -        not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Keystone downloads the model the first time it starts.",
             format!("1 more does not fit this machine. See it with: omakai model browse {up} --all").as_str(),
             format!("1 directory could not be read as a recipe. See why with: omakai model browse {up} --all").as_str(),
             format!("Add one with: omakai model add {up} <NAME>").as_str(),
@@ -668,11 +670,11 @@ fn model_browse_filters_by_engine_and_text_and_prints_json() {
 fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
     let fake = Fake::down();
     let up = recipe_source(&fake);
-    // No CapyCTL on the PATH.
+    // Neither Keystone nor CapyCTL on the PATH or in ~/.local/bin.
     let run = fake.run(&["model", "browse", &up, "--match", "gemma4"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. CapyCTL downloads"), "{}", run.stdout);
-    assert!(run.stdout.contains("These need CapyCTL. Set it up with: omakai model setup"), "{}", run.stdout);
+    assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. Keystone downloads"), "{}", run.stdout);
+    assert!(run.stdout.contains("These need Keystone. Set it up with: omakai model setup"), "{}", run.stdout);
 
     // `browse gemma` names no place: the way to search is said.
     let run = fake.run(&["model", "browse", "gemma"]);
@@ -680,7 +682,7 @@ fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
     assert!(run.stderr.contains("`gemma` is not a directory, a file or a git URL"), "{}", run.stderr);
     assert!(run.stderr.contains("omakai model browse --match gemma"), "{}", run.stderr);
     let help = fake.run(&["model", "browse", "--help"]).stdout;
-    assert!(help.contains("https://github.com/edurdias/capyctl-recipes") && help.contains("--match <TEXT>") && help.contains("--engine <ENGINE>"), "{help}");
+    assert!(help.contains("https://github.com/shardiolabs/recipes") && help.contains("--match <TEXT>") && help.contains("--engine <ENGINE>"), "{help}");
 }
 
 #[test]
@@ -740,7 +742,7 @@ fn model_add_takes_names_and_says_what_comes_next() {
     assert_eq!(fake.run(&["model", "add", &up, "--all", "qwen"]).code, 2, "names and --all do not go together");
 
     let help = fake.run(&["model", "add", "--help"]).stdout;
-    assert!(help.contains("https://github.com/edurdias/capyctl-recipes") && help.contains("[NAME]...") && help.contains("omakai model browse"), "{help}");
+    assert!(help.contains("https://github.com/shardiolabs/recipes") && help.contains("[NAME]...") && help.contains("omakai model browse"), "{help}");
 }
 
 #[test]
@@ -840,10 +842,12 @@ fn model_use_refuses_an_unread_custom_engine_without_a_terminal() {
 
 // ---- model setup ----
 
-/// The stand-in for CapyCTL. What it has is kept as files under `$HOME/state`.
-const CAPYCTL_STUB: &str = r#"echo "capyctl $*" >> "$STUB_LOG"
+/// The stand-in for Keystone, and for CapyCTL under that name: it answers to the name it is
+/// called by. What it has is kept as files under `$HOME/state`.
+const PROGRAM_STUB: &str = r#"name=${0##*/}
+echo "$name $*" >> "$STUB_LOG"
 case "$1 $2" in
-"--version ") echo "capyctl 0.3.2" ;;
+"--version ") if [ "$name" = keystone ]; then echo "keystone 0.5.0"; else echo "capyctl 0.3.2"; fi ;;
 "engine list") if [ -e "$HOME/state/engine" ]; then echo '[{"name":"llamacpp","engine":"llamacpp"}]'; else echo '[]'; fi ;;
 "engine add") : > "$HOME/state/engine"; echo "Registered llamacpp" ;;
 "list deployments") if [ -e "$HOME/state/server" ]; then echo '[]'; else echo '{"error":{"code":"management_unavailable"}}' >&2; exit 1; fi ;;
@@ -855,7 +859,7 @@ esac"#;
 /// and a few programs by their full path, for the same reason.
 fn setup_machine(fake: &Fake) {
     let root = fake.dir.path();
-    for dir in ["home/state", "home/.local/bin", "home/.local/state/capyctl/identity", "data", "share/recipes/qwen-8gib"] {
+    for dir in ["home/state", "home/.local/bin", "data", "share/recipes/qwen-8gib"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let recipe = root.join("share/recipes/qwen-8gib");
@@ -868,21 +872,22 @@ fn setup_machine(fake: &Fake) {
     for tool in ["c++", "make", "nvcc", "hf"] {
         fake.stub(tool, "exit 0");
     }
-    // The installer it "downloads" puts the CapyCTL stand-in where the real one goes.
-    omakai_testkit::write_executable(&root.join("home/capyctl.stub"), &format!("#!/bin/sh\n{CAPYCTL_STUB}\n"));
+    // The installer it "downloads" puts the Keystone stand-in where the real one goes.
+    omakai_testkit::write_executable(&root.join("home/program.stub"), &format!("#!/bin/sh\n{PROGRAM_STUB}\n"));
     fake.stub(
         "curl",
         r#"echo "curl $*" >> "$STUB_LOG"
 while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
 [ -e "$HOME/state/no-network" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
-printf '%s\n' 'echo "installer $*" >> "$STUB_LOG"' '[ -e "$HOME/state/broken-installer" ] && { echo "glibc is too old"; exit 3; }' '/bin/cp "$HOME/capyctl.stub" "$HOME/.local/bin/capyctl"' ': > "$HOME/state/unit"' > "$out""#,
+printf '%s\n' 'echo "installer $*" >> "$STUB_LOG"' '[ -e "$HOME/state/broken-installer" ] && { echo "glibc is too old"; exit 3; }' '/bin/cp "$HOME/program.stub" "$HOME/.local/bin/keystone"' ': > "$HOME/state/unit-keystone-standalone.service"' > "$out""#,
     );
     fake.stub(
         "systemctl",
         r#"echo "systemctl $*" >> "$STUB_LOG"
 case "$2" in
-cat) [ -e "$HOME/state/unit" ] || exit 1 ;;
-enable) [ -e "$HOME/state/engine" ] && { : > "$HOME/state/server"; echo "api_key: stub" > "$HOME/.local/state/capyctl/identity/credentials"; } ;;
+cat) [ -e "$HOME/state/unit-$3" ] || exit 1 ;;
+is-active) [ -e "$HOME/state/active-$4" ] || exit 3 ;;
+enable) [ -e "$HOME/state/engine" ] && { program=${4%%-*}; : > "$HOME/state/server"; /bin/mkdir -p "$HOME/.local/state/$program/identity"; echo "api_key: stub" > "$HOME/.local/state/$program/identity/credentials"; } ;;
 esac
 exit 0"#,
     );
@@ -945,9 +950,9 @@ fn model_setup_check_says_what_a_fresh_machine_lacks_and_changes_nothing() {
     assert_eq!(
         rows[1..],
         [
-            "--  capyctl   not installed. Install it with: omakai model setup",
-            "--  engine    not looked at: CapyCTL comes first",
-            "--  service   not looked at: CapyCTL comes first",
+            "--  keystone  not installed (Keystone, formerly CapyCTL). Install it with: omakai model setup",
+            "--  engine    not looked at: Keystone comes first",
+            "--  service   not looked at: Keystone comes first",
             "--  model     unknown: the Omakai daemon is not running. Start it with: omakai daemon start",
             "",
             "Set up what is missing with: omakai model setup",
@@ -958,7 +963,7 @@ fn model_setup_check_says_what_a_fresh_machine_lacks_and_changes_nothing() {
     let run = setup(&fake, &[]);
     assert_eq!(run.code, 1, "{}", run.stderr);
     assert!(run.stdout.starts_with("There is no terminal to ask in, so nothing is changed"), "{}", run.stdout);
-    assert!(run.stdout.contains("omakai model setup --yes") && run.stdout.contains("--  capyctl   not installed"), "{}", run.stdout);
+    assert!(run.stdout.contains("omakai model setup --yes") && run.stdout.contains("--  keystone  not installed"), "{}", run.stdout);
     assert_eq!(fake.log(), "", "nothing was downloaded, built or started");
     assert!(!fake.config().join("config.toml").exists());
 
@@ -981,8 +986,9 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
 
     // In order: the installer from a file, the build, the engine, then the service.
     let log = fake.log();
-    let steps: Vec<&str> = log.lines().filter(|line| !["capyctl --version", "capyctl engine list", "capyctl list deployments", "systemctl --user cat", "git -C"].iter().any(|look| line.starts_with(look))).collect();
-    assert!(steps[0].starts_with("curl -fsSL --proto =https --tlsv1.2 -o ") && steps[0].ends_with("/capyctl-install.sh https://edurdias.github.io/capyctl/install.sh"), "{}", steps[0]);
+    let looks = ["keystone --version", "keystone engine list", "keystone list deployments", "systemctl --user cat", "systemctl --user is-active", "git -C"];
+    let steps: Vec<&str> = log.lines().filter(|line| !looks.iter().any(|look| line.starts_with(look))).collect();
+    assert!(steps[0].starts_with("curl -fsSL --proto =https --tlsv1.2 -o ") && steps[0].ends_with("/keystone-install.sh https://labs.shardio.ai/keystone/install.sh"), "{}", steps[0]);
     let server = fake.dir.path().join("data/llama.cpp/v1.1.0/build/bin/llama-server");
     assert_eq!(
         steps[1..],
@@ -991,18 +997,19 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
             "git clone",
             "cmake -S",
             "cmake --build",
-            &format!("capyctl engine add {} --name llamacpp", server.display()),
-            "systemctl --user enable --now capyctl-standalone",
+            &format!("keystone engine add {} --name llamacpp", server.display()),
+            "systemctl --user enable --now keystone-standalone",
             "systemctl --user restart omakai.service",
         ]
     );
     assert!(!fake.dir.path().join("run/model-setup").exists(), "the downloaded installer is removed");
     assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into(), download_ok: None, engine_ok: None }));
 
-    // The daemon is told where CapyCTL and its key file are; the key is not in the file.
+    // The daemon is told where the key file is; the key is not in the file. It finds
+    // Keystone in ~/.local/bin by itself.
     let config = std::fs::read_to_string(fake.config().join("config.toml")).unwrap();
     let expected = format!(
-        "# CapyCTL, as `omakai model setup` found it.\n[capyctl]\nbinary = \"{0}/.local/bin/capyctl\"\napi_key_file = \"{0}/.local/state/capyctl/identity/credentials\"\n",
+        "# Keystone (formerly CapyCTL), as `omakai model setup` found it.\n[capyctl]\napi_key_file = \"{0}/.local/state/keystone/identity/credentials\"\n",
         home.display()
     );
     assert_eq!(config, expected);
@@ -1014,12 +1021,49 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
     assert!(again.stdout.contains("A model is already running: qwen-8gib (32k context, local)."), "{}", again.stdout);
     assert!(!again.stdout.contains("Done now"), "{}", again.stdout);
     for line in fake.log().lines() {
-        assert!(["capyctl --version", "capyctl engine list", "capyctl list deployments"].iter().any(|look| line.starts_with(look)), "{line}");
+        assert!(["keystone --version", "keystone engine list", "keystone list deployments"].iter().any(|look| line.starts_with(look)), "{line}");
     }
     assert_eq!(std::fs::read_to_string(fake.config().join("config.toml")).unwrap(), expected);
     let check = setup(&fake, &["--check"]);
     assert_eq!(check.code, 0, "{}", check.stdout);
     assert!(check.stdout.ends_with("Nothing is missing.\n") && !check.stdout.contains("--  "), "{}", check.stdout);
+}
+
+/// A machine set up before the rename: CapyCTL on PATH with its engine, unit, running
+/// server and key. Setup finds it all there, names it CapyCTL and installs nothing.
+#[test]
+fn model_setup_leaves_a_working_capyctl_as_it_is() {
+    let fake = daemon_without_a_model();
+    setup_machine(&fake);
+    let root = fake.dir.path();
+    omakai_testkit::write_executable(&root.join("bin/capyctl"), &format!("#!/bin/sh\n{PROGRAM_STUB}\n"));
+    for mark in ["engine", "server", "unit-capyctl-standalone.service", "active-capyctl-standalone.service"] {
+        std::fs::write(root.join("home/state").join(mark), "").unwrap();
+    }
+    let key = root.join("home/.local/state/capyctl/identity/credentials");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "api_key: stub\n").unwrap();
+    std::fs::create_dir_all(fake.config()).unwrap();
+    std::fs::write(fake.config().join("config.toml"), format!("[capyctl]\napi_key_file = \"{}\"\n", key.display())).unwrap();
+
+    let check = setup(&fake, &["--check"]);
+    let rows: Vec<&str> = check.stdout.lines().collect();
+    assert_eq!(
+        rows[1..5],
+        [
+            format!("ok  capyctl   0.3.2 at {}", root.join("bin/capyctl").display()).as_str(),
+            "ok  engine    llamacpp is registered with CapyCTL",
+            "ok  service   CapyCTL's server answers",
+            "ok  settings  config.toml has what the daemon needs to reach CapyCTL",
+        ],
+        "{}",
+        check.stdout
+    );
+    let run = setup(&fake, &["--yes"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("Already there: CapyCTL 0.3.2 at") && run.stdout.contains("CapyCTL's server, which answers"), "{}", run.stdout);
+    let log = fake.log();
+    assert!(!log.contains("curl") && !log.contains("keystone") && !log.contains("systemctl --user enable") && !log.contains("disable"), "{log}");
 }
 
 #[test]
@@ -1031,7 +1075,7 @@ fn model_setup_stops_at_a_download_or_an_installer_that_fails() {
     std::fs::write(state.join("no-network"), "").unwrap();
     let run = setup(&fake, &["--yes"]);
     assert_eq!(run.code, 1);
-    assert!(run.stderr.contains("Downloading CapyCTL's installer from https://edurdias.github.io/capyctl/install.sh failed: curl: (6) Could not resolve host."), "{}", run.stderr);
+    assert!(run.stderr.contains("Downloading Keystone's installer from https://labs.shardio.ai/keystone/install.sh failed: curl: (6) Could not resolve host."), "{}", run.stderr);
     assert!(!fake.log().contains("installer"), "{}", fake.log());
     std::fs::remove_file(state.join("no-network")).unwrap();
 
@@ -1039,7 +1083,7 @@ fn model_setup_stops_at_a_download_or_an_installer_that_fails() {
     let run = setup(&fake, &["--yes"]);
     assert_eq!(run.code, 1);
     assert!(run.stdout.contains("glibc is too old") && run.stdout.contains("Nothing was changed."), "{}", run.stdout);
-    assert!(run.stderr.contains("CapyCTL's installer failed (exit code 3).") && run.stderr.contains("run `omakai model setup` again"), "{}", run.stderr);
+    assert!(run.stderr.contains("Keystone's installer failed (exit code 3).") && run.stderr.contains("run `omakai model setup` again"), "{}", run.stderr);
     assert!(!fake.log().contains("git clone") && !fake.log().contains("systemctl"), "{}", fake.log());
     assert!(fake.calls().iter().all(|call| !matches!(call, Call::ModelUse { .. })));
 }
@@ -1845,12 +1889,13 @@ fn doctor_says_what_to_run_when_capyctl_is_not_installed() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    // /usr/bin may hold a real capyctl; only check the words where it is absent.
-    if !Path::new("/usr/bin/capyctl").exists() && !Path::new("/bin/capyctl").exists() {
-        let row = run.stdout.lines().find(|l| l.contains("capyctl")).unwrap_or_default();
+    // /usr/bin may hold a real one; only check the words where neither is there. A new
+    // user is told the new name.
+    if ["/usr/bin/capyctl", "/bin/capyctl", "/usr/bin/keystone", "/bin/keystone"].iter().all(|path| !Path::new(path).exists()) {
+        let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
         assert_eq!(
             row,
-            "--  capyctl  not found on PATH. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
+            "--  keystone Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
         );
     }
 }
@@ -1866,6 +1911,15 @@ fn doctor_says_when_capyctl_is_installed_and_its_server_is_not_running() {
         assert!(row.contains("Start it with: omakai model setup") && row.contains("systemctl --user enable --now capyctl-standalone"), "{row}");
         assert_eq!(fake.log().trim(), "list deployments --json", "it only looked");
     }
+    // A Keystone is named Keystone, with its own unit, and found before a CapyCTL.
+    let fake = Fake::down();
+    fake.stub("capyctl", "exit 0");
+    fake.stub("keystone", "echo '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
+    let run = fake.run(&["doctor"]);
+    let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
+    assert!(row.starts_with("--  keystone ") && row.contains("bin/keystone is installed, but its server is not running"), "{}", run.stdout);
+    assert!(row.contains("systemctl --user enable --now keystone-standalone"), "{row}");
+
     // A CapyCTL that fails some other way, or hangs, is not said to be down.
     let fake = Fake::down();
     fake.stub("capyctl", "echo 'error: something else' >&2\nexit 1");

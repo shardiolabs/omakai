@@ -46,7 +46,7 @@ fn source(root: &Path) -> PathBuf {
 
 /// An 8 GB card, CapyCTL running, llama.cpp registered.
 fn small_machine() -> Machine {
-    Machine { hardware: Hardware { gpu_mib: Some(8192), ram_mib: Some(32768) }, capyctl: None, engines: Some(vec!["llamacpp".into()]), have: vec![] }
+    Machine { hardware: Hardware { gpu_mib: Some(8192), ram_mib: Some(32768) }, capyctl: None, program: Default::default(), engines: Some(vec!["llamacpp".into()]), have: vec![] }
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {
@@ -88,7 +88,7 @@ fn a_directory_is_listed_with_what_each_recipe_needs() {
     assert_eq!((gemma.info.context_tokens, gemma.info.gpu_mib, gemma.info.ram_mib), (Some(32768), Some(6656), Some(16384)));
     assert_eq!((gemma.info.unfit_reason.as_deref(), gemma.info.needs_setup.as_deref(), gemma.info.downloaded), (None, None, true));
     // The README's title describes a recipe that has no index of its own.
-    assert_eq!(gemma.info.description, "Gemma 4 26B-A4B QAT on llama.cpp, 8 GiB. CapyCTL downloads the model the first time it starts.");
+    assert_eq!(gemma.info.description, "Gemma 4 26B-A4B QAT on llama.cpp, 8 GiB. Keystone downloads the model the first time it starts.");
     assert_eq!((gemma.info.source.as_str(), gemma.info.provider.as_str(), gemma.info.tool_call_score.as_deref()), ("community", "capyctl", None));
 
     // Too large for the card.
@@ -99,7 +99,7 @@ fn a_directory_is_listed_with_what_each_recipe_needs() {
 
     // An engine CapyCTL does not have. The comment that opens the deployment describes it.
     let fp8 = row("gemma-fp8");
-    assert_eq!(fp8.info.needs_setup.as_deref(), Some("needs the engine `vllm`, which is not registered with CapyCTL"));
+    assert_eq!(fp8.info.needs_setup.as_deref(), Some("needs the engine `vllm`, which is not registered with Keystone"));
     assert!(!fp8.info.downloaded && fp8.info.unfit_reason.is_none());
     assert!(fp8.info.description.starts_with("Gemma 4 FP8 on vLLM."), "{}", fp8.info.description);
 
@@ -107,7 +107,7 @@ fn a_directory_is_listed_with_what_each_recipe_needs() {
     let frog_free = recipe(&up, "llamacpp/by-hand", "name: by-hand\nengine: llamacpp\nmodel: Some-GGUF\n");
     let by_hand = Recipe::load(&frog_free, "community").unwrap();
     assert_eq!(by_hand.weights, Weights::ByHand("Some-GGUF".into()));
-    assert_eq!(by_hand.about(), "This recipe does not say how to fetch its model (`Some-GGUF` in CapyCTL's model store); see its README or deployment.yaml.");
+    assert_eq!(by_hand.about(), "This recipe does not say how to fetch its model (`Some-GGUF` in Keystone's model store, ~/models); see its README or deployment.yaml.");
 
     // A recipe written for Omakai brings its own command; it is described, not run.
     let scripted = row("scripted");
@@ -122,7 +122,7 @@ fn without_capyctl_every_recipe_waits_for_it_and_unknown_engines_rule_nothing_ou
 
     let none = Machine { capyctl: Some(Missing::Program), ..Machine::default() };
     for row in browse::rows(&found, &none) {
-        assert_eq!(row.info.needs_setup.as_deref(), Some("needs CapyCTL, which is not installed"), "{}", row.info.name);
+        assert_eq!(row.info.needs_setup.as_deref(), Some("needs Keystone (formerly CapyCTL), which is not installed"), "{}", row.info.name);
     }
     // CapyCTL is there and cannot say which engines it has: nothing is claimed missing,
     // and with unknown hardware only the decision model is ruled out.
@@ -465,9 +465,13 @@ fn what_to_do_next_names_what_is_missing_first() {
 
     assert_eq!(
         browse::next_steps(&load("llamacpp/gemma-4-26b-a4b-qat-8gib"), &machine),
-        ["CapyCTL downloads its model the first time it starts, which can take a long while.", "Use it with: omakai model use gemma4-26b-8gib"]
+        ["Keystone downloads its model the first time it starts, which can take a long while.", "Use it with: omakai model use gemma4-26b-8gib"]
     );
     let steps = browse::next_steps(&load("vllm/gemma-fp8"), &machine);
+    assert!(steps[0].starts_with("Its engine `vllm` is not registered with Keystone. Register it first: keystone engine add <path-to-the-engine> --name vllm"), "{steps:?}");
+    // A machine that has CapyCTL is told the commands of CapyCTL.
+    let capyctl = Machine { program: omakai_model::capyctl::Program::Capyctl, ..small_machine() };
+    let steps = browse::next_steps(&load("vllm/gemma-fp8"), &capyctl);
     assert!(steps[0].starts_with("Its engine `vllm` is not registered with CapyCTL. Register it first: capyctl engine add <path-to-the-engine> --name vllm"), "{steps:?}");
     assert_eq!(steps.last().unwrap(), "Use it with: omakai model use gemma-fp8");
 
@@ -479,7 +483,7 @@ fn what_to_do_next_names_what_is_missing_first() {
 
     let no_capyctl = Machine { capyctl: Some(Missing::Program), ..Machine::default() };
     let steps = browse::next_steps(&load("sglang/frognano"), &no_capyctl);
-    assert_eq!(steps[0], "It needs CapyCTL, which is not installed. Set it up with: omakai model setup");
+    assert_eq!(steps[0], "It needs Keystone (formerly CapyCTL), which is not installed. Set it up with: omakai model setup");
 
     let by_hand = recipe(&up, "llamacpp/by-hand", "name: by-hand\nengine: llamacpp\nmodel: Some-GGUF\n");
     let steps = browse::next_steps(&Recipe::load(&by_hand, "community").unwrap(), &machine);
