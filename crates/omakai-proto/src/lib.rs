@@ -364,8 +364,23 @@ pub enum Event {
     SteerReturned { text: String },
     TextDelta { text: String },
     ReasoningDelta { text: String },
-    ToolStarted { call_id: String, tool: String, summary: String },
-    ToolFinished { call_id: String, ok: bool, preview: String },
+    /// `agent` is set when a sub-agent of the turn (`agent__run`) runs the tool: its number,
+    /// from 1. Absent for the turn's own steps, so a client from before it reads every
+    /// event as before.
+    ToolStarted {
+        call_id: String,
+        tool: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<u32>,
+    },
+    ToolFinished {
+        call_id: String,
+        ok: bool,
+        preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<u32>,
+    },
     ApprovalRequested { approval: Approval },
     ApprovalResolved { approval_id: String, decision: Decision },
     SecretRequested { request: SecretRequest },
@@ -740,6 +755,20 @@ mod tests {
         assert_eq!(v["method"], "prompt");
         assert_eq!(v["params"]["text"], "hi");
         assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn a_tool_event_names_its_sub_agent_only_when_one_ran_it() {
+        // The turn's own step goes out as it always did, so an older client reads it unchanged.
+        let own = Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "ls".into(), agent: None };
+        assert_eq!(serde_json::to_string(&own).unwrap(), r#"{"type":"tool_started","call_id":"c1","tool":"shell","summary":"ls"}"#);
+        // A frame from an older daemon has no number and reads as the turn's own.
+        let old: Event = serde_json::from_str(r#"{"type":"tool_finished","call_id":"c1","ok":true,"preview":"x"}"#).unwrap();
+        assert_eq!(old, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "x".into(), agent: None });
+        let sub = Event::ToolFinished { call_id: "a2-c1".into(), ok: false, preview: "x".into(), agent: Some(2) };
+        let text = serde_json::to_string(&sub).unwrap();
+        assert!(text.contains(r#""agent":2"#), "{text}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), sub);
     }
 
     #[test]

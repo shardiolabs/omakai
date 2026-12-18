@@ -312,12 +312,15 @@ impl Output {
                     self.mid_line = !text.ends_with('\n');
                 }
             }
-            Event::ToolStarted { tool, summary, .. } => {
+            Event::ToolStarted { tool, summary, agent, .. } => {
                 let what = if summary.starts_with(tool.as_str()) { summary } else { format!("{tool} {summary}") };
+                let what = format!("{}{}", render::agent_mark(agent), render::one_line(&what));
                 // One clipped line: the whole of a long summary belongs in the question.
-                self.note(&format!("· {}", render::truncate(&render::one_line(&what), NOTE_COLUMNS)));
+                self.note(&format!("· {}", render::truncate(&what, NOTE_COLUMNS)));
             }
-            Event::ToolFinished { ok: false, preview, .. } => self.note(&format!("  ✗ {}", render::first_line(&preview))),
+            Event::ToolFinished { ok: false, preview, agent, .. } => {
+                self.note(&format!("  ✗ {}{}", render::agent_mark(agent), render::first_line(&preview)))
+            }
             Event::Progress { stage, message } => self.note(&format!("{stage}: {message}")),
             Event::AuthUrl { url } => self.note(&format!("Open to sign in: {url}")),
             Event::ArtifactUpdated { artifact } => {

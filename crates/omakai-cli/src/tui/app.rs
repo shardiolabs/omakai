@@ -168,7 +168,8 @@ const APPROVAL_GRACE: std::time::Duration = std::time::Duration::from_millis(if 
 pub enum Entry {
     User(String),
     Assistant(String),
-    Tool { call_id: String, tool: String, summary: String, done: Option<bool>, preview: String },
+    /// `agent`: the number of the sub-agent that ran it, when one did.
+    Tool { call_id: String, tool: String, summary: String, done: Option<bool>, preview: String, agent: Option<u32> },
     Artifact(ArtifactInfo),
     Notice(String),
     Error(String),
@@ -1537,10 +1538,10 @@ impl App {
             }
             // Reasoning is not shown; the status line says "thinking".
             Event::ReasoningDelta { .. } => {}
-            Event::ToolStarted { call_id, tool, summary } => {
-                self.entries.push(Entry::Tool { call_id, tool, summary, done: None, preview: String::new() });
+            Event::ToolStarted { call_id, tool, summary, agent } => {
+                self.entries.push(Entry::Tool { call_id, tool, summary, done: None, preview: String::new(), agent });
             }
-            Event::ToolFinished { call_id, ok, preview } => {
+            Event::ToolFinished { call_id, ok, preview, .. } => {
                 for entry in self.entries.iter_mut().rev() {
                     if let Entry::Tool { call_id: id, done, preview: p, .. } = entry
                         && *id == call_id
@@ -1753,12 +1754,12 @@ impl App {
                         push(Kind::Assistant, line);
                     }
                 }
-                Entry::Tool { tool, summary, done, preview, .. } => {
+                Entry::Tool { tool, summary, done, preview, agent, .. } => {
                     // The summary usually starts with the tool's name already.
                     let what = if summary.starts_with(tool.as_str()) { summary.clone() } else { format!("{tool} {summary}") };
                     // A summary may hold several lines (a skill's whole text): the row names
                     // the step, and the approval question is where all of it is read.
-                    let what = render::one_line(&what);
+                    let what = format!("{}{}", render::agent_mark(*agent), render::one_line(&what));
                     let (kind, mark, tail) = match done {
                         None => (Kind::Tool, '…', String::new()),
                         Some(true) => (Kind::Tool, '✓', String::new()),
@@ -1963,6 +1964,7 @@ fn from_transcript(entry: TranscriptEntry) -> Entry {
             summary: render::first_line(&entry.text).to_string(),
             done: Some(!entry.failed),
             preview: String::new(),
+            agent: None,
         },
         _ => Entry::Assistant(entry.text),
     }
@@ -2058,10 +2060,10 @@ mod tests {
     fn a_long_summary_of_several_lines_is_one_clipped_row() {
         let (mut app, id) = running();
         let summary = format!("skill write helper\ndescription: Help.\nbody (3000 characters):\n{}", "x".repeat(3000));
-        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "skill__write".into(), summary });
+        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "skill__write".into(), summary, agent: None });
         assert_eq!(texts(&app, 60), ["> set the theme", "", "… skill__write skill write helper …"]);
         let long = format!("shell {}", "y".repeat(500));
-        event(&mut app, id, Event::ToolStarted { call_id: "c2".into(), tool: "shell".into(), summary: long });
+        event(&mut app, id, Event::ToolStarted { call_id: "c2".into(), tool: "shell".into(), summary: long, agent: None });
         let rows = texts(&app, 60);
         assert_eq!(rows.len(), 4);
         assert!(rows[3].ends_with('…') && !rows[3].contains('\n') && rows[3].chars().count() <= 60, "{}", rows[3]);
@@ -2071,11 +2073,11 @@ mod tests {
     fn a_turn_streams_into_one_assistant_entry_and_tools_collapse() {
         let (mut app, id) = running();
         event(&mut app, id, Event::ReasoningDelta { text: "secret thoughts".into() });
-        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme set nord".into() });
+        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme set nord".into(), agent: None });
         assert_eq!(texts(&app, 60), ["> set the theme", "", "… omarchy theme set nord"]);
-        event(&mut app, id, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "many\nlines".into() });
-        event(&mut app, id, Event::ToolStarted { call_id: "c2".into(), tool: "shell".into(), summary: "ls /nope".into() });
-        event(&mut app, id, Event::ToolFinished { call_id: "c2".into(), ok: false, preview: "No such file\nexit 1".into() });
+        event(&mut app, id, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "many\nlines".into(), agent: None });
+        event(&mut app, id, Event::ToolStarted { call_id: "c2".into(), tool: "shell".into(), summary: "ls /nope".into(), agent: None });
+        event(&mut app, id, Event::ToolFinished { call_id: "c2".into(), ok: false, preview: "No such file\nexit 1".into(), agent: None });
         event(&mut app, id, Event::TextDelta { text: "The theme ".into() });
         event(&mut app, id, Event::TextDelta { text: "is nord.".into() });
         app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done } });
@@ -2178,7 +2180,7 @@ mod tests {
     #[test]
     fn a_turn_error_ends_the_turn_and_is_shown() {
         let (mut app, id) = running();
-        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "sleep 9".into() });
+        event(&mut app, id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "sleep 9".into(), agent: None });
         app.on_frame(Frame::Error { id, error: ErrorBody { code: "model_down".into(), message: "No model is running.".into() } });
         assert!(!app.busy());
         assert_eq!(app.entries.last(), Some(&Entry::Error("No model is running.".into())));
@@ -2390,7 +2392,7 @@ mod tests {
         app.entries.push(Entry::User("one two three four".into()));
         app.entries.push(Entry::Assistant("alpha beta gamma\n\ndelta".into()));
         assert_eq!(texts(&app, 12), ["> one two", "  three four", "", "alpha beta", "gamma", "", "delta"]);
-        app.entries.push(Entry::Tool { call_id: "c".into(), tool: "shell".into(), summary: "a very long command line".into(), done: Some(true), preview: String::new() });
+        app.entries.push(Entry::Tool { call_id: "c".into(), tool: "shell".into(), summary: "a very long command line".into(), done: Some(true), preview: String::new(), agent: None });
         assert_eq!(texts(&app, 12).last().unwrap(), "✓ shell a v…");
     }
 

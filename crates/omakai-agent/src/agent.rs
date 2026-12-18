@@ -759,10 +759,14 @@ impl Agent {
         let output = cap(output, self.deps.config.agent.tool_output_bytes.saturating_mul(2));
         if !summary.is_empty() {
             // `dispatch` could not emit ToolStarted itself: nothing ran.
-            self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: tool_name, summary }).await;
+            self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: tool_name, summary, agent: None }).await;
         }
-        let event =
-            Event::ToolFinished { call_id: call.id.clone(), ok: !output.is_error, preview: preview(&output.content) };
+        let event = Event::ToolFinished {
+            call_id: call.id.clone(),
+            ok: !output.is_error,
+            preview: preview(&output.content),
+            agent: None,
+        };
         self.emit(turn, event).await;
         output
     }
@@ -784,7 +788,8 @@ impl Agent {
             "find_tools" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let summary = format!("find_tools {query}");
-                self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary }).await;
+                self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary, agent: None })
+                    .await;
                 let tools = self.deferred_tools().await;
                 // The model asks here for anything it cannot find, Omarchy's commands included.
                 let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
@@ -855,7 +860,8 @@ impl Agent {
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
         let decision = tool.risk_in_session(&args, turn.session);
-        let started = Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone() };
+        let started =
+            Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone(), agent: None };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);
 

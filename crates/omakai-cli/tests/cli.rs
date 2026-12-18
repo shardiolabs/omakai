@@ -1563,8 +1563,8 @@ fn turn(id: u64) -> Vec<Frame> {
     vec![
         ev(id, Event::Session { session: "s1".into() }),
         ev(id, Event::ReasoningDelta { text: "hmm".into() }),
-        ev(id, Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme current".into() }),
-        ev(id, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "nord".into() }),
+        ev(id, Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme current".into(), agent: None }),
+        ev(id, Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "nord".into(), agent: None }),
         ev(id, Event::Metrics { metrics: TurnMetrics { prompt_tokens: 3200, cached_tokens: 3100, ..Default::default() } }),
         ev(id, Event::TextDelta { text: "The theme ".into() }),
         ev(id, Event::TextDelta { text: "is nord.".into() }),
@@ -1657,8 +1657,8 @@ fn one_shot_step_limit_is_exit_1_and_says_how_to_continue() {
 fn one_shot_failed_tool_shows_its_first_line() {
     let fake = Fake::start(|r| {
         vec![
-            ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "ls /nope".into() }),
-            ev(r.id, Event::ToolFinished { call_id: "c1".into(), ok: false, preview: "ls: /nope: No such file\nexit 1".into() }),
+            ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "ls /nope".into(), agent: None }),
+            ev(r.id, Event::ToolFinished { call_id: "c1".into(), ok: false, preview: "ls: /nope: No such file\nexit 1".into(), agent: None }),
             ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Done }),
         ]
     });
@@ -2306,7 +2306,7 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
             assert_eq!(p.space.as_deref(), Some("briefing"), "trigger must bind prompt to its Space");
             assert!(p.unattended.is_some());
             vec![
-                ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "df -h".into() }),
+                ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "df -h".into(), agent: None }),
                 ok(r.id, Reply::Turn { session: "s1".into(), text: "Disk 42% used.".into(), stopped: StopReason::Done }),
             ]
         }
