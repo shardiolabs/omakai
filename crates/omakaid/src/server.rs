@@ -648,7 +648,7 @@ impl Daemon {
         p.keeper.touch();
         let browser_owner = match &origin {
             Origin::Channel(ch) => Some(ch.clone()),
-            Origin::Desktop | Origin::Trigger => None,
+            Origin::Desktop | Origin::Trigger | Origin::Subagent(_) => None,
         };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session

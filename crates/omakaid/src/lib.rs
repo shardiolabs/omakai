@@ -25,6 +25,9 @@ pub(crate) const SPACES_SKILL: &str = "spaces";
 /// The bundled skill that is only offered while `[sudo] enabled = true`.
 pub(crate) const ROOT_SKILL: &str = "root-commands";
 
+/// The bundled skill that is only offered while `[subagents] enabled = true`.
+pub(crate) const SUBAGENTS_SKILL: &str = "sub-agents";
+
 /// A bundled skill left out because its feature is turned off in the configuration.
 pub(crate) struct Hidden {
     pub(crate) name: &'static str,
@@ -64,11 +67,15 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
         // Reads as a skill that does not exist: the model is not told root could be had.
         hidden.push(Hidden { name: ROOT_SKILL, says_disabled: false });
     }
+    if !config.subagents.enabled {
+        hidden.push(Hidden { name: SUBAGENTS_SKILL, says_disabled: true });
+    }
     hidden
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`) so a disabled feature adds nothing to the fixed
+/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`,
+/// `sub-agents` while `[subagents] enabled = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
     inner: Arc<dyn SkillSource>,
@@ -630,13 +637,17 @@ mod tests {
         let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
         assert!(filtered.load(ROOT_SKILL).unwrap_err().to_string().contains("No skill named"));
         config.sudo.enabled = true;
+        // Sub-agents are off until asked for, and their skill says how to turn them on.
+        let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
+        assert!(filtered.load(SUBAGENTS_SKILL).unwrap_err().to_string().contains("is disabled"));
+        config.subagents.enabled = true;
         assert!(hidden_skills(&config).is_empty());
     }
 
     #[tokio::test]
     async fn load_skill_says_about_a_hidden_skill_what_the_skill_tools_say() {
         use omakai_core::{CancellationToken, ToolCtx};
-        // The vault and Spaces are off and say so; root is off and reads as not there.
+        // The vault, Spaces and sub-agents are off and say so; root is off and reads as not there.
         let config = Config::default();
         let hidden = hidden_skills(&config);
         let refusal = |name: &str| hidden.iter().find(|h| h.name == name).map(Hidden::refusal).unwrap();
@@ -647,7 +658,7 @@ mod tests {
             async move { tool.call(serde_json::json!({ "name": name }), &ctx).await }
         };
 
-        for name in [VAULT_SKILL, SPACES_SKILL] {
+        for name in [VAULT_SKILL, SPACES_SKILL, SUBAGENTS_SKILL] {
             let out = load(name).await;
             assert!(out.is_error);
             assert_eq!(out.content, refusal(name), "{name}");

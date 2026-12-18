@@ -6,7 +6,7 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 15] = [
+const EXPECTED: [&str; 16] = [
     "browser-navigation",
     "create-skill",
     "find-files",
@@ -21,12 +21,13 @@ const EXPECTED: [&str; 15] = [
     "quick-reference",
     "root-commands",
     "spaces",
+    "sub-agents",
     "vault",
 ];
 
 /// Skills whose tools are only reached through `find_tools` and `call_tool`. Every other
 /// skill must name one of the tools the model always has.
-const DEFERRED_ONLY: [&str; 2] = ["spaces", "vault"];
+const DEFERRED_ONLY: [&str; 3] = ["spaces", "sub-agents", "vault"];
 
 fn skills_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
@@ -161,10 +162,10 @@ fn every_bundled_skill_fits_a_small_model() {
         assert!(words >= 120, "{}: {words} words is too thin to be useful", meta.name);
     }
     // The whole index is a few lines of the fixed prompt (budget: 4k tokens for everything).
-    // This counts every bundled skill, also the four that are only offered while their
-    // feature is turned on (browser, vault, spaces, root), so no machine has all of it by default.
+    // This counts every bundled skill, also the five that are only offered while their
+    // feature is turned on (browser, vault, spaces, root, sub-agents), so no machine has all of it by default.
     let index = index_text(&skills.index());
-    assert!(index.len() < 2100, "index is {} bytes", index.len());
+    assert!(index.len() < 2250, "index is {} bytes", index.len());
 }
 
 #[test]

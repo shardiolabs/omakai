@@ -86,6 +86,12 @@ full_update = false            # also let `omarchy update` run, with root open t
 all = false                    # let any command use sudo; your user then has root without a password; see sudo.md
 timeout_secs = 1800            # seconds Omakai waits for one root command
 
+[subagents]
+enabled = false                # offer the agent__run tool and the sub-agents skill; see sub-agents.md
+max_parallel = 2               # sub-agents running at once, across the whole daemon
+max_steps = 20                 # model calls one sub-agent may make (never more than [agent] max_steps)
+timeout_secs = 900             # one agent__run call stops every sub-agent still running after this
+
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` tool commands inside `bwrap`
                                # (does not apply to `hyprctl`, `omarchy`, or `vault__exec`)

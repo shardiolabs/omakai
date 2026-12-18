@@ -139,7 +139,7 @@ $ omakai sessions --all
 1a2b3c4d5e6d00  2h  2 turns  desktop           Switch to a dark theme
 ```
 
-The columns are the id, how long ago it was used, its turns, where it came from (`desktop`, `channel:<name>` or `trigger`) and its first line. `omakai sessions --json` prints one object per line, with the same value under `origin`. A session keeps its origin for good; continuing it from somewhere else does not change it. Sessions from a version that kept no origin read as `desktop`, except the conversation each channel was in when Omakai was updated, which is given to that channel.
+The columns are the id, how long ago it was used, its turns, where it came from (`desktop`, `channel:<name>`, `trigger`, or `agent:<id>` for a [sub-agent](sub-agents.md) of session `<id>`) and its first line. `omakai sessions --json` prints one object per line, with the same value under `origin`. A session keeps its origin for good; continuing it from somewhere else does not change it. Sessions from a version that kept no origin read as `desktop`, except the conversation each channel was in when Omakai was updated, which is given to that channel.
 
 ## When something is wrong
 
