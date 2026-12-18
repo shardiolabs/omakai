@@ -25,7 +25,8 @@
 #   5. a window rule and a keybinding in ~/.config/hypr/bindings.lua
 #   6. omakai doctor, then a model: omakai model to pick one where one can be
 #      used, else the offer of omakai model setup, which sets up a local one
-#      (CapyCTL, a llama.cpp engine, the model) and asks before each of its steps
+#      (Keystone, formerly CapyCTL, a llama.cpp engine, the model) and asks
+#      before each of its steps
 #
 # Your files are never clobbered. A file this script edits (the menu, the
 # Hyprland bindings, shell.json) only gains a marked block or one entry, and is
@@ -101,7 +102,8 @@ Desktop:
   --no-bind             Do not add a keybinding.
   --with-capyctl        When no model can be used yet, run 'omakai model setup' without
                         offering it first. It still asks before each of its steps:
-                        installing CapyCTL, building llama.cpp, downloading the model.
+                        installing Keystone (formerly CapyCTL), building llama.cpp,
+                        downloading the model.
   --no-model            Skip choosing or setting up a model at the end.
 USAGE
 }
@@ -967,8 +969,9 @@ step_first_run() {
     return 0
   fi
   if [[ $WITH_CAPYCTL == "no" ]]; then
-    say "Omakai can set up a local one: CapyCTL, a llama.cpp engine and the model for"
-    say "this machine. It asks before each step, and installs nothing where no model fits."
+    say "Omakai can set up a local one: Keystone (formerly CapyCTL), a llama.cpp engine"
+    say "and the model for this machine. It asks before each step, and installs nothing"
+    say "where no model fits."
     printf 'Set one up now (omakai model setup)? [Y/n] '
     read -r answer </dev/tty || answer="n"
     case "$answer" in

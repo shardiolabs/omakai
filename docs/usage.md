@@ -102,7 +102,7 @@ omakai mode yolo   # the same as: omakai yolo on
 omakai mode        # show which
 ```
 
-Between asking about everything and asking about nothing. In auto mode a second, small model (a CapyCTL decision deployment, set under `[approvals.decision]` in [`config.toml`](configuration.md)) is shown the step and what you asked for. When it is confident the step is what you asked for and harmless, the step runs; otherwise you are asked as usual. If that model is missing, slow or unsure, you are asked. On a 16 GB GPU running `qwen4-35b-a3b-12gib`, offloading part of the decision model's layers to CPU (for example `--override-tensor 'blk\.([0-9]|1[0-9]|2[0-3])\..*=CPU'` with `resources: {gpu: 3200MiB}` and `--ubatch-size 2048`) lets both models stay loaded together with sub-second decisions.
+Between asking about everything and asking about nothing. In auto mode a second, small model (a Keystone decision deployment, set under `[approvals.decision]` in [`config.toml`](configuration.md)) is shown the step and what you asked for. When it is confident the step is what you asked for and harmless, the step runs; otherwise you are asked as usual. If that model is missing, slow or unsure, you are asked. On a 16 GB GPU running `qwen4-35b-a3b-12gib`, offloading part of the decision model's layers to CPU (for example `--override-tensor 'blk\.([0-9]|1[0-9]|2[0-3])\..*=CPU'` with `resources: {gpu: 3200MiB}` and `--ubatch-size 2048`) lets both models stay loaded together with sub-second decisions.
 
 You are always asked yourself, never the decision model, about:
 

@@ -1,6 +1,8 @@
 # omakai-model
 
-The OpenAI-compatible streaming client and the model sources: CapyCTL recipes, Omarchy's local models and endpoints. A source is one implementation of `Provider` (`src/provider.rs`), added in `manager_with`.
+The OpenAI-compatible streaming client and the model sources: Keystone recipes, Omarchy's local models and endpoints.
+
+Keystone is CapyCTL renamed in 0.5.0 (binary `keystone`, units `keystone-*`, state `~/.local/state/keystone`); commands, JSON and exit codes are unchanged. Both are supported (`src/capyctl.rs`): a bare `[capyctl] binary` is looked up by `capyctl::candidates` (that name, then the other of `keystone`/`capyctl`, each on `PATH` then in `~/.local/bin`), a path is used as it is, and messages name the program found (`Program`). Keystone does not read CapyCTL's state, so nothing swaps one for the other. Keep the module, the types, the `[capyctl]` settings and the provider id `capyctl` as they are: config files, `provider:name` and JSON output depend on them. A source is one implementation of `Provider` (`src/provider.rs`), added in `manager_with`.
 
 - A local server has one slot. Requests queue; a read-ahead call is never cancelled mid-flight and a turn waits for one in progress. Do not add a second concurrent request path.
 - Which model is used: the user's recorded choice, else `config.model.default_recipe`, else the recommended one that is ready (`src/manager.rs`). Starting a model the user did not choose is only ever a fallback, and nothing is downloaded unless the user asks.
