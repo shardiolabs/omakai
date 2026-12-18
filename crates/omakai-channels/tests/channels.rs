@@ -103,6 +103,8 @@ struct Daemon {
     revoked_artifact_links: Mutex<Vec<String>>,
     /// The sessions the runner said were over.
     forgotten_sessions: Mutex<Vec<String>>,
+    /// What follows the next turn, as after one that asked for a model switch.
+    after: Mutex<Option<omakai_channels::AfterTurn>>,
 }
 
 #[async_trait]
@@ -314,6 +316,13 @@ impl Host for Daemon {
 
     fn session_ended(&self, session: &str) {
         self.forgotten_sessions.lock().unwrap().push(session.to_string());
+    }
+
+    async fn after_turn(&self, _channel: &str, _session: &str) -> Option<omakai_channels::AfterTurn> {
+        let after = self.after.lock().unwrap().take();
+        // The switch takes a while; the loop keeps listening meanwhile.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        after
     }
 }
 
@@ -2710,4 +2719,31 @@ async fn a_turn_started_from_the_queue_forgets_the_menu_before_it() {
     s.say("1");
     assert_eq!(s.next().await, "echo: 1");
     s.stop.cancel();
+}
+
+/// A turn asked for a model switch. When it worked, the conversation goes on with one more
+/// turn of the channel's own, in the same session and asking as every other; when it did
+/// not, the chat is told and nothing more runs.
+#[tokio::test]
+async fn after_a_model_switch_the_chat_continues_or_is_told_what_failed() {
+    let mut s = start(false);
+    let note = "[You are now running on big. Continue the user's request if anything is left; otherwise say in one line that you are now running on big.]";
+    *s.daemon.after.lock().unwrap() = Some(omakai_channels::AfterTurn::Continue(note.into()));
+    s.say("switch to big and summarize");
+    assert_eq!(s.next().await, "echo: switch to big and summarize");
+    // Long enough to be sent in two parts.
+    let follow_up = format!("{}{}", s.next().await, s.next().await);
+    assert!(follow_up.starts_with("echo: [You are now running on big.") && follow_up.ends_with("running on big.]"), "{follow_up}");
+    let prompts = s.daemon.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!((prompts[1].session.as_deref(), prompts[1].asking), (Some("s1"), Some(Asking::Ask)));
+    assert_eq!(prompts[1].text, note);
+
+    *s.daemon.after.lock().unwrap() = Some(omakai_channels::AfterTurn::Tell("The switch to huge did not work: it failed the tool-call check. Still running on big.".into()));
+    s.say("now switch to huge");
+    assert_eq!(s.next().await, "echo: now switch to huge");
+    let told = s.next().await;
+    assert!(told.starts_with("The switch to huge did not work") && told.ends_with("Still running on big."), "{told}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3, "no turn follows a failed switch");
 }
