@@ -29,7 +29,7 @@ In the browser Omakai launched, a question about a page also names its site, and
 | Answer | What it covers |
 |---|---|
 | Allow (`y`, `yes`) | This step, and Omakai's later steps on that site until it has answered your request |
-| Always (`s`, `always`) | The same, in every later conversation and after a restart, until you remove the site |
+| Always (`s`, `a`, `always`) | The same, in every later conversation and after a restart, until you remove the site |
 | Deny (`n`, `no`) | Nothing; the step does not run |
 
 An "always" given at the desktop also counts in a channel, and one given in a channel also counts at the desktop: there is one list. See it and take a site back with:
@@ -91,6 +91,7 @@ binary = ""              # auto-detect on PATH, or set a specific browser binary
 auto_launch = false      # set true to launch a dedicated isolated Chromium
 attach_existing = false  # set true to attach to a browser Omakai did not launch
 headless = false         # set true for headless automation
+humanized = false        # set true for curved pointer glide, character-by-character typing, and interactive homepage search
 allow_remote = false     # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000

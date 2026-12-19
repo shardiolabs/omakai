@@ -324,6 +324,9 @@ pub struct BrowserConfig {
     pub attach_existing: bool,
     /// Launch the managed browser headless when `auto_launch` starts it.
     pub headless: bool,
+    /// Simulate natural human-like browser interaction (curved pointer movement,
+    /// character-by-character typing cadence, and interactive homepage search). Off by default.
+    pub humanized: bool,
     /// Allow a non-loopback `cdp_url`. Off by default so CDP stays local to this machine.
     pub allow_remote: bool,
     /// Seconds one browser action may take.
@@ -356,6 +359,7 @@ impl Default for BrowserConfig {
             auto_launch: false,
             attach_existing: false,
             headless: false,
+            humanized: false,
             allow_remote: false,
             timeout_secs: 20,
             output_bytes: 16_000,
@@ -720,5 +724,15 @@ model = "c"
         std::fs::write(&p, "[computer]\nhumanized = true\npointer_speed = \"instant\"\n").unwrap();
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.computer.effective_pointer_speed(), PointerSpeed::Instant);
+    }
+
+    #[test]
+    fn browser_humanized_defaults_false_and_parses() {
+        assert!(!Config::default().browser.humanized);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[browser]\nhumanized = true\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.browser.humanized);
     }
 }

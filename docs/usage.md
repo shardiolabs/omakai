@@ -16,7 +16,7 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 |---|---|
 | `/image <file> [question]` | send a local PNG, JPEG, WebP or GIF image to a vision-capable model (you can also drop or paste a local image file path directly) |
 | `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
-| `/new` | start a new session |
+| `/new` or `/clear` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/status` | what is running |
 | `/mode ask` / `auto` / `yolo` | choose how changes are approved; see [auto mode](#auto-mode) |
@@ -65,9 +65,9 @@ Omakai sorts every action into one of three kinds:
 | Changes something | Asks you first |
 | Dangerous by design (for example a download piped into a shell) | Refused, always |
 
-When it asks, answer in the popup, in the chat (`y`, `s` for the rest of the session, `n`), from the notification, or with `omakai approve <id>`. An unanswered request at the desktop counts as a no after two minutes. One asked in a [channel](channels.md) (WhatsApp, Telegram) waits until you answer it or send `stop`. Both waits are set under `[approvals]` in [`config.toml`](configuration.md).
+When it asks, answer in the popup (Allow, Always, or Deny), in the chat (`y`, `s` or `a` for Always / rest of the session, `n`), from the notification, or with `omakai approve <id>` (`--always` or `--session` to allow for the session or remember a site, `--deny` to refuse). An unanswered request at the desktop counts as a no after two minutes. One asked in a [channel](channels.md) (WhatsApp, Telegram) waits until you answer it or send `stop`. Both waits are set under `[approvals]` in [`config.toml`](configuration.md).
 
-Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
+Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai yolo`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
 
@@ -115,7 +115,7 @@ You are always asked yourself, never the decision model, about:
 
 What Omakai refuses outright stays refused. Triggers and read-only channels never use the decision model. You can give it rules of your own: see [a skill as the rules for auto mode](skills.md#a-skill-as-the-rules-for-auto-mode).
 
-The widget's Settings list the three modes; pick one. A channel is set on the computer with `omakai channel approvals <name> auto`, never from the chat.
+The widget's Settings list the three modes; pick one. On a writable [channel](channels.md), you can also switch modes with `/mode ask`, `/mode auto`, or `/mode yolo` in the chat or from the live browser view; a `read-only` channel can only be changed on the computer with `omakai channel approvals <name> <mode>`.
 
 ## Sessions
 

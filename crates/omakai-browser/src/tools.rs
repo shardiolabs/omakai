@@ -367,8 +367,10 @@ impl Tool for NavigateTool {
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
         let new_tab = args.get("new_tab").and_then(Value::as_bool).unwrap_or(false);
+        let search_flow = if self.cdp.humanized() { extract_humanized_search(&url) } else { None };
+        let initial_url = search_flow.as_ref().map(|s| s.home_url).unwrap_or(url.as_str());
         let page = if new_tab {
-            match self.cdp.new_tab(&url, &ctx.cancel).await {
+            match self.cdp.new_tab(initial_url, &ctx.cancel).await {
                 Ok(page) => page,
                 Err(e) => return ToolOutput::error(format!("{e:#}")),
             }
@@ -377,7 +379,11 @@ impl Tool for NavigateTool {
                 Ok(page) => page,
                 Err(e) => return ToolOutput::error(format!("{e:#}")),
             };
-            let res = self.cdp.send_cdp(&page, "Page.navigate", json!({ "url": url }), &ctx.cancel).await;
+            if self.cdp.humanized() && page.url == "about:blank" {
+                // Brief beat after launching a fresh browser so the window appears cleanly before loading.
+                tokio::time::sleep(Duration::from_millis(320)).await;
+            }
+            let res = self.cdp.send_cdp(&page, "Page.navigate", json!({ "url": initial_url }), &ctx.cancel).await;
             match res {
                 Ok(v) => {
                     if let Some(err) = v.get("errorText").and_then(Value::as_str) {
@@ -390,6 +396,59 @@ impl Tool for NavigateTool {
             }
         };
         wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+        if let Some(search) = search_flow {
+            tokio::time::sleep(Duration::from_millis(320)).await;
+            let js = scripts::humanized_search_js(search.selector, &search.query);
+            let typed_ok = self
+                .cdp
+                .eval_json_async(&page, &js, &ctx.cancel)
+                .await
+                .ok()
+                .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let mut reached_results = false;
+            if typed_ok {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                if let Ok(live_url) = self.cdp.read_live_url(&page, &ctx.cancel).await
+                    && has_query(&live_url)
+                {
+                    reached_results = true;
+                } else {
+                    // Fallback: send a real CDP Enter key to the focused search box.
+                    let _ = self
+                        .cdp
+                        .send_cdp(
+                            &page,
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                            &ctx.cancel,
+                        )
+                        .await;
+                    let _ = self
+                        .cdp
+                        .send_cdp(
+                            &page,
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                            &ctx.cancel,
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(850)).await;
+                    wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+                    if let Ok(live_url) = self.cdp.read_live_url(&page, &ctx.cancel).await
+                        && has_query(&live_url)
+                    {
+                        reached_results = true;
+                    }
+                }
+            }
+            if !reached_results {
+                // Consent interstitial or unexpected homepage layout: fall back cleanly to the approved URL.
+                let _ = self.cdp.send_cdp(&page, "Page.navigate", json!({ "url": url }), &ctx.cancel).await;
+                wait_for_ready(&self.cdp, &page, &ctx.cancel).await;
+            }
+        }
         match self.cdp.eval_json(&page, "({ title: document.title || '', url: location.href || '' })", &ctx.cancel).await {
             Ok(v) => {
                 let title = sanitize_inline(v.get("title").and_then(Value::as_str).unwrap_or(""), 120);
@@ -524,6 +583,10 @@ impl Tool for ClickTool {
             }),
             None => ExpectedTarget::Url(&expected_url),
         };
+        if self.cdp.humanized() {
+            let glide_js = scripts::glide_pointer_js(ref_id, selector, Some(expected), true);
+            let _ = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await;
+        }
         let js = scripts::click_js(ref_id, selector, Some(expected));
         match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
@@ -669,8 +732,16 @@ impl Tool for TypeTool {
             }),
             None => ExpectedTarget::Url(&expected_url),
         };
-        let js = scripts::type_js(ref_id, selector, Some(expected), text, clear, submit);
-        match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
+        let eval_res = if self.cdp.humanized() {
+            let glide_js = scripts::glide_pointer_js(ref_id, selector, Some(expected), false);
+            let _ = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await;
+            let js = scripts::type_humanized_js(ref_id, selector, Some(expected), text, clear, submit);
+            self.cdp.eval_json_async(&page, &js, &ctx.cancel).await
+        } else {
+            let js = scripts::type_js(ref_id, selector, Some(expected), text, clear, submit);
+            self.cdp.eval_json(&page, &js, &ctx.cancel).await
+        };
+        match eval_res {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                 if submit {
                     self.cdp.remove_tab_snapshot(&page.id);
@@ -1904,8 +1975,86 @@ fn sanitize_inline(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HumanizedSearch {
+    home_url: &'static str,
+    selector: &'static str,
+    query: String,
+}
+
+/// Recognize common search-engine result URLs so `[browser] humanized = true` can open the
+/// search engine's homepage, glide the pointer to the search bar, type the query, and submit
+/// like a person instead of jumping straight to the finished results page.
+fn extract_humanized_search(raw: &str) -> Option<HumanizedSearch> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let path = url.path();
+    let mut query: Option<String> = None;
+    let mut has_specialized_tab = false;
+    for (k, v) in url.query_pairs() {
+        if k == "q" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 200 {
+                query = Some(trimmed.to_string());
+            }
+        } else if matches!(k.as_ref(), "tbm" | "udm" | "iax" | "iaxm") {
+            has_specialized_tab = true;
+        }
+    }
+    if has_specialized_tab {
+        return None;
+    }
+    let query = query?;
+    match (host.as_str(), path) {
+        ("google.com" | "www.google.com", "/search") => Some(HumanizedSearch {
+            home_url: "https://www.google.com/",
+            selector: "textarea[name=\"q\"], input[name=\"q\"], input[type=\"search\"]",
+            query,
+        }),
+        ("duckduckgo.com" | "www.duckduckgo.com", "" | "/") => Some(HumanizedSearch {
+            home_url: "https://duckduckgo.com/",
+            selector: "textarea[name=\"q\"], input[name=\"q\"], input[type=\"search\"]",
+            query,
+        }),
+        ("bing.com" | "www.bing.com", "/search") => Some(HumanizedSearch {
+            home_url: "https://www.bing.com/",
+            selector: "textarea[name=\"q\"], input[name=\"q\"], input[type=\"search\"]",
+            query,
+        }),
+        ("search.brave.com", "/search") => Some(HumanizedSearch {
+            home_url: "https://search.brave.com/",
+            selector: "textarea[name=\"q\"], input[name=\"q\"], input[type=\"search\"]",
+            query,
+        }),
+        _ => None,
+    }
+}
+
 fn sanitize_multiline(text: &str) -> String {
     text.chars()
         .filter(|&c| !is_hidden_or_bidi(c) && (!c.is_control() || matches!(c, '\n' | '\t')))
         .collect()
+}
+
+#[cfg(test)]
+mod humanized_search_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_common_search_urls_and_skips_specialized_or_other_urls() {
+        let g = extract_humanized_search("https://www.google.com/search?q=omarchy+installation+record").unwrap();
+        assert_eq!(g.home_url, "https://www.google.com/");
+        assert_eq!(g.query, "omarchy installation record");
+
+        let ddg = extract_humanized_search("https://duckduckgo.com/?q=omarchy+record").unwrap();
+        assert_eq!(ddg.home_url, "https://duckduckgo.com/");
+        assert_eq!(ddg.query, "omarchy record");
+
+        assert!(extract_humanized_search("https://www.google.com/search?q=cats&tbm=isch").is_none());
+        assert!(extract_humanized_search("https://x.com/dhh/status/123").is_none());
+        assert!(extract_humanized_search("https://www.google.com/").is_none());
+    }
 }
