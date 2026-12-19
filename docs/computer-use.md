@@ -21,7 +21,7 @@ pointer_speed = "instant"   # "human", "fast", or "instant"
 max_width = 1024
 ```
 
-Enabling `[computer]` exposes the `computer__*` tools and loads the `computer-use` skill.
+Enabling `[computer]` exposes the `computer__*` tools, loads the `computer-use` skill, and activates daemon overlay signals for the full-screen click-through overlay (`DesktopOverlay.qml`).
 
 Set `dry_run = true` to test the vision loop safely: `computer__screenshot`, `computer__crop`, `computer__snapshot`, and `computer__windows` still inspect the real desktop, while clicks, drags, scrolls, focus changes, typing, and key combos validate their inputs and report the planned action without injecting real events.
 
@@ -38,7 +38,7 @@ Discover them with `find_tools: computer` (only exposed while `[computer] enable
 | `computer__snapshot` | Read-only (untrusted) | Reads a bounded, read-only AT-SPI2 accessibility tree of the focused window (max 120 interactive nodes, depth 12, 800 ms timeout) and returns clickable `[ref]` IDs. Never reads `Value`, `Text`, `EditableText`, or clipboard interfaces, and scrubs password/secret/PIN/token/card fields and their subtrees. |
 | `computer__windows` | Read-only (untrusted) | Lists monitors, active window, and open windows with Hyprland addresses and bounds. |
 | `computer__wait` | Read-only | Waits 0.1-30 seconds (default 2s) for a page or app to settle before the next observation. |
-| `computer__annotate` | Read-only | "Show me" guidance mode: emits constrained numbered ring targets (1 to 6 targets by `ref` or normalized `(x, y)` and optional `width`/`height` in `10..400`, auto-clearing after `5..30`s, default `25`s, or `clear: true`) without injecting mouse or keyboard input or carrying freeform text. |
+| `computer__annotate` | Read-only | "Show me" guidance mode: highlights 1 to 6 targets on the click-through overlay with numbered rings (by `ref` or normalized `(x, y)` and optional `width`/`height` in `10..400`, auto-clearing after `5..30`s, default `25`s, or `clear: true`) without injecting mouse or keyboard input or carrying freeform text. |
 | `computer__focus` | Ask | Focuses a window by validated hex address (`0x...`). |
 | `computer__click` | Ask | Clicks at a `[ref]` from `computer__snapshot` or normalized `0..1000` `(x, y)` coordinates on the focused or named monitor via `zwlr_virtual_pointer_v1`. |
 | `computer__move` | Ask | Moves the pointer to a `[ref]` or normalized `0..1000` `(x, y)` coordinates. |
@@ -56,8 +56,19 @@ Discover them with `find_tools: computer` (only exposed while `[computer] enable
   - **`Allow always` (`AllowSession`):** answering Always (or `s` in chat) on a `computer__*` prompt allows desktop control for the rest of the current session.
   - **Hard boundaries:** unattended triggers and read-only channels always refuse `computer__*` mutations. Commands naming Omakai's own CLI or config/state/runtime files always ask and are never bypassed by `yolo`, `AllowSession`, or `auto`; `shell`, `sudo`, `vault__*`, and `Deny` rules keep their stricter protections.
 - **Wrong-window `ref` guard.** Before acting on or marking a `[ref]` from `computer__snapshot`, Omakai verifies the live active window address still matches the cached snapshot; if focus changed, it refuses and asks for a fresh snapshot.
-- **Pointer interference detection.** During an active desktop action, Omakai checks the live cursor position over Hyprland's Unix socket. Moving the physical mouse by more than 18 logical pixels immediately pauses desktop control and releases held buttons.
-- **Own-surface guard and pending-approval lock.** Before dispatching pointer input, Omakai queries Hyprland layer surfaces (`j/layers`, failing closed on socket/parse error) and refuses targets on Omakai's interactive surfaces. While any approval or secret request is pending in the daemon, agent-initiated pointer and keyboard input is locked out across all sessions.
+- **Pointer interference detection.** During an active desktop action, Omakai checks the live cursor position over Hyprland's Unix socket. Moving the physical mouse by more than 18 logical pixels immediately pauses desktop control, releases held buttons, and waits for `omakai resume`.
+- **Emergency stop and resume.** Run `omakai stop` or press `SUPER + ALT + ESCAPE` from anywhere on the desktop to pause desktop control and cancel running turns immediately. Desktop automation stays paused until you run `omakai resume` (or click Resume in the floating capsule or bar widget).
+- **Constrained "Show me" markers.** `computer__annotate` renders numbered rings only (never arbitrary text or oversized boxes), vanishes as soon as a desktop action starts, and is always hidden during screenshots, approvals, secret prompts, and pause or emergency stop.
+- **Own-surface guard and pending-approval lock.** Before dispatching pointer input, Omakai queries Hyprland layer surfaces (`j/layers`, failing closed on socket/parse error) and refuses targets on Omakai's interactive surfaces (`omakai-desktop-capsule`, `omakai-desktop-approval`, `omakai-desktop-mode-menu`). While any approval or secret request is pending in the daemon, agent-initiated pointer and keyboard input is locked out across all sessions.
 - **Session tainting.** Screenshots, crops, snapshots, and window lists mark the session untrusted so non-computer tools (`shell`, `omarchy`, `hyprctl`, MCP) still require explicit approval.
 - **Zero root.** Pointer events go directly over the Wayland compositor Unix socket using `zwlr_virtual_pointer_v1`, and pressed buttons are released automatically if a call fails or is cancelled.
-- **No stuck prompt cache.** While `[computer] enabled = false`, zero tools are registered and the `computer-use` skill is hidden from the model.
+- **No stuck prompt cache.** While `[computer] enabled = false`, zero tools are registered, no overlay signals are emitted, and the `computer-use` skill is hidden from the model.
+
+## Desktop overlay, floating capsule, and voice
+
+When `[computer] enabled = true`, the Quickshell bar plugin renders a click-through full-screen overlay (`omakai-desktop-overlay`) paired with content-sized interactive surfaces:
+
+- **Pointer trails and target rings:** curved glide trails and target markers appear while Omakai acts, and hide automatically before screenshots (`hide_for_capture`).
+- **Pointer-anchored approvals:** pending `computer__*` approvals open an interactive card near the target with **Allow**, **Always**, and **Deny** buttons (and `y`, `a`, `n` shortcuts).
+- **Floating capsule (`SUPER + SHIFT + ALT + O`):** toggles the bottom-center capsule (`omarchy-shell omakai capsule`) with text input, a push-to-talk **Mic** button (`omakai voice --json`), an approval-mode selector (locked while acting), **Stop** / **Resume** controls, and a **"Do it for me"** button when "Show me" rings are visible.
+- **Paused aura:** a 3 px crimson border marks the screen while desktop control is paused or emergency-stopped.

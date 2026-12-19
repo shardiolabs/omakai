@@ -41,6 +41,8 @@ PLUGIN_ID="omakai.assistant"
 PACKAGE="omakai-bin"
 SERVICE="omakai.service"
 DEFAULT_KEYS="SUPER + ALT + O"
+STOP_KEYS="SUPER + ALT + ESCAPE"
+CAPSULE_KEYS="SUPER + SHIFT + ALT + O"
 MARK_BEGIN=">>> omakai >>>"
 MARK_END="<<< omakai <<<"
 
@@ -619,8 +621,8 @@ step_plugin() {
   have jq || die "jq is needed to set up the bar widget"
 
   if checking; then
-    if [[ ! -f $PLUGIN_DIR/manifest.json ]]; then
-      missing "the widget is not in $PLUGIN_DIR"
+    if [[ ! -f $PLUGIN_DIR/manifest.json || ! -f $PLUGIN_DIR/BarWidget.qml || ! -f $PLUGIN_DIR/DesktopOverlay.qml || ! -f $PLUGIN_DIR/logo.svg ]]; then
+      missing "the widget is not fully installed in $PLUGIN_DIR"
     elif [[ -n $ASSETS ]] && ! tree_matches "$ASSETS/shell-plugin" "$PLUGIN_DIR"; then
       missing "the widget in $PLUGIN_DIR is not the current version"
     else
@@ -629,6 +631,12 @@ step_plugin() {
     if plugin_enabled; then ok "the widget is on the bar"; else missing "the widget is not on the bar"; fi
     return 0
   fi
+
+  local plugin_file
+  for plugin_file in manifest.json BarWidget.qml DesktopOverlay.qml logo.svg; do
+    [[ -f $ASSETS/shell-plugin/$plugin_file ]] ||
+      die "missing $ASSETS/shell-plugin/$plugin_file; cannot install the bar widget"
+  done
 
   if have omarchy-plugin-validate; then
     omarchy-plugin-validate "$ASSETS/shell-plugin" || die "the widget in $ASSETS/shell-plugin failed Omarchy's plugin validation; nothing was changed"
@@ -793,10 +801,63 @@ keys_taken() {
     'any(.[]; .modmask == $mask and ((.key // "") | ascii_downcase) == $key)' <<<"$binds" >/dev/null 2>&1
 }
 
+# Format a legacy hyprlang bindd line from "MOD + MOD + KEY".
+hypr_conf_bind() {
+  local keys="$1" label="$2" cmd="$3" mods key
+  mods=$(printf '%s' "${keys% + *}" | sed 's/ *+ */ /g')
+  key="${keys##*+ }"
+  printf 'bindd = %s, %s, %s, exec, %s\n' "$mods" "$key" "$label" "$cmd"
+}
+
+# Lines inside the Omakai marker block (excluding the marker lines themselves).
+hypr_block_lines() {
+  awk -v begin="$MARK_BEGIN" -v end="$MARK_END" '
+    index($0, begin) { inside = 1; next }
+    inside && index($0, end) { inside = 0; next }
+    inside { print }
+  ' "$1"
+}
+
+# One binding line in the format matching target ("--" for bindings.lua, "#" for bindings.conf).
+hypr_binding_line() {
+  local comment="$1" kind="$2"
+  if [[ $comment == "--" ]]; then
+    case "$kind" in
+    chat)
+      if [[ -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
+        grep -F -- '@KEYS@' "$ASSETS/install/hypr-bindings.lua" | sed "s/@KEYS@/$KEYS/"
+      else
+        printf 'pcall(function() o.bind("%s", "Omakai", "omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai") end)\n' "$KEYS"
+      fi
+      ;;
+    stop)
+      if [[ -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
+        grep -F -- '"omakai stop"' "$ASSETS/install/hypr-bindings.lua"
+      else
+        printf 'pcall(function() o.bind("%s", "Omakai emergency stop", "omakai stop") end)\n' "$STOP_KEYS"
+      fi
+      ;;
+    capsule)
+      if [[ -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
+        grep -F -- '"omarchy-shell omakai capsule"' "$ASSETS/install/hypr-bindings.lua"
+      else
+        printf 'pcall(function() o.bind("%s", "Omakai capsule", "omarchy-shell omakai capsule") end)\n' "$CAPSULE_KEYS"
+      fi
+      ;;
+    esac
+  else
+    case "$kind" in
+    chat) hypr_conf_bind "$KEYS" "Omakai" "omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai" ;;
+    stop) hypr_conf_bind "$STOP_KEYS" "Omakai emergency stop" "omakai stop" ;;
+    capsule) hypr_conf_bind "$CAPSULE_KEYS" "Omakai capsule" "omarchy-shell omakai capsule" ;;
+    esac
+  fi
+}
+
 step_keybinding() {
   say "Window rule and keybinding"
 
-  local target="" comment="" next with_bind="$BIND"
+  local target="" comment="" next
   if [[ -f $HYPR_LUA ]]; then
     target="$HYPR_LUA"
     comment="--"
@@ -813,28 +874,154 @@ step_keybinding() {
   fi
 
   if has_block "$target"; then
-    # The window rules are the installer's, the keybinding line is yours. Earlier releases
-    # wrote rules that did not float the windows (a tag Omarchy reads before this file loads,
-    # then several effects in one rule), so bring those lines up to date and leave the rest.
-    local have_rules want_rules
-    if [[ $comment == "--" ]]; then
-      have_rules=$(grep -F -- 'o.window("^org\\.omakai\\.' "$target" || true)
+    # Bring Omakai's own window rules and default emergency-stop / capsule bindings up
+    # to date inside the marker block, while keeping the user's chat binding and any
+    # custom stop or capsule keys untouched.
+    local block have_rules="" want_rules="" update_rules=0
+    local has_old_stop=0 has_stop=0 stop_action="keep" stop_line=""
+    local has_old_capsule=0 has_capsule=0 capsule_action="keep" capsule_line=""
+    block=$(hypr_block_lines "$target")
+
+    if [[ $comment == "--" && -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
+      have_rules=$(printf '%s\n' "$block" | grep -F -- 'o.window("^org\\.omakai\\.' || true)
       want_rules=$(grep -F -- 'o.window("^org\\.omakai\\.' "$ASSETS/install/hypr-bindings.lua" || true)
       if [[ -n $have_rules && -n $want_rules && $have_rules != "$want_rules" ]]; then
-        if checking; then
-          missing "the Omakai window rules in $target are out of date"
-          return 0
-        fi
-        work_dir
-        next="$WORK_DIR/bindings"
-        NEW="$want_rules" awk 'index($0, "o.window(\"^org\\\\.omakai\\\\.") { if (!done) { print ENVIRON["NEW"]; done = 1 } next } { print }' "$target" >"$next"
-        write_edited "$target" "$next" || true
-        have hyprctl && hyprctl reload >/dev/null 2>&1 || true
-        did "window rules updated in $target so Omakai's windows float"
-        return 0
+        update_rules=1
       fi
     fi
-    ok "the Omakai block is in $target (edit the keys there)"
+
+    if [[ $comment == "--" ]]; then
+      printf '%s\n' "$block" | grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*ESCAPE".*"omakai stop"' && has_old_stop=1
+      printf '%s\n' "$block" | grep -qF -- '"omakai stop"' && has_stop=1
+      printf '%s\n' "$block" | grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*SHIFT[[:space:]]*\+[[:space:]]*SPACE".*"omarchy-shell omakai capsule"' && has_old_capsule=1
+      printf '%s\n' "$block" | grep -qF -- '"omarchy-shell omakai capsule"' && has_capsule=1
+    else
+      printf '%s\n' "$block" | grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]*,[[:space:]]*ESCAPE[[:space:]]*,.*omakai stop' && has_old_stop=1
+      printf '%s\n' "$block" | grep -Eq 'omakai stop([[:space:]]|$)' && has_stop=1
+      printf '%s\n' "$block" | grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]+SHIFT[[:space:]]*,[[:space:]]*SPACE[[:space:]]*,.*omarchy-shell omakai capsule' && has_old_capsule=1
+      printf '%s\n' "$block" | grep -Eq 'omarchy-shell omakai capsule([[:space:]]|$)' && has_capsule=1
+    fi
+
+    if ((has_old_stop)); then
+      if [[ $BIND == "yes" ]] && ! keys_taken "$STOP_KEYS"; then
+        stop_action="replace"
+      else
+        stop_action="remove"
+        if ! checking && [[ $BIND == "yes" ]]; then
+          warn "$STOP_KEYS is already bound, so the old colliding SUPER + ESCAPE stop binding was removed from $target. Bind a key yourself to: omakai stop"
+        fi
+      fi
+    elif ((!has_stop)) && [[ $BIND == "yes" ]]; then
+      if keys_taken "$STOP_KEYS"; then
+        if ! checking; then
+          warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added to $target. Bind a key yourself to: omakai stop"
+        fi
+      else
+        stop_action="append"
+      fi
+    fi
+
+    if ((has_old_capsule)); then
+      if [[ $BIND == "yes" ]] && ! keys_taken "$CAPSULE_KEYS"; then
+        capsule_action="replace"
+      else
+        capsule_action="remove"
+        if ! checking && [[ $BIND == "yes" ]]; then
+          warn "$CAPSULE_KEYS is already bound, so the old colliding SUPER + SHIFT + SPACE capsule binding was removed from $target. Bind a key yourself to: omarchy-shell omakai capsule"
+        fi
+      fi
+    elif ((!has_capsule)) && [[ $BIND == "yes" ]]; then
+      if keys_taken "$CAPSULE_KEYS"; then
+        if ! checking; then
+          warn "$CAPSULE_KEYS is already bound, so the capsule keybinding was not added to $target. Bind a key yourself to: omarchy-shell omakai capsule"
+        fi
+      else
+        capsule_action="append"
+      fi
+    fi
+
+    if ((update_rules == 0)) && [[ $stop_action == "keep" && $capsule_action == "keep" ]]; then
+      ok "the Omakai block is in $target (edit the keys there)"
+      return 0
+    fi
+
+    if checking; then
+      if ((update_rules)); then
+        missing "the Omakai window rules in $target are out of date"
+      fi
+      if ((has_old_stop || has_old_capsule)); then
+        missing "the Omakai keybindings in $target use colliding defaults and need updating"
+      elif [[ $stop_action == "append" || $capsule_action == "append" ]]; then
+        missing "the Omakai block in $target is missing the emergency stop or capsule keybinding"
+      fi
+      return 0
+    fi
+
+    if [[ $stop_action == "replace" || $stop_action == "append" ]]; then
+      stop_line=$(hypr_binding_line "$comment" stop)
+    fi
+    if [[ $capsule_action == "replace" || $capsule_action == "append" ]]; then
+      capsule_line=$(hypr_binding_line "$comment" capsule)
+    fi
+
+    work_dir
+    next="$WORK_DIR/bindings"
+    MARK_B="$MARK_BEGIN" \
+      MARK_E="$MARK_END" \
+      COMMENT="$comment" \
+      UPDATE_RULES="$update_rules" \
+      WANT_RULES="$want_rules" \
+      STOP_ACTION="$stop_action" \
+      STOP_LINE="$stop_line" \
+      CAPSULE_ACTION="$capsule_action" \
+      CAPSULE_LINE="$capsule_line" \
+      awk '
+        BEGIN {
+          begin = ENVIRON["MARK_B"]
+          end = ENVIRON["MARK_E"]
+          comment = ENVIRON["COMMENT"]
+          update_rules = ENVIRON["UPDATE_RULES"]
+          want_rules = ENVIRON["WANT_RULES"]
+          stop_action = ENVIRON["STOP_ACTION"]
+          stop_line = ENVIRON["STOP_LINE"]
+          capsule_action = ENVIRON["CAPSULE_ACTION"]
+          capsule_line = ENVIRON["CAPSULE_LINE"]
+          inside = 0
+          rules_done = 0
+        }
+        index($0, begin) { inside = 1; print; next }
+        inside && index($0, end) {
+          if (stop_action == "append" && stop_line != "") print stop_line
+          if (capsule_action == "append" && capsule_line != "") print capsule_line
+          inside = 0
+          print
+          next
+        }
+        inside {
+          if (update_rules == "1" && index($0, "o.window(\"^org\\\\.omakai\\\\.")) {
+            if (!rules_done) { print want_rules; rules_done = 1 }
+            next
+          }
+          if (stop_action == "replace" || stop_action == "remove") {
+            if ((comment == "--" && $0 ~ /o\.bind\("SUPER[ \t]*\+[ \t]*ESCAPE".*"omakai stop"/) ||
+                (comment == "#" && $0 ~ /^[ \t]*bindd?[ \t]*=[ \t]*SUPER[ \t]*,[ \t]*ESCAPE[ \t]*,.*omakai stop/)) {
+              if (stop_action == "replace" && stop_line != "") print stop_line
+              next
+            }
+          }
+          if (capsule_action == "replace" || capsule_action == "remove") {
+            if ((comment == "--" && $0 ~ /o\.bind\("SUPER[ \t]*\+[ \t]*SHIFT[ \t]*\+[ \t]*SPACE".*"omarchy-shell omakai capsule"/) ||
+                (comment == "#" && $0 ~ /^[ \t]*bindd?[ \t]*=[ \t]*SUPER[ \t]+SHIFT[ \t]*,[ \t]*SPACE[ \t]*,.*omarchy-shell omakai capsule/)) {
+              if (capsule_action == "replace" && capsule_line != "") print capsule_line
+              next
+            }
+          }
+        }
+        { print }
+      ' "$target" >"$next"
+    write_edited "$target" "$next" || true
+    have hyprctl && hyprctl reload >/dev/null 2>&1 || true
+    did "Omakai block updated in $target"
     return 0
   fi
   if checking; then
@@ -842,9 +1029,18 @@ step_keybinding() {
     return 0
   fi
 
-  if [[ $with_bind == "yes" ]] && keys_taken "$KEYS"; then
-    warn "$KEYS is already bound, so no keybinding was added. Pick other keys with: install.sh --bind \"SUPER + CTRL + ALT + O\""
-    with_bind="no"
+  local with_chat="$BIND" with_stop="$BIND" with_capsule="$BIND"
+  if [[ $with_chat == "yes" ]] && keys_taken "$KEYS"; then
+    warn "$KEYS is already bound, so the chat keybinding was not added. Pick other keys with: install.sh --bind \"SUPER + CTRL + ALT + O\""
+    with_chat="no"
+  fi
+  if [[ $with_stop == "yes" ]] && keys_taken "$STOP_KEYS"; then
+    warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added. Bind a key yourself in $target to: omakai stop"
+    with_stop="no"
+  fi
+  if [[ $with_capsule == "yes" ]] && keys_taken "$CAPSULE_KEYS"; then
+    warn "$CAPSULE_KEYS is already bound, so the capsule keybinding was not added. Bind a key yourself in $target to: omarchy-shell omakai capsule"
+    with_capsule="no"
   fi
 
   work_dir
@@ -857,24 +1053,33 @@ step_keybinding() {
     fi
     printf '\n%s %s added by the Omakai installer; uninstall.sh removes this block\n' "$comment" "$MARK_BEGIN"
     if [[ $comment == "--" ]]; then
-      if [[ $with_bind == "yes" ]]; then
-        grep -E '^pcall' "$ASSETS/install/hypr-bindings.lua" | sed "s/@KEYS@/$KEYS/"
-      else
-        grep -E '^pcall' "$ASSETS/install/hypr-bindings.lua" | grep -v '@KEYS@'
-      fi
-    elif [[ $with_bind == "yes" ]]; then
-      # The older hyprlang config: mods, then the key.
-      printf 'bindd = %s, %s, Omakai, exec, omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai\n' \
-        "$(printf '%s' "${KEYS% + *}" | sed 's/ *+ */ /g')" "${KEYS##*+ }"
+      grep -F -- 'o.window("^org\\.omakai\\.' "$ASSETS/install/hypr-bindings.lua"
+    fi
+    if [[ $with_chat == "yes" ]]; then
+      hypr_binding_line "$comment" chat
+    fi
+    if [[ $with_stop == "yes" ]]; then
+      hypr_binding_line "$comment" stop
+    fi
+    if [[ $with_capsule == "yes" ]]; then
+      hypr_binding_line "$comment" capsule
     fi
     printf '%s %s\n' "$comment" "$MARK_END"
   } >"$next"
 
   write_edited "$target" "$next" || true
-  if [[ $with_bind == "yes" ]]; then
-    did "$KEYS opens the Omakai chat ($target)"
+  local added=()
+  [[ $with_chat == "yes" ]] && added+=("$KEYS (chat)")
+  [[ $with_stop == "yes" ]] && added+=("$STOP_KEYS (stop)")
+  [[ $with_capsule == "yes" ]] && added+=("$CAPSULE_KEYS (capsule)")
+  if ((${#added[@]} > 0)); then
+    local joined
+    joined=$(printf '%s, ' "${added[@]}")
+    did "keybindings added to $target: ${joined%, }"
+  elif [[ $comment == "--" ]]; then
+    did "window rule added to $target, without keybindings"
   else
-    did "window rule added to $target, without a keybinding"
+    skipped "no keybindings added to $target"
   fi
 }
 

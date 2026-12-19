@@ -44,6 +44,11 @@ optdepends=(
   'libsecret: keeps MCP OAuth tokens in the keyring (secret-tool)'
   'git: fetches community model recipes'
   'xdg-utils: opens the browser for MCP sign-in'
+  'grim: screenshots for desktop computer use'
+  'wtype: Wayland keyboard input for desktop computer use'
+  'python-gobject: AT-SPI2 accessibility tree grounding (computer__snapshot)'
+  'at-spi2-core: AT-SPI2 accessibility bus for computer__snapshot'
+  'pipewire: local push-to-talk voice recording (pw-record)'
 )
 provides=("omakai=${pkgver}")
 conflicts=('omakai')
@@ -60,7 +65,8 @@ package() {
   install -Dm644 install/omakai.service "${pkgdir}/usr/lib/systemd/user/omakai.service"
 
   # The tarball's modes are already 755 for programs and directories and 644
-  # for the rest; keep them, drop the owner.
+  # for the rest; keep them, drop the owner. shell-plugin/ includes BarWidget.qml,
+  # DesktopOverlay.qml, logo.svg, and manifest.json.
   install -d "${pkgdir}/usr/share/omakai"
   cp -r --preserve=mode --no-preserve=ownership skills shell-plugin install "${pkgdir}/usr/share/omakai/"
   if [[ -d recipes ]]; then

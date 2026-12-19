@@ -188,8 +188,10 @@ for entry in "$root"/install/*; do
   excluded "$(basename -- "$entry")" || cp -R -- "$entry" "$dest/install/"
 done
 
-for required in skills shell-plugin/manifest.json install/install.sh install/uninstall.sh \
-  install/omakai.service install/omarchy-menu.jsonc install/hypr-bindings.lua; do
+for required in skills shell-plugin/manifest.json shell-plugin/BarWidget.qml \
+  shell-plugin/DesktopOverlay.qml shell-plugin/logo.svg install/install.sh \
+  install/uninstall.sh install/omakai.service install/omarchy-menu.jsonc \
+  install/hypr-bindings.lua; do
   [[ -e $dest/$required ]] || die "$required is missing from the checkout; the release would not install"
 done
 
