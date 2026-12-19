@@ -121,7 +121,7 @@ Read a file with `shell: cat <path>`. Change `mcp.toml` with the `omakai mcp` co
 
 ## When something is wrong
 
-1. `shell: omakai doctor` checks the daemon, the model, CapyCTL and Omarchy.
+1. `shell: omakai doctor` checks the daemon, the model, Shardio Keystone and Omarchy.
 2. `shell: omakai status` shows the state and the active model.
 3. The daemon log: `shell: journalctl --user -u omakai.service -n 40 --no-pager`
 4. Restarting is for the user: `omakai daemon restart`.

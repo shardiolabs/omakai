@@ -1,13 +1,13 @@
 //! `omakai model setup`: get a local model working on a machine that has none.
 //!
-//! Four things have to be there before a shipped recipe runs: CapyCTL (the program that
+//! Four things have to be there before a shipped recipe runs: Shardio Keystone (the program that
 //! runs model servers), a llama.cpp `llama-server` registered with it as the engine
-//! `llamacpp`, CapyCTL running as a service, and the model itself. Each step looks first
+//! `llamacpp`, Shardio Keystone running as a service, and the model itself. Each step looks first
 //! and does nothing when its part is in place, so the command can be run again at any
 //! time. Nothing is downloaded, built or started without a yes.
 //!
-//! The engine comes before the service: CapyCTL's standalone role refuses to start
-//! while no engine is registered, and `capyctl engine add` works without a running role.
+//! The engine comes before the service: Shardio Keystone's standalone role refuses to start
+//! while no engine is registered, and `keystone engine add` works without a running role.
 //!
 //! Everything outside this process (programs, files, the terminal, the clock, the
 //! daemon) is reached through [`World`], so the tests run the whole flow against a
@@ -26,21 +26,21 @@ use crate::commands::{find_in_path, say};
 use crate::render;
 use crate::sudo::is_heading;
 
-/// The oldest CapyCTL the shipped recipes run on.
-const MIN_CAPYCTL: [u32; 3] = [0, 2, 3];
-/// CapyCTL's installer, as its install guide names it. It checks what it downloads
+/// The oldest Shardio Keystone the shipped recipes run on.
+const MIN_KEYSTONE: [u32; 3] = [0, 5, 0];
+/// Shardio Keystone's installer, as its install guide names it. It checks what it downloads
 /// against the release's `SHA256SUMS`.
-const INSTALLER_URL: &str = "https://edurdias.github.io/capyctl/install.sh";
-const CAPYCTL_SITE: &str = "https://github.com/edurdias/capyctl";
+const INSTALLER_URL: &str = "https://labs.shardio.ai/keystone/install.sh";
+const KEYSTONE_SITE: &str = "https://github.com/shardiolabs/keystone";
 /// The user unit `install.sh --systemd standalone` writes: the server and one host
 /// together on this machine.
-const UNIT: &str = "capyctl-standalone";
+const UNIT: &str = "keystone-standalone";
 /// The engine name the shipped recipes ask for in `deployment.yaml`.
 const ENGINE: &str = "llamacpp";
 
 /// The llama.cpp release that is built when the machine has no `llama-server`. A release
 /// tag, never `master`, and the commit that tag points at, so a tag that was moved is
-/// refused. To update: take the newest tag CapyCTL's engine guide lists as audited
+/// refused. To update: take the newest tag Shardio Keystone's engine guide lists as audited
 /// (`docs/guide/engines.md` in its repository), read its commit with
 /// `git ls-remote https://github.com/ggml-org/llama.cpp 'refs/tags/<tag>^{}'`, change both
 /// constants together, and build once on a machine with an NVIDIA GPU. llama.cpp
@@ -49,7 +49,7 @@ const LLAMA_CPP_TAG: &str = "v1.1.0";
 const LLAMA_CPP_COMMIT: &str = "171527522610996f5f0acf12334e185156ca8f44";
 const LLAMA_CPP_REPO: &str = "https://github.com/ggml-org/llama.cpp";
 
-/// How long CapyCTL may take to answer after its service was started, and how often it is asked.
+/// How long Shardio Keystone may take to answer after its service was started, and how often it is asked.
 const SERVICE_WAIT: Duration = Duration::from_secs(60);
 const SERVICE_POLL: Duration = Duration::from_secs(1);
 /// How long the daemon may take to come back after a restart.
@@ -106,13 +106,13 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    fn local_capyctl(&self) -> PathBuf {
-        self.home.join(".local/bin/capyctl")
+    fn local_keystone(&self) -> PathBuf {
+        self.home.join(".local/bin/keystone")
     }
 
-    /// Where a standalone CapyCTL keeps its API key, per its README.
+    /// Where a standalone Shardio Keystone keeps its API key, per its README.
     fn credentials(&self) -> PathBuf {
-        self.home.join(".local/state/capyctl/identity/credentials")
+        self.home.join(".local/state/keystone/identity/credentials")
     }
 
     fn llama_source(&self) -> PathBuf {
@@ -120,7 +120,7 @@ impl Places {
     }
 
     /// The binary stays in its build directory: it loads the libraries beside it, and
-    /// CapyCTL fingerprints them together.
+    /// Shardio Keystone fingerprints them together.
     fn llama_server(&self) -> PathBuf {
         self.llama_source().join("build/bin/llama-server")
     }
@@ -162,7 +162,7 @@ pub(crate) trait World {
     /// The first executable called `name` on `PATH`.
     fn find(&self, name: &str) -> Option<PathBuf>;
     fn exists(&self, path: &Path) -> bool;
-    /// The file a path leads to, with links followed. CapyCTL refuses to register a link.
+    /// The file a path leads to, with links followed. Shardio Keystone refuses to register a link.
     fn resolve(&self, path: &Path) -> PathBuf;
     /// How many compile jobs to run at once.
     fn jobs(&self) -> usize;
@@ -183,23 +183,23 @@ pub(crate) trait World {
 
 // ---- looking ----
 
-/// How to call the CapyCTL that was found.
+/// How to call the Shardio Keystone that was found.
 #[derive(Debug, Clone)]
-struct Capy {
+struct KeystoneBin {
     path: PathBuf,
     version: String,
     /// `--config <file>` when the settings name a server document.
     extra: Vec<String>,
 }
 
-enum CapyState {
+enum KeystoneState {
     Missing,
     Old { path: PathBuf, version: String },
     Broken { path: PathBuf, said: String },
-    Ready(Capy),
+    Ready(KeystoneBin),
 }
 
-/// `1.2.3` from `capyctl 1.2.3`, `v1.2.3` or `1.2.3-rc1`.
+/// `1.2.3` from `keystone 1.2.3`, `v1.2.3` or `1.2.3-rc1`.
 fn parse_version(text: &str) -> Option<[u32; 3]> {
     text.split_whitespace().find_map(|word| {
         let mut parts = word.trim_start_matches('v').splitn(3, '.');
@@ -215,14 +215,14 @@ fn dotted(version: [u32; 3]) -> String {
     format!("{}.{}.{}", version[0], version[1], version[2])
 }
 
-/// Whether CapyCTL's engine listing has a profile called `name`. The JSON shape is not
+/// Whether Shardio Keystone's engine listing has a profile called `name`. The JSON shape is not
 /// part of what Omakai was tested against, so any object named so counts; a plain table
 /// is read by its words.
 fn lists_engine(output: &str, name: &str) -> bool {
     fn named(value: &serde_json::Value, name: &str) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                // A row's own name is `name` or `profile`. CapyCTL 0.2.3 gives neither and
+                // A row's own name is `name` or `profile`. Shardio Keystone 0.2.3 gives neither and
                 // calls it `engine`; beside a name, `engine` is only the kind of engine.
                 let own = ["name", "profile"].iter().find_map(|key| map.get(*key).and_then(serde_json::Value::as_str));
                 own.or_else(|| map.get("engine").and_then(serde_json::Value::as_str)) == Some(name)
@@ -238,37 +238,37 @@ fn lists_engine(output: &str, name: &str) -> bool {
     }
 }
 
-async fn capy_run<W: World>(world: &mut W, capy: &Capy, args: &[&str], timeout: Duration) -> Ran {
+async fn keystone_run<W: World>(world: &mut W, ks: &KeystoneBin, args: &[&str], timeout: Duration) -> Ran {
     let mut all: Vec<&str> = args.to_vec();
-    all.extend(capy.extra.iter().map(String::as_str));
-    world.run(&capy.path, &all, timeout).await
+    all.extend(ks.extra.iter().map(String::as_str));
+    world.run(&ks.path, &all, timeout).await
 }
 
-/// The CapyCTL to use: the one the settings name, else the one on `PATH`, else the one
+/// The Shardio Keystone to use: the one the settings name, else the one on `PATH`, else the one
 /// its installer puts in `~/.local/bin`. One that is new enough wins over an older one
 /// found first, which is what is left on `PATH` after the installer added a newer copy.
-async fn look_capyctl<W: World>(world: &mut W, config: &Config) -> CapyState {
+async fn look_keystone<W: World>(world: &mut W, config: &Config) -> KeystoneState {
     let mut candidates: Vec<PathBuf> = vec![];
-    let named = Path::new(&config.capyctl.binary);
+    let named = Path::new(&config.keystone.binary);
     if named.components().count() > 1 {
         candidates.push(named.to_path_buf());
-    } else if let Some(found) = world.find(&config.capyctl.binary) {
+    } else if let Some(found) = world.find(&config.keystone.binary) {
         candidates.push(found);
     }
-    candidates.push(world.places().local_capyctl());
+    candidates.push(world.places().local_keystone());
     candidates.retain(|path| world.exists(path));
     candidates.dedup();
 
-    let extra: Vec<String> = config.capyctl.server_config.iter().flat_map(|file| ["--config".to_string(), file.display().to_string()]).collect();
-    let mut lesser = CapyState::Missing;
+    let extra: Vec<String> = config.keystone.server_config.iter().flat_map(|file| ["--config".to_string(), file.display().to_string()]).collect();
+    let mut lesser = KeystoneState::Missing;
     for path in candidates {
         let ran = world.run(&path, &["--version"], Duration::from_secs(10)).await;
         let found = match parse_version(&ran.stdout).or_else(|| parse_version(&ran.stderr)).filter(|_| ran.ok()) {
-            Some(version) if version >= MIN_CAPYCTL => return CapyState::Ready(Capy { path, version: dotted(version), extra }),
-            Some(version) => CapyState::Old { path, version: dotted(version) },
-            None => CapyState::Broken { path, said: ran.said() },
+            Some(version) if version >= MIN_KEYSTONE => return KeystoneState::Ready(KeystoneBin { path, version: dotted(version), extra }),
+            Some(version) => KeystoneState::Old { path, version: dotted(version) },
+            None => KeystoneState::Broken { path, said: ran.said() },
         };
-        if matches!(lesser, CapyState::Missing) {
+        if matches!(lesser, KeystoneState::Missing) {
             lesser = found;
         }
     }
@@ -276,28 +276,28 @@ async fn look_capyctl<W: World>(world: &mut W, config: &Config) -> CapyState {
 }
 
 /// Whether an engine called `llamacpp` is registered on this machine. `engine list` reads
-/// CapyCTL's own files, so it answers before the service has ever run. A listing that
+/// Shardio Keystone's own files, so it answers before the service has ever run. A listing that
 /// fails counts as no: `engine add` then says what is wrong.
-async fn engine_registered<W: World>(world: &mut W, capy: &Capy) -> bool {
-    let json = capy_run(world, capy, &["engine", "list", "--json"], Duration::from_secs(30)).await;
+async fn engine_registered<W: World>(world: &mut W, ks: &KeystoneBin) -> bool {
+    let json = keystone_run(world, ks, &["engine", "list", "--json"], Duration::from_secs(30)).await;
     if json.ok() {
         return lists_engine(&json.stdout, ENGINE);
     }
     // `engine list` reads the host's own document. Where the settings name a server
-    // document instead (a CapyCTL set up by hand, as a server and a host), it fails, and
+    // document instead (a Shardio Keystone set up by hand, as a server and a host), it fails, and
     // the server is the one to ask.
-    let served = capy_run(world, capy, &["list", "engines", "--json"], Duration::from_secs(30)).await;
+    let served = keystone_run(world, ks, &["list", "engines", "--json"], Duration::from_secs(30)).await;
     if served.ok() {
         return lists_engine(&served.stdout, ENGINE);
     }
-    // Neither could be asked for JSON: an older CapyCTL prints a table.
-    let table = capy_run(world, capy, &["engine", "list"], Duration::from_secs(30)).await;
+    // Neither could be asked for JSON: an older Shardio Keystone prints a table.
+    let table = keystone_run(world, ks, &["engine", "list"], Duration::from_secs(30)).await;
     table.ok() && lists_engine(&table.stdout, ENGINE)
 }
 
-/// Asks CapyCTL's server for its deployments. An answer means it runs, however it was started.
-async fn server_answers<W: World>(world: &mut W, capy: &Capy) -> Result<(), String> {
-    let ran = capy_run(world, capy, &["list", "deployments", "--json"], Duration::from_secs(15)).await;
+/// Asks Shardio Keystone's server for its deployments. An answer means it runs, however it was started.
+async fn server_answers<W: World>(world: &mut W, ks: &KeystoneBin) -> Result<(), String> {
+    let ran = keystone_run(world, ks, &["list", "deployments", "--json"], Duration::from_secs(15)).await;
     if ran.ok() { Ok(()) } else { Err(ran.said()) }
 }
 
@@ -307,7 +307,7 @@ async fn unit_installed<W: World>(world: &mut W, systemctl: &Path) -> bool {
 
 /// The shipped recipe to set up on this machine, or why none fits.
 fn fitting(machine: &Machine) -> Result<&LocalRecipe, String> {
-    let shipped: Vec<&LocalRecipe> = machine.recipes.iter().filter(|r| r.info.provider == "capyctl" && r.info.source == "shipped" && !r.info.optional).collect();
+    let shipped: Vec<&LocalRecipe> = machine.recipes.iter().filter(|r| r.info.provider == "keystone" && r.info.source == "shipped" && !r.info.optional).collect();
     if shipped.is_empty() {
         return Err("none of the model recipes that ship with Omakai was found, so there is nothing to set up. Reinstall Omakai".into());
     }
@@ -319,7 +319,7 @@ fn fitting(machine: &Machine) -> Result<&LocalRecipe, String> {
     }
     let rows: Vec<RecipeInfo> = machine.recipes.iter().map(|r| r.info.clone()).collect();
     match omakai_model::recommended(&rows).map(|index| &machine.recipes[index]) {
-        Some(recipe) if recipe.info.provider == "capyctl" => Ok(recipe),
+        Some(recipe) if recipe.info.provider == "keystone" => Ok(recipe),
         _ => {
             let why: Vec<String> = shipped.iter().filter_map(|r| Some(format!("{} {}", r.info.name, r.info.unfit_reason.as_deref()?))).collect();
             Err(format!("no model that ships with Omakai fits this machine: {}", why.join("; ")))
@@ -373,17 +373,17 @@ fn nvcc<W: World>(world: &W) -> Option<PathBuf> {
     world.find("nvcc").or_else(|| ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"].iter().map(PathBuf::from).find(|path| world.exists(path)))
 }
 
-/// The `[capyctl]` settings the daemon needs to find what was set up and is not told yet.
-fn wanted_settings<W: World>(world: &W, config: &Config, capy: &Capy) -> Vec<(&'static str, String)> {
+/// The `[keystone]` settings the daemon needs to find what was set up and is not told yet.
+fn wanted_settings<W: World>(world: &W, config: &Config, ks: &KeystoneBin) -> Vec<(&'static str, String)> {
     let mut wanted = vec![];
-    // The daemon looks CapyCTL up by name. One that is not the first on PATH has to be named in full.
-    let by_name = Path::new(&config.capyctl.binary).components().count() == 1;
-    if by_name && world.find(&config.capyctl.binary).as_deref() != Some(capy.path.as_path()) {
-        wanted.push(("binary", capy.path.display().to_string()));
+    // The daemon looks Shardio Keystone up by name. One that is not the first on PATH has to be named in full.
+    let by_name = Path::new(&config.keystone.binary).components().count() == 1;
+    if by_name && world.find(&config.keystone.binary).as_deref() != Some(ks.path.as_path()) {
+        wanted.push(("binary", ks.path.display().to_string()));
     }
-    // A standalone CapyCTL asks for its API key on every request.
+    // A standalone Shardio Keystone asks for its API key on every request.
     let credentials = world.places().credentials();
-    if config.capyctl.api_key_file.is_none() && world.exists(&credentials) {
+    if config.keystone.api_key_file.is_none() && world.exists(&credentials) {
         wanted.push(("api_key_file", credentials.display().to_string()));
     }
     wanted
@@ -394,23 +394,23 @@ enum Wrote {
     /// Every key was there already.
     Nothing,
     Keys(Vec<&'static str>),
-    /// `capyctl` is written in a way that is not edited: the file is as it was.
+    /// `keystone` is written in a way that is not edited: the file is as it was.
     ByHand,
 }
 
-/// Add settings to the `[capyctl]` table of a config file. Only a key the file does not
-/// have is added: one the user wrote stays, whatever it says. A file with no `[capyctl]`
+/// Add settings to the `[keystone]` table of a config file. Only a key the file does not
+/// have is added: one the user wrote stays, whatever it says. A file with no `[keystone]`
 /// table gets one at its end; a table that is there gets the lines right under its
 /// heading. Every other byte stays, and a file that would no longer load, or would say
 /// anything but the old settings plus the new lines, is not written.
-fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote> {
+fn write_keystone(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let before: toml::Table = toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))?;
-    let table = match before.get("capyctl") {
+    let table = match before.get("keystone") {
         None => None,
         Some(toml::Value::Table(table)) => Some(table),
         Some(_) => return Ok(Wrote::ByHand),
@@ -420,9 +420,9 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
         return Ok(Wrote::Nothing);
     }
     let mut expected = before.clone();
-    if let toml::Value::Table(capyctl) = expected.entry("capyctl").or_insert_with(|| toml::Value::Table(toml::Table::new())) {
+    if let toml::Value::Table(keystone) = expected.entry("keystone").or_insert_with(|| toml::Value::Table(toml::Table::new())) {
         for (key, value) in &missing {
-            capyctl.insert((*key).to_string(), toml::Value::String(value.clone()));
+            keystone.insert((*key).to_string(), toml::Value::String(value.clone()));
         }
     }
     let lines_with = |ending: &str| missing.iter().map(|(key, value)| format!("{key} = {}{ending}", toml::Value::String(value.clone()))).collect::<String>();
@@ -430,12 +430,12 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
 
     let new = if table.is_none() {
         let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
-        Some(format!("{text}{gap}# CapyCTL, as `omakai model setup` found it.\n[capyctl]\n{}", lines_with("\n"))).filter(|new| reads_as_meant(new))
+        Some(format!("{text}{gap}# Shardio Keystone, as `omakai model setup` found it.\n[keystone]\n{}", lines_with("\n"))).filter(|new| reads_as_meant(new))
     } else {
-        // A line `[capyctl]` can also be text inside a multi-line string, so each
+        // A line `[keystone]` can also be text inside a multi-line string, so each
         // candidate heading is tried and the one kept is the one that reads back right.
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        lines.iter().enumerate().filter(|(_, line)| is_heading(line, "capyctl")).find_map(|(heading, line)| {
+        lines.iter().enumerate().filter(|(_, line)| is_heading(line, "keystone")).find_map(|(heading, line)| {
             let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
             let mut new = lines[..=heading].concat();
             if !line.ends_with('\n') {
@@ -454,10 +454,10 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
     Ok(Wrote::Keys(missing.iter().map(|(key, _)| *key).collect()))
 }
 
-/// The row of the daemon's list to set up: the one it recommends, when that is a CapyCTL
+/// The row of the daemon's list to set up: the one it recommends, when that is a Shardio Keystone
 /// recipe, else the recipe this process picked.
 fn recipe_row<'a>(rows: &'a [RecipeInfo], pick: &str) -> Option<&'a RecipeInfo> {
-    rows.iter().find(|r| r.recommended && r.provider == "capyctl").or_else(|| rows.iter().find(|r| r.provider == "capyctl" && r.name == pick))
+    rows.iter().find(|r| r.recommended && r.provider == "keystone").or_else(|| rows.iter().find(|r| r.provider == "keystone" && r.name == pick))
 }
 
 fn size(mib: Option<u32>) -> String {
@@ -484,59 +484,59 @@ async fn check<W: World>(world: &mut W) -> Result<i32> {
         Err(why) => row(world, false, "hardware", &format!("{why}. What works here: {}", alternatives(world, &config).join("; or "))),
     }
 
-    let capy = match look_capyctl(world, &config).await {
-        CapyState::Ready(capy) => {
-            let text = format!("{} at {}", capy.version, world.places().show(&capy.path));
-            row(world, true, "capyctl", &text);
-            Some(capy)
+    let ks = match look_keystone(world, &config).await {
+        KeystoneState::Ready(ks) => {
+            let text = format!("{} at {}", ks.version, world.places().show(&ks.path));
+            row(world, true, "keystone", &text);
+            Some(ks)
         }
-        CapyState::Missing => {
-            row(world, false, "capyctl", "not installed. Install it with: omakai model setup");
+        KeystoneState::Missing => {
+            row(world, false, "keystone", "not installed. Install it with: omakai model setup");
             None
         }
-        CapyState::Old { path, version } => {
-            let text = format!("{version} at {} is older than {}. Update it with: omakai model setup", world.places().show(&path), dotted(MIN_CAPYCTL));
-            row(world, false, "capyctl", &text);
+        KeystoneState::Old { path, version } => {
+            let text = format!("{version} at {} is older than {}. Update it with: omakai model setup", world.places().show(&path), dotted(MIN_KEYSTONE));
+            row(world, false, "keystone", &text);
             None
         }
-        CapyState::Broken { path, said } => {
+        KeystoneState::Broken { path, said } => {
             let text = format!("`{} --version` printed no version ({said}). Install it again with: omakai model setup", world.places().show(&path));
-            row(world, false, "capyctl", &text);
+            row(world, false, "keystone", &text);
             None
         }
     };
 
     let mut complete = false;
-    match &capy {
+    match &ks {
         None => {
-            row(world, false, "engine", "not looked at: CapyCTL comes first");
-            row(world, false, "service", "not looked at: CapyCTL comes first");
+            row(world, false, "engine", "not looked at: Shardio Keystone comes first");
+            row(world, false, "service", "not looked at: Shardio Keystone comes first");
         }
-        Some(capy) => {
-            let engine = engine_registered(world, capy).await;
+        Some(ks) => {
+            let engine = engine_registered(world, ks).await;
             if engine {
-                row(world, true, "engine", &format!("{ENGINE} is registered with CapyCTL"));
+                row(world, true, "engine", &format!("{ENGINE} is registered with Shardio Keystone"));
             } else {
-                let text = format!("no engine named {ENGINE}. Register a llama-server with: capyctl engine add <path to llama-server> --name {ENGINE}. Or have one built with: omakai model setup");
+                let text = format!("no engine named {ENGINE}. Register a llama-server with: keystone engine add <path to llama-server> --name {ENGINE}. Or have one built with: omakai model setup");
                 row(world, false, "engine", &text);
             }
-            let service = server_answers(world, capy).await.is_ok();
+            let service = server_answers(world, ks).await.is_ok();
             if service {
-                row(world, true, "service", "CapyCTL's server answers");
+                row(world, true, "service", "Shardio Keystone's server answers");
             } else {
                 let unit = match world.find("systemctl") {
                     Some(systemctl) => unit_installed(world, &systemctl).await,
                     None => false,
                 };
                 let fix = if unit && engine { format!("Start it with: systemctl --user enable --now {UNIT}") } else { "Set it up with: omakai model setup".to_string() };
-                row(world, false, "service", &format!("CapyCTL's server does not answer. {fix}"));
+                row(world, false, "service", &format!("Shardio Keystone's server does not answer. {fix}"));
             }
-            let wanted = wanted_settings(world, &config, capy);
+            let wanted = wanted_settings(world, &config, ks);
             if wanted.is_empty() {
-                row(world, true, "settings", "config.toml has what the daemon needs to reach CapyCTL");
+                row(world, true, "settings", "config.toml has what the daemon needs to reach Shardio Keystone");
             } else {
                 let keys: Vec<&str> = wanted.iter().map(|(key, _)| *key).collect();
-                row(world, false, "settings", &format!("config.toml lacks `{}` under `[capyctl]`. Write it with: omakai model setup", keys.join("` and `")));
+                row(world, false, "settings", &format!("config.toml lacks `{}` under `[keystone]`. Write it with: omakai model setup", keys.join("` and `")));
             }
             complete = engine && service && wanted.is_empty();
         }
@@ -565,7 +565,7 @@ async fn check<W: World>(world: &mut W) -> Result<i32> {
     // leaves nothing to set up, whatever else this machine lacks.
     world.say("");
     if usable && missing > 0 {
-        world.say("A model is running, so nothing has to be set up. The rows marked -- matter only for a local model through CapyCTL.");
+        world.say("A model is running, so nothing has to be set up. The rows marked -- matter only for a local model through Shardio Keystone.");
     } else if usable {
         world.say("Nothing is missing.");
     } else if pick.is_err() {
@@ -606,10 +606,10 @@ impl<W: World> Setup<'_, W> {
     async fn run(&mut self) -> Result<String> {
         let config = Config::load_from(&self.world.places().config_file)?;
         let pick = self.hardware(&config).await?;
-        let capy = self.capyctl(&config).await?;
-        self.engine(&capy).await?;
-        self.service(&capy).await?;
-        let changed = self.settings(&config, &capy)?;
+        let ks = self.keystone(&config).await?;
+        self.engine(&ks).await?;
+        self.service(&ks).await?;
+        let changed = self.settings(&config, &ks)?;
         self.model(&pick, changed).await
     }
 
@@ -630,67 +630,67 @@ impl<W: World> Setup<'_, W> {
         }
     }
 
-    async fn capyctl(&mut self, config: &Config) -> Result<Capy> {
-        let local = self.show(&self.world.places().local_capyctl());
-        match look_capyctl(self.world, config).await {
-            CapyState::Ready(capy) => {
-                self.there.push(format!("CapyCTL {} at {}", capy.version, self.show(&capy.path)));
-                return Ok(capy);
+    async fn keystone(&mut self, config: &Config) -> Result<KeystoneBin> {
+        let local = self.show(&self.world.places().local_keystone());
+        match look_keystone(self.world, config).await {
+            KeystoneState::Ready(ks) => {
+                self.there.push(format!("Shardio Keystone {} at {}", ks.version, self.show(&ks.path)));
+                return Ok(ks);
             }
-            CapyState::Missing => {
+            KeystoneState::Missing => {
                 self.say("");
-                self.say(&format!("CapyCTL is not installed. It is the program that runs model servers ({CAPYCTL_SITE})."));
+                self.say(&format!("Shardio Keystone is not installed. It is the program that runs model servers ({KEYSTONE_SITE})."));
             }
-            CapyState::Old { path, version } => {
+            KeystoneState::Old { path, version } => {
                 self.say("");
-                self.say(&format!("CapyCTL {version} at {} is older than {}, which the models need.", self.show(&path), dotted(MIN_CAPYCTL)));
+                self.say(&format!("Shardio Keystone {version} at {} is older than {}, which the models need.", self.show(&path), dotted(MIN_KEYSTONE)));
             }
-            CapyState::Broken { path, said } => {
+            KeystoneState::Broken { path, said } => {
                 self.say("");
-                self.say(&format!("`{} --version` printed no version ({said}), so that CapyCTL cannot be used.", self.show(&path)));
+                self.say(&format!("`{} --version` printed no version ({said}), so that Shardio Keystone cannot be used.", self.show(&path)));
             }
         }
         self.say(&format!(
             "Its installer comes from {INSTALLER_URL}. It puts the latest release in {local}, checked against the release's checksums, and adds a user service ({UNIT}) that it does not start. About 20 MB."
         ));
-        if !self.ask("Download and run CapyCTL's installer?", false).await {
-            bail!("CapyCTL was not installed, and the rest needs it. {AGAIN}");
+        if !self.ask("Download and run Shardio Keystone's installer?", false).await {
+            bail!("Shardio Keystone was not installed, and the rest needs it. {AGAIN}");
         }
-        self.install_capyctl().await?;
-        match look_capyctl(self.world, config).await {
-            CapyState::Ready(capy) => {
-                self.done.push(format!("installed CapyCTL {} at {}", capy.version, self.show(&capy.path)));
-                Ok(capy)
+        self.install_keystone().await?;
+        match look_keystone(self.world, config).await {
+            KeystoneState::Ready(ks) => {
+                self.done.push(format!("installed Shardio Keystone {} at {}", ks.version, self.show(&ks.path)));
+                Ok(ks)
             }
-            CapyState::Missing => bail!("CapyCTL's installer finished, but there is no CapyCTL at {local}. Look at what it printed above. {AGAIN}"),
-            CapyState::Old { path, version } => {
-                bail!("CapyCTL's installer finished, but {} is still version {version}. Remove that copy, or set `binary` under `[capyctl]` in config.toml to the new one. {AGAIN}", self.show(&path))
+            KeystoneState::Missing => bail!("Shardio Keystone's installer finished, but there is no Shardio Keystone at {local}. Look at what it printed above. {AGAIN}"),
+            KeystoneState::Old { path, version } => {
+                bail!("Shardio Keystone's installer finished, but {} is still version {version}. Remove that copy, or set `binary` under `[keystone]` in config.toml to the new one. {AGAIN}", self.show(&path))
             }
-            CapyState::Broken { path, said } => bail!("CapyCTL's installer finished, but `{} --version` printed no version ({said}). {AGAIN}", self.show(&path)),
+            KeystoneState::Broken { path, said } => bail!("Shardio Keystone's installer finished, but `{} --version` printed no version ({said}). {AGAIN}", self.show(&path)),
         }
     }
 
-    /// Download CapyCTL's installer to a file of this user's own, then run that file.
+    /// Download Shardio Keystone's installer to a file of this user's own, then run that file.
     /// A download is never fed to a shell as it arrives: one cut short would run half a script.
-    async fn install_capyctl(&mut self) -> Result<()> {
+    async fn install_keystone(&mut self) -> Result<()> {
         let Some(curl) = self.world.find("curl") else {
-            bail!("curl was not found, and CapyCTL's installer is downloaded with it. Install it with: sudo pacman -S curl. {AGAIN}");
+            bail!("curl was not found, and Shardio Keystone's installer is downloaded with it. Install it with: sudo pacman -S curl. {AGAIN}");
         };
         let dir = self.world.places().scratch.clone();
-        let script = private_dir(&dir)?.join("capyctl-install.sh");
+        let script = private_dir(&dir)?.join("keystone-install.sh");
         let target = script.display().to_string();
         let fetched = self.world.run(&curl, &["-fsSL", "--proto", "=https", "--tlsv1.2", "-o", &target, INSTALLER_URL], Duration::from_secs(120)).await;
         let ran = if fetched.ok() { Some(self.world.show(Path::new("/bin/sh"), &[&target, "--systemd", "standalone"]).await) } else { None };
         let _ = std::fs::remove_dir_all(&dir);
         match ran {
-            None => bail!("Downloading CapyCTL's installer from {INSTALLER_URL} failed: {}. Check the network. {AGAIN}", fetched.said()),
+            None => bail!("Downloading Shardio Keystone's installer from {INSTALLER_URL} failed: {}. Check the network. {AGAIN}", fetched.said()),
             Some(ran) if ran.ok() => Ok(()),
-            Some(ran) => bail!("CapyCTL's installer failed ({}). What it printed above says why. {AGAIN}", ended(&ran)),
+            Some(ran) => bail!("Shardio Keystone's installer failed ({}). What it printed above says why. {AGAIN}", ended(&ran)),
         }
     }
 
-    async fn engine(&mut self, capy: &Capy) -> Result<()> {
-        if engine_registered(self.world, capy).await {
+    async fn engine(&mut self, ks: &KeystoneBin) -> Result<()> {
+        if engine_registered(self.world, ks).await {
             self.there.push(format!("the engine {ENGINE}"));
             return Ok(());
         }
@@ -699,25 +699,25 @@ impl<W: World> Setup<'_, W> {
         let found = if self.world.exists(&built) { Some(built) } else { self.world.find("llama-server").map(|path| self.world.resolve(&path)) };
         let server = match found {
             Some(path) => {
-                self.say(&format!("CapyCTL has no engine named {ENGINE}, the program that runs the model on the GPU. There is a llama-server at {}.", self.show(&path)));
-                if self.ask(&format!("Register it with CapyCTL as `{ENGINE}`? It has to be a build with CUDA.", ), true).await {
+                self.say(&format!("Shardio Keystone has no engine named {ENGINE}, the program that runs the model on the GPU. There is a llama-server at {}.", self.show(&path)));
+                if self.ask(&format!("Register it with Shardio Keystone as `{ENGINE}`? It has to be a build with CUDA.", ), true).await {
                     path
                 } else {
                     self.build().await?
                 }
             }
             None => {
-                self.say(&format!("CapyCTL has no engine named {ENGINE}, the program that runs the model on the GPU, and no llama-server was found."));
+                self.say(&format!("Shardio Keystone has no engine named {ENGINE}, the program that runs the model on the GPU, and no llama-server was found."));
                 self.build().await?
             }
         };
         let path = server.display().to_string();
-        let ran = capy_run(self.world, capy, &["engine", "add", &path, "--name", ENGINE], Duration::from_secs(200)).await;
+        let ran = keystone_run(self.world, ks, &["engine", "add", &path, "--name", ENGINE], Duration::from_secs(200)).await;
         // A profile left by an earlier attempt is the same result.
         if !ran.ok() && !ran.mentions("profile_exists") && !ran.mentions("already") {
-            bail!("CapyCTL did not register {} as `{ENGINE}` ({}). It said:\n{}\nFix that, or register another build with: capyctl engine add <path to llama-server> --name {ENGINE}. {AGAIN}", self.show(&server), ended(&ran), ran.said());
+            bail!("Shardio Keystone did not register {} as `{ENGINE}` ({}). It said:\n{}\nFix that, or register another build with: keystone engine add <path to llama-server> --name {ENGINE}. {AGAIN}", self.show(&server), ended(&ran), ran.said());
         }
-        self.done.push(format!("registered {} with CapyCTL as the engine {ENGINE}", self.show(&server)));
+        self.done.push(format!("registered {} with Shardio Keystone as the engine {ENGINE}", self.show(&server)));
         Ok(())
     }
 
@@ -738,7 +738,7 @@ impl<W: World> Setup<'_, W> {
             self.show(&source)
         ));
         if !self.ask("Build llama.cpp now?", false).await {
-            bail!("No engine was set up, and the model needs one. Register a llama-server you have with: capyctl engine add <path to llama-server> --name {ENGINE}. {AGAIN}");
+            bail!("No engine was set up, and the model needs one. Register a llama-server you have with: keystone engine add <path to llama-server> --name {ENGINE}. {AGAIN}");
         }
         let (Some(git), Some(cmake), Some(nvcc)) = (self.world.find("git"), self.world.find("cmake"), nvcc(self.world)) else {
             bail!("git, cmake or nvcc went missing while the build was starting. {AGAIN}");
@@ -762,7 +762,7 @@ impl<W: World> Setup<'_, W> {
         self.say("Building llama-server. This is the long part.");
         let build = source.join("build").display().to_string();
         let compiler = format!("-DCMAKE_CUDA_COMPILER={}", nvcc.display());
-        // The switches of CapyCTL's own guide for this release. Without LLAMA_BUILD_IS_DEV=OFF
+        // The switches of Shardio Keystone's own guide for this release. Without LLAMA_BUILD_IS_DEV=OFF
         // the binary reports a `-dev` version.
         let configure = self.world.show(&cmake, &["-S", &dir, "-B", &build, "-DGGML_CUDA=ON", "-DLLAMA_BUILD_IS_DEV=OFF", "-DCMAKE_BUILD_TYPE=Release", &compiler]).await;
         let jobs = self.world.jobs().max(1).to_string();
@@ -777,33 +777,33 @@ impl<W: World> Setup<'_, W> {
         Ok(server)
     }
 
-    async fn service(&mut self, capy: &Capy) -> Result<()> {
-        if server_answers(self.world, capy).await.is_ok() {
-            self.there.push("CapyCTL's server, which answers".to_string());
+    async fn service(&mut self, ks: &KeystoneBin) -> Result<()> {
+        if server_answers(self.world, ks).await.is_ok() {
+            self.there.push("Shardio Keystone's server, which answers".to_string());
             return Ok(());
         }
         self.say("");
-        let by_hand = "start it yourself in another terminal with: capyctl start standalone";
+        let by_hand = "start it yourself in another terminal with: keystone start standalone";
         let Some(systemctl) = self.world.find("systemctl") else {
-            bail!("CapyCTL's server is not running, and systemctl was not found to run it as a service. To go on, {by_hand}. {AGAIN}");
+            bail!("Shardio Keystone's server is not running, and systemctl was not found to run it as a service. To go on, {by_hand}. {AGAIN}");
         };
         if !unit_installed(self.world, &systemctl).await {
             self.say(&format!(
-                "CapyCTL's server is not running, and its user service ({UNIT}) is not installed. CapyCTL's installer adds it, from {INSTALLER_URL}; it also brings CapyCTL to the latest release. About 20 MB."
+                "Shardio Keystone's server is not running, and its user service ({UNIT}) is not installed. Shardio Keystone's installer adds it, from {INSTALLER_URL}; it also brings Shardio Keystone to the latest release. About 20 MB."
             ));
-            if !self.ask("Download and run CapyCTL's installer to add the service?", false).await {
-                bail!("CapyCTL's server is not running. To go on without the service, {by_hand}. {AGAIN}");
+            if !self.ask("Download and run Shardio Keystone's installer to add the service?", false).await {
+                bail!("Shardio Keystone's server is not running. To go on without the service, {by_hand}. {AGAIN}");
             }
-            self.install_capyctl().await?;
+            self.install_keystone().await?;
             if !unit_installed(self.world, &systemctl).await {
-                bail!("CapyCTL's installer finished, but systemd does not know {UNIT}.service. Look at what it printed above, or {by_hand}. {AGAIN}");
+                bail!("Shardio Keystone's installer finished, but systemd does not know {UNIT}.service. Look at what it printed above, or {by_hand}. {AGAIN}");
             }
-            self.done.push(format!("installed CapyCTL's user service ({UNIT})"));
+            self.done.push(format!("installed Shardio Keystone's user service ({UNIT})"));
         } else {
-            self.say("CapyCTL's server is not running.");
+            self.say("Shardio Keystone's server is not running.");
         }
         if !self.ask(&format!("Start it now and at every login (systemctl --user enable --now {UNIT})?"), true).await {
-            bail!("CapyCTL's server was not started, and the model needs it. Start it with: systemctl --user enable --now {UNIT}. {AGAIN}");
+            bail!("Shardio Keystone's server was not started, and the model needs it. Start it with: systemctl --user enable --now {UNIT}. {AGAIN}");
         }
         let journal = format!("journalctl --user -u {UNIT} -n 50");
         let started = self.world.run(&systemctl, &["--user", "enable", "--now", UNIT], Duration::from_secs(60)).await;
@@ -813,28 +813,28 @@ impl<W: World> Setup<'_, W> {
         let mut waited = Duration::ZERO;
         let mut last;
         loop {
-            match server_answers(self.world, capy).await {
+            match server_answers(self.world, ks).await {
                 Ok(()) => break,
                 Err(said) => last = said,
             }
             if waited >= SERVICE_WAIT {
-                bail!("CapyCTL's service was started, but its server did not answer within {} seconds. `capyctl list deployments` last said:\n{last}\nSee why with: {journal}. {AGAIN}", SERVICE_WAIT.as_secs());
+                bail!("Shardio Keystone's service was started, but its server did not answer within {} seconds. `keystone list deployments` last said:\n{last}\nSee why with: {journal}. {AGAIN}", SERVICE_WAIT.as_secs());
             }
             self.world.pause(SERVICE_POLL).await;
             waited += SERVICE_POLL;
         }
-        self.done.push(format!("started CapyCTL's service ({UNIT}), now and at every login"));
+        self.done.push(format!("started Shardio Keystone's service ({UNIT}), now and at every login"));
         Ok(())
     }
 
     /// Returns whether config.toml was changed, which the daemon only reads when it starts.
-    fn settings(&mut self, config: &Config, capy: &Capy) -> Result<bool> {
-        let wanted = wanted_settings(self.world, config, capy);
+    fn settings(&mut self, config: &Config, ks: &KeystoneBin) -> Result<bool> {
+        let wanted = wanted_settings(self.world, config, ks);
         let file = self.world.places().config_file.clone();
         if wanted.is_empty() {
-            if config.capyctl.api_key_file.is_none() {
+            if config.keystone.api_key_file.is_none() {
                 self.say(&format!(
-                    "Note: no API key file of CapyCTL was found at {}. If its server asks for a key, name the file under `[capyctl]` as `api_key_file` in {}.",
+                    "Note: no API key file of Shardio Keystone was found at {}. If its server asks for a key, name the file under `[keystone]` as `api_key_file` in {}.",
                     self.show(&self.world.places().credentials()),
                     self.show(&file)
                 ));
@@ -842,19 +842,19 @@ impl<W: World> Setup<'_, W> {
             return Ok(false);
         }
         let lines: Vec<String> = wanted.iter().map(|(key, value)| format!("{key} = {}", toml::Value::String(value.clone()))).collect();
-        match write_capyctl(&file, &wanted)? {
+        match write_keystone(&file, &wanted)? {
             Wrote::Nothing => Ok(false),
             Wrote::Keys(keys) => {
                 self.say("");
-                self.say(&format!("So that Omakai finds CapyCTL and its API key, {} now has under `[capyctl]`:", self.show(&file)));
+                self.say(&format!("So that Omakai finds Shardio Keystone and its API key, {} now has under `[keystone]`:", self.show(&file)));
                 for line in lines.iter().filter(|line| keys.iter().any(|key| line.starts_with(key))) {
                     self.say(&format!("  {line}"));
                 }
-                self.done.push(format!("wrote `{}` under `[capyctl]` in {}", keys.join("` and `"), self.show(&file)));
+                self.done.push(format!("wrote `{}` under `[keystone]` in {}", keys.join("` and `"), self.show(&file)));
                 Ok(true)
             }
             Wrote::ByHand => bail!(
-                "{} sets `capyctl` in a way Omakai does not edit, so it was left as it is. Add to it:\n  {}\nthen: omakai daemon restart. {AGAIN}",
+                "{} sets `keystone` in a way Omakai does not edit, so it was left as it is. Add to it:\n  {}\nthen: omakai daemon restart. {AGAIN}",
                 self.show(&file),
                 lines.join("\n  ")
             ),
@@ -919,7 +919,7 @@ impl<W: World> Setup<'_, W> {
             bail!("The Omakai daemon has to start again to read the new settings, and systemctl was not found. Restart omakaid by hand. {AGAIN}");
         };
         if !self.ask("Restart the Omakai daemon so that it reads the new settings (omakai daemon restart)? An answer in progress is stopped.", true).await {
-            bail!("The Omakai daemon still runs with the old settings, so it cannot reach CapyCTL. {by_hand}. {AGAIN}");
+            bail!("The Omakai daemon still runs with the old settings, so it cannot reach Shardio Keystone. {by_hand}. {AGAIN}");
         }
         let ran = self.world.run(&systemctl, &["--user", "restart", "omakai.service"], Duration::from_secs(60)).await;
         if !ran.ok() {

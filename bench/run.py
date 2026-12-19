@@ -59,8 +59,8 @@ def toml_value(value):
 
 def running_model(endpoint_url=None, key_file=None):
     """The model the user's own daemon is using, as an endpoint the benchmark daemon can
-    reach. It is only talked to: the sandbox cannot run CapyCTL, and must not load or
-    unload anything. Without `endpoint_url` the CapyCTL server of the user's configuration
+    reach. It is only talked to: the sandbox cannot run Shardio Keystone, and must not load or
+    unload anything. Without `endpoint_url` the Shardio Keystone server of the user's configuration
     is assumed; for a model run by anything else (Omarchy's local models, another
     server) pass its URL and, if it wants one, the file holding its key."""
     status = subprocess.run(["omakai", "status", "--json"], capture_output=True, text=True)
@@ -76,10 +76,10 @@ def running_model(endpoint_url=None, key_file=None):
     path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omakai/config.toml"
     if path.exists():
         user = tomllib.loads(path.read_text())
-    capyctl = user.get("capyctl", {})
-    endpoint = {"name": "bench", "base_url": capyctl.get("base_url", "http://127.0.0.1:8443/v1"), "model": model["model"], "context_tokens": model["context_tokens"]}
-    if capyctl.get("api_key_file"):
-        endpoint["api_key_file"] = capyctl["api_key_file"]
+    keystone = user.get("keystone") or user.get("capyctl") or {}
+    endpoint = {"name": "bench", "base_url": keystone.get("base_url", "http://127.0.0.1:8443/v1"), "model": model["model"], "context_tokens": model["context_tokens"]}
+    if keystone.get("api_key_file"):
+        endpoint["api_key_file"] = keystone["api_key_file"]
     return endpoint
 
 
@@ -87,7 +87,7 @@ def write_config(work, include_omarchy, endpoint, extra=()):
     """One endpoint (the running model), no notifications, no sleeping."""
     sections = {
         "model": {"default_recipe": "bench", "keep": "always_on"},
-        "capyctl": {"binary": "capyctl-is-not-used-by-the-benchmark"},
+        "keystone": {"binary": "keystone-is-not-used-by-the-benchmark"},
         "omarchy_models": {"enabled": False},
         "approvals": {"notify": False, "timeout_secs": 5},
         "skills": {"include_omarchy": include_omarchy},
@@ -343,7 +343,7 @@ def main():
     ap.add_argument("--group", action="append", help="only these groups (repeat for more)")
     ap.add_argument("--reps", type=int, default=1, help="times each task runs")
     ap.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="a setting for the benchmark daemon, e.g. agent.command_hints=true (repeat for more)")
-    ap.add_argument("--endpoint", help="base URL of the running model's API when it is not the CapyCTL server, e.g. http://127.0.0.1:11435/v1")
+    ap.add_argument("--endpoint", help="base URL of the running model's API when it is not the Shardio Keystone server, e.g. http://127.0.0.1:11435/v1")
     ap.add_argument("--key-file", help="with --endpoint: the file holding that server's API key")
     ap.add_argument("--sample", type=int, default=0, help="run about this many tasks, spread evenly over the groups (0: all)")
     ap.add_argument("--limit", type=int, default=150, help="seconds one task may take")

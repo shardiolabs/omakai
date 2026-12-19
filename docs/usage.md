@@ -38,9 +38,9 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 
 ## Built-in management tools
 
-When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `recipe__*`, `capyctl__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `recipe__*`, `keystone__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
 
-- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `capyctl__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `keystone__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
 - **Changing** asks first: `model__keep`, `model__use` (the switch runs after the answer; see [Models](models.md#ask-omakai-to-do-it)), `recipe__add`, `recipe__create`, `site__remove`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
 - **Asked every time, even with yolo on:** `trigger__add`, `trigger__run`, `skill__write` (a new skill or a replacement), removing a skill, a trigger or an MCP server, and `channel__send_image` and `channel__send_file`.
 
@@ -102,7 +102,7 @@ omakai mode yolo   # the same as: omakai yolo on
 omakai mode        # show which
 ```
 
-Between asking about everything and asking about nothing. In auto mode a second, small model (a CapyCTL decision deployment, set under `[approvals.decision]` in [`config.toml`](configuration.md)) is shown the step and what you asked for. When it is confident the step is what you asked for and harmless, the step runs; otherwise you are asked as usual. If that model is missing, slow or unsure, you are asked.
+Between asking about everything and asking about nothing. In auto mode a second, small model (a Shardio Keystone decision deployment, set under `[approvals.decision]` in [`config.toml`](configuration.md)) is shown the step and what you asked for. When it is confident the step is what you asked for and harmless, the step runs; otherwise you are asked as usual. If that model is missing, slow or unsure, you are asked.
 
 You are always asked yourself, never the decision model, about:
 

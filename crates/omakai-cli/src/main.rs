@@ -66,7 +66,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Pick, list, switch or stop models: CapyCTL recipes, Omarchy's local models, endpoints
+    /// Pick, list, switch or stop models: Shardio Keystone recipes, Omarchy's local models, endpoints
     Model {
         #[command(subcommand)]
         action: Option<ModelCmd>,
@@ -104,7 +104,7 @@ enum Cmd {
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
     Yolo { mode: Option<String> },
-    /// Set approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo` (ask nothing). Without a word: show which
+    /// Set approval mode: `ask` (default), `auto` (decision model via Shardio Keystone), or `yolo` (ask nothing). Without a word: show which
     Mode { mode: Option<String> },
     /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
     #[command(visible_alias = "schedule")]
@@ -186,7 +186,7 @@ enum Cmd {
         #[arg(value_enum, default_value_t = DaemonCmd::Status)]
         action: DaemonCmd,
     },
-    /// Check that the daemon, the model, capyctl and omarchy are there
+    /// Check that the daemon, the model, keystone and omarchy are there
     Doctor,
 }
 
@@ -209,10 +209,10 @@ pub enum ModelCmd {
     /// a question is coming (`smart`). Without a mode: show the current one
     Keep { mode: Option<String> },
     /// Show the recipes a repository offers, without adding any. Those that fit this
-    /// machine come first; each says what it still needs (CapyCTL, an engine, model files)
-    #[command(after_help = "Without SOURCE: https://github.com/edurdias/capyctl-recipes, the public recipes of CapyCTL's author.\nNothing from the repository is run, and nothing is added: `omakai model add <SOURCE> <NAME>` does that.")]
+    /// machine come first; each says what it still needs (Shardio Keystone, an engine, model files)
+    #[command(after_help = "Without SOURCE: https://github.com/shardiolabs/recipes, the public recipes of Shardio Keystone's author.\nNothing from the repository is run, and nothing is added: `omakai model add <SOURCE> <NAME>` does that.")]
     Browse {
-        /// A git URL or a directory holding recipes [default: https://github.com/edurdias/capyctl-recipes]
+        /// A git URL or a directory holding recipes [default: https://github.com/shardiolabs/recipes]
         source: Option<String>,
         /// Only recipes for this engine, such as llamacpp or vllm
         #[arg(long, value_name = "ENGINE")]
@@ -229,7 +229,7 @@ pub enum ModelCmd {
     },
     /// Add recipes to the model list: one recipe directory or deployment.yaml, or the
     /// recipes named from a directory or git repository that holds many
-    #[command(after_help = "Find names with: omakai model browse [SOURCE]\nThe public recipes of CapyCTL's author are at https://github.com/edurdias/capyctl-recipes, for example:\n  omakai model add https://github.com/edurdias/capyctl-recipes gemma4-26b-8gib-8x16k\nA recipe is copied, never run. Its model is fetched later, by `omakai model use`.")]
+    #[command(after_help = "Find names with: omakai model browse [SOURCE]\nThe public recipes of Shardio Keystone's author are at https://github.com/shardiolabs/recipes, for example:\n  omakai model add https://github.com/shardiolabs/recipes gemma4-26b-8gib-8x16k\nA recipe is copied, never run. Its model is fetched later, by `omakai model use`.")]
     Add {
         /// A recipe directory, a deployment.yaml, or a directory or git URL holding recipes
         source: String,
@@ -243,7 +243,7 @@ pub enum ModelCmd {
     },
     /// Remove a recipe you added. Its downloaded model files are left alone
     Remove { name: String },
-    /// Set up a local model on a machine that has none: CapyCTL, a llama.cpp engine, the
+    /// Set up a local model on a machine that has none: Shardio Keystone, a llama.cpp engine, the
     /// service and the recommended model. Looks first and asks before each step
     Setup {
         /// Answer yes to every question, downloads and the build included
@@ -392,7 +392,7 @@ pub enum ChannelCmd {
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
         #[arg(long, conflicts_with_all = ["read_only", "auto"])]
         yolo: bool,
-        /// Let the configured decision model (CapyCTL) decide which changes need approval
+        /// Let the configured decision model (Shardio Keystone) decide which changes need approval
         #[arg(long, conflicts_with_all = ["read_only", "yolo"])]
         auto: bool,
         /// Deny all state-changing tool calls from this chat automatically (queries only)

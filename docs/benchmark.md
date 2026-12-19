@@ -12,7 +12,7 @@ How well Omakai does what it is asked, how fast, and how much its skills contrib
 
 ## The full run
 
-All 562 tasks, Qwen4 35B-A3B (`qwen4-35b-a3b-8gib`) on CapyCTL, Omakai's bundled skills.
+All 562 tasks, Qwen4 35B-A3B (`qwen4-35b-a3b-8gib`) on Shardio Keystone, Omakai's bundled skills.
 
 | | |
 |---|---|
@@ -71,15 +71,15 @@ The same 140 tasks, with Omakai's bundled skills. These comparisons were measure
 
 | Model | Served by | Passed | Median per task | Mean per task | Whole run |
 |---|---|---|---|---|---|
-| Qwen4 35B-A3B (`qwen4-35b-a3b-8gib`) | CapyCTL, GPU | 113 (81%) | 4.0 s | 5.7 s | 13 min |
-| Inkling 2 Mini (`inkling-2-mini-fast`) | CapyCTL, GPU | 113 (81%) | 12.3 s | 18.5 s | 43 min |
+| Qwen4 35B-A3B (`qwen4-35b-a3b-8gib`) | Shardio Keystone, GPU | 113 (81%) | 4.0 s | 5.7 s | 13 min |
+| Inkling 2 Mini (`inkling-2-mini-fast`) | Shardio Keystone, GPU | 113 (81%) | 12.3 s | 18.5 s | 43 min |
 | Inkling 2 Mini (`inkling-2-mini-llamacpp`) | Omarchy's local models | 118 (84%) | 14.8 s | 25.8 s | 60 min |
 
 Quality is level across the three; speed is not. Qwen4 answers about three times sooner than Inkling on the same GPU, generating 34 to 49 tokens a second with the first token after 0.3 to 0.4 s.
 
 The two Inkling rows were measured before the benchmark set up the triggers, endpoints and MCP server some tasks refer to, so they are not a strict like-for-like with the Qwen4 row.
 
-The Qwen4 recipe is [`llamacpp/qwen4-35b-a3b-iq1s-8gib`](https://github.com/edurdias/capyctl-recipes/tree/main/llamacpp/qwen4-35b-a3b-iq1s-8gib). It needs CapyCTL 0.2.3 or later and used 6.9 GB of GPU memory here.
+The Qwen4 recipe is [`llamacpp/qwen4-35b-a3b-iq1s-8gib`](https://github.com/shardiolabs/recipes/tree/main/llamacpp/qwen4-35b-a3b-iq1s-8gib). It needs Shardio Keystone 0.5.0 or later and used 6.9 GB of GPU memory here.
 
 ## What the skills add
 
@@ -103,7 +103,7 @@ Compared with no skills, Omakai's skills fix 22 tasks and break 11. The broken o
 
 ## How the current setup was reached
 
-Inkling 2 Mini on CapyCTL, the same 140 tasks, as each change went in:
+Inkling 2 Mini on Shardio Keystone, the same 140 tasks, as each change went in:
 
 | Change | Passed | Omarchy-command tasks | Median per task |
 |---|---|---|---|

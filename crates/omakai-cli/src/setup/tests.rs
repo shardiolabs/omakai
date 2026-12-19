@@ -15,7 +15,7 @@ struct Sim {
     path: BTreeMap<String, PathBuf>,
     files: BTreeSet<PathBuf>,
     machine: Machine,
-    /// The version each CapyCTL binary reports, and the one the installer brings.
+    /// The version each Shardio Keystone binary reports, and the one the installer brings.
     versions: BTreeMap<PathBuf, String>,
     release: &'static str,
     engines: Vec<String>,
@@ -46,7 +46,7 @@ fn recipe(downloaded: bool) -> RecipeInfo {
         download_mib: Some(20285),
         downloaded,
         source: "shipped".into(),
-        provider: "capyctl".into(),
+        provider: "keystone".into(),
         recommended: true,
         ..Default::default()
     }
@@ -61,7 +61,7 @@ fn failed(code: i32, stderr: &str) -> Ran {
 }
 
 impl Sim {
-    /// A machine with a GPU, the tools to build with and a running daemon, and nothing of CapyCTL.
+    /// A machine with a GPU, the tools to build with and a running daemon, and nothing of Shardio Keystone.
     fn fresh() -> Sim {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -75,7 +75,7 @@ impl Sim {
             path,
             files: BTreeSet::new(),
             versions: BTreeMap::new(),
-            release: "0.3.2",
+            release: "0.5.0",
             engines: vec![],
             unit: false,
             server: false,
@@ -95,21 +95,21 @@ impl Sim {
         }
     }
 
-    /// The same machine after a setup: CapyCTL on `PATH`, the engine, the service, the settings.
+    /// The same machine after a setup: Shardio Keystone on `PATH`, the engine, the service, the settings.
     fn ready() -> Sim {
         let mut sim = Sim::fresh();
-        sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+        sim.have_keystone("/usr/bin/keystone", "0.5.0");
         sim.engines.push(ENGINE.into());
         sim.unit = true;
         sim.server = true;
         let credentials = sim.places.credentials();
-        sim.write_config(&format!("[capyctl]\napi_key_file = {}\n", toml::Value::String(credentials.display().to_string())));
+        sim.write_config(&format!("[keystone]\napi_key_file = {}\n", toml::Value::String(credentials.display().to_string())));
         sim.files.insert(credentials);
         sim
     }
 
-    fn have_capyctl(&mut self, path: &str, version: &str) {
-        self.path.insert("capyctl".into(), path.into());
+    fn have_keystone(&mut self, path: &str, version: &str) {
+        self.path.insert("keystone".into(), path.into());
         self.files.insert(path.into());
         self.versions.insert(path.into(), version.into());
     }
@@ -137,13 +137,13 @@ impl Sim {
         let name = program.file_name().unwrap().to_string_lossy().to_string();
         self.ran.push(format!("{name} {}", args.join(" ")));
         match (name.as_str(), args) {
-            ("capyctl", ["--version"]) => ok(&format!("capyctl {}\n", self.versions[program])),
+            ("keystone", ["--version"]) => ok(&format!("keystone {}\n", self.versions[program])),
             // The host's own listing, and the server's: asked second, when the first names no engine.
-            ("capyctl", ["engine", "list", "--json"]) | ("capyctl", ["list", "engines", "--json"]) => {
+            ("keystone", ["engine", "list", "--json"]) | ("keystone", ["list", "engines", "--json"]) => {
                 let rows: Vec<String> = self.engines.iter().map(|name| format!(r#"{{"name":"{name}","engine":"llamacpp"}}"#)).collect();
                 ok(&format!("[{}]", rows.join(",")))
             }
-            ("capyctl", ["engine", "add", server, "--name", name]) => {
+            ("keystone", ["engine", "add", server, "--name", name]) => {
                 assert!(self.files.contains(Path::new(server)), "registered a llama-server that is not there: {server}");
                 if self.fail.contains("add") {
                     return failed(2, "error: engine_unsupported: /etc/llama.cpp/config.ini exists");
@@ -151,7 +151,7 @@ impl Sim {
                 self.engines.push((*name).to_string());
                 ok("Registered llamacpp")
             }
-            ("capyctl", ["list", "deployments", "--json"]) => {
+            ("keystone", ["list", "deployments", "--json"]) => {
                 if self.server && self.slow_by == 0 {
                     ok("[]")
                 } else {
@@ -172,7 +172,7 @@ impl Sim {
                 if self.fail.contains("installer") {
                     return failed(1, "");
                 }
-                let local = self.places.local_capyctl();
+                let local = self.places.local_keystone();
                 self.files.insert(local.clone());
                 self.versions.insert(local, self.release.into());
                 self.unit = true;
@@ -184,7 +184,7 @@ impl Sim {
                 if self.fail.contains("enable") {
                     return failed(1, "Failed to enable unit");
                 }
-                // As CapyCTL does: the standalone role refuses to start with no engine.
+                // As Shardio Keystone does: the standalone role refuses to start with no engine.
                 self.server = !self.never_answers && !self.engines.is_empty();
                 if self.server {
                     // Its first start writes the API key.
@@ -221,7 +221,7 @@ impl Sim {
 
     /// The commands that change the machine, in the order they ran.
     fn changes(&self) -> Vec<&str> {
-        let looks = ["capyctl --version", "capyctl engine list", "capyctl list deployments", "systemctl --user cat", "git -C"];
+        let looks = ["keystone --version", "keystone engine list", "keystone list deployments", "systemctl --user cat", "git -C"];
         self.ran.iter().map(String::as_str).filter(|line| !looks.iter().any(|look| line.starts_with(look))).collect()
     }
 
@@ -308,29 +308,29 @@ async fn a_fresh_machine_is_set_up_in_one_run_and_every_step_asks_first() {
 Setting up a local model. Each step looks first, and asks before it downloads, builds or starts anything.
 This machine: NVIDIA GPU with 8192 MiB, 32000 MiB of RAM. The model for it is qwen-8gib.
 
-CapyCTL is not installed. It is the program that runs model servers (https://github.com/edurdias/capyctl).
-Its installer comes from https://edurdias.github.io/capyctl/install.sh. It puts the latest release in ~/.local/bin/capyctl, checked against the release's checksums, and adds a user service (capyctl-standalone) that it does not start. About 20 MB.
-Download and run CapyCTL's installer? [y/N] y
+Shardio Keystone is not installed. It is the program that runs model servers (https://github.com/shardiolabs/keystone).
+Its installer comes from https://labs.shardio.ai/keystone/install.sh. It puts the latest release in ~/.local/bin/keystone, checked against the release's checksums, and adds a user service (keystone-standalone) that it does not start. About 20 MB.
+Download and run Shardio Keystone's installer? [y/N] y
 
-CapyCTL has no engine named llamacpp, the program that runs the model on the GPU, and no llama-server was found.
+Shardio Keystone has no engine named llamacpp, the program that runs the model on the GPU, and no llama-server was found.
 Omakai can build llama.cpp v1.1.0 with CUDA. It downloads the source from https://github.com/ggml-org/llama.cpp into <data>/llama.cpp/v1.1.0, takes 10 to 30 minutes and about 3 GB of disk. Ctrl-C stops it; a later run goes on from there.
 Build llama.cpp now? [y/N] y
 Downloading the source of llama.cpp v1.1.0.
 Building llama-server. This is the long part.
 
-CapyCTL's server is not running.
-Start it now and at every login (systemctl --user enable --now capyctl-standalone)? [Y/n] y
+Shardio Keystone's server is not running.
+Start it now and at every login (systemctl --user enable --now keystone-standalone)? [Y/n] y
 
-So that Omakai finds CapyCTL and its API key, <config.toml> now has under `[capyctl]`:
-  binary = \"<home>/.local/bin/capyctl\"
-  api_key_file = \"<home>/.local/state/capyctl/identity/credentials\"
+So that Omakai finds Shardio Keystone and its API key, <config.toml> now has under `[keystone]`:
+  binary = \"<home>/.local/bin/keystone\"
+  api_key_file = \"<home>/.local/state/keystone/identity/credentials\"
 
 Restart the Omakai daemon so that it reads the new settings (omakai daemon restart)? An answer in progress is stopped. [Y/n] y
 The model qwen-8gib is not downloaded yet: about 20 GB into ~/models/Qwen.
 Download qwen-8gib now, then start it? [y/N] y
 download: Downloading the model.
 
-Done now: installed CapyCTL 0.3.2 at ~/.local/bin/capyctl; built llama.cpp v1.1.0 in <data>/llama.cpp/v1.1.0; registered <data>/llama.cpp/v1.1.0/build/bin/llama-server with CapyCTL as the engine llamacpp; started CapyCTL's service (capyctl-standalone), now and at every login; wrote `binary` and `api_key_file` under `[capyctl]` in <config.toml>; restarted the Omakai daemon; downloaded and started the model qwen-8gib.
+Done now: installed Shardio Keystone 0.5.0 at ~/.local/bin/keystone; built llama.cpp v1.1.0 in <data>/llama.cpp/v1.1.0; registered <data>/llama.cpp/v1.1.0/build/bin/llama-server with Shardio Keystone as the engine llamacpp; started Shardio Keystone's service (keystone-standalone), now and at every login; wrote `binary` and `api_key_file` under `[keystone]` in <config.toml>; restarted the Omakai daemon; downloaded and started the model qwen-8gib.
 Running model: qwen-8gib (32k context, local)"
     );
 
@@ -346,33 +346,33 @@ Running model: qwen-8gib (32k context, local)"
         changes,
         format!(
             "\
-curl -fsSL --proto =https --tlsv1.2 -o <scratch>/capyctl-install.sh https://edurdias.github.io/capyctl/install.sh
-sh <scratch>/capyctl-install.sh --systemd standalone
+curl -fsSL --proto =https --tlsv1.2 -o <scratch>/keystone-install.sh https://labs.shardio.ai/keystone/install.sh
+sh <scratch>/keystone-install.sh --systemd standalone
 git clone --branch v1.1.0 --depth 1 https://github.com/ggml-org/llama.cpp {source}
 cmake -S {source} -B {source}/build -DGGML_CUDA=ON -DLLAMA_BUILD_IS_DEV=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/bin/nvcc
 cmake --build {source}/build --config Release -j 8 --target llama-server
-capyctl engine add {source}/build/bin/llama-server --name llamacpp
-systemctl --user enable --now capyctl-standalone
+keystone engine add {source}/build/bin/llama-server --name llamacpp
+systemctl --user enable --now keystone-standalone
 systemctl --user restart omakai.service"
         )
     );
     assert!(!sim.ran.iter().any(|line| line.contains("sudo") || line.contains("pacman")));
-    assert_eq!(sim.used, ["capyctl:qwen-8gib"]);
+    assert_eq!(sim.used, ["keystone:qwen-8gib"]);
     assert!(!sim.places.scratch.exists(), "the downloaded installer is removed");
-    assert_eq!(sim.config().capyctl.binary, format!("{home}/.local/bin/capyctl"));
-    assert_eq!(sim.config().capyctl.api_key_file, Some(sim.places.credentials()));
+    assert_eq!(sim.config().keystone.binary, format!("{home}/.local/bin/keystone"));
+    assert_eq!(sim.config().keystone.api_key_file, Some(sim.places.credentials()));
 }
 
 #[tokio::test]
-async fn the_api_key_file_of_a_standalone_capyctl_is_written_into_the_settings() {
-    // CapyCTL writes its credentials on its first start; the daemon needs the file named.
+async fn the_api_key_file_of_a_standalone_keystone_is_written_into_the_settings() {
+    // Shardio Keystone writes its credentials on its first start; the daemon needs the file named.
     let mut sim = Sim::ready();
     sim.write_config("[agent]\nmax_steps = 9\n");
     sim.rows = vec![recipe(true)];
     assert_eq!(sim.set_up().await.unwrap(), 0);
     let config = sim.config();
-    assert_eq!(config.capyctl.api_key_file, Some(sim.places.credentials()));
-    assert_eq!((config.capyctl.binary.as_str(), config.agent.max_steps), ("capyctl", 9));
+    assert_eq!(config.keystone.api_key_file, Some(sim.places.credentials()));
+    assert_eq!((config.keystone.binary.as_str(), config.agent.max_steps), ("keystone", 9));
     // The file is named, never read: the key itself is not for this command to see.
     assert!(sim.text().contains("api_key_file = ") && sim.text().contains("identity/credentials"));
     assert_eq!(sim.changes(), ["systemctl --user restart omakai.service"]);
@@ -384,7 +384,7 @@ async fn a_machine_that_is_set_up_is_asked_only_about_the_model() {
     assert_eq!(sim.stopped().await, "The model was not started. Do it later with: omakai model use qwen-8gib");
     assert!(sim.changes().is_empty(), "{:?}", sim.changes());
     assert_eq!(sim.asked, [("Download qwen-8gib now, then start it?".to_string(), false)]);
-    assert!(sim.text().contains("Already there: CapyCTL 0.3.2 at /usr/bin/capyctl; the engine llamacpp; CapyCTL's server, which answers.\nNothing was changed."), "{}", sim.text());
+    assert!(sim.text().contains("Already there: Shardio Keystone 0.5.0 at /usr/bin/keystone; the engine llamacpp; Shardio Keystone's server, which answers.\nNothing was changed."), "{}", sim.text());
 
     // A model that is downloaded is only started, and that defaults to yes.
     let mut sim = Sim::ready();
@@ -442,47 +442,47 @@ async fn an_empty_answer_installs_nothing() {
     // Enter at every question: the first one is a download, and its default is no.
     let mut sim = Sim::fresh();
     let stopped = sim.stopped().await;
-    assert!(stopped.starts_with("CapyCTL was not installed, and the rest needs it.") && stopped.contains("omakai model setup"), "{stopped}");
+    assert!(stopped.starts_with("Shardio Keystone was not installed, and the rest needs it.") && stopped.contains("omakai model setup"), "{stopped}");
     assert!(sim.changes().is_empty(), "{:?}", sim.changes());
     assert!(sim.text().ends_with("Nothing was changed."));
 
-    // The same at the build, after CapyCTL is there.
+    // The same at the build, after Shardio Keystone is there.
     let mut sim = Sim::fresh();
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     let stopped = sim.stopped().await;
-    assert!(stopped.starts_with("No engine was set up") && stopped.contains("capyctl engine add <path to llama-server> --name llamacpp"), "{stopped}");
+    assert!(stopped.starts_with("No engine was set up") && stopped.contains("keystone engine add <path to llama-server> --name llamacpp"), "{stopped}");
     assert!(sim.changes().is_empty(), "{:?}", sim.changes());
 }
 
 #[tokio::test]
-async fn an_older_capyctl_is_offered_the_same_install_and_the_new_copy_is_used() {
+async fn an_older_keystone_is_offered_the_same_install_and_the_new_copy_is_used() {
     let mut sim = Sim::fresh().answer(&[true, true, true, true, true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.2.2");
+    sim.have_keystone("/usr/bin/keystone", "0.4.0");
     assert_eq!(sim.set_up().await.unwrap(), 0);
     let text = sim.text();
-    assert!(text.contains("CapyCTL 0.2.2 at /usr/bin/capyctl is older than 0.2.3, which the models need."), "{text}");
-    assert!(text.contains("installed CapyCTL 0.3.2 at ~/.local/bin/capyctl"), "{text}");
+    assert!(text.contains("Shardio Keystone 0.4.0 at /usr/bin/keystone is older than 0.5.0, which the models need."), "{text}");
+    assert!(text.contains("installed Shardio Keystone 0.5.0 at ~/.local/bin/keystone"), "{text}");
     // The old one is still first on PATH, so the daemon is told which one to call.
-    assert_eq!(sim.config().capyctl.binary, sim.places.local_capyctl().display().to_string());
+    assert_eq!(sim.config().keystone.binary, sim.places.local_keystone().display().to_string());
 
     // An installer that changes nothing leaves the old one, and that is said.
     let mut sim = Sim::fresh().answer(&[true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.2.2");
-    sim.release = "0.2.2";
+    sim.have_keystone("/usr/bin/keystone", "0.4.0");
+    sim.release = "0.4.0";
     let stopped = sim.stopped().await;
-    assert!(stopped.contains("is still version 0.2.2"), "{stopped}");
+    assert!(stopped.contains("is still version 0.4.0"), "{stopped}");
 }
 
 #[tokio::test]
 async fn a_download_or_an_installer_that_fails_stops_there_and_says_so() {
     let mut sim = Sim::fresh().answer(&[true]).failing("curl");
     let stopped = sim.stopped().await;
-    assert!(stopped.starts_with("Downloading CapyCTL's installer from https://edurdias.github.io/capyctl/install.sh failed: curl: (6) Could not resolve host."), "{stopped}");
+    assert!(stopped.starts_with("Downloading Shardio Keystone's installer from https://labs.shardio.ai/keystone/install.sh failed: curl: (6) Could not resolve host."), "{stopped}");
     assert!(!sim.ran.iter().any(|line| line.starts_with("sh ")), "nothing is run when the download failed");
 
     let mut sim = Sim::fresh().answer(&[true]).failing("installer");
     let stopped = sim.stopped().await;
-    assert!(stopped.starts_with("CapyCTL's installer failed (exit code 1).") && stopped.contains("run `omakai model setup` again"), "{stopped}");
+    assert!(stopped.starts_with("Shardio Keystone's installer failed (exit code 1).") && stopped.contains("run `omakai model setup` again"), "{stopped}");
     assert_eq!(sim.changes().len(), 2);
     assert!(!sim.places.scratch.exists());
 
@@ -495,27 +495,27 @@ async fn a_download_or_an_installer_that_fails_stops_there_and_says_so() {
 #[tokio::test]
 async fn a_llama_server_that_is_there_is_registered_instead_of_built() {
     let mut sim = Sim::fresh().answer(&[true, true, true, true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.unit = true;
     sim.path.insert("llama-server".into(), "/opt/llama/bin/llama-server".into());
     sim.files.insert("/opt/llama/bin/llama-server".into());
     assert_eq!(sim.set_up().await.unwrap(), 0);
-    assert_eq!(sim.asked[0], ("Register it with CapyCTL as `llamacpp`? It has to be a build with CUDA.".to_string(), true));
-    assert_eq!(sim.changes()[0], "capyctl engine add /opt/llama/bin/llama-server --name llamacpp");
+    assert_eq!(sim.asked[0], ("Register it with Shardio Keystone as `llamacpp`? It has to be a build with CUDA.".to_string(), true));
+    assert_eq!(sim.changes()[0], "keystone engine add /opt/llama/bin/llama-server --name llamacpp");
     assert!(!sim.ran.iter().any(|line| line.starts_with("git") || line.starts_with("cmake")));
 
     // One an earlier run built is found without being on PATH, and wins over another.
     let mut sim = Sim::fresh().answer(&[true, true, true, true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.unit = true;
     sim.path.insert("llama-server".into(), "/opt/llama/bin/llama-server".into());
     sim.files.insert(sim.places.llama_server());
     assert_eq!(sim.set_up().await.unwrap(), 0);
-    assert_eq!(sim.changes()[0], format!("capyctl engine add {} --name llamacpp", sim.places.llama_server().display()));
+    assert_eq!(sim.changes()[0], format!("keystone engine add {} --name llamacpp", sim.places.llama_server().display()));
 
-    // CapyCTL refusing it is shown with what it said.
+    // Shardio Keystone refusing it is shown with what it said.
     let mut sim = Sim::fresh().answer(&[true]).failing("add");
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.path.insert("llama-server".into(), "/opt/llama/bin/llama-server".into());
     sim.files.insert("/opt/llama/bin/llama-server".into());
     let stopped = sim.stopped().await;
@@ -525,7 +525,7 @@ async fn a_llama_server_that_is_there_is_registered_instead_of_built() {
 #[tokio::test]
 async fn a_missing_build_tool_is_named_with_its_package_and_nothing_is_installed() {
     let mut sim = Sim::fresh().answer(&[true; 6]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     for tool in ["cmake", "nvcc", "c++", "make"] {
         sim.path.remove(tool);
     }
@@ -538,7 +538,7 @@ async fn a_missing_build_tool_is_named_with_its_package_and_nothing_is_installed
 
     // The CUDA compiler of Arch's package is found where it is installed, off PATH.
     let mut sim = Sim::fresh().answer(&[true; 6]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.unit = true;
     sim.path.remove("nvcc");
     sim.files.insert("/opt/cuda/bin/nvcc".into());
@@ -550,7 +550,7 @@ async fn a_missing_build_tool_is_named_with_its_package_and_nothing_is_installed
 async fn a_build_that_fails_keeps_what_it_has_and_registers_nothing() {
     for (step, said) in [("clone", "Downloading llama.cpp failed (exit code 128)."), ("configure", "Building llama.cpp failed (exit code 1)."), ("build", "Building llama.cpp failed (exit code 2).")] {
         let mut sim = Sim::fresh().answer(&[true]).failing(step);
-        sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+        sim.have_keystone("/usr/bin/keystone", "0.5.0");
         let stopped = sim.stopped().await;
         assert!(stopped.starts_with(said) && stopped.contains("run `omakai model setup` again"), "{stopped}");
         assert!(sim.engines.is_empty() && !sim.ran.iter().any(|line| line.contains("engine add")));
@@ -558,7 +558,7 @@ async fn a_build_that_fails_keeps_what_it_has_and_registers_nothing() {
 
     // The next run finds the source and does not download it again.
     let mut sim = Sim::fresh().answer(&[true, true, true, true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.unit = true;
     sim.files.insert(sim.places.llama_source().join("CMakeLists.txt"));
     assert_eq!(sim.set_up().await.unwrap(), 0);
@@ -566,7 +566,7 @@ async fn a_build_that_fails_keeps_what_it_has_and_registers_nothing() {
 
     // A source that is not the pinned release is not built.
     let mut sim = Sim::fresh().answer(&[true]);
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.head = "0000000000000000000000000000000000000000".into();
     let stopped = sim.stopped().await;
     assert!(stopped.contains("is not llama.cpp v1.1.0") && stopped.contains("Delete that directory"), "{stopped}");
@@ -579,8 +579,8 @@ async fn a_service_that_never_answers_stops_after_a_bounded_wait_and_names_the_j
     sim.server = false;
     sim.never_answers = true;
     let stopped = sim.stopped().await;
-    assert!(stopped.starts_with("CapyCTL's service was started, but its server did not answer within 60 seconds."), "{stopped}");
-    assert!(stopped.contains("management_unavailable") && stopped.contains("journalctl --user -u capyctl-standalone -n 50"), "{stopped}");
+    assert!(stopped.starts_with("Shardio Keystone's service was started, but its server did not answer within 60 seconds."), "{stopped}");
+    assert!(stopped.contains("management_unavailable") && stopped.contains("journalctl --user -u keystone-standalone -n 50"), "{stopped}");
     assert_eq!(sim.paused, SERVICE_WAIT);
     assert!(sim.used.is_empty());
 
@@ -589,41 +589,41 @@ async fn a_service_that_never_answers_stops_after_a_bounded_wait_and_names_the_j
     sim.server = false;
     sim.slow_by = 3;
     sim.stopped().await;
-    assert!(sim.text().contains("started CapyCTL's service (capyctl-standalone), now and at every login"), "{}", sim.text());
+    assert!(sim.text().contains("started Shardio Keystone's service (keystone-standalone), now and at every login"), "{}", sim.text());
     assert!(sim.paused > Duration::ZERO && sim.paused < SERVICE_WAIT);
 
     // systemd refusing is shown, and saying no starts nothing.
     let mut sim = Sim::ready().answer(&[true]).failing("enable");
     sim.server = false;
     let stopped = sim.stopped().await;
-    assert!(stopped.contains("systemd did not start capyctl-standalone (exit code 1)") && stopped.contains("Failed to enable unit"), "{stopped}");
+    assert!(stopped.contains("systemd did not start keystone-standalone (exit code 1)") && stopped.contains("Failed to enable unit"), "{stopped}");
     let mut sim = Sim::ready().answer(&[false]);
     sim.server = false;
     let stopped = sim.stopped().await;
-    assert!(stopped.contains("Start it with: systemctl --user enable --now capyctl-standalone"), "{stopped}");
+    assert!(stopped.contains("Start it with: systemctl --user enable --now keystone-standalone"), "{stopped}");
     assert!(sim.changes().is_empty());
 }
 
 #[tokio::test]
-async fn a_capyctl_without_its_service_gets_the_unit_from_the_installer() {
+async fn a_keystone_without_its_service_gets_the_unit_from_the_installer() {
     let mut sim = Sim::ready().answer(&[true, true, false]);
     sim.server = false;
     sim.unit = false;
     sim.stopped().await;
-    assert_eq!(sim.asked[0], ("Download and run CapyCTL's installer to add the service?".to_string(), false));
-    assert!(sim.changes()[1].ends_with("capyctl-install.sh --systemd standalone"), "{:?}", sim.changes());
-    assert_eq!(sim.changes()[2], "systemctl --user enable --now capyctl-standalone");
+    assert_eq!(sim.asked[0], ("Download and run Shardio Keystone's installer to add the service?".to_string(), false));
+    assert!(sim.changes()[1].ends_with("keystone-install.sh --systemd standalone"), "{:?}", sim.changes());
+    assert_eq!(sim.changes()[2], "systemctl --user enable --now keystone-standalone");
 
     // Without systemd there is no service to set up: the command to run by hand is given.
     let mut sim = Sim::ready();
     sim.server = false;
     sim.path.remove("systemctl");
     let stopped = sim.stopped().await;
-    assert!(stopped.contains("systemctl was not found") && stopped.contains("capyctl start standalone"), "{stopped}");
+    assert!(stopped.contains("systemctl was not found") && stopped.contains("keystone start standalone"), "{stopped}");
 }
 
 #[tokio::test]
-async fn a_capyctl_server_run_some_other_way_is_left_alone() {
+async fn a_keystone_server_run_some_other_way_is_left_alone() {
     let mut sim = Sim::ready();
     sim.unit = false;
     sim.path.remove("systemctl");
@@ -639,8 +639,8 @@ async fn without_the_daemon_everything_but_the_model_is_done() {
     let stopped = sim.stopped().await;
     assert!(stopped.starts_with("The Omakai daemon is not running") && stopped.contains("Start it with: omakai daemon start."), "{stopped}");
     assert!(sim.server && sim.engines == [ENGINE] && sim.used.is_empty());
-    assert!(sim.text().contains("Done now: installed CapyCTL 0.3.2"), "{}", sim.text());
-    assert_eq!(sim.changes().last().copied(), Some("systemctl --user enable --now capyctl-standalone"));
+    assert!(sim.text().contains("Done now: installed Shardio Keystone 0.5.0"), "{}", sim.text());
+    assert_eq!(sim.changes().last().copied(), Some("systemctl --user enable --now keystone-standalone"));
 }
 
 #[tokio::test]
@@ -649,7 +649,7 @@ async fn the_daemon_is_restarted_for_new_settings_only_with_a_yes_and_waited_for
     sim.write_config("");
     let stopped = sim.stopped().await;
     assert!(stopped.contains("still runs with the old settings") && stopped.contains("omakai daemon restart"), "{stopped}");
-    assert!(sim.changes().is_empty() && sim.config().capyctl.api_key_file.is_some());
+    assert!(sim.changes().is_empty() && sim.config().keystone.api_key_file.is_some());
 
     let mut sim = Sim::ready().answer(&[true]);
     sim.write_config("");
@@ -684,7 +684,7 @@ async fn yes_answers_every_question_without_asking() {
     assert_eq!(run_in(&mut sim, &Options { yes: true, check: false }, false).await.unwrap(), 0);
     assert!(sim.asked.is_empty());
     assert_eq!(sim.said.iter().filter(|line| line.ends_with("yes (--yes)")).count(), 5);
-    assert_eq!(sim.used, ["capyctl:qwen-8gib"]);
+    assert_eq!(sim.used, ["keystone:qwen-8gib"]);
 }
 
 #[tokio::test]
@@ -706,9 +706,9 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
         sim.said,
         [
             "ok  hardware  NVIDIA GPU with 8192 MiB, 32000 MiB of RAM; qwen-8gib fits",
-            "--  capyctl   not installed. Install it with: omakai model setup",
-            "--  engine    not looked at: CapyCTL comes first",
-            "--  service   not looked at: CapyCTL comes first",
+            "--  keystone  not installed. Install it with: omakai model setup",
+            "--  engine    not looked at: Shardio Keystone comes first",
+            "--  service   not looked at: Shardio Keystone comes first",
             "--  model     none running. Set one up with: omakai model setup",
             "",
             "Set up what is missing with: omakai model setup",
@@ -716,9 +716,9 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
     );
     assert!(sim.ran.is_empty() && sim.asked.is_empty());
 
-    // CapyCTL there, nothing else: each row names its own command.
+    // Shardio Keystone there, nothing else: each row names its own command.
     let mut sim = Sim::fresh();
-    sim.have_capyctl("/usr/bin/capyctl", "0.3.2");
+    sim.have_keystone("/usr/bin/keystone", "0.5.0");
     sim.unit = true;
     sim.files.insert(sim.places.credentials());
     sim.daemon = Daemon::Down;
@@ -726,10 +726,10 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
     assert_eq!(
         sim.said[1..6],
         [
-            "ok  capyctl   0.3.2 at /usr/bin/capyctl",
-            "--  engine    no engine named llamacpp. Register a llama-server with: capyctl engine add <path to llama-server> --name llamacpp. Or have one built with: omakai model setup",
-            "--  service   CapyCTL's server does not answer. Set it up with: omakai model setup",
-            "--  settings  config.toml lacks `api_key_file` under `[capyctl]`. Write it with: omakai model setup",
+            "ok  keystone  0.5.0 at /usr/bin/keystone",
+            "--  engine    no engine named llamacpp. Register a llama-server with: keystone engine add <path to llama-server> --name llamacpp. Or have one built with: omakai model setup",
+            "--  service   Shardio Keystone's server does not answer. Set it up with: omakai model setup",
+            "--  settings  config.toml lacks `api_key_file` under `[keystone]`. Write it with: omakai model setup",
             "--  model     unknown: the Omakai daemon is not running. Start it with: omakai daemon start",
         ]
     );
@@ -739,12 +739,12 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
     sim.engines.push(ENGINE.into());
     sim.said.clear();
     run_in(&mut sim, &check, true).await.unwrap();
-    assert_eq!(sim.said[3], "--  service   CapyCTL's server does not answer. Start it with: systemctl --user enable --now capyctl-standalone");
+    assert_eq!(sim.said[3], "--  service   Shardio Keystone's server does not answer. Start it with: systemctl --user enable --now keystone-standalone");
 
     // All there but the model: the one command left is the download.
     let mut sim = Sim::ready();
     assert_eq!(run_in(&mut sim, &check, true).await.unwrap(), 1);
-    assert_eq!(sim.said[2..6], ["ok  engine    llamacpp is registered with CapyCTL", "ok  service   CapyCTL's server answers", "ok  settings  config.toml has what the daemon needs to reach CapyCTL", "--  model     none running. Download and start the recommended one with: omakai model use qwen-8gib"]);
+    assert_eq!(sim.said[2..6], ["ok  engine    llamacpp is registered with Shardio Keystone", "ok  service   Shardio Keystone's server answers", "ok  settings  config.toml has what the daemon needs to reach Shardio Keystone", "--  model     none running. Download and start the recommended one with: omakai model use qwen-8gib"]);
 
     sim.daemon = Daemon::Up { model: Some(RUNNING.into()) };
     sim.said.clear();
@@ -758,7 +758,7 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
     sim.daemon = Daemon::Up { model: Some("desk (128k context, remote)".into()) };
     assert_eq!(run_in(&mut sim, &check, true).await.unwrap(), 0);
     assert!(sim.said[0].starts_with("--  hardware  no NVIDIA GPU was found") && sim.said[0].contains("omakai model endpoint add"), "{}", sim.said[0]);
-    assert!(sim.text().ends_with("A model is running, so nothing has to be set up. The rows marked -- matter only for a local model through CapyCTL."));
+    assert!(sim.text().ends_with("A model is running, so nothing has to be set up. The rows marked -- matter only for a local model through Shardio Keystone."));
 
     // Without one, a machine nothing fits is not told to run a setup that would stop at once.
     sim.daemon = Daemon::Up { model: None };
@@ -768,14 +768,14 @@ async fn check_lists_each_step_with_what_fixes_it_and_changes_nothing() {
 }
 
 #[test]
-fn versions_are_read_from_what_capyctl_prints() {
-    assert_eq!(parse_version("capyctl 0.3.2\n"), Some([0, 3, 2]));
-    assert_eq!(parse_version("capyctl v0.2.3"), Some([0, 2, 3]));
-    assert_eq!(parse_version("capyctl 1.0.0-rc1 (abc)"), Some([1, 0, 0]));
-    assert_eq!(parse_version("capyctl\nusage: capyctl"), None);
+fn versions_are_read_from_what_keystone_prints() {
+    assert_eq!(parse_version("keystone 0.5.0\n"), Some([0, 5, 0]));
+    assert_eq!(parse_version("keystone v0.5.0"), Some([0, 5, 0]));
+    assert_eq!(parse_version("keystone 1.0.0-rc1 (abc)"), Some([1, 0, 0]));
+    assert_eq!(parse_version("keystone\nusage: keystone"), None);
     // Compared as numbers, not as text: 0.10 is newer than 0.2.
-    for (said, enough) in [("capyctl 0.2.3", true), ("capyctl 0.10.0", true), ("capyctl 1.0.0", true), ("capyctl 0.2.2", false), ("capyctl 0.1.12", false)] {
-        assert_eq!(parse_version(said).is_some_and(|version| version >= MIN_CAPYCTL), enough, "{said}");
+    for (said, enough) in [("keystone 0.5.0", true), ("keystone 0.10.0", true), ("keystone 1.0.0", true), ("keystone 0.4.0", false), ("keystone 0.1.12", false)] {
+        assert_eq!(parse_version(said).is_some_and(|version| version >= MIN_KEYSTONE), enough, "{said}");
     }
 }
 
@@ -784,7 +784,7 @@ fn an_engine_is_found_by_its_profile_name_in_any_listing() {
     for listing in [
         r#"[{"name":"llamacpp","engine":"llamacpp"}]"#,
         r#"{"engines":[{"profile":"llamacpp","version":"1.1.0"}]}"#,
-        // As CapyCTL 0.2.3 really answers `engine list --json` and `list engines --json`.
+        // As Shardio Keystone 0.5.0 really answers `engine list --json` and `list engines --json`.
         r#"{"api_version":"1","engines":[{"custom":true,"deployments":["qwen"],"engine":"llamacpp","executable":"/opt/llama/bin/llama-server","host":"box"}]}"#,
         r#"{"hosts":[{"name":"box","engines":{"llamacpp":{"version":"1.1.0"}}}]}"#,
         "PROFILE    ENGINE     VERSION\nllamacpp   llamacpp   1.1.0+17152752\n",
@@ -808,77 +808,77 @@ fn settings_are_added_to_the_file_and_what_the_user_wrote_stays() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("omakai/config.toml");
     let key = ("api_key_file", "/k/credentials".to_string());
-    let binary = ("binary", "/b/capyctl".to_string());
+    let binary = ("binary", "/b/keystone".to_string());
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-    let capyctl = |path: &Path| Config::load_from(path).unwrap().capyctl;
+    let keystone = |path: &Path| Config::load_from(path).unwrap().keystone;
 
     // No file yet: it is created with the table.
-    assert_eq!(write_capyctl(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Keys(vec!["binary", "api_key_file"]));
-    assert_eq!(read(&path), "# CapyCTL, as `omakai model setup` found it.\n[capyctl]\nbinary = \"/b/capyctl\"\napi_key_file = \"/k/credentials\"\n");
+    assert_eq!(write_keystone(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Keys(vec!["binary", "api_key_file"]));
+    assert_eq!(read(&path), "# Shardio Keystone, as `omakai model setup` found it.\n[keystone]\nbinary = \"/b/keystone\"\napi_key_file = \"/k/credentials\"\n");
     // Again: nothing is added twice.
-    assert_eq!(write_capyctl(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Nothing);
-    assert_eq!(read(&path).matches("[capyctl]").count(), 1);
+    assert_eq!(write_keystone(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Nothing);
+    assert_eq!(read(&path).matches("[keystone]").count(), 1);
 
     // Other settings stay, with or without a final newline.
     for before in ["[agent]\nmax_steps = 9", "[agent]\nmax_steps = 9\n", "[agent]\nmax_steps = 9\n\n"] {
         std::fs::write(&path, before).unwrap();
-        assert_eq!(write_capyctl(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
-        assert_eq!(read(&path), "[agent]\nmax_steps = 9\n\n# CapyCTL, as `omakai model setup` found it.\n[capyctl]\napi_key_file = \"/k/credentials\"\n");
+        assert_eq!(write_keystone(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
+        assert_eq!(read(&path), "[agent]\nmax_steps = 9\n\n# Shardio Keystone, as `omakai model setup` found it.\n[keystone]\napi_key_file = \"/k/credentials\"\n");
     }
 
     // A table the user wrote gets the missing line under its heading; every other byte stays.
-    let before = "# mine\n[capyctl] # the model server\n  start_timeout_secs = 600   # slow disk\n\n[agent]\nmax_steps = 9\n";
+    let before = "# mine\n[keystone] # the model server\n  start_timeout_secs = 600   # slow disk\n\n[agent]\nmax_steps = 9\n";
     std::fs::write(&path, before).unwrap();
-    assert_eq!(write_capyctl(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
+    assert_eq!(write_keystone(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
     assert_eq!(read(&path), before.replace("server\n", "server\napi_key_file = \"/k/credentials\"\n"));
-    assert_eq!((capyctl(&path).start_timeout_secs, capyctl(&path).api_key_file), (600, Some("/k/credentials".into())));
+    assert_eq!((keystone(&path).start_timeout_secs, keystone(&path).api_key_file), (600, Some("/k/credentials".into())));
 
     // A value the user set is theirs, whatever it says: only what is missing is added.
-    let before = "[capyctl]\nbinary = \"/opt/capyctl\"\napi_key_file = \"/mine\"\n";
+    let before = "[keystone]\nbinary = \"/opt/keystone\"\napi_key_file = \"/mine\"\n";
     std::fs::write(&path, before).unwrap();
-    assert_eq!(write_capyctl(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Nothing);
+    assert_eq!(write_keystone(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Nothing);
     assert_eq!(read(&path), before);
-    std::fs::write(&path, "[capyctl]\nbinary = \"/opt/capyctl\"").unwrap();
-    assert_eq!(write_capyctl(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Keys(vec!["api_key_file"]));
-    assert_eq!(read(&path), "[capyctl]\napi_key_file = \"/k/credentials\"\nbinary = \"/opt/capyctl\"");
+    std::fs::write(&path, "[keystone]\nbinary = \"/opt/keystone\"").unwrap();
+    assert_eq!(write_keystone(&path, &[binary.clone(), key.clone()]).unwrap(), Wrote::Keys(vec!["api_key_file"]));
+    assert_eq!(read(&path), "[keystone]\napi_key_file = \"/k/credentials\"\nbinary = \"/opt/keystone\"");
 
-    // A `[capyctl]` inside a string is not the table, and Windows line endings are kept.
-    let before = "[model]\ndefault_recipe = \"\"\"\n[capyctl]\n\"\"\"\n\n[capyctl]\r\nstop_timeout_secs = 30\r\n";
+    // A `[keystone]` inside a string is not the table, and Windows line endings are kept.
+    let before = "[model]\ndefault_recipe = \"\"\"\n[keystone]\n\"\"\"\n\n[keystone]\r\nstop_timeout_secs = 30\r\n";
     std::fs::write(&path, before).unwrap();
-    assert_eq!(write_capyctl(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
-    assert_eq!(read(&path), "[model]\ndefault_recipe = \"\"\"\n[capyctl]\n\"\"\"\n\n[capyctl]\r\napi_key_file = \"/k/credentials\"\r\nstop_timeout_secs = 30\r\n");
+    assert_eq!(write_keystone(&path, std::slice::from_ref(&key)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
+    assert_eq!(read(&path), "[model]\ndefault_recipe = \"\"\"\n[keystone]\n\"\"\"\n\n[keystone]\r\napi_key_file = \"/k/credentials\"\r\nstop_timeout_secs = 30\r\n");
 
     // A path with a quote or a backslash in it is still one TOML string.
     std::fs::write(&path, "").unwrap();
     let odd = ("api_key_file", "/k/it's \"here\"\\x".to_string());
-    assert_eq!(write_capyctl(&path, std::slice::from_ref(&odd)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
-    assert_eq!(capyctl(&path).api_key_file, Some(PathBuf::from("/k/it's \"here\"\\x")));
+    assert_eq!(write_keystone(&path, std::slice::from_ref(&odd)).unwrap(), Wrote::Keys(vec!["api_key_file"]));
+    assert_eq!(keystone(&path).api_key_file, Some(PathBuf::from("/k/it's \"here\"\\x")));
 
     // Written some other way: nothing is changed.
-    for theirs in ["capyctl = { binary = \"/opt/capyctl\" }\n", "capyctl.binary = \"/opt/capyctl\"\n", "capyctl = 3\n"] {
+    for theirs in ["keystone = { binary = \"/opt/keystone\" }\n", "keystone.binary = \"/opt/keystone\"\n", "keystone = 3\n"] {
         std::fs::write(&path, theirs).unwrap();
-        assert_eq!(write_capyctl(&path, std::slice::from_ref(&key)).unwrap(), Wrote::ByHand, "{theirs}");
+        assert_eq!(write_keystone(&path, std::slice::from_ref(&key)).unwrap(), Wrote::ByHand, "{theirs}");
         assert_eq!(read(&path), theirs);
     }
 
     // A file that does not parse is an error, and is not touched.
-    std::fs::write(&path, "[capyctl\n").unwrap();
-    assert!(write_capyctl(&path, std::slice::from_ref(&key)).unwrap_err().to_string().contains("invalid config"));
-    assert_eq!(read(&path), "[capyctl\n");
+    std::fs::write(&path, "[keystone\n").unwrap();
+    assert!(write_keystone(&path, std::slice::from_ref(&key)).unwrap_err().to_string().contains("invalid config"));
+    assert_eq!(read(&path), "[keystone\n");
 }
 
 #[tokio::test]
 async fn settings_written_another_way_are_left_and_the_lines_to_add_are_given() {
     let mut sim = Sim::ready();
-    sim.write_config("capyctl.start_timeout_secs = 600\n");
+    sim.write_config("keystone.start_timeout_secs = 600\n");
     let stopped = sim.stopped().await;
     assert!(stopped.contains("in a way Omakai does not edit") && stopped.contains("api_key_file = \"") && stopped.contains("omakai daemon restart"), "{stopped}");
-    assert_eq!(std::fs::read_to_string(&sim.places.config_file).unwrap(), "capyctl.start_timeout_secs = 600\n");
+    assert_eq!(std::fs::read_to_string(&sim.places.config_file).unwrap(), "keystone.start_timeout_secs = 600\n");
 }
 
 #[test]
 fn paths_are_shown_the_way_the_user_writes_them() {
     let places = Places { home: "/h".into(), data: "/h/.local/share/omakai".into(), config_file: "/h/.config/omakai/config.toml".into(), scratch: "/h/run".into() };
     assert_eq!(places.show(&places.llama_server()), "~/.local/share/omakai/llama.cpp/v1.1.0/build/bin/llama-server");
-    assert_eq!(places.show(Path::new("/usr/bin/capyctl")), "/usr/bin/capyctl");
+    assert_eq!(places.show(Path::new("/usr/bin/keystone")), "/usr/bin/keystone");
 }

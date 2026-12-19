@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub agent: AgentConfig,
     pub model: ModelConfig,
-    pub capyctl: CapyctlConfig,
+    #[serde(alias = "capyctl")]
+    pub keystone: KeystoneConfig,
     pub omarchy_models: OmarchyModelsConfig,
     pub cloud: CloudConfig,
     pub approvals: ApprovalConfig,
@@ -57,7 +58,7 @@ impl Default for AgentConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
-    /// Kept so older config files load. It no longer selects one backend: CapyCTL recipes,
+    /// Kept so older config files load. It no longer selects one backend: Shardio Keystone recipes,
     /// Omarchy's local models and every endpoint are all listed, and `omakai model use`
     /// switches between them. `endpoint` or `cloud` here only makes the old
     /// `[model.endpoint]` or `[cloud]` entry the model in use until another one is chosen.
@@ -90,7 +91,7 @@ pub struct ModelConfig {
 
 impl Default for ModelConfig {
     fn default() -> Self {
-        Self { provider: "capyctl".into(), default_recipe: None, autostart: true, endpoint: EndpointConfig::default(), endpoints: vec![],
+        Self { provider: "keystone".into(), default_recipe: None, autostart: true, endpoint: EndpointConfig::default(), endpoints: vec![],
             recipe_dirs: vec![],
             keep: "smart".into(),
             sleep_after_secs: 900,
@@ -140,7 +141,7 @@ impl Default for EndpointEntry {
 }
 
 /// Omarchy's own local models (`omarchy models`, newer Omarchy). Listed next to the
-/// CapyCTL recipes when the command exists; a machine without it lists none.
+/// Shardio Keystone recipes when the command exists; a machine without it lists none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OmarchyModelsConfig {
@@ -160,24 +161,24 @@ impl Default for OmarchyModelsConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CapyctlConfig {
+pub struct KeystoneConfig {
     pub binary: String,
-    /// The CapyCTL server role document, passed as `--config`. `None`: let CapyCTL find the running role.
+    /// The Shardio Keystone server role document, passed as `--config`. `None`: let Keystone find the running role.
     pub server_config: Option<PathBuf>,
-    /// OpenAI-compatible inference endpoint of the CapyCTL server.
+    /// OpenAI-compatible inference endpoint of the Keystone server.
     pub base_url: String,
     /// File holding the inference API key: either the bare key or JSON with an `api_key` field.
     pub api_key_file: Option<PathBuf>,
     /// Seconds to wait for a deployment to become ready.
     pub start_timeout_secs: u64,
-    /// Seconds to wait, after CapyCTL accepts a stop, for the deployment to be seen stopped.
+    /// Seconds to wait, after Keystone accepts a stop, for the deployment to be seen stopped.
     pub stop_timeout_secs: u64,
 }
 
-impl Default for CapyctlConfig {
+impl Default for KeystoneConfig {
     fn default() -> Self {
         Self {
-            binary: "capyctl".into(),
+            binary: "keystone".into(),
             server_config: None,
             base_url: "http://127.0.0.1:8443/v1".into(),
             api_key_file: None,
@@ -217,7 +218,7 @@ pub struct ApprovalConfig {
     pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
-    /// Approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo`.
+    /// Approval mode: `ask` (default), `auto` (decision model via Shardio Keystone), or `yolo`.
     /// `omakai mode <ask|auto|yolo>` changes it without editing this file.
     pub mode: omakai_proto::ApprovalMode,
     /// Legacy alias for `mode = "yolo"`. `omakai yolo on|off` still works.
@@ -254,16 +255,16 @@ impl ApprovalConfig {
     }
 }
 
-/// Decision model configuration for `auto` approval mode (CapyCTL `POST /v1/systemone`,
+/// Decision model configuration for `auto` approval mode (Shardio Keystone `POST /v1/systemone`,
 /// e.g. `clef-flash-q4km-8gib`). Always fails closed to asking the user on error or low confidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecisionModelConfig {
-    /// CapyCTL deployment name to query at `POST /v1/systemone`.
+    /// Keystone deployment name to query at `POST /v1/systemone`.
     pub model: String,
-    /// Optional inference base URL override. Empty uses `[capyctl] base_url`.
+    /// Optional inference base URL override. Empty uses `[keystone] base_url`.
     pub base_url: String,
-    /// Optional API key file override. Empty uses `[capyctl] api_key_file`.
+    /// Optional API key file override. Empty uses `[keystone] api_key_file`.
     pub api_key_file: Option<PathBuf>,
     /// Minimum calibrated `allow` probability required to execute without asking (0.0..=1.0).
     pub min_allow_probability: f64,
@@ -487,7 +488,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = Config::load_from(&dir.path().join("nope.toml")).unwrap();
         assert_eq!(c, Config::default());
-        assert_eq!(c.model.provider, "capyctl");
+        assert_eq!(c.model.provider, "keystone");
+        assert_eq!(c.keystone.binary, "keystone");
         assert!(!c.cloud.enabled);
         assert!(c.spaces.artifact_server);
         assert!(!c.spaces.remote_view, "artifacts are not served to channels unless asked for");
@@ -594,5 +596,15 @@ model = "c"
         let c = Config::load_from(&p).unwrap();
         assert!(!c.skills.include_omarchy);
         assert_eq!(c.skills.disabled, ["find-files", "omarchy-themes"]);
+    }
+
+    #[test]
+    fn legacy_capyctl_section_loads_as_keystone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[capyctl]\nbinary = \"/opt/keystone\"\nstart_timeout_secs = 600\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.keystone.binary, "/opt/keystone");
+        assert_eq!(c.keystone.start_timeout_secs, 600);
     }
 }

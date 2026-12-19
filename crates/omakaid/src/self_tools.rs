@@ -4,7 +4,7 @@
 //! - Read-only introspection (`Risk::ReadOnly`): `omakai__status`, `omakai__sessions`,
 //!   `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`,
 //!   `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`,
-//!   and from `crate::local_models`: `capyctl__status`, `recipe__browse`, `recipe__hf_files`.
+//!   and from `crate::local_models`: `keystone__status`, `recipe__browse`, `recipe__hf_files`.
 //! - Validated mutations (`Risk::Ask` / `ask_always`): `model__keep`, `mcp__enable`,
 //!   `mcp__disable`, `mcp__remove`, `channel__send_image`, `channel__send_file`, `site__remove`,
 //!   `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, `skill__reload`,
@@ -60,7 +60,7 @@ pub(crate) fn ask_person(summary: impl Into<String>, reason: impl Into<String>) 
 #[derive(Clone)]
 pub struct SelfTools {
     inner: Arc<SelfDeps>,
-    /// The local-model tools (`model__use`, `recipe__*`, `capyctl__status`).
+    /// The local-model tools (`model__use`, `recipe__*`, `keystone__status`).
     local: Arc<crate::local_models::LocalDeps>,
 }
 
@@ -923,7 +923,7 @@ fn private_places(deps: &SelfDeps) -> Vec<PathBuf> {
 /// looked up each time: `omakai model endpoint add` can name a new one while the daemon runs.
 fn key_files(deps: &SelfDeps) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
-    files.extend(deps.config.capyctl.api_key_file.clone());
+    files.extend(deps.config.keystone.api_key_file.clone());
     files.extend(deps.config.model.endpoints.iter().filter_map(|e| e.api_key_file.clone()));
     for name in ["config.toml", "endpoints.toml"] {
         if let Ok(text) = std::fs::read_to_string(deps.config_dir.join(name))
@@ -2618,7 +2618,7 @@ mod tests {
         async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> {
             let row = |name: &str, source: &str| RecipeInfo {
                 name: name.into(),
-                provider: "capyctl".into(),
+                provider: "keystone".into(),
                 description: "Test".into(),
                 context_tokens: Some(32_768),
                 downloaded: true,
@@ -2629,7 +2629,7 @@ mod tests {
                 RecipeInfo { active: true, ..row("qwen4", "shipped") },
                 row("written-one", "user"),
                 RecipeInfo { unfit_reason: Some("needs 24000 MiB of GPU memory, this machine has 8192 MiB".into()), ..row("too-big", "community") },
-                RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..row("needs-capy", "shipped") },
+                RecipeInfo { needs_setup: Some("needs Shardio Keystone, which is not installed".into()), ..row("needs-keystone", "shipped") },
                 RecipeInfo { downloaded: false, ..row("scripted", "community") },
             ])
         }
@@ -2791,8 +2791,8 @@ mod tests {
 
         let switches = Arc::new(crate::switch::Switches::default());
         let mut config = config;
-        // No CapyCTL and no GPU program here: the tools must say so, not fail.
-        config.capyctl.binary = root.join("no-capyctl").to_string_lossy().to_string();
+        // No Keystone and no GPU program here: the tools must say so, not fail.
+        config.keystone.binary = root.join("no-keystone").to_string_lossy().to_string();
         let self_tools = SelfTools::for_test(
             config,
             hub,
@@ -2981,7 +2981,7 @@ mod tests {
             ("trigger__list", json!({})),
             ("trigger__show", json!({"name": "daily-check"})),
             ("trigger__log", json!({"name": "daily-check"})),
-            ("capyctl__status", json!({})),
+            ("keystone__status", json!({})),
             ("recipe__browse", json!({})),
             ("recipe__hf_files", json!({"repo": "org/New-GGUF"})),
         ];
@@ -3264,7 +3264,7 @@ mod tests {
     #[tokio::test]
     async fn no_file_is_sent_from_where_keys_and_omakais_own_files_are_kept() {
         let mut config = Config::default();
-        config.capyctl.api_key_file = Some(PathBuf::from("~/keys/capy.txt"));
+        config.keystone.api_key_file = Some(PathBuf::from("~/keys/keystone.txt"));
         let f = fixture_with(config).await;
         let send = f.tool("channel__send_file");
 
@@ -3301,8 +3301,8 @@ mod tests {
 
         // A key file the configuration names, wherever it is: in config.toml as loaded,
         // and in a file written while the daemon runs.
-        let capy = f.file("keys/capy.txt", b"secret");
-        assert!(refused(&send, &capy).contains("is not sent"));
+        let keystone_key = f.file("keys/keystone.txt", b"secret");
+        assert!(refused(&send, &keystone_key).contains("is not sent"));
         let later = f.file("keys/later.json", b"secret");
         assert_eq!(send.risk(&json!({"path": later, "channel": "telegram"})).risk, Risk::Ask);
         std::fs::write(
@@ -3674,8 +3674,12 @@ mod tests {
         for provider in built_in.iter().chain([&spaces]) {
             own.extend(provider.tools().await.iter().map(|t| t.spec().name));
         }
-        // Every family of built-in deferred tools is covered, and every reserved server name.
+        // Every family of built-in deferred tools is covered, and every reserved server name
+        // (except legacy aliases kept reserved for backward compatibility).
         for family in omakai_mcp::RESERVED_NAMES {
+            if family == "capyctl" {
+                continue;
+            }
             assert!(own.iter().any(|n| n.starts_with(&format!("{family}__"))), "{family}");
         }
 
@@ -3683,7 +3687,7 @@ mod tests {
         let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
         let theirs = [
             "trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello",
-            "browser__teleport", "vault__dump", "space__fold", "artifact__print", "recipe__bake", "capyctl__purge",
+            "browser__teleport", "vault__dump", "space__fold", "artifact__print", "recipe__bake", "keystone__purge",
         ];
         offered.extend(theirs);
         let mcp: Arc<dyn ToolProvider> = Arc::new(Servers(offered));
@@ -3723,7 +3727,7 @@ mod tests {
         let decision = tool.risk(&json!({"name": "written-one"}));
         assert_eq!((decision.risk, decision.always_ask, decision.auto_judgeable), (Risk::Ask, false, false));
         assert!(decision.summary.starts_with("model use written-one: a user recipe"), "{}", decision.summary);
-        assert!(decision.summary.contains("CapyCTL downloads about 5.0 GB") && decision.summary.contains("not measured by Omakai"), "{}", decision.summary);
+        assert!(decision.summary.contains("Keystone downloads about 5.0 GB") && decision.summary.contains("not measured by Omakai"), "{}", decision.summary);
         let shipped = tool.risk(&json!({"name": "qwen4"})).summary;
         assert!(shipped.contains("a shipped recipe") && shipped.contains("measured by Omakai (tool calls 113/140)"), "{shipped}");
         assert_eq!(tool.risk(&json!({"name": "a b; rm"})).risk, Risk::Deny);
@@ -3742,7 +3746,7 @@ mod tests {
         let tool = f.tool("model__use");
         for (name, needle) in [
             ("too-big", "does not fit this machine"),
-            ("needs-capy", "omakai model setup"),
+            ("needs-keystone", "omakai model setup"),
             ("scripted", "Run `omakai model use scripted` in a terminal"),
             ("nowhere", "There is no model named `nowhere`"),
         ] {
@@ -3865,21 +3869,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capyctl_status_says_what_is_missing_and_what_runs() {
+    async fn keystone_status_says_what_is_missing_and_what_runs() {
         let f = fixture().await;
-        let tool = f.tool("capyctl__status");
+        let tool = f.tool("keystone__status");
         let out = tool.call(json!({}), &f.ctx).await;
-        assert!(!out.is_error && out.content.contains("CapyCTL: not installed") && out.content.contains("omakai model setup"), "{}", out.content);
+        assert!(!out.is_error && out.content.contains("Keystone: not installed") && out.content.contains("omakai model setup"), "{}", out.content);
         assert!(out.content.contains("GPU memory: unknown"), "{}", out.content);
 
         let root = f.home.parent().unwrap();
         omakai_testkit::write_executable(
-            &root.join("no-capyctl"),
-            "#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \") echo 'capyctl 0.2.3';;\n  \"list deployments\") echo '[{\"name\":\"qwen4\",\"observed_state\":\"running\",\"ready_instances\":1}]';;\n  \"list engines\") echo '{\"engines\":[{\"engine\":\"llamacpp\"}]}';;\nesac\n",
+            &root.join("no-keystone"),
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \") echo 'keystone 0.5.0';;\n  \"list deployments\") echo '[{\"name\":\"qwen4\",\"observed_state\":\"running\",\"ready_instances\":1}]';;\n  \"list engines\") echo '{\"engines\":[{\"engine\":\"llamacpp\"}]}';;\nesac\n",
         );
         omakai_testkit::write_executable(&root.join("no-nvidia-smi"), "#!/bin/sh\necho '3100, 8192'\n");
         let out = tool.call(json!({}), &f.ctx).await;
-        for line in ["CapyCTL: capyctl 0.2.3", "Server: running", "Engines: llamacpp", "- qwen4: running, serving", "GPU memory: 3100 MiB used of 8192 MiB"] {
+        for line in ["Keystone: keystone 0.5.0", "Server: running", "Engines: llamacpp", "- qwen4: running, serving", "GPU memory: 3100 MiB used of 8192 MiB"] {
             assert!(out.content.contains(line), "{line} missing from:\n{}", out.content);
         }
     }

@@ -227,40 +227,40 @@ fn row(name: &str, provider: &str, source: &str, downloaded: bool, fits: bool) -
 #[test]
 fn the_recommended_model_is_a_shipped_recipe_that_fits_else_an_omarchy_model_that_is_set_up() {
     use omakai_model::recommended;
-    let shipped = row("qwen", "capyctl", "shipped", false, true);
-    let mine = row("mine", "capyctl", "user", true, true);
+    let shipped = row("qwen", "keystone", "shipped", false, true);
+    let mine = row("mine", "keystone", "user", true, true);
     let omarchy = row("inkling", "omarchy", "shipped", true, true);
     let rows = [mine.clone(), omarchy.clone(), shipped.clone()];
     assert_eq!(recommended(&rows), Some(2), "a shipped recipe that fits, downloaded or not");
 
-    let too_big = row("qwen", "capyctl", "shipped", false, false);
+    let too_big = row("qwen", "keystone", "shipped", false, false);
     assert_eq!(recommended(&[mine.clone(), omarchy.clone(), too_big.clone()]), Some(1), "it does not fit: Omarchy's model that is set up");
     let not_set_up = row("inkling", "omarchy", "shipped", false, true);
     assert_eq!(recommended(&[mine.clone(), not_set_up, too_big]), None, "the user's own recipes are theirs to choose");
 
-    let other = row("a-first-by-name", "capyctl", "shipped", false, true);
-    let ready = row("qwen", "capyctl", "shipped", true, true);
+    let other = row("a-first-by-name", "keystone", "shipped", false, true);
+    let ready = row("qwen", "keystone", "shipped", true, true);
     assert_eq!(recommended(&[other, ready]), Some(1), "one that is already downloaded comes first");
 }
 
 #[test]
 fn nothing_is_started_by_default_that_would_have_to_be_downloaded() {
     use omakai_model::built_in_default;
-    let shipped = |downloaded| row("qwen", "capyctl", "shipped", downloaded, true);
+    let shipped = |downloaded| row("qwen", "keystone", "shipped", downloaded, true);
     let omarchy = |downloaded| row("inkling", "omarchy", "shipped", downloaded, true);
-    assert_eq!(built_in_default(&[shipped(true), omarchy(true)]).as_deref(), Some("capyctl:qwen"));
+    assert_eq!(built_in_default(&[shipped(true), omarchy(true)]).as_deref(), Some("keystone:qwen"));
     assert_eq!(built_in_default(&[shipped(false), omarchy(true)]).as_deref(), Some("omarchy:inkling"), "the recommended one is not here yet");
     assert_eq!(built_in_default(&[shipped(false), omarchy(false)]), None);
-    assert_eq!(built_in_default(&[row("mine", "capyctl", "user", true, true)]), None, "never the user's own without being told");
+    assert_eq!(built_in_default(&[row("mine", "keystone", "user", true, true)]), None, "never the user's own without being told");
     assert_eq!(built_in_default(&[]), None);
 }
 
 #[test]
-fn a_recipe_that_waits_for_capyctl_is_suggested_and_never_started() {
+fn a_recipe_that_waits_for_keystone_is_suggested_and_never_started() {
     use omakai_model::{built_in_default, recommended};
-    let waiting = omakai_core::proto::RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..row("qwen", "capyctl", "shipped", true, true) };
+    let waiting = omakai_core::proto::RecipeInfo { needs_setup: Some("needs Keystone, which is not installed".into()), ..row("qwen", "keystone", "shipped", true, true) };
     let omarchy = row("inkling", "omarchy", "shipped", true, true);
-    assert_eq!(recommended(&[omarchy.clone(), waiting.clone()]), Some(1), "it is what this machine should run once CapyCTL is there");
+    assert_eq!(recommended(&[omarchy.clone(), waiting.clone()]), Some(1), "it is what this machine should run once Keystone is there");
     assert_eq!(built_in_default(&[omarchy, waiting.clone()]).as_deref(), Some("omarchy:inkling"), "what can start now is started instead");
     assert_eq!(built_in_default(&[waiting]), None);
 }

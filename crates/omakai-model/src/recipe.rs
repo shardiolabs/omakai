@@ -1,4 +1,4 @@
-//! Recipes: a CapyCTL `deployment.yaml` used as it is, optionally a `manifest.yaml`
+//! Recipes: a Keystone `deployment.yaml` used as it is, optionally a `manifest.yaml`
 //! (custom engine) and optionally `omakai.toml`, Omakai's own index file with what the
 //! picker shows: hardware needed, context, measured speed, tool-call score, download.
 
@@ -101,10 +101,10 @@ struct Download {
 pub enum Weights {
     /// `omakai.toml` gives a download command.
     Command,
-    /// The deployment names a Hugging Face repository, which CapyCTL fetches itself
+    /// The deployment names a Hugging Face repository, which Keystone fetches itself
     /// the first time the deployment starts.
-    Capyctl,
-    /// The deployment names a directory in CapyCTL's model store, and nothing Omakai
+    Keystone,
+    /// The deployment names a directory in Keystone's model store, and nothing Omakai
     /// reads says how the files get there.
     ByHand(String),
     /// The deployment names no model Omakai recognises.
@@ -112,11 +112,11 @@ pub enum Weights {
 }
 
 impl Weights {
-    /// `command`, `capyctl`, `by_hand` or `unknown`, for output a program reads.
+    /// `command`, `keystone`, `by_hand` or `unknown`, for output a program reads.
     pub fn id(&self) -> &'static str {
         match self {
             Weights::Command => "command",
-            Weights::Capyctl => "capyctl",
+            Weights::Keystone => "keystone",
             Weights::ByHand(_) => "by_hand",
             Weights::Unknown => "unknown",
         }
@@ -127,8 +127,8 @@ impl Weights {
     pub fn note(&self) -> Option<String> {
         match self {
             Weights::Command => None,
-            Weights::Capyctl => Some("CapyCTL downloads the model the first time it starts".into()),
-            Weights::ByHand(model) => Some(format!("This recipe does not say how to fetch its model (`{model}` in CapyCTL's model store); see its README or deployment.yaml")),
+            Weights::Keystone => Some("Keystone downloads the model the first time it starts".into()),
+            Weights::ByHand(model) => Some(format!("This recipe does not say how to fetch its model (`{model}` in Keystone's model store); see its README or deployment.yaml")),
             Weights::Unknown => Some("This recipe does not say how to fetch its model; see its README or deployment.yaml".into()),
         }
     }
@@ -178,7 +178,7 @@ impl Recipe {
             .get("name")
             .filter(|n| !n.is_empty())
             .cloned()
-            .ok_or_else(|| anyhow!("{} has no `name:`; a CapyCTL deployment needs one", deployment_file.display()))?;
+            .ok_or_else(|| anyhow!("{} has no `name:`; a Keystone deployment needs one", deployment_file.display()))?;
 
         let index_file = dir.join("omakai.toml");
         let index: Index = match std::fs::read_to_string(&index_file) {
@@ -195,7 +195,7 @@ impl Recipe {
         let weights = if download_command.is_some() {
             Weights::Command
         } else if ["model.hf", "model.source.repo", "model.source.type"].iter().any(|key| yaml.contains_key(*key)) {
-            Weights::Capyctl
+            Weights::Keystone
         } else {
             yaml.get("model").map_or(Weights::Unknown, |model| Weights::ByHand(printable(model)))
         };
@@ -225,7 +225,7 @@ impl Recipe {
     }
 
     /// False only when the index names a `check_path` that does not exist yet. Without
-    /// one Omakai cannot tell, and CapyCTL reports a missing model when it starts.
+    /// one Omakai cannot tell, and Keystone reports a missing model when it starts.
     pub fn downloaded(&self) -> bool {
         self.check_path.as_ref().is_none_or(|p| p.exists())
     }
@@ -245,7 +245,7 @@ impl Recipe {
         )
     }
 
-    /// The engine this recipe registers with CapyCTL before its first deploy, when it brings
+    /// The engine this recipe registers with Keystone before its first deploy, when it brings
     /// a `manifest.yaml`. The manifest is read once here; what is shown, compared and
     /// registered all come from these bytes.
     pub fn custom_engine(&self) -> Result<Option<CustomEngine>> {
@@ -276,7 +276,7 @@ impl Recipe {
     /// Said in place of registering such an engine where nobody can be shown it and asked.
     pub fn engine_refusal(&self, engine: &CustomEngine) -> String {
         format!(
-            "{name} brings its own engine `{engine_name}`, which CapyCTL would register and run as the program {program} with the arguments in {manifest}. Its recipe did not ship with Omakai, so the engine is registered only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the engine and asks.",
+            "{name} brings its own engine `{engine_name}`, which Keystone would register and run as the program {program} with the arguments in {manifest}. Its recipe did not ship with Omakai, so the engine is registered only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the engine and asks.",
             name = self.name,
             engine_name = engine.name,
             program = engine.executable,
@@ -327,7 +327,7 @@ impl Recipe {
             active,
             unfit_reason: self.unfit_reason(hw),
             source: self.source.clone(),
-            provider: "capyctl".into(),
+            provider: "keystone".into(),
             recommended: false,
             optional: self.optional,
             needs_setup: None,
@@ -335,7 +335,7 @@ impl Recipe {
     }
 }
 
-/// A custom engine a recipe registers with CapyCTL: a program CapyCTL runs with the
+/// A custom engine a recipe registers with Keystone: a program Keystone runs with the
 /// arguments its manifest gives.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomEngine {
@@ -477,10 +477,10 @@ fn expand(path: &str, dir: &Path) -> PathBuf {
     if p.is_absolute() { p } else { dir.join(p) }
 }
 
-/// The few scalars Omakai needs from a CapyCTL YAML file, keyed by dotted path
+/// The few scalars Omakai needs from a Keystone YAML file, keyed by dotted path
 /// (`engine_config.context_length`, `resources.gpu`). Understands block maps, one-line
 /// `{a: b}` maps, quotes and comments; list items are skipped. This is not a YAML parser:
-/// CapyCTL validates the file itself, Omakai only reads names and sizes from it.
+/// Keystone validates the file itself, Omakai only reads names and sizes from it.
 pub fn yaml_scalars(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut stack: Vec<(usize, String)> = vec![];

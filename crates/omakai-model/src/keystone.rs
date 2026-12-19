@@ -1,10 +1,10 @@
-//! Drives the `capyctl` command line: list, start, stop and create deployments.
-//! Commands and JSON as verified against CapyCTL 0.1.12 and 0.2.2.
+//! Drives the `keystone` command line: list, start, stop and create deployments.
+//! Commands and JSON as verified against Keystone 0.1.12 and 0.2.2.
 
 use crate::provider::{ServerDown, is_not_installed, is_server_down, read_key_file, run_command};
 use crate::recipe::Recipe;
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::config::CapyctlConfig;
+use omakai_core::config::KeystoneConfig;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -28,10 +28,10 @@ impl Deployment {
     }
 }
 
-/// What a recipe waits for before CapyCTL can run it. The hardware is not in question.
+/// What a recipe waits for before Keystone can run it. The hardware is not in question.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Missing {
-    /// The `capyctl` program is not on this machine.
+    /// The `keystone` program is not on this machine.
     Program,
     /// It is installed, and its server role is not running.
     Server,
@@ -41,8 +41,8 @@ impl Missing {
     /// For a listing, after the model's name.
     pub fn needs(self) -> &'static str {
         match self {
-            Missing::Program => "needs CapyCTL, which is not installed",
-            Missing::Server => "needs CapyCTL's server, which is not running",
+            Missing::Program => "needs Keystone, which is not installed",
+            Missing::Server => "needs Keystone's server, which is not running",
         }
     }
 
@@ -50,13 +50,13 @@ impl Missing {
     pub fn fix(self) -> &'static str {
         match self {
             Missing::Program => "Set it up with: omakai model setup",
-            Missing::Server => "Start it with: omakai model setup (or, if you set CapyCTL up by hand: systemctl --user enable --now capyctl-standalone)",
+            Missing::Server => "Start it with: omakai model setup (or, if you set Keystone up by hand: systemctl --user enable --now keystone-standalone)",
         }
     }
 }
 
-/// How long a listing waits to learn whether CapyCTL is there. A list is shown to
-/// someone who is waiting, so a CapyCTL that hangs must not hold it.
+/// How long a listing waits to learn whether Keystone is there. A list is shown to
+/// someone who is waiting, so a Keystone that hangs must not hold it.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -73,7 +73,7 @@ impl Output {
     fn mentions(&self, needle: &str) -> bool {
         self.stdout.contains(needle) || self.stderr.contains(needle)
     }
-    /// What CapyCTL said, for an error message.
+    /// What Keystone said, for an error message.
     fn said(&self) -> String {
         let text = if self.stderr.trim().is_empty() { self.stdout.trim() } else { self.stderr.trim() };
         if text.is_empty() {
@@ -85,7 +85,7 @@ impl Output {
 }
 
 #[derive(Debug, Clone)]
-pub struct Capyctl {
+pub struct Keystone {
     binary: String,
     server_config: Option<PathBuf>,
     start_timeout: Duration,
@@ -95,8 +95,8 @@ pub struct Capyctl {
 /// How often a stopping deployment is looked at.
 const STOP_POLL: Duration = Duration::from_millis(250);
 
-impl Capyctl {
-    pub fn new(config: &CapyctlConfig) -> Self {
+impl Keystone {
+    pub fn new(config: &KeystoneConfig) -> Self {
         Self {
             binary: config.binary.clone(),
             server_config: config.server_config.clone(),
@@ -105,7 +105,7 @@ impl Capyctl {
         }
     }
 
-    /// Run `capyctl <args> [--config <server_config>]`.
+    /// Run `keystone <args> [--config <server_config>]`.
     async fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
         let mut extra: Vec<&std::ffi::OsStr> = vec![];
         if let Some(config) = &self.server_config {
@@ -113,15 +113,15 @@ impl Capyctl {
             extra.push(config.as_os_str());
         }
         let missing = format!(
-            "CapyCTL was not found (looked for `{}`). Set it up with `omakai model setup`, or set [capyctl] binary in config.toml to its path.",
+            "Keystone was not found (looked for `{}`). Set it up with `omakai model setup`, or set [keystone] binary in config.toml to its path.",
             self.binary
         );
-        let hint = " Raise [capyctl] start_timeout_secs in config.toml if the model needs longer to load.";
+        let hint = " Raise [keystone] start_timeout_secs in config.toml if the model needs longer to load.";
         let (code, stdout, stderr) = run_command(&self.binary, args, &extra, timeout, &missing, hint).await?;
         let out = Output { code, stdout, stderr };
         if !out.ok() && out.mentions("management_unavailable") {
             return Err(anyhow::Error::new(ServerDown(
-                "CapyCTL's server is not running (management_unavailable), so its models cannot be started. Start it with `omakai model setup`, or, if you set CapyCTL up by hand, with `systemctl --user enable --now capyctl-standalone`. Then try again.".into(),
+                "Keystone's server is not running (management_unavailable), so its models cannot be started. Start it with `omakai model setup`, or, if you set Keystone up by hand, with `systemctl --user enable --now keystone-standalone`. Then try again.".into(),
             )));
         }
         Ok(out)
@@ -129,10 +129,10 @@ impl Capyctl {
 
     fn fail(&self, what: &str, out: &Output) -> anyhow::Error {
         let code = out.code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed by a signal".into());
-        anyhow!("{what} failed ({code}). CapyCTL said:\n{}", out.said())
+        anyhow!("{what} failed ({code}). Keystone said:\n{}", out.said())
     }
 
-    /// Whether CapyCTL can be asked to run a model at all, and if not, what is missing.
+    /// Whether Keystone can be asked to run a model at all, and if not, what is missing.
     /// Anything else that goes wrong (a slow answer, an odd one) is not a known lack:
     /// like unknown hardware, it never rules a recipe out.
     pub async fn missing(&self) -> Option<Missing> {
@@ -143,8 +143,8 @@ impl Capyctl {
         }
     }
 
-    /// The engine profiles registered with CapyCTL (`llamacpp`, `vllm`, a custom name),
-    /// or `None` when that cannot be told: CapyCTL is missing or down, too old to list
+    /// The engine profiles registered with Keystone (`llamacpp`, `vllm`, a custom name),
+    /// or `None` when that cannot be told: Keystone is missing or down, too old to list
     /// engines, or answered something unexpected. Not knowing never rules a recipe out.
     pub async fn engines(&self) -> Option<Vec<String>> {
         let out = self.run(&["list", "engines", "--json"], LOOK_TIMEOUT).await.ok()?;
@@ -154,7 +154,7 @@ impl Capyctl {
         parse_engines(&out.stdout)
     }
 
-    /// The first line `capyctl --version` prints, or `None` when it cannot be run or says
+    /// The first line `keystone --version` prints, or `None` when it cannot be run or says
     /// nothing. Asked without `--config`: the version is not a question for the server.
     pub async fn version(&self) -> Option<String> {
         let (code, stdout, _) = run_command(&self.binary, &["--version"], &[], LOOK_TIMEOUT, "", "").await.ok()?;
@@ -162,10 +162,10 @@ impl Capyctl {
         (code == Some(0)).then(|| crate::recipe::printable(line))
     }
 
-    /// Check a deployment file offline (`capyctl validate config --file`), before it is
-    /// written where recipes are found. `Ok(None)` when it is valid or this CapyCTL has no
+    /// Check a deployment file offline (`keystone validate config --file`), before it is
+    /// written where recipes are found. `Ok(None)` when it is valid or this Keystone has no
     /// such check (an older or missing one): not knowing rules nothing out. `Ok(Some(why))`
-    /// when CapyCTL read the file and refused it.
+    /// when Keystone read the file and refused it.
     pub async fn validate(&self, file: &std::path::Path) -> Result<Option<String>> {
         let file = file.to_string_lossy();
         let out = match self.run(&["validate", "config", "--file", &file], LOOK_TIMEOUT).await {
@@ -186,31 +186,31 @@ impl Capyctl {
     pub async fn list(&self) -> Result<Vec<Deployment>> {
         let out = self.run(&["list", "deployments", "--json"], Duration::from_secs(30)).await?;
         if !out.ok() {
-            return Err(self.fail("`capyctl list deployments`", &out));
+            return Err(self.fail("`keystone list deployments`", &out));
         }
         parse_deployments(&out.stdout)
     }
 
-    /// `capyctl start deployment <name> --wait`. A `runtime_retained` failure is cleared
+    /// `keystone start deployment <name> --wait`. A `runtime_retained` failure is cleared
     /// with one stop and one more start.
     pub async fn start(&self, name: &str) -> Result<()> {
         let out = self.start_once(name).await?;
         if out.ok() {
             return Ok(());
         }
-        // CapyCTL fetches a model its deployment names on Hugging Face, and gives up
+        // Keystone fetches a model its deployment names on Hugging Face, and gives up
         // waiting before a large one is there. That is not a failure of the model.
         if out.mentions("model_source_pending") {
-            bail!("CapyCTL is still downloading the model for {name}. Run `omakai model use {name}` again when it is done; `capyctl status deployment {name}` shows how far it is");
+            bail!("Keystone is still downloading the model for {name}. Run `omakai model use {name}` again when it is done; `keystone status deployment {name}` shows how far it is");
         }
         let why = match out.code {
             Some(4) => "there is no room for it: another model is holding the GPU or RAM. Stop it with `omakai model stop` and try again",
-            Some(13) => "the model server failed to launch. See `capyctl list deployments` and the CapyCTL logs",
+            Some(13) => "the model server failed to launch. See `keystone list deployments` and the Keystone logs",
             Some(10) => "it did not become ready in time",
-            Some(15) => "no CapyCTL host can run it. Start one with `capyctl start host`",
-            _ => "CapyCTL reported an error",
+            Some(15) => "no Keystone host can run it. Start one with `keystone start host`",
+            _ => "Keystone reported an error",
         };
-        Err(anyhow!("starting {name} failed: {why}. CapyCTL said:\n{}", out.said()))
+        Err(anyhow!("starting {name} failed: {why}. Keystone said:\n{}", out.said()))
     }
 
     async fn start_once(&self, name: &str) -> Result<Output> {
@@ -223,9 +223,9 @@ impl Capyctl {
         Ok(out)
     }
 
-    /// `capyctl stop deployment <name>`, then wait until the deployment is seen stopped.
-    /// CapyCTL answers as soon as it accepts the request, while the model is still loaded;
-    /// only `observed_state == "stopped"` means the GPU is free and CapyCTL may be shut down.
+    /// `keystone stop deployment <name>`, then wait until the deployment is seen stopped.
+    /// Keystone answers as soon as it accepts the request, while the model is still loaded;
+    /// only `observed_state == "stopped"` means the GPU is free and Keystone may be shut down.
     pub async fn stop(&self, name: &str) -> Result<()> {
         let out = self.run(&["stop", "deployment", name], Duration::from_secs(120)).await?;
         if !out.ok() {
@@ -238,7 +238,7 @@ impl Capyctl {
             let Some(still) = seen.filter(Deployment::is_up) else { return Ok(()) };
             if tokio::time::Instant::now() >= deadline {
                 bail!(
-                    "CapyCTL accepted the stop of {name}, but {} s later it is still `{}` ({} ready). It may still hold the GPU. Look with `capyctl list deployments`, and do not shut CapyCTL down before it shows `stopped`. If it only needs longer, raise [capyctl] stop_timeout_secs in config.toml.",
+                    "Keystone accepted the stop of {name}, but {} s later it is still `{}` ({} ready). It may still hold the GPU. Look with `keystone list deployments`, and do not shut Keystone down before it shows `stopped`. If it only needs longer, raise [keystone] stop_timeout_secs in config.toml.",
                     self.stop_timeout.as_secs(),
                     still.observed_state,
                     still.ready_instances
@@ -248,7 +248,7 @@ impl Capyctl {
         }
     }
 
-    /// Create the recipe's deployment when CapyCTL does not have it yet: register the
+    /// Create the recipe's deployment when Keystone does not have it yet: register the
     /// custom engine first when the recipe has a `manifest.yaml`, then deploy.
     /// `known` is the current deployment list. `engine_ok` is the digest of the custom
     /// engine the person agreed to: an engine from a recipe that did not ship with Omakai
@@ -276,7 +276,7 @@ impl Capyctl {
         if !out.ok() && out.mentions("profile_not_published") {
             let engine = recipe.engine.as_deref().unwrap_or("it names");
             bail!(
-                "{} needs the engine `{engine}`, which is not registered with CapyCTL. Register it with `capyctl engine add <path-to-the-engine> --name {engine}` (the recipe's README says which engine and version), then run `omakai model use {}` again. CapyCTL said:\n{}",
+                "{} needs the engine `{engine}`, which is not registered with Keystone. Register it with `keystone engine add <path-to-the-engine> --name {engine}` (the recipe's README says which engine and version), then run `omakai model use {}` again. Keystone said:\n{}",
                 recipe.name,
                 recipe.name,
                 out.said()
@@ -289,10 +289,10 @@ impl Capyctl {
     }
 }
 
-/// Parse `capyctl list deployments --json`.
+/// Parse `keystone list deployments --json`.
 pub fn parse_deployments(json: &str) -> Result<Vec<Deployment>> {
-    let v: Value = serde_json::from_str(json).context("`capyctl list deployments --json` did not print JSON; is this CapyCTL 0.1.12 or later?")?;
-    let rows = v.as_array().ok_or_else(|| anyhow!("`capyctl list deployments --json` printed JSON that is not a list"))?;
+    let v: Value = serde_json::from_str(json).context("`keystone list deployments --json` did not print JSON; is this Keystone 0.1.12 or later?")?;
+    let rows = v.as_array().ok_or_else(|| anyhow!("`keystone list deployments --json` printed JSON that is not a list"))?;
     Ok(rows
         .iter()
         .filter_map(|d| {
@@ -306,8 +306,8 @@ pub fn parse_deployments(json: &str) -> Result<Vec<Deployment>> {
         .collect())
 }
 
-/// Parse `capyctl list engines --json`: `{"engines": [{"engine": "llamacpp", ...}]}` in
-/// CapyCTL 0.2.3; `profile` and `name` are read too, for a listing that names it so, and
+/// Parse `keystone list engines --json`: `{"engines": [{"engine": "llamacpp", ...}]}` in
+/// Keystone 0.2.3; `profile` and `name` are read too, for a listing that names it so, and
 /// so is a bare list. `None` when it is not
 /// JSON of that kind, which is "cannot tell", not "no engines".
 pub fn parse_engines(json: &str) -> Option<Vec<String>> {
@@ -320,8 +320,8 @@ pub fn parse_engines(json: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// The inference API key from `[capyctl] api_key_file`: the bare key, or JSON with `api_key`.
-pub fn read_api_key(config: &CapyctlConfig) -> Result<Option<String>> {
+/// The inference API key from `[keystone] api_key_file`: the bare key, or JSON with `api_key`.
+pub fn read_api_key(config: &KeystoneConfig) -> Result<Option<String>> {
     let Some(path) = &config.api_key_file else { return Ok(None) };
-    read_key_file(path).context("([capyctl] api_key_file in config.toml)").map(Some)
+    read_key_file(path).context("([keystone] api_key_file in config.toml)").map(Some)
 }

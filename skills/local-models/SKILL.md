@@ -5,20 +5,20 @@ description: Local models: what runs and fits, find or add a recipe, write one f
 
 # Local models
 
-CapyCTL runs the local model. A recipe says which model, which engine and how much memory. Use only the tools below. Never run `omakai model use` through `shell`: it stops the model that is writing your answer.
+Shardio Keystone runs the local model. A recipe says which model, which engine and how much memory. Use only the tools below. Never run `omakai model use` through `shell`: it stops the model that is writing your answer.
 
 ## Find the tools
 
 Search once first:
 
-- `find_tools: {"query": "model recipe capyctl"}`
+- `find_tools: {"query": "model recipe keystone"}`
 
 ## Look first
 
 - What runs, and every model with whether it fits: `call_tool: {"name": "model__list", "arguments": {}}`
-- CapyCTL, its engines, deployments and GPU memory: `call_tool: {"name": "capyctl__status", "arguments": {}}`
+- Shardio Keystone, its engines, deployments and GPU memory: `call_tool: {"name": "keystone__status", "arguments": {}}`
 
-If CapyCTL is not installed or its server is not running, change nothing. Tell the user to run `omakai model setup` in a terminal.
+If Shardio Keystone is not installed or its server is not running, change nothing. Tell the user to run `omakai model setup` in a terminal.
 
 ## Find more models
 

@@ -1,7 +1,7 @@
 //! Which model is running: every provider's models side by side, switching between
 //! them, and the client for the active one.
 
-use crate::capy_recipes::CapyRecipes;
+use crate::keystone_recipes::KeystoneRecipes;
 use crate::client::OpenAiClient;
 use crate::endpoint::{Endpoints, legacy_name};
 use crate::omarchy::OmarchyModels;
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 /// How long the tool-call check after a switch may take (the first call runs on a cold cache).
 const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The model manager: CapyCTL recipes, Omarchy's local models and endpoints, all at once.
+/// The model manager: Keystone recipes, Omarchy's local models and endpoints, all at once.
 /// Reads the recorded choice but never starts a model: the daemon decides when (see
 /// [`preferred_recipe`]).
 pub async fn manager(config: &Config) -> Result<Arc<dyn ModelManager>> {
@@ -28,14 +28,14 @@ pub async fn manager(config: &Config) -> Result<Arc<dyn ModelManager>> {
 
 /// [`manager`] with explicit directories and hardware (tests, other front ends).
 pub async fn manager_with(config: &Config, dirs: Dirs, hardware: Hardware) -> Result<Arc<dyn ModelManager>> {
-    if !matches!(config.model.provider.as_str(), "capyctl" | "endpoint" | "cloud") {
+    if !matches!(config.model.provider.as_str(), "keystone" | "capyctl" | "endpoint" | "cloud") {
         tracing::warn!("[model] provider = \"{}\" in config.toml is not known and is ignored; every model source is listed anyway", config.model.provider);
     } else {
         tracing::debug!("[model] provider no longer selects one backend: every model source is listed");
     }
     let endpoints = Arc::new(Endpoints::new(config, &dirs));
     let providers: Vec<Arc<dyn Provider>> = vec![
-        Arc::new(CapyRecipes::new(config, dirs.clone(), hardware)),
+        Arc::new(KeystoneRecipes::new(config, dirs.clone(), hardware)),
         Arc::new(OmarchyModels::new(&config.omarchy_models)),
         endpoints.clone(),
     ];
@@ -56,6 +56,7 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
             .ok()?;
         let recipe = table.get("recipe")?.as_str().filter(|r| !r.is_empty())?;
         Some(match table.get("provider").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
+            Some("capyctl") => format!("keystone:{recipe}"),
             Some(provider) => format!("{provider}:{recipe}"),
             None => recipe.to_string(),
         })
@@ -67,7 +68,7 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
 /// Omakai that fits it, else one of Omarchy's local models that is already set up.
 /// Among several, one that is downloaded comes first, then the first by name. A recipe
 /// marked `optional` is never suggested: it is there for whoever asks for it by name.
-/// A recipe that only waits for CapyCTL (`needs_setup`) is still the one to suggest: it
+/// A recipe that only waits for Keystone (`needs_setup`) is still the one to suggest: it
 /// is what the machine should run once that is set up.
 pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
     let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
@@ -76,7 +77,7 @@ pub fn recommended(rows: &[RecipeInfo]) -> Option<usize> {
         found.sort_by(|&a, &b| rows[b].downloaded.cmp(&rows[a].downloaded).then_with(|| rows[a].name.cmp(&rows[b].name)));
         found.first().copied()
     };
-    pick(&|r| r.provider == "capyctl" && r.source == "shipped" && !r.optional && fits(r)).or_else(|| pick(&|r| r.provider == "omarchy" && r.downloaded && fits(r)))
+    pick(&|r| r.provider == "keystone" && r.source == "shipped" && !r.optional && fits(r)).or_else(|| pick(&|r| r.provider == "omarchy" && r.downloaded && fits(r)))
 }
 
 /// The model to start when none was chosen and the configuration names none: the
@@ -207,7 +208,10 @@ impl Manager {
     fn resolve(&self, catalog: &Catalog, wanted: &str) -> Result<Choice> {
         let qualified = wanted
             .split_once(':')
-            .and_then(|(id, name)| Some((self.providers.iter().position(|p| p.id() == id)?, name)))
+            .and_then(|(id, name)| {
+                let id = if id == "capyctl" { "keystone" } else { id };
+                Some((self.providers.iter().position(|p| p.id() == id)?, name))
+            })
             .and_then(|(provider, name)| catalog.choice(provider, name));
         if let Some(choice) = qualified {
             return Ok(choice.clone());

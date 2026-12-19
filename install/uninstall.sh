@@ -382,11 +382,11 @@ main() {
     say "The $PACKAGE package is still installed. Remove it with: omarchy pkg drop $PACKAGE"
   fi
   # What 'omakai model setup' installed at the user's yes is not Omakai's alone.
-  if [[ -x $HOME/.local/bin/capyctl ]] || have capyctl; then
+  if [[ -x $HOME/.local/bin/keystone ]] || have keystone; then
     say ""
-    say "CapyCTL, its service and the models in ~/models stay: other programs may use them."
-    say "To remove them: systemctl --user disable --now capyctl-standalone, then CapyCTL's"
-    say "installer with --uninstall (https://github.com/edurdias/capyctl), and delete from"
+    say "Shardio Keystone, its service and the models in ~/models stay: other programs may use them."
+    say "To remove them: systemctl --user disable --now keystone-standalone, then Shardio Keystone's"
+    say "installer with --uninstall (https://github.com/shardiolabs/keystone), and delete from"
     say "~/models the models you no longer want."
   fi
   say ""

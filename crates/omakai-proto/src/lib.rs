@@ -82,7 +82,7 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         download_ok: Option<String>,
         /// The digest of the custom engine (its program and its manifest) that a recipe
-        /// which did not ship with Omakai registers with CapyCTL, as the person was shown it
+        /// which did not ship with Omakai registers with Shardio Keystone, as the person was shown it
         /// and agreed in a terminal. Absent: no such engine is registered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine_ok: Option<String>,
@@ -161,7 +161,7 @@ pub struct PromptParams {
 pub enum Asking {
     /// Ask in the chat the turn came from, unless yolo or auto is on.
     Ask,
-    /// Use the configured decision model (CapyCTL `/v1/systemone`) to decide whether an
+    /// Use the configured decision model (Shardio Keystone `/v1/systemone`) to decide whether an
     /// `Ask` action can run automatically or requires explicit approval.
     Auto,
     /// Ask nothing, as yolo does, for this turn only.
@@ -177,7 +177,7 @@ pub enum ApprovalMode {
     /// Ask before every state-changing action (the default).
     #[default]
     Ask,
-    /// Consult the configured decision model (e.g. Clef-Flash via CapyCTL) to decide
+    /// Consult the configured decision model (e.g. Clef-Flash via Shardio Keystone) to decide
     /// whether a state-changing action can run automatically or needs user approval.
     Auto,
     /// Allow every `Ask` action without prompting (hard-denied and `always_ask` actions stay protected).
@@ -589,7 +589,7 @@ pub struct RecipeInfo {
     pub unfit_reason: Option<String>,
     /// `shipped`, `community` or `user`.
     pub source: String,
-    /// Who runs it: `capyctl`, `omarchy` (Omarchy's local models) or `endpoint`.
+    /// Who runs it: `keystone`, `omarchy` (Omarchy's local models) or `endpoint`.
     /// Empty in JSON written before providers existed.
     #[serde(default)]
     pub provider: String,
@@ -599,7 +599,7 @@ pub struct RecipeInfo {
     /// A recipe its author marked as never to be suggested or started unasked.
     #[serde(default)]
     pub optional: bool,
-    /// What must be set up before this model can be used, in plain words ("needs CapyCTL,
+    /// What must be set up before this model can be used, in plain words ("needs Shardio Keystone,
     /// which is not installed"). Not `unfit_reason`: the machine can run it, the program
     /// that runs it is missing or down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(r.needs_setup, None);
         // Absent when there is nothing to set up, so an older client reads what it always read.
         assert!(serde_json::to_value(&r).unwrap().get("needs_setup").is_none());
-        let waiting = RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..r };
+        let waiting = RecipeInfo { needs_setup: Some("needs Shardio Keystone, which is not installed".into()), ..r };
         let text = serde_json::to_string(&waiting).unwrap();
         assert_eq!(serde_json::from_str::<RecipeInfo>(&text).unwrap(), waiting);
     }

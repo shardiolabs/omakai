@@ -1,5 +1,5 @@
 //! Writing a recipe for a model on Hugging Face: the rule that sizes it, what it refuses,
-//! and that what is written loads as a recipe CapyCTL fetches by itself.
+//! and that what is written loads as a recipe Keystone fetches by itself.
 
 use omakai_model::create::{self, NewRecipe};
 use omakai_model::recipe::{Dirs, Hardware, Weights};
@@ -118,7 +118,7 @@ fn a_written_recipe_loads_is_never_suggested_and_takes_no_name_already_there() {
     let d = dirs(tmp.path());
     let plan = create::plan(&new("split-model", "org/Split-GGUF", "Q4/Split-00001-of-00002.gguf", 4000), &eight_gb()).unwrap();
     let recipe = create::write(&d, &[], "split-model", &plan).unwrap();
-    assert_eq!((recipe.source.as_str(), recipe.weights.clone()), ("user", Weights::Capyctl));
+    assert_eq!((recipe.source.as_str(), recipe.weights.clone()), ("user", Weights::Keystone));
     assert_eq!((recipe.download_command.clone(), recipe.manifest.clone(), recipe.tool_call_score.clone()), (None, None, None));
     assert!(recipe.optional && recipe.description.ends_with("Written by Omakai, not measured."), "{}", recipe.description);
     assert_eq!((recipe.gpu_mib, recipe.ram_mib, recipe.context_tokens), (Some(plan.gpu_mib), Some(plan.ram_mib), Some(32768)));

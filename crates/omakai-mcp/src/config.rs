@@ -297,9 +297,10 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 /// The prefixes of Omakai's own deferred tools (`browser__open`, `vault__exec`,
 /// `trigger__add`). A server's tools are named `<server>__<tool>`, so a server with one
-/// of these names could offer a tool under a built-in tool's name.
-pub const RESERVED_NAMES: [&str; 13] =
-    ["omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe", "capyctl"];
+/// of these names could offer a tool under a built-in tool's name. `capyctl` is kept
+/// reserved alongside `keystone` for backward compatibility.
+pub const RESERVED_NAMES: [&str; 14] =
+    ["omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe", "keystone", "capyctl"];
 
 /// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.
 pub fn is_reserved_name(name: &str) -> bool {

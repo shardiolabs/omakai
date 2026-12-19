@@ -1,8 +1,8 @@
-# From https://github.com/edurdias/capyctl-recipes (llamacpp/qwen4-35b-a3b-iq1s-8gib), Apache-2.0,
+# From https://github.com/shardiolabs/recipes (llamacpp/qwen4-35b-a3b-iq1s-8gib), Apache-2.0,
 # unchanged below this line.
 #
 # Qwen4-35B-A3B UD-IQ1_S on llama.cpp, sized for an 8 GB GPU (fast 1x32k single-stream).
-# Verified on CapyCTL 0.2.3 under a hard 7.28 GiB free-VRAM cap (8,430 MiB pinned externally)
+# Verified on Shardio Keystone 0.2.3 under a hard 7.28 GiB free-VRAM cap (8,430 MiB pinned externally)
 # on an RTX 4090 Laptop 16 GB: 40.5-42.9 tok/s across 0.5k-30k context, 6.81 GiB peak VRAM.
 # Keeps the PLE shard and 16 MoE layers in host RAM; attention, router, remaining MoE layers,
 # and the 32k Q8_0 KV cache stay on the GPU.

@@ -4,7 +4,7 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
+| `keystone` | [Shardio Keystone](https://github.com/shardiolabs/keystone) recipes | Two ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
 
@@ -17,9 +17,9 @@ omakai model list
 ```
   MODEL               SOURCE   CONTEXT  SPEED   TOOLS    SIZE     STATE        ABOUT
 * inkling-2-mini      omarchy  256k     -       -        -        downloaded   Inkling 2 Mini, an Omarchy local model.
-  qwen4-35b-a3b-8gib  capyctl  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs CapyCTL, which is not installed. ...
+  qwen4-35b-a3b-8gib  keystone  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs Shardio Keystone, which is not installed. ...
 10 more do not fit this machine. See them with: omakai model list --all
-To use a model that needs CapyCTL, run: omakai model setup
+To use a model that needs Shardio Keystone, run: omakai model setup
 Find more models with: omakai model browse
 ```
 
@@ -27,7 +27,7 @@ The columns are the name (`*` marks the one in use), who runs it, the context si
 
 The model in use comes first, then the recommended one, then those ready to use, then those that still need a download or setup.
 
-- **`needs setup`** means the machine can run the model, but CapyCTL, the program that runs it, is not installed or its server is not running. The description says which. `omakai model setup` fixes both; see [Install](install.md#a-local-model) for the steps by hand. `omakai model use` on such a model downloads nothing and tells you the same.
+- **`needs setup`** means the machine can run the model, but Shardio Keystone, the program that runs it, is not installed or its server is not running. The description says which. `omakai model setup` fixes both; see [Install](install.md#a-local-model) for the steps by hand. `omakai model use` on such a model downloads nothing and tells you the same.
 - **Models that do not fit this machine** are counted in one line. `omakai model list --all` lists them last, each with the reason. When no model fits, they are listed anyway.
 - When no model can be used yet, the list ends with the command to run.
 - Until you have added a recipe of your own, the last line names `omakai model browse`, which shows more.
@@ -45,7 +45,7 @@ Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests 
 
 The second recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
 
-Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL the two are still listed, marked `needs setup`, and the first is still the one recommended.
+Both need Shardio Keystone 0.5.0 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without Shardio Keystone the two are still listed, marked `needs setup`, and the first is still the one recommended.
 
 Which model starts when the daemon does:
 
@@ -68,13 +68,13 @@ It runs in your terminal, as you and never as root. Each step first looks at wha
 | Step | What it does | What it leaves where |
 |---|---|---|
 | Hardware | Reads the GPU and the memory. Where no shipped recipe fits, it installs nothing and names what works instead: one of Omarchy's local models, or an endpoint. | nothing |
-| CapyCTL | Downloads [CapyCTL's installer](https://edurdias.github.io/capyctl/install.sh) to a private file, then runs that file. The installer checks the release against its checksums. A CapyCTL older than 0.2.3 is offered the same. | `~/.local/bin/capyctl`, and the user service `capyctl-standalone` in `~/.config/systemd/user`, not started |
-| Engine | Registers a `llama-server` with CapyCTL as the engine `llamacpp`: one on your `PATH`, else one it builds from llama.cpp v1.1.0 with CUDA. The build takes 10 to 30 minutes and about 3 GB, and shows its output as it runs. | `~/.local/share/omakai/llama.cpp/v1.1.0` |
-| Service | Starts CapyCTL now and at every login (`systemctl --user enable --now capyctl-standalone`) and waits until it answers. A CapyCTL server that already answers is left alone. | nothing |
-| Settings | Adds what the daemon needs to reach CapyCTL and is not in your settings: the file with its API key, and its path when it is not the first `capyctl` on your `PATH`. A value you set yourself is never changed. Then restarts the daemon. | lines under `[capyctl]` in `~/.config/omakai/config.toml` |
+| Shardio Keystone | Downloads [Shardio Keystone's installer](https://labs.shardio.ai/keystone/install.sh) to a private file, then runs that file. The installer checks the release against its checksums. A Shardio Keystone older than 0.5.0 is offered the same. | `~/.local/bin/keystone`, and the user service `keystone-standalone` in `~/.config/systemd/user`, not started |
+| Engine | Registers a `llama-server` with Shardio Keystone as the engine `llamacpp`: one on your `PATH`, else one it builds from llama.cpp v1.1.0 with CUDA. The build takes 10 to 30 minutes and about 3 GB, and shows its output as it runs. | `~/.local/share/omakai/llama.cpp/v1.1.0` |
+| Service | Starts Shardio Keystone now and at every login (`systemctl --user enable --now keystone-standalone`) and waits until it answers. A Shardio Keystone server that already answers is left alone. | nothing |
+| Settings | Adds what the daemon needs to reach Shardio Keystone and is not in your settings: the file with its API key, and its path when it is not the first `keystone` on your `PATH`. A value you set yourself is never changed. Then restarts the daemon. | lines under `[keystone]` in `~/.config/omakai/config.toml` |
 | Model | Downloads the model recommended for the machine, about 20 GB, and starts it, as `omakai model use` does. | `~/models` |
 
-The engine comes before the service because CapyCTL does not start with no engine registered.
+The engine comes before the service because Shardio Keystone does not start with no engine registered.
 
 It never installs a system package. When the build lacks `git`, `cmake`, a C++ compiler, `make` or the CUDA toolkit, or the download lacks the Hugging Face command, it names the command that installs it (`sudo pacman -S cuda`, `sudo pacman -S uv`) and stops there.
 
@@ -92,16 +92,16 @@ To undo, part by part:
 ```
 omakai model stop                                   # stop the model
 rm -r ~/models/Qwen4-35B-A3B-UD-IQ1_S               # delete the downloaded model
-capyctl engine remove llamacpp                      # forget the engine
+keystone engine remove llamacpp                      # forget the engine
 rm -r ~/.local/share/omakai/llama.cpp               # delete the build
-systemctl --user disable --now capyctl-standalone   # stop the service
+systemctl --user disable --now keystone-standalone   # stop the service
 ```
 
-To remove CapyCTL itself, follow [its install guide](https://github.com/edurdias/capyctl/blob/main/docs/operations/install.md): its installer takes `--uninstall`. Then delete the lines the setup added under `[capyctl]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`.
+To remove Shardio Keystone itself, follow [its install guide](https://github.com/shardiolabs/keystone/blob/main/docs/operations/install.md): its installer takes `--uninstall`. Then delete the lines the setup added under `[keystone]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`.
 
 ## More models
 
-A recipe is a directory with a CapyCTL `deployment.yaml`: which engine runs the model, how much memory it takes, and where the model comes from. The author of CapyCTL keeps a public repository of them, <https://github.com/edurdias/capyctl-recipes>, with recipes for several engines and for cards from 8 GB up. `omakai model browse` shows what is in it:
+A recipe is a directory with a Shardio Keystone `deployment.yaml`: which engine runs the model, how much memory it takes, and where the model comes from. The author of Shardio Keystone keeps a public repository of them, <https://github.com/shardiolabs/recipes>, with recipes for several engines and for cards from 8 GB up. `omakai model browse` shows what is in it:
 
 ```
 omakai model browse                       # the repository above
@@ -110,43 +110,43 @@ omakai model browse --match gemma         # a word in the name, engine or descri
 omakai model browse <git-url-or-directory>
 ```
 
-With `--match gemma4-26b`, on a machine with an 8 GB card, CapyCTL and its `llamacpp` engine:
+With `--match gemma4-26b`, on a machine with an 8 GB card, Shardio Keystone and its `llamacpp` engine:
 
 ```
-Recipes in https://github.com/edurdias/capyctl-recipes. None is measured by Omakai.
+Recipes in https://github.com/shardiolabs/recipes. None is measured by Omakai.
   MODEL                                ENGINE    CONTEXT  MEMORY                 STATE         ABOUT
-  gemma4-26b-8gib                      llamacpp  32k      6.5 GB GPU, 16 GB RAM  in your list  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (1×32k C1). CapyCTL downloads the model the first time it starts.
-  gemma4-26b-8gib-8x16k                llamacpp  16k      6.5 GB GPU, 18 GB RAM  can be added  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (8×16k C8). CapyCTL downloads the model the first time it starts.
-  gemma4-26b-a4b-capyctl-nvfp4-sglang  sglang    128k     not stated             needs engine  needs the engine `sglang`, which is not registered with CapyCTL. ...
+  gemma4-26b-8gib                      llamacpp  32k      6.5 GB GPU, 16 GB RAM  in your list  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (1×32k C1). Shardio Keystone downloads the model the first time it starts.
+  gemma4-26b-8gib-8x16k                llamacpp  16k      6.5 GB GPU, 18 GB RAM  can be added  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (8×16k C8). Shardio Keystone downloads the model the first time it starts.
+  gemma4-26b-a4b-keystone-nvfp4-sglang  sglang    128k     not stated             needs engine  needs the engine `sglang`, which is not registered with Shardio Keystone. ...
   ...
 5 more do not fit this machine. See them with: omakai model browse --match gemma4-26b --all
-Add one with: omakai model add https://github.com/edurdias/capyctl-recipes <NAME>
+Add one with: omakai model add https://github.com/shardiolabs/recipes <NAME>
 ```
 
-The columns are the name to add it by, the engine that runs it, the context size, the memory the recipe states, the state, and a description: the recipe's own, else the title of its README. The states: `can be added`, `in your list` (a recipe of that name is there already), `needs engine`, `needs setup` (no CapyCTL) and, with `--all`, `does not fit`.
+The columns are the name to add it by, the engine that runs it, the context size, the memory the recipe states, the state, and a description: the recipe's own, else the title of its README. The states: `can be added`, `in your list` (a recipe of that name is there already), `needs engine`, `needs setup` (no Shardio Keystone) and, with `--all`, `does not fit`.
 
-Browsing adds nothing and runs nothing from the repository. A git URL is fetched into `~/.cache/omakai`, text files only, and brought up to date each time you look; without a network the copy from last time is shown. The order is that of `omakai model list`: recipes this machine can run first, then those that lack something, and those that do not fit counted in one line (`--all` lists them with the reason). `--json` prints one object per line: the fields of `omakai model list --json`, plus `engine`, `path`, `weights` (`capyctl`, `command`, `by_hand` or `unknown`: who fetches the model) and `in_list`.
+Browsing adds nothing and runs nothing from the repository. A git URL is fetched into `~/.cache/omakai`, text files only, and brought up to date each time you look; without a network the copy from last time is shown. The order is that of `omakai model list`: recipes this machine can run first, then those that lack something, and those that do not fit counted in one line (`--all` lists them with the reason). `--json` prints one object per line: the fields of `omakai model list --json`, plus `engine`, `path`, `weights` (`keystone`, `command`, `by_hand` or `unknown`: who fetches the model) and `in_list`.
 
 What a recipe needs before it runs:
 
-- **CapyCTL.** Without it every recipe says `needs setup`; `omakai model setup` installs it.
-- **Its engine.** A recipe names an engine (`llamacpp`, `vllm`, `sglang`, ...) that must be registered with CapyCTL. `needs engine` means it is not; the recipe's README says which version to install, and `capyctl engine add <path> --name <engine>` registers it. `omakai model setup` registers `llamacpp` only.
+- **Shardio Keystone.** Without it every recipe says `needs setup`; `omakai model setup` installs it.
+- **Its engine.** A recipe names an engine (`llamacpp`, `vllm`, `sglang`, ...) that must be registered with Shardio Keystone. `needs engine` means it is not; the recipe's README says which version to install, and `keystone engine add <path> --name <engine>` registers it. `omakai model setup` registers `llamacpp` only.
 - **Memory.** The GPU and RAM the recipe states. Many recipes state none (`not stated`): Omakai cannot tell whether they fit, and does not rule them out.
-- **The model files.** Most recipes name the model on Hugging Face, and CapyCTL downloads it the first time the model starts; a large one takes longer than a start waits, and then `omakai model use` says to run it again when the download is done. Some expect the files to be in CapyCTL's model store already and do not say how to fetch them in a way Omakai can follow: the listing says so, and the recipe's README or the comments in its `deployment.yaml` have the command. Decision models (`api: decisions`) are listed as not fitting: they do not chat.
+- **The model files.** Most recipes name the model on Hugging Face, and Shardio Keystone downloads it the first time the model starts; a large one takes longer than a start waits, and then `omakai model use` says to run it again when the download is done. Some expect the files to be in Shardio Keystone's model store already and do not say how to fetch them in a way Omakai can follow: the listing says so, and the recipe's README or the comments in its `deployment.yaml` have the command. Decision models (`api: decisions`) are listed as not fitting: they do not chat.
 
 Add the ones you want by name:
 
 ```
-omakai model add https://github.com/edurdias/capyctl-recipes gemma4-26b-8gib-8x16k
+omakai model add https://github.com/shardiolabs/recipes gemma4-26b-8gib-8x16k
 ```
 
 ```
 Added gemma4-26b-8gib-8x16k.
-  CapyCTL downloads its model the first time it starts, which can take a long while.
+  Shardio Keystone downloads its model the first time it starts, which can take a long while.
   Use it with: omakai model use gemma4-26b-8gib-8x16k
 ```
 
-What is printed after `Added` is what that recipe still needs on this machine: CapyCTL, its engine, or model files nothing fetches for you.
+What is printed after `Added` is what that recipe still needs on this machine: Shardio Keystone, its engine, or model files nothing fetches for you.
 
 Only the recipes named are copied (the files directly in each recipe's directory), from a git URL into `~/.local/share/omakai/recipes` and from a directory of yours into `~/.config/omakai/recipes`. A name is what the listing shows, or the recipe's path in the repository when two share a name. A source with more than five recipes is not added whole unless you say `--all`; a single recipe directory or `deployment.yaml` needs no name. A name that is not there lists the closest ones. A recipe of a name that is in your list already is not added again, and one that Omakai ships is not replaced by a repository's.
 
@@ -163,10 +163,10 @@ Read it, and any script it names, before you agree: it runs as you.
 Run it now? [y/N]
 ```
 
-A recipe may also bring its own engine: a `manifest.yaml` next to its deployment, which CapyCTL registers as a program it runs, with the arguments the manifest gives, before the model is first deployed. An engine from a recipe that did not ship with Omakai is shown and asked about the same way, before anything is registered:
+A recipe may also bring its own engine: a `manifest.yaml` next to its deployment, which Shardio Keystone registers as a program it runs, with the arguments the manifest gives, before the model is first deployed. An engine from a recipe that did not ship with Omakai is shown and asked about the same way, before anything is registered:
 
 ```
-custom brings its own engine. Its recipe did not ship with Omakai. CapyCTL would register it and run it as you:
+custom brings its own engine. Its recipe did not ship with Omakai. Shardio Keystone would register it and run it as you:
 
   engine:   my-engine
   program:  /opt/llama.cpp/build/bin/llama-server
@@ -179,7 +179,7 @@ Read the program path and the arguments before you agree.
 Register this engine? [y/N]
 ```
 
-What you agree to is that program and that manifest, byte for byte: if the manifest changes before the switch runs, the switch is refused. Once CapyCTL has the deployment, nothing is registered and nothing is asked.
+What you agree to is that program and that manifest, byte for byte: if the manifest changes before the switch runs, the switch is refused. Once Shardio Keystone has the deployment, nothing is registered and nothing is asked.
 
 Both questions take a terminal. From the picker, the chat or the bar the switch is refused with the same explanation, and the model in use stays as it is.
 
@@ -203,13 +203,13 @@ A switch stops the running local model, waits until its memory is really free, s
 
 ## Ask Omakai to do it
 
-You can also ask in plain words: "which models fit this machine?", "find me a smaller model for my 8 GB GPU", "add gemma4-26b-8gib-8x16k", "make a recipe for unsloth/Qwen3-8B-GGUF", "switch to qwen4-35b-a3b-8gib". The `local-models` skill teaches the model to use its built-in tools for this: `model__list` and `capyctl__status` to look, `recipe__browse` to search the recipe repository, `recipe__add` to add recipes by name, `recipe__hf_files` and `recipe__create` to write a recipe, and `model__use` to switch.
+You can also ask in plain words: "which models fit this machine?", "find me a smaller model for my 8 GB GPU", "add gemma4-26b-8gib-8x16k", "make a recipe for unsloth/Qwen3-8B-GGUF", "switch to qwen4-35b-a3b-8gib". The `local-models` skill teaches the model to use its built-in tools for this: `model__list` and `keystone__status` to look, `recipe__browse` to search the recipe repository, `recipe__add` to add recipes by name, `recipe__hf_files` and `recipe__create` to write a recipe, and `model__use` to switch.
 
 - **Looking asks nothing.** What comes from a repository or from Hugging Face is treated as text written by someone else.
 - **Adding, writing and switching ask you,** like any change. `auto` mode never answers for you here, and none of them runs in a trigger or a read-only channel. The question names the recipe, where it comes from, how much it downloads, and whether Omakai measured it.
 - **A switch happens after the answer.** The model that asked finishes its answer first; then the switch runs, once no other conversation is using the model, and rolls back if the new model cannot call tools. A switch that works is followed by one more turn in the same conversation, on the new model, so a request like "switch to X and then summarize this file" is carried on: in the chat you see it when you open the conversation again (`omakai -c`), in a channel it arrives as a message. A switch that fails is told: in a channel as a message, at the desktop at the start of your next message in that conversation. That turn cannot ask for another switch. `omakai status` shows the model in use at any time.
 - **What needs your agreement in a terminal stays there.** A recipe from elsewhere with its own download command or engine is refused with the `omakai model use <name>` command to run, as above.
-- **A recipe Omakai writes is not measured.** It is a llama.cpp deployment for one GGUF file on Hugging Face, pinned to a commit, which CapyCTL downloads the first time it starts. It goes into `~/.config/omakai/recipes/<name>/`, never replaces a recipe that is there, brings no download command and no custom engine, and gives llama-server only performance options (batch sizes, flash attention, sampling, cache types, reasoning, threads); anything that changes where the server listens, what it loads or what it runs is refused. Its memory comes from a rule, not a measurement: the GPU budget is its memory less 1 GiB; a model whose weights, about 1 GiB of cache per 32k tokens and 1 GiB of buffers fit goes on the GPU whole; a mixture-of-experts model that does not fit keeps its experts in RAM (`--n-cpu-moe`); anything else is refused with the numbers. Omakai never suggests or starts such a recipe by itself. When CapyCTL can check a deployment offline (`capyctl validate config`), the recipe is checked before it is kept.
+- **A recipe Omakai writes is not measured.** It is a llama.cpp deployment for one GGUF file on Hugging Face, pinned to a commit, which Shardio Keystone downloads the first time it starts. It goes into `~/.config/omakai/recipes/<name>/`, never replaces a recipe that is there, brings no download command and no custom engine, and gives llama-server only performance options (batch sizes, flash attention, sampling, cache types, reasoning, threads); anything that changes where the server listens, what it loads or what it runs is refused. Its memory comes from a rule, not a measurement: the GPU budget is its memory less 1 GiB; a model whose weights, about 1 GiB of cache per 32k tokens and 1 GiB of buffers fit goes on the GPU whole; a mixture-of-experts model that does not fit keeps its experts in RAM (`--n-cpu-moe`); anything else is refused with the numbers. Omakai never suggests or starts such a recipe by itself. When Shardio Keystone can check a deployment offline (`keystone validate config`), the recipe is checked before it is kept.
 
 ## Endpoints
 
@@ -238,7 +238,7 @@ omakai model keep smart      # the default
 
 The same switch is in the widget's right-click menu. A model you stopped yourself stays stopped until you ask a question or choose one.
 
-A model that is asleep loads again when you ask something. One that could not be loaded is different: `omakai status`, `omakai doctor` and the chat say it is not running and why (its server does not answer, CapyCTL is not started), with what to run. Omakai tries again the next time you ask.
+A model that is asleep loads again when you ask something. One that could not be loaded is different: `omakai status`, `omakai doctor` and the chat say it is not running and why (its server does not answer, Shardio Keystone is not started), with what to run. Omakai tries again the next time you ask.
 
 ## Speed
 

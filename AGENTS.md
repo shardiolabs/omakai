@@ -12,7 +12,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 |---|---|
 | `crates/omakai-proto` | Wire protocol (newline-delimited JSON over a unix socket) and standard paths. No logic. |
 | `crates/omakai-core` | Traits (`ModelClient`, `ModelManager`, `Tool`, `Approver`, `SkillSource`) and `Config`. |
-| `crates/omakai-model` | OpenAI-compatible streaming client; model sources (CapyCTL, Omarchy models, endpoints) and switching. |
+| `crates/omakai-model` | OpenAI-compatible streaming client; model sources (Shardio Keystone, Omarchy models, endpoints) and switching. |
 | `crates/omakai-agent` | The agent loop, prompt building, session store (SQLite), read-ahead. |
 | `crates/omakai-omarchy` | The `omarchy`, `hyprctl` and `shell` tools, the risk policy, desktop context, notifications. |
 | `crates/omakai-skills` | Skill discovery, frontmatter, `load_skill`, scaffolding. |
@@ -25,7 +25,7 @@ Omakai is a local-first assistant for the Omarchy desktop: a per-user daemon (`o
 | `crates/omakai-cli` | The `omakai` binary: commands, one-shot, chat (ratatui), triggers. |
 | `crates/omakai-testkit` | Helpers shared by the tests of the other crates (writing a stub script that can be run at once). Dev-dependency only. |
 | `skills/` | Bundled skills, one directory each with a `SKILL.md`. |
-| `recipes/` | Model recipes that ship with Omakai: a CapyCTL `deployment.yaml` and an `omakai.toml` saying what it needs and how to download it. |
+| `recipes/` | Model recipes that ship with Omakai: a Shardio Keystone `deployment.yaml` and an `omakai.toml` saying what it needs and how to download it. |
 | `shell-plugin/` | The bar widget (Quickshell QML). |
 | `install/` | Installer, uninstaller, service unit, menu and Hyprland snippets, packaging. |
 

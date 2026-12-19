@@ -96,7 +96,7 @@ pub fn approval_mode(mode: omakai_proto::ApprovalMode) -> &'static str {
     match mode {
         omakai_proto::ApprovalMode::Ask => "Mode is ask: Omakai asks before anything that changes your system.",
         omakai_proto::ApprovalMode::Auto => {
-            "Mode is auto: the configured CapyCTL decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
+            "Mode is auto: the configured Shardio Keystone decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
         }
         omakai_proto::ApprovalMode::Yolo => {
             "Mode is yolo: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Switch back with: omakai mode ask"
@@ -381,10 +381,10 @@ pub fn recipe_list(recipes: &[RecipeInfo], all: bool) -> Vec<ListLine> {
     if !recipes.iter().any(usable_now) {
         lines.push(ListLine::plain(format!("No model can be used yet. Set one up with: {MODEL_SETUP}")));
     } else if recipes.iter().any(|r| r.needs_setup.is_some() && (all || r.active || r.unfit_reason.is_none())) {
-        lines.push(ListLine::plain(format!("To use a model that needs CapyCTL, run: {MODEL_SETUP}")));
+        lines.push(ListLine::plain(format!("To use a model that needs Shardio Keystone, run: {MODEL_SETUP}")));
     }
     // Someone who has added a recipe knows where they come from; the others are told.
-    if !recipes.iter().any(|r| r.provider == "capyctl" && matches!(r.source.as_str(), "user" | "community")) {
+    if !recipes.iter().any(|r| r.provider == "keystone" && matches!(r.source.as_str(), "user" | "community")) {
         lines.push(ListLine::plain(format!("Find more models with: {MODEL_BROWSE}")));
     }
     lines
@@ -417,7 +417,7 @@ fn offered_cells(o: &Offered) -> Vec<String> {
     };
     let about = match (&r.unfit_reason, &r.needs_setup) {
         (Some(reason), _) => format!("does not fit: {reason}"),
-        // Without CapyCTL every row would open with the same words: the state says it,
+        // Without Shardio Keystone every row would open with the same words: the state says it,
         // and one line under the table names the command.
         (None, Some(needs)) if !needs.contains("engine") => r.description.clone(),
         (None, Some(needs)) if r.description.is_empty() => needs.clone(),
@@ -441,8 +441,8 @@ pub fn offer_list(offers: &[Offered], all: bool, source: &str, again: &str, note
     let by_name = |r: &RecipeInfo| offers.iter().find(|o| o.info.name == r.name).map(offered_cells).unwrap_or_default();
     let mut lines = vec![ListLine { text: format!("Recipes in {source}. None is measured by Omakai."), dim: true }];
     lines.extend(model_table(&recipes, all, &["  MODEL", "ENGINE", "CONTEXT", "MEMORY", "STATE", "ABOUT"], by_name, &format!("{again} --all")));
-    if recipes.iter().any(|r| r.unfit_reason.is_none() && r.needs_setup.as_deref().is_some_and(|n| n.contains("CapyCTL") && !n.contains("engine"))) {
-        lines.push(ListLine::plain(format!("These need CapyCTL. Set it up with: {MODEL_SETUP}")));
+    if recipes.iter().any(|r| r.unfit_reason.is_none() && r.needs_setup.as_deref().is_some_and(|n| n.contains("Keystone") && !n.contains("engine"))) {
+        lines.push(ListLine::plain(format!("These need Shardio Keystone. Set it up with: {MODEL_SETUP}")));
     }
     lines.extend(notes.iter().cloned().map(ListLine::plain));
     lines.push(ListLine::plain(format!("Add one with: omakai model add {source} <NAME>")));
@@ -723,13 +723,13 @@ mod tests {
 
     #[test]
     fn the_list_has_headings_as_wide_as_its_rows() {
-        let r = RecipeInfo { provider: "capyctl".into(), context_tokens: Some(32768), description: "Fast.".into(), ..named("a-long-model-name") };
+        let r = RecipeInfo { provider: "keystone".into(), context_tokens: Some(32768), description: "Fast.".into(), ..named("a-long-model-name") };
         let lines = recipe_list(&[r], false);
         assert_eq!(
             texts(&lines),
             [
-                "  MODEL              SOURCE   CONTEXT  SPEED  TOOLS  SIZE  STATE       ABOUT",
-                "  a-long-model-name  capyctl  32k      -      -      -     downloaded  Fast.",
+                "  MODEL              SOURCE    CONTEXT  SPEED  TOOLS  SIZE  STATE       ABOUT",
+                "  a-long-model-name  keystone  32k      -      -      -     downloaded  Fast.",
                 "Find more models with: omakai model browse"
             ]
         );
@@ -741,7 +741,7 @@ mod tests {
         let rows = [
             RecipeInfo { unfit_reason: Some("too big".into()), ..named("a-unfit") },
             RecipeInfo { downloaded: false, ..named("b-to-download") },
-            RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..named("c-waiting") },
+            RecipeInfo { needs_setup: Some("needs Shardio Keystone, which is not installed".into()), ..named("c-waiting") },
             named("e-ready"),
             named("d-ready"),
             RecipeInfo { recommended: true, downloaded: false, ..named("y-recommended") },
@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn a_model_that_needs_setup_says_so_and_the_list_names_the_command() {
         let waiting = RecipeInfo {
-            needs_setup: Some("needs CapyCTL, which is not installed".into()),
+            needs_setup: Some("needs Shardio Keystone, which is not installed".into()),
             recommended: true,
             downloaded: false,
             description: "Quick.".into(),
@@ -793,9 +793,9 @@ mod tests {
             texts(&lines),
             [
                 "  MODEL    SOURCE  CONTEXT  SPEED  TOOLS  SIZE  STATE        ABOUT",
-                "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs CapyCTL, which is not installed. Quick.",
+                "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs Shardio Keystone, which is not installed. Quick.",
                 "  inkling  -       -        -      -      -     downloaded",
-                "To use a model that needs CapyCTL, run: omakai model setup",
+                "To use a model that needs Shardio Keystone, run: omakai model setup",
                 "Find more models with: omakai model browse",
             ]
         );
@@ -810,22 +810,22 @@ mod tests {
     #[test]
     fn where_more_models_come_from_is_said_until_one_was_added() {
         let last = |rows: &[RecipeInfo]| recipe_list(rows, false).last().map(|l| l.text.clone()).unwrap_or_default();
-        let shipped = RecipeInfo { provider: "capyctl".into(), source: "shipped".into(), ..named("qwen") };
+        let shipped = RecipeInfo { provider: "keystone".into(), source: "shipped".into(), ..named("qwen") };
         assert_eq!(last(std::slice::from_ref(&shipped)), "Find more models with: omakai model browse");
         // Omarchy's models and endpoints are not recipes someone went looking for.
         let omarchy = RecipeInfo { provider: "omarchy".into(), source: "omarchy".into(), ..named("local") };
         assert_eq!(last(&[shipped.clone(), omarchy]), "Find more models with: omakai model browse");
         for source in ["community", "user"] {
-            let added = RecipeInfo { provider: "capyctl".into(), source: source.into(), ..named("gemma") };
+            let added = RecipeInfo { provider: "keystone".into(), source: source.into(), ..named("gemma") };
             assert!(!last(&[shipped.clone(), added]).contains("browse"), "{source}");
         }
     }
 
     #[test]
     fn offers_use_the_table_and_order_of_the_model_list() {
-        let info = |name: &str| RecipeInfo { provider: "capyctl".into(), source: "community".into(), ..named(name) };
+        let info = |name: &str| RecipeInfo { provider: "keystone".into(), source: "community".into(), ..named(name) };
         let fits = RecipeInfo { context_tokens: Some(32768), gpu_mib: Some(6656), ram_mib: Some(16384), description: "Small.".into(), ..info("b-fits") };
-        let engine = RecipeInfo { downloaded: false, needs_setup: Some("needs the engine `vllm`, which is not registered with CapyCTL".into()), ..info("a-needs-engine") };
+        let engine = RecipeInfo { downloaded: false, needs_setup: Some("needs the engine `vllm`, which is not registered with Shardio Keystone".into()), ..info("a-needs-engine") };
         let big = RecipeInfo { unfit_reason: Some("needs 24 GB".into()), ..info("c-big") };
         let had = RecipeInfo { gpu_mib: Some(512), ..info("d-had") };
         let offers = |rows: &'static [RecipeInfo]| -> Vec<Offered<'static>> {
@@ -841,7 +841,7 @@ mod tests {
                 "  MODEL           ENGINE    CONTEXT  MEMORY                 STATE         ABOUT",
                 "  b-fits          llamacpp  32k      6.5 GB GPU, 16 GB RAM  can be added  Small.",
                 "  d-had           llamacpp  -        512 MB GPU             in your list",
-                "  a-needs-engine  vllm      -        not stated             needs engine  needs the engine `vllm`, which is not registered with CapyCTL",
+                "  a-needs-engine  vllm      -        not stated             needs engine  needs the engine `vllm`, which is not registered with Shardio Keystone",
                 "1 more does not fit this machine. See it with: omakai model browse URL --engine x --all",
                 "A note.",
                 "Add one with: omakai model add URL <NAME>",
@@ -854,11 +854,11 @@ mod tests {
         assert_eq!(lines[5], ListLine { text: "  c-big           llamacpp  -        not stated             does not fit  does not fit: needs 24 GB".into(), dim: true });
         assert_eq!(lines[6].text, "Add one with: omakai model add URL <NAME>");
 
-        // Without CapyCTL the command that sets it up is named once.
+        // Without Shardio Keystone the command that sets it up is named once.
         let waiting: &'static [RecipeInfo] =
-            Vec::leak(vec![RecipeInfo { downloaded: false, needs_setup: Some("needs CapyCTL, which is not installed".into()), ..info("w") }]);
+            Vec::leak(vec![RecipeInfo { downloaded: false, needs_setup: Some("needs Shardio Keystone, which is not installed".into()), ..info("w") }]);
         let lines = offer_list(&offers(waiting), false, "URL", "omakai model browse URL", &[]);
-        assert_eq!(texts(&lines)[2..], ["  w      llamacpp  -        not stated  needs setup", "These need CapyCTL. Set it up with: omakai model setup", "Add one with: omakai model add URL <NAME>"]);
+        assert_eq!(texts(&lines)[2..], ["  w      llamacpp  -        not stated  needs setup", "These need Shardio Keystone. Set it up with: omakai model setup", "Add one with: omakai model add URL <NAME>"]);
 
         assert_eq!(texts(&offer_list(&[], false, "URL", "omakai model browse URL --match x", &[])), ["No recipe in URL matches. See them all with: omakai model browse URL"]);
     }

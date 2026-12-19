@@ -132,11 +132,11 @@ mod tests {
 
     #[test]
     fn the_list_is_in_the_order_model_list_prints_with_what_does_not_fit_last() {
-        let waiting = RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), recommended: true, ..recipe("w", false, false) };
+        let waiting = RecipeInfo { needs_setup: Some("needs Shardio Keystone, which is not installed".into()), recommended: true, ..recipe("w", false, false) };
         let ready = RecipeInfo { downloaded: true, ..recipe("r", false, false) };
         let p = Picker::new(vec![recipe("big", false, true), recipe("a", false, false), ready, waiting]);
         assert_eq!(p.recipes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["w", "r", "a", "big"]);
-        // A model that waits for CapyCTL can be chosen: the daemon answers with what to run.
+        // A model that waits for Shardio Keystone can be chosen: the daemon answers with what to run.
         assert_eq!(selected(&p), "w");
         assert!(p.can_choose());
     }

@@ -12,7 +12,7 @@ use omakai_proto::{
 };
 use omakai_core::{Agreement, Config};
 use omakai_model::browse::{self, Machine};
-use omakai_model::capyctl::Capyctl;
+use omakai_model::keystone::Keystone;
 use omakai_model::recipe::{CustomEngine, Dirs, Recipe, discover};
 use serde::Serialize;
 
@@ -146,7 +146,7 @@ async fn model_browse(source: Option<String>, engine: Option<String>, text: Opti
     }
     notes.extend(checkout.note);
     if found.offers.is_empty() {
-        say(&format!("No recipe found in {source}: a recipe is a directory with a CapyCTL deployment.yaml, at most three directories down."));
+        say(&format!("No recipe found in {source}: a recipe is a directory with a Shardio Keystone deployment.yaml, at most three directories down."));
         notes.iter().for_each(|n| say(n));
         return Ok(());
     }
@@ -194,7 +194,7 @@ async fn model_remove(name: String) -> Result<()> {
     };
     let in_use = running.unwrap_or_else(|| omakai_model::preferred_recipe(&config, &dirs));
     let dir = browse::remove(&dirs, &config, &name, in_use.as_deref())?;
-    say(&format!("Removed {} ({}). Model files it downloaded are left where they are.", name.strip_prefix("capyctl:").unwrap_or(&name), dir.display()));
+    say(&format!("Removed {} ({}). Model files it downloaded are left where they are.", name.strip_prefix("keystone:").or_else(|| name.strip_prefix("capyctl:")).unwrap_or(&name), dir.display()));
     Ok(())
 }
 
@@ -212,7 +212,7 @@ fn says_yes(answer: &str) -> bool {
 }
 
 /// What is asked before a custom engine from a recipe that did not ship with Omakai is
-/// registered with CapyCTL. The manifest is shown whole, without control characters.
+/// registered with Shardio Keystone. The manifest is shown whole, without control characters.
 fn engine_question(recipe: &Recipe, engine: &CustomEngine) -> String {
     let manifest: String = engine
         .text
@@ -220,7 +220,7 @@ fn engine_question(recipe: &Recipe, engine: &CustomEngine) -> String {
         .map(|line| format!("    {}\n", line.chars().filter(|c| !c.is_control()).collect::<String>()))
         .collect();
     format!(
-        "{name} brings its own engine. Its recipe did not ship with Omakai. CapyCTL would register it and run it as you:\n\n  engine:   {engine_name}\n  program:  {program}\n  manifest: {path}\n\n{manifest}\nRead the program path and the arguments before you agree.\nRegister this engine? [y/N] ",
+        "{name} brings its own engine. Its recipe did not ship with Omakai. Shardio Keystone would register it and run it as you:\n\n  engine:   {engine_name}\n  program:  {program}\n  manifest: {path}\n\n{manifest}\nRead the program path and the arguments before you agree.\nRegister this engine? [y/N] ",
         name = recipe.name,
         engine_name = engine.name,
         program = engine.executable,
@@ -244,17 +244,17 @@ fn ask_yes(question: &str, refusal: String) -> Result<()> {
 
 /// What the person agrees to for `name`, when its recipe did not ship with Omakai and
 /// brings a download command for a model that is not there yet, or a custom engine for a
-/// deployment CapyCTL does not have yet. Asked here because only a terminal can show it
+/// deployment Shardio Keystone does not have yet. Asked here because only a terminal can show it
 /// and take the answer; anywhere else the switch is refused, and the daemon refuses it
 /// too if it is sent without the agreement.
 async fn agree_to_recipe(name: &str) -> Result<Agreement> {
     let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
-    let plain = name.strip_prefix("capyctl:").unwrap_or(name);
+    let plain = name.strip_prefix("keystone:").or_else(|| name.strip_prefix("capyctl:")).unwrap_or(name);
     let Some(recipe) = discover(&dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == plain) else { return Ok(Agreement::default()) };
     let mut agreed = Agreement::default();
     // A manifest that cannot be read is the daemon's to report, when the engine is needed.
     if let Ok(Some(engine)) = recipe.unread_engine() {
-        let deployed = Capyctl::new(&config.capyctl).list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+        let deployed = Keystone::new(&config.keystone).list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
         if !deployed {
             ask_yes(&engine_question(&recipe, &engine), recipe.engine_refusal(&engine))?;
             agreed.engine = Some(engine.digest);
@@ -676,7 +676,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else if auto {
-                "With --auto, the configured CapyCTL decision model decides which changes run automatically and which ask in the chat."
+                "With --auto, the configured Shardio Keystone decision model decides which changes run automatically and which ask in the chat."
             } else {
                 "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
@@ -1331,15 +1331,15 @@ pub fn daemon(action: DaemonCmd) -> Result<i32> {
     Ok(if status.success() { 0 } else { 1 })
 }
 
-/// How long the doctor waits for CapyCTL to say whether its server is up.
-const CAPYCTL_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the doctor waits for Shardio Keystone to say whether its server is up.
+const KEYSTONE_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether the CapyCTL at `path` has its server running. The doctor asks CapyCTL itself,
-/// not the daemon, so the answer is there when the daemon is down too. Only CapyCTL
+/// Whether the Shardio Keystone at `path` has its server running. The doctor asks Shardio Keystone itself,
+/// not the daemon, so the answer is there when the daemon is down too. Only Shardio Keystone
 /// saying so counts as down: one that is slow or answers something else is not accused.
-async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
+async fn keystone_server_is_down(path: &std::path::Path) -> bool {
     let asked = tokio::process::Command::new(path).args(["list", "deployments", "--json"]).stdin(Stdio::null()).kill_on_drop(true).output();
-    match tokio::time::timeout(CAPYCTL_ANSWER, asked).await {
+    match tokio::time::timeout(KEYSTONE_ANSWER, asked).await {
         Ok(Ok(out)) if !out.status.success() => [&out.stdout, &out.stderr].iter().any(|text| String::from_utf8_lossy(text).contains("management_unavailable")),
         _ => false,
     }
@@ -1347,7 +1347,7 @@ async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
 
 /// Check what Omakai needs. Only an unreachable daemon is a failure; the rest is advice.
 pub async fn doctor() -> Result<i32> {
-    let row = |ok: bool, name: &str, text: &str| say(&format!("{}  {name:<8} {text}", if ok { "ok" } else { "--" }));
+    let row = |ok: bool, name: &str, text: &str| say(&format!("{}  {name:<8}  {text}", if ok { "ok" } else { "--" }));
     let mut client = Client::connect().await;
     let status = match &mut client {
         Ok(client) => match client.call(Call::Status).await {
@@ -1405,22 +1405,22 @@ pub async fn doctor() -> Result<i32> {
         let (ok, text) = render::context_room(m.context_tokens, fixed);
         row(ok, "context", &text);
     }
-    match find_in_path("capyctl") {
+    match find_in_path("keystone") {
         None => row(
             false,
-            "capyctl",
+            "keystone",
             &format!("not found on PATH. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it", render::MODEL_SETUP),
         ),
-        Some(path) if capyctl_server_is_down(&path).await => row(
+        Some(path) if keystone_server_is_down(&path).await => row(
             false,
-            "capyctl",
+            "keystone",
             &format!(
-                "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now capyctl-standalone)",
+                "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now keystone-standalone)",
                 path.display(),
                 render::MODEL_SETUP
             ),
         ),
-        Some(path) => row(true, "capyctl", &path.display().to_string()),
+        Some(path) => row(true, "keystone", &path.display().to_string()),
     }
     match find_in_path("omarchy") {
         Some(path) => row(true, "omarchy", &path.display().to_string()),
