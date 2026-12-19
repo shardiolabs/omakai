@@ -444,6 +444,8 @@ pub async fn build(config: Config) -> Result<Built> {
             })
         }));
     }
+    browser.set_mode_provider(Arc::new(DaemonModeProvider(Arc::downgrade(&daemon))));
+    browser.set_approval_provider(Arc::new(DaemonApprovalProvider(hub.clone())));
     Ok(Built { daemon, mcp, hub, browser, computer, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
@@ -601,6 +603,58 @@ impl omakai_browser::ArtifactProvider for SpacesArtifactProvider {
             }
         }
         self.0.diff_artifact(space, file, None, None).ok()
+    }
+}
+
+struct DaemonModeProvider(std::sync::Weak<Daemon>);
+
+impl omakai_browser::ModeProvider for DaemonModeProvider {
+    fn approval_mode(&self, channel: &str, may_control: bool) -> String {
+        let Some(daemon) = self.0.upgrade() else {
+            return if may_control { "ask".into() } else { "read-only".into() };
+        };
+        daemon.web_approval_mode(channel, may_control)
+    }
+
+    fn set_approval_mode(&self, channel: &str, may_control: bool, mode: &str) -> std::result::Result<String, String> {
+        let Some(daemon) = self.0.upgrade() else {
+            return Err("Daemon is shutting down.".into());
+        };
+        daemon
+            .set_web_approval_mode(Some(channel), may_control, mode)
+            .map(|m| m.as_str().to_string())
+    }
+}
+
+struct DaemonApprovalProvider(Arc<Hub>);
+
+impl omakai_browser::ApprovalProvider for DaemonApprovalProvider {
+    fn pending_approvals(&self, owner: &str) -> Vec<omakai_browser::LiveApproval> {
+        self.0
+            .pending_approvals_for_channel(owner)
+            .into_iter()
+            .map(|a| {
+                let allow_always = !a.always_ask || a.site.is_some();
+                omakai_browser::LiveApproval {
+                    id: a.id,
+                    tool: a.tool,
+                    summary: a.summary,
+                    reason: a.reason,
+                    always_ask: a.always_ask,
+                    allow_always,
+                    site: a.site,
+                }
+            })
+            .collect()
+    }
+
+    fn resolve_approval(
+        &self,
+        owner: &str,
+        id: &str,
+        decision: omakai_proto::Decision,
+    ) -> std::result::Result<(), String> {
+        self.0.resolve_for_channel(owner, id, decision)
     }
 }
 
