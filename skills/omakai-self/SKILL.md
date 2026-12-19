@@ -27,7 +27,7 @@ shell: omakai doctor
 
 Give these to the user instead. Say what each one does.
 
-- `omakai model use <recipe>`, `omakai model stop`, `omakai daemon restart`, `omakai daemon stop`: they stop the model that is writing this answer.
+- `omakai model use <recipe>`, `omakai model stop`, `omakai daemon restart`, `omakai daemon stop`: they stop the model that is writing this answer. To switch the model, call `load_skill` with `local-models` and use `model__use`.
 - `omakai` and `omakai model` with nothing after them: they open a screen that waits for keys.
 - `omakai "some text"`: that would start a second conversation with yourself.
 

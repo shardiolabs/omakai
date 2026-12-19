@@ -201,6 +201,16 @@ omakai model stop            # unload
 
 A switch stops the running local model, waits until its memory is really free, starts the new one and checks that it can call tools. If the new model fails, the previous one comes back. When two sources have a model of the same name, use `source:name`.
 
+## Ask Omakai to do it
+
+You can also ask in plain words: "which models fit this machine?", "find me a smaller model for my 8 GB GPU", "add gemma4-26b-8gib-8x16k", "make a recipe for unsloth/Qwen3-8B-GGUF", "switch to qwen4-35b-a3b-8gib". The `local-models` skill teaches the model to use its built-in tools for this: `model__list` and `capyctl__status` to look, `recipe__browse` to search the recipe repository, `recipe__add` to add recipes by name, `recipe__hf_files` and `recipe__create` to write a recipe, and `model__use` to switch.
+
+- **Looking asks nothing.** What comes from a repository or from Hugging Face is treated as text written by someone else.
+- **Adding, writing and switching ask you,** like any change. `auto` mode never answers for you here, and none of them runs in a trigger or a read-only channel. The question names the recipe, where it comes from, how much it downloads, and whether Omakai measured it.
+- **A switch happens after the answer.** The model that asked finishes its answer first; then the switch runs, once no other conversation is using the model, and rolls back if the new model cannot call tools. A switch that works is followed by one more turn in the same conversation, on the new model, so a request like "switch to X and then summarize this file" is carried on: in the chat you see it when you open the conversation again (`omakai -c`), in a channel it arrives as a message. A switch that fails is told: in a channel as a message, at the desktop at the start of your next message in that conversation. That turn cannot ask for another switch. `omakai status` shows the model in use at any time.
+- **What needs your agreement in a terminal stays there.** A recipe from elsewhere with its own download command or engine is refused with the `omakai model use <name>` command to run, as above.
+- **A recipe Omakai writes is not measured.** It is a llama.cpp deployment for one GGUF file on Hugging Face, pinned to a commit, which CapyCTL downloads the first time it starts. It goes into `~/.config/omakai/recipes/<name>/`, never replaces a recipe that is there, brings no download command and no custom engine, and gives llama-server only performance options (batch sizes, flash attention, sampling, cache types, reasoning, threads); anything that changes where the server listens, what it loads or what it runs is refused. Its memory comes from a rule, not a measurement: the GPU budget is its memory less 1 GiB; a model whose weights, about 1 GiB of cache per 32k tokens and 1 GiB of buffers fit goes on the GPU whole; a mixture-of-experts model that does not fit keeps its experts in RAM (`--n-cpu-moe`); anything else is refused with the numbers. Omakai never suggests or starts such a recipe by itself. When CapyCTL can check a deployment offline (`capyctl validate config`), the recipe is checked before it is kept.
+
 ## Endpoints
 
 ```

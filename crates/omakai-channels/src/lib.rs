@@ -256,6 +256,22 @@ pub trait Host: Send + Sync {
     /// starts fresh, or too long a silence): what was kept for that session alone, such as
     /// a secret entered "for this session only", goes now.
     fn session_ended(&self, _session: &str) {}
+    /// A turn of `channel` in `session` ended well. When it asked for a model switch, this
+    /// waits for the switch, which runs once no turn holds the model, and says what the
+    /// chat gets next. `None` at once when no switch was asked for.
+    async fn after_turn(&self, _channel: &str, _session: &str) -> Option<AfterTurn> {
+        None
+    }
+}
+
+/// What follows a turn that asked for a model switch, once the switch is over.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterTurn {
+    /// The new model runs: start one more turn with this message, as any of the channel's
+    /// turns, so the work goes on with the channel's own mode.
+    Continue(String),
+    /// The switch did not happen: say this in the chat.
+    Tell(String),
 }
 
 /// Format a menu for text-only channels such as WhatsApp.

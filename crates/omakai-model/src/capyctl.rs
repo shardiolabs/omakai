@@ -154,6 +154,35 @@ impl Capyctl {
         parse_engines(&out.stdout)
     }
 
+    /// The first line `capyctl --version` prints, or `None` when it cannot be run or says
+    /// nothing. Asked without `--config`: the version is not a question for the server.
+    pub async fn version(&self) -> Option<String> {
+        let (code, stdout, _) = run_command(&self.binary, &["--version"], &[], LOOK_TIMEOUT, "", "").await.ok()?;
+        let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+        (code == Some(0)).then(|| crate::recipe::printable(line))
+    }
+
+    /// Check a deployment file offline (`capyctl validate config --file`), before it is
+    /// written where recipes are found. `Ok(None)` when it is valid or this CapyCTL has no
+    /// such check (an older or missing one): not knowing rules nothing out. `Ok(Some(why))`
+    /// when CapyCTL read the file and refused it.
+    pub async fn validate(&self, file: &std::path::Path) -> Result<Option<String>> {
+        let file = file.to_string_lossy();
+        let out = match self.run(&["validate", "config", "--file", &file], LOOK_TIMEOUT).await {
+            Ok(out) => out,
+            Err(_) => return Ok(None),
+        };
+        if out.ok() {
+            return Ok(None);
+        }
+        // A command line parser's words for a subcommand it does not have.
+        let unknown = ["unrecognized subcommand", "unexpected argument", "unknown command", "invalid subcommand"];
+        if unknown.iter().any(|u| out.mentions(u)) {
+            return Ok(None);
+        }
+        Ok(Some(out.said()))
+    }
+
     pub async fn list(&self) -> Result<Vec<Deployment>> {
         let out = self.run(&["list", "deployments", "--json"], Duration::from_secs(30)).await?;
         if !out.ok() {

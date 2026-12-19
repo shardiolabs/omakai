@@ -51,7 +51,7 @@ omakai doctor                     check the setup
 
 - [Install and remove](docs/install.md)
 - [Using Omakai](docs/usage.md): chat, approvals, auto mode, yolo, sessions
-- [Models](docs/models.md): sources, switching, sleeping and speed
+- [Models](docs/models.md): sources, switching, sleeping and speed; ask Omakai to find, add, write or switch to a model
 - [Skills](docs/skills.md): what ships, and teaching it new ones
 - [Spaces and Artifacts](docs/spaces.md): persistent workspaces, versioned artifacts, and the preview panel
 - [Triggers](docs/triggers.md): chores on a schedule
