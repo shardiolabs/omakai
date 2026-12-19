@@ -1664,7 +1664,7 @@ fn cap(output: ToolOutput, max_bytes: usize) -> ToolOutput {
         tail += 1;
     }
     let content = format!("{}\n[... {} bytes cut ...]\n{}", &text[..head], tail - head, &text[tail..]);
-    ToolOutput { content, is_error: output.is_error, untrusted: output.untrusted }
+    ToolOutput { content, is_error: output.is_error, untrusted: output.untrusted, images: output.images }
 }
 
 fn preview(text: &str) -> String {

@@ -315,7 +315,7 @@ impl McpTool {
                     RpcResult::Ok(result) => {
                         let is_error = result.is_error.unwrap_or(false);
                         let content = cap(&flatten(&result), self.output_bytes);
-                        CallOutcome::Done(ToolOutput { content, is_error, untrusted: true })
+                        CallOutcome::Done(ToolOutput { content, is_error, untrusted: true, images: Vec::new() })
                     }
                 }
             }
@@ -333,7 +333,7 @@ impl McpTool {
                     RpcResult::TimedOut | RpcResult::Err(_) => Vec::new(),
                 };
                 let content = cap(&format_resources(&resources, &templates), self.output_bytes);
-                CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true })
+                CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true, images: Vec::new() })
             }
             McpToolKind::ReadResource => {
                 let Some(uri) = args.as_object().and_then(|m| m.get("uri")).and_then(Value::as_str) else {
@@ -349,7 +349,7 @@ impl McpTool {
                     RpcResult::Err(e) => CallOutcome::Error(e),
                     RpcResult::Ok(result) => {
                         let content = cap(&format_read_resource(&result), self.output_bytes);
-                        CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true })
+                        CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true, images: Vec::new() })
                     }
                 }
             }
@@ -359,7 +359,7 @@ impl McpTool {
                 RpcResult::Err(e) => CallOutcome::Error(e),
                 RpcResult::Ok(prompts) => {
                     let content = cap(&format_prompts(&prompts), self.output_bytes);
-                    CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true })
+                    CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true, images: Vec::new() })
                 }
             },
             McpToolKind::GetPrompt => {
@@ -398,7 +398,7 @@ impl McpTool {
                     RpcResult::Err(e) => CallOutcome::Error(e),
                     RpcResult::Ok(result) => {
                         let content = cap(&format_prompt_result(&result), self.output_bytes);
-                        CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true })
+                        CallOutcome::Done(ToolOutput { content, is_error: false, untrusted: true, images: Vec::new() })
                     }
                 }
             }

@@ -604,7 +604,7 @@ impl Tool for VaultExecTool {
             scrubbed = redact_secret(&scrubbed, &valid.entry, secret);
         }
         let capped = omakai_omarchy::run::cap_output(&scrubbed, output_cap);
-        ToolOutput { content: capped, is_error, untrusted: true }
+        ToolOutput { content: capped, is_error, untrusted: true, images: Vec::new() }
     }
 }
 

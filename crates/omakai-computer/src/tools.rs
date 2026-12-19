@@ -1,0 +1,2522 @@
+//! Deferred `computer__*` tools, [`OverlaySink`], and [`ComputerHost`] (`ToolProvider`).
+
+use crate::a11y::{
+    A11yBackend, A11yElement, A11ySnapshot, AtSpi2Backend, element_center_to_abs,
+    format_snapshot_for_model, sanitize_snapshot,
+};
+use crate::capture::{
+    self, CaptureRect, CapturedScreen, DEFAULT_CROP_QUALITY, DEFAULT_SCREENSHOT_QUALITY,
+    DesktopState, OverlayRect, WindowInfo, crop_region_bounds, desktop_bounds,
+    normalized_box_to_rect, normalized_to_abs, render_crop_512, select_monitor,
+    validate_window_address, window_monitor_bounds,
+};
+use crate::keyboard::{self, KeyCombo, parse_key_combo, validate_type_text};
+use crate::wayland::{
+    self, AbsPoint, CursorSampler, INTERFERENCE_ERROR_MSG, InterferenceGuard, MouseButton,
+    StopToken,
+};
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use omakai_core::config::{ComputerConfig, PointerSpeed};
+use omakai_core::image::load_image_bytes;
+use omakai_core::{
+    CancellationToken, Config, RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
+    excerpt,
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Refusal message returned when an agent-initiated pointer target lands on Omakai's own
+/// desktop overlay, capsule, or approval surface.
+pub const OWN_OVERLAY_ERROR_MSG: &str =
+    "Refused: target falls on Omakai's own desktop overlay. Target the underlying application instead.";
+
+/// Refusal message returned when an agent attempts desktop input while any approval or secret
+/// prompt is waiting for the user (prevents another session from clicking Allow/Always or typing
+/// Return into an approval dialog or bar popup).
+pub const APPROVAL_PENDING_ERROR_MSG: &str =
+    "Desktop input is blocked while an approval or secret prompt is waiting for the user.";
+
+/// Default settle delay after emitting `OverlaySignal::CaptureHide(true)` before invoking `grim`
+/// for model-facing screenshots/crops, giving Quickshell time to hide the layer surface.
+pub const CAPTURE_HIDE_SETTLE_DELAY: Duration = Duration::from_millis(65);
+
+/// One numbered marker spec emitted by `computer__annotate` in normalized `0..1000` coordinates.
+/// Strictly numeric/geometric: markers never carry text, HTML, or custom styling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayMarkerSpec {
+    pub index: u32,
+    pub x: f64,
+    pub y: f64,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+/// Overlay lifecycle signals emitted around screenshots, Show-Me guidance, and pointer actions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlaySignal {
+    Acting {
+        x: f64,
+        y: f64,
+        from_x: Option<f64>,
+        from_y: Option<f64>,
+        label: String,
+        app: Option<String>,
+    },
+    ShowMe {
+        markers: Vec<OverlayMarkerSpec>,
+        label: Option<String>,
+        clear_after_secs: u64,
+    },
+    CaptureHide(bool),
+    Clear,
+}
+
+/// Sink for optional desktop overlay feedback during computer-use actions.
+pub trait OverlaySink: Send + Sync {
+    fn emit(&self, signal: OverlaySignal);
+}
+
+struct NoopOverlaySink;
+
+impl OverlaySink for NoopOverlaySink {
+    fn emit(&self, _signal: OverlaySignal) {}
+}
+
+/// Drop guard that emits `CaptureHide(true)` on enter and ALWAYS restores `CaptureHide(false)` on exit.
+struct CaptureHideGuard {
+    sink: Arc<dyn OverlaySink>,
+}
+
+impl CaptureHideGuard {
+    fn enter(sink: Arc<dyn OverlaySink>) -> Self {
+        sink.emit(OverlaySignal::CaptureHide(true));
+        Self { sink }
+    }
+}
+
+impl Drop for CaptureHideGuard {
+    fn drop(&mut self) {
+        self.sink.emit(OverlaySignal::CaptureHide(false));
+    }
+}
+
+/// Drop guard that emits `Acting { .. }` before a pointer action and ALWAYS emits `Clear` on exit.
+struct ActingGuard {
+    sink: Arc<dyn OverlaySink>,
+}
+
+impl ActingGuard {
+    fn enter(
+        sink: Arc<dyn OverlaySink>,
+        x: f64,
+        y: f64,
+        from_x: Option<f64>,
+        from_y: Option<f64>,
+        label: String,
+        app: Option<String>,
+    ) -> Self {
+        sink.emit(OverlaySignal::Acting { x, y, from_x, from_y, label, app });
+        Self { sink }
+    }
+}
+
+impl Drop for ActingGuard {
+    fn drop(&mut self) {
+        self.sink.emit(OverlaySignal::Clear);
+    }
+}
+
+/// Drop guard that scopes `InterferenceGuard`'s virtual-cursor baseline to one active
+/// mutating action: re-baselines on entry and always clears back to `None` on exit
+/// (including error, cancel, or drop) so normal user mouse movement between actions never
+/// false-trips the interference guard.
+struct InterferenceScope {
+    last_virtual: Arc<Mutex<Option<(f64, f64)>>>,
+}
+
+impl InterferenceScope {
+    fn enter(last_virtual: Arc<Mutex<Option<(f64, f64)>>>, baseline: Option<(f64, f64)>) -> Self {
+        let scope = Self { last_virtual };
+        scope.rebaseline(baseline);
+        scope
+    }
+
+    fn rebaseline(&self, baseline: Option<(f64, f64)>) {
+        if let Ok(mut guard) = self.last_virtual.lock() {
+            *guard = baseline.filter(|(x, y)| x.is_finite() && y.is_finite());
+        }
+    }
+}
+
+impl Drop for InterferenceScope {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.last_virtual.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Backend interface for desktop observation and input injection.
+/// Production uses [`WaylandBackend`]; unit tests inject a fake backend.
+#[async_trait]
+pub trait ComputerBackend: Send + Sync {
+    async fn desktop_state(&self) -> Result<DesktopState>;
+    async fn own_overlay_rects(&self) -> Result<Vec<OverlayRect>> {
+        Ok(Vec::new())
+    }
+    async fn capture_jpeg(&self, monitor: Option<&str>, max_width: u32, quality: u8) -> Result<CapturedScreen>;
+    async fn capture_region_jpeg(
+        &self,
+        rect: CaptureRect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedScreen> {
+        let _ = rect;
+        self.capture_jpeg(None, max_width, quality).await
+    }
+    async fn focus_window(&self, address: &str) -> Result<()>;
+    async fn pointer_move(&self, pt: AbsPoint, origin: (f64, f64), stop: StopToken) -> Result<()>;
+    async fn pointer_click(
+        &self,
+        pt: AbsPoint,
+        origin: (f64, f64),
+        button: MouseButton,
+        double: bool,
+        stop: StopToken,
+    ) -> Result<()>;
+    async fn pointer_drag(
+        &self,
+        from: AbsPoint,
+        to: AbsPoint,
+        origin: (f64, f64),
+        button: MouseButton,
+        stop: StopToken,
+    ) -> Result<()>;
+    async fn pointer_scroll(
+        &self,
+        pt: AbsPoint,
+        origin: (f64, f64),
+        dx: f64,
+        dy: f64,
+        stop: StopToken,
+    ) -> Result<()>;
+    async fn send_text(&self, text: &str, stop: StopToken) -> Result<()>;
+    async fn send_key(&self, combo: &KeyCombo, stop: StopToken) -> Result<()>;
+}
+
+/// Real Wayland/Hyprland backend (`grim` + `hyprctl` + `zwlr_virtual_pointer_v1` + `wtype`).
+pub struct WaylandBackend {
+    speed: PointerSpeed,
+}
+
+impl WaylandBackend {
+    pub fn new(speed: PointerSpeed) -> Self {
+        Self { speed }
+    }
+
+    async fn cursor_origin(
+        &self,
+        origin: (f64, f64),
+        extent_x: u32,
+        extent_y: u32,
+        stop: &StopToken,
+    ) -> Result<Option<AbsPoint>> {
+        stop.check()?;
+        if self.speed == PointerSpeed::Instant {
+            return Ok(None);
+        }
+        let pos = tokio::select! {
+            biased;
+            _ = stop.wait_stopped() => {
+                stop.check()?;
+                return Ok(None);
+            }
+            pos = capture::query_cursor_pos(origin.0, origin.1, extent_x, extent_y) => pos,
+        };
+        stop.check()?;
+        Ok(pos)
+    }
+}
+
+#[async_trait]
+impl ComputerBackend for WaylandBackend {
+    async fn desktop_state(&self) -> Result<DesktopState> {
+        capture::query_desktop_state().await
+    }
+
+    async fn own_overlay_rects(&self) -> Result<Vec<OverlayRect>> {
+        capture::query_own_overlay_rects().await
+    }
+
+    async fn capture_jpeg(&self, monitor: Option<&str>, max_width: u32, quality: u8) -> Result<CapturedScreen> {
+        capture::capture_jpeg(monitor, max_width, quality).await
+    }
+
+    async fn capture_region_jpeg(
+        &self,
+        rect: CaptureRect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedScreen> {
+        capture::capture_region_jpeg(rect, max_width, quality).await
+    }
+
+    async fn focus_window(&self, address: &str) -> Result<()> {
+        capture::focus_window(address).await
+    }
+
+    async fn pointer_move(&self, pt: AbsPoint, origin: (f64, f64), stop: StopToken) -> Result<()> {
+        let from = self.cursor_origin(origin, pt.extent_x, pt.extent_y, &stop).await?;
+        wayland::pointer_move(from, pt, origin, self.speed, stop).await
+    }
+
+    async fn pointer_click(
+        &self,
+        pt: AbsPoint,
+        origin: (f64, f64),
+        button: MouseButton,
+        double: bool,
+        stop: StopToken,
+    ) -> Result<()> {
+        let from = self.cursor_origin(origin, pt.extent_x, pt.extent_y, &stop).await?;
+        wayland::pointer_click(from, pt, origin, button, double, self.speed, stop).await
+    }
+
+    async fn pointer_drag(
+        &self,
+        from: AbsPoint,
+        to: AbsPoint,
+        origin: (f64, f64),
+        button: MouseButton,
+        stop: StopToken,
+    ) -> Result<()> {
+        let cursor = self.cursor_origin(origin, from.extent_x, from.extent_y, &stop).await?;
+        wayland::pointer_drag(cursor, from, to, origin, button, self.speed, stop).await
+    }
+
+    async fn pointer_scroll(
+        &self,
+        pt: AbsPoint,
+        origin: (f64, f64),
+        dx: f64,
+        dy: f64,
+        stop: StopToken,
+    ) -> Result<()> {
+        let from = self.cursor_origin(origin, pt.extent_x, pt.extent_y, &stop).await?;
+        wayland::pointer_scroll(from, pt, origin, dx, dy, self.speed, stop).await
+    }
+
+    async fn send_text(&self, text: &str, stop: StopToken) -> Result<()> {
+        keyboard::send_text(text, self.speed, &stop).await
+    }
+
+    async fn send_key(&self, combo: &KeyCombo, stop: StopToken) -> Result<()> {
+        keyboard::send_key(combo, &stop).await
+    }
+}
+
+/// Shared state for computer-use configuration, backend, emergency pause, AT-SPI2 snapshot cache,
+/// physical mouse interference tracking, overlay hook, and last-known window label.
+struct ComputerInner {
+    config: ComputerConfig,
+    backend: Arc<dyn ComputerBackend>,
+    a11y: RwLock<Arc<dyn A11yBackend>>,
+    overlay: RwLock<Arc<dyn OverlaySink>>,
+    capture_hide_settle: RwLock<Duration>,
+    cursor_sampler: RwLock<CursorSampler>,
+    last_virtual: Arc<Mutex<Option<(f64, f64)>>>,
+    last_overlay_pos: Mutex<Option<(f64, f64)>>,
+    interference_triggered: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    approval_pending: Arc<AtomicBool>,
+    pause_notify: Arc<Notify>,
+    last_window: RwLock<Option<String>>,
+    last_snapshot: RwLock<Option<A11ySnapshot>>,
+}
+
+/// Owns computer-use configuration, backend, emergency pause state, AT-SPI2 cache, and overlay sink.
+#[derive(Clone)]
+pub struct ComputerHost {
+    inner: Arc<ComputerInner>,
+}
+
+impl ComputerHost {
+    pub fn new(config: &Config) -> Arc<Self> {
+        let speed = config.computer.effective_pointer_speed();
+        let host = Self::with_backend(config.computer.clone(), Arc::new(WaylandBackend::new(speed)));
+        host.with_capture_hide_settle(CAPTURE_HIDE_SETTLE_DELAY);
+        host
+    }
+
+    pub fn with_backend(config: ComputerConfig, backend: Arc<dyn ComputerBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(ComputerInner {
+                config,
+                backend,
+                a11y: RwLock::new(Arc::new(AtSpi2Backend::new())),
+                overlay: RwLock::new(Arc::new(NoopOverlaySink)),
+                capture_hide_settle: RwLock::new(Duration::ZERO),
+                cursor_sampler: RwLock::new(Arc::new(capture::query_cursor_logical_sync)),
+                last_virtual: Arc::new(Mutex::new(None)),
+                last_overlay_pos: Mutex::new(None),
+                interference_triggered: Arc::new(AtomicBool::new(false)),
+                paused: Arc::new(AtomicBool::new(false)),
+                approval_pending: Arc::new(AtomicBool::new(false)),
+                pause_notify: Arc::new(Notify::new()),
+                last_window: RwLock::new(None),
+                last_snapshot: RwLock::new(None),
+            }),
+        })
+    }
+
+    /// Attach an [`OverlaySink`] to receive `CaptureHide`, `Acting`, and `Clear` signals.
+    pub fn with_overlay_sink(&self, sink: Arc<dyn OverlaySink>) {
+        if let Ok(mut guard) = self.inner.overlay.write() {
+            *guard = sink;
+        }
+    }
+
+    /// Override the settle delay waited after `CaptureHide(true)` before model-facing captures.
+    pub fn with_capture_hide_settle(&self, delay: Duration) {
+        if let Ok(mut guard) = self.inner.capture_hide_settle.write() {
+            *guard = delay;
+        }
+    }
+
+    fn capture_hide_settle(&self) -> Duration {
+        self.inner
+            .capture_hide_settle
+            .read()
+            .map(|g| *g)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Override the AT-SPI2 accessibility backend (useful for portable tests).
+    pub fn with_a11y_backend(&self, backend: Arc<dyn A11yBackend>) {
+        if let Ok(mut guard) = self.inner.a11y.write() {
+            *guard = backend;
+        }
+    }
+
+    /// Override the fast logical cursor sampler used for physical interference detection.
+    pub fn with_cursor_sampler(&self, sampler: CursorSampler) {
+        if let Ok(mut guard) = self.inner.cursor_sampler.write() {
+            *guard = sampler;
+        }
+    }
+
+    /// Record the last virtual cursor position sent by Omakai (logical desktop coordinates).
+    pub fn record_virtual_cursor(&self, x: f64, y: f64) {
+        if x.is_finite()
+            && y.is_finite()
+            && let Ok(mut guard) = self.inner.last_virtual.lock()
+        {
+            *guard = Some((x, y));
+        }
+    }
+
+    fn record_overlay_pos(&self, x: f64, y: f64) {
+        if x.is_finite()
+            && y.is_finite()
+            && let Ok(mut guard) = self.inner.last_overlay_pos.lock()
+        {
+            *guard = Some((x, y));
+        }
+    }
+
+    fn overlay_trail_origin(&self) -> Option<(f64, f64)> {
+        (self.cursor_sampler())()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .or_else(|| self.inner.last_overlay_pos.lock().ok().and_then(|g| *g))
+    }
+
+    fn clear_virtual_cursor(&self) {
+        if let Ok(mut guard) = self.inner.last_virtual.lock() {
+            *guard = None;
+        }
+    }
+
+    fn enter_pointer_interference_scope(&self) -> InterferenceScope {
+        InterferenceScope::enter(self.inner.last_virtual.clone(), None)
+    }
+
+    fn enter_keyboard_interference_scope(&self) -> InterferenceScope {
+        let live = (self.cursor_sampler())();
+        InterferenceScope::enter(self.inner.last_virtual.clone(), live)
+    }
+
+    /// Check whether any logical target coordinate lands inside Omakai's own interactive
+    /// desktop overlay, capsule, approval card, or mode menu surfaces. Fails closed if the
+    /// compositor layer query errors so input is never injected with unknown overlay bounds.
+    async fn check_own_overlay_targets(&self, points: &[(f64, f64)]) -> Option<ToolOutput> {
+        let rects = match self.inner.backend.own_overlay_rects().await {
+            Ok(rects) => rects,
+            Err(err) => {
+                return Some(ToolOutput::error(format!(
+                    "Blocked desktop input: could not verify Omakai overlay bounds ({err})."
+                )));
+            }
+        };
+        for &(lx, ly) in points {
+            if rects.iter().any(|r| r.contains(lx, ly)) {
+                return Some(ToolOutput::error(OWN_OVERLAY_ERROR_MSG));
+            }
+        }
+        None
+    }
+
+    fn overlay_sink(&self) -> Arc<dyn OverlaySink> {
+        self.inner
+            .overlay
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(NoopOverlaySink))
+    }
+
+    fn a11y_backend(&self) -> Arc<dyn A11yBackend> {
+        self.inner
+            .a11y
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(AtSpi2Backend::new()))
+    }
+
+    fn cursor_sampler(&self) -> CursorSampler {
+        self.inner
+            .cursor_sampler
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(capture::query_cursor_logical_sync))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.inner.config.enabled
+    }
+
+    pub fn dry_run(&self) -> bool {
+        self.inner.config.dry_run
+    }
+
+    pub fn config(&self) -> &ComputerConfig {
+        &self.inner.config
+    }
+
+    /// Emergency kill-switch / human takeover lock: blocks and cooperatively aborts all
+    /// model-driven `computer__*` mutations within `< 20 ms`.
+    pub fn pause(&self) {
+        self.inner.paused.store(true, Ordering::SeqCst);
+        self.inner.pause_notify.notify_waiters();
+    }
+
+    pub fn resume(&self) {
+        self.inner.interference_triggered.store(false, Ordering::SeqCst);
+        self.clear_virtual_cursor();
+        self.inner.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::SeqCst)
+    }
+
+    /// Notify `ComputerHost` whether any daemon approval or secret prompt is currently waiting
+    /// for the user. While true, all mutating `computer__*` actions fail closed.
+    pub fn set_approval_pending(&self, pending: bool) {
+        self.inner.approval_pending.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn is_approval_pending(&self) -> bool {
+        self.inner.approval_pending.load(Ordering::SeqCst)
+    }
+
+    /// Build a cooperative stop token combining this host's pause flag, turn cancel token,
+    /// and best-effort physical mouse [`InterferenceGuard`].
+    pub fn stop_token(&self, ctx: &ToolCtx) -> StopToken {
+        let paused = self.inner.paused.clone();
+        let notify = self.inner.pause_notify.clone();
+        let guard = InterferenceGuard::with_shared_state(
+            self.cursor_sampler(),
+            self.inner.last_virtual.clone(),
+            self.inner.interference_triggered.clone(),
+            Arc::new(move || {
+                paused.store(true, Ordering::SeqCst);
+                notify.notify_waiters();
+            }),
+        );
+        StopToken::new(
+            self.inner.paused.clone(),
+            self.inner.pause_notify.clone(),
+            ctx.cancel.clone(),
+        )
+        .with_interference(guard)
+    }
+
+    pub fn last_window_label(&self) -> Option<String> {
+        self.inner.last_window.read().ok().and_then(|g| g.clone())
+    }
+
+    fn record_window(&self, state: &DesktopState) {
+        if let Ok(mut guard) = self.inner.last_window.write() {
+            *guard = state.active_window.as_ref().map(|w| w.label());
+        }
+    }
+
+    fn store_snapshot(&self, snap: A11ySnapshot) {
+        if let Ok(mut guard) = self.inner.last_snapshot.write() {
+            *guard = Some(snap);
+        }
+    }
+
+    fn cached_ref_label(&self, ref_id: u32) -> Option<String> {
+        let guard = self.inner.last_snapshot.read().ok()?;
+        let snap = guard.as_ref()?;
+        let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
+        if el.label.is_empty() {
+            Some(el.role.clone())
+        } else {
+            Some(format!("{} {:?}", el.role, el.label))
+        }
+    }
+
+    /// Look up normalized `0..1000` center coordinates of a cached snapshot ref for UI overlays.
+    pub fn cached_ref_coords(&self, ref_id: u32) -> Option<(f64, f64)> {
+        let guard = self.inner.last_snapshot.read().ok()?;
+        let snap = guard.as_ref()?;
+        let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
+        Some((el.x, el.y))
+    }
+
+    /// Resolve a cached AT-SPI2 element `ref` into virtual-desktop coordinates while enforcing
+    /// the wrong-window guard (active window address must still match the snapshot).
+    fn resolve_ref(&self, ref_id: u32, state: &DesktopState) -> Result<(AbsPoint, A11yElement, String)> {
+        let snap = self
+            .inner
+            .last_snapshot
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("No cached accessibility snapshot. Call `computer__snapshot` first.")
+            })?;
+
+        let live_addr = state.active_window.as_ref().map(|w| w.address.as_str());
+        let same_window = match live_addr {
+            Some(addr) if !addr.is_empty() && !snap.window_address.is_empty() => {
+                addr.eq_ignore_ascii_case(&snap.window_address)
+            }
+            _ => false,
+        };
+        if !same_window {
+            let now = live_addr.unwrap_or("none");
+            let expected = if snap.window_address.is_empty() {
+                "unknown"
+            } else {
+                snap.window_address.as_str()
+            };
+            bail!(
+                "Active window changed since the last `computer__snapshot` (expected {expected}, now {now}). Call `computer__snapshot` again before using a ref."
+            );
+        }
+
+        let elem = snap
+            .elements
+            .iter()
+            .find(|e| e.r#ref == ref_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Ref {ref_id} was not found in the current accessibility snapshot. Call `computer__snapshot` again."
+                )
+            })?;
+
+        let (pt, mon_name) = element_center_to_abs(&elem, &state.monitors)?;
+        Ok((pt, elem, mon_name))
+    }
+
+    /// Resolve a cached AT-SPI2 element `ref` into normalized `0..=1000` monitor coordinates
+    /// `(center_x, center_y, width, height)` for Show-Me markers, enforcing the wrong-window guard
+    /// and clamping bounding box extents to `10..=400` so markers cannot imitate dialogs.
+    fn resolve_ref_normalized(&self, ref_id: u32, state: &DesktopState) -> Result<(f64, f64, f64, f64, A11yElement)> {
+        let (_, elem, _) = self.resolve_ref(ref_id, state)?;
+        if state.monitors.is_empty() {
+            bail!("No active monitors reported by Hyprland.");
+        }
+        let cx = elem.x + elem.width.max(0.0) / 2.0;
+        let cy = elem.y + elem.height.max(0.0) / 2.0;
+        let mon = state
+            .monitors
+            .iter()
+            .find(|m| {
+                let mx = m.x as f64;
+                let my = m.y as f64;
+                cx >= mx && cx < mx + m.logical_width() && cy >= my && cy < my + m.logical_height()
+            })
+            .or_else(|| state.monitors.iter().find(|m| m.focused))
+            .or_else(|| state.monitors.first())
+            .ok_or_else(|| anyhow::anyhow!("No active monitors reported by Hyprland."))?;
+        let mw = mon.logical_width().max(1.0);
+        let mh = mon.logical_height().max(1.0);
+        let norm_x = ((cx - mon.x as f64) / mw * 1000.0).clamp(0.0, 1000.0);
+        let norm_y = ((cy - mon.y as f64) / mh * 1000.0).clamp(0.0, 1000.0);
+        let norm_w = (elem.width / mw * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
+        let norm_h = (elem.height / mh * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
+        Ok((norm_x, norm_y, norm_w, norm_h, elem))
+    }
+
+    /// Capture a raw JPEG frame of the desktop (used by the live desktop viewer `/d/<token>/frame`).
+    /// Deliberately skips `CaptureHide` so remote frame polling never flickers the local overlay
+    /// or spams daemon status broadcasts.
+    pub async fn capture_jpeg(&self, monitor: Option<&str>, quality: u8) -> Result<CapturedScreen> {
+        self.inner.backend.capture_jpeg(monitor, self.inner.config.max_width, quality).await
+    }
+
+    async fn wait_capture_hide_settle(&self, cancel: &CancellationToken) -> Result<()> {
+        let delay = self.capture_hide_settle();
+        if delay.is_zero() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Cancelled."),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    /// Capture a model-facing full-monitor JPEG: emits `CaptureHide(true)`, waits the
+    /// settle delay so Quickshell hides its layer before `grim` reads pixels, and always
+    /// restores `CaptureHide(false)` via drop guard.
+    async fn capture_for_model(
+        &self,
+        monitor: Option<&str>,
+        quality: u8,
+        cancel: &CancellationToken,
+    ) -> Result<CapturedScreen> {
+        let _hide = CaptureHideGuard::enter(self.overlay_sink());
+        self.wait_capture_hide_settle(cancel).await?;
+        self.inner.backend.capture_jpeg(monitor, self.inner.config.max_width, quality).await
+    }
+
+    /// Capture a model-facing region JPEG (window-scoped screenshot or `computer__crop`) with
+    /// `CaptureHide(true)` + settle delay and guaranteed `CaptureHide(false)` drop guard.
+    async fn capture_region_for_model(
+        &self,
+        rect: CaptureRect,
+        max_width: u32,
+        quality: u8,
+        cancel: &CancellationToken,
+    ) -> Result<CapturedScreen> {
+        let _hide = CaptureHideGuard::enter(self.overlay_sink());
+        self.wait_capture_hide_settle(cancel).await?;
+        self.inner.backend.capture_region_jpeg(rect, max_width, quality).await
+    }
+
+    /// Dispatch a direct human-initiated click (e.g. from the live desktop takeover page).
+    pub async fn dispatch_click(
+        &self,
+        x_norm: f64,
+        y_norm: f64,
+        button: MouseButton,
+        double: bool,
+        monitor: Option<&str>,
+    ) -> Result<()> {
+        let state = self.inner.backend.desktop_state().await?;
+        self.record_window(&state);
+        self.clear_virtual_cursor();
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
+        self.inner.backend.pointer_click(pt, (min_x, min_y), button, double, StopToken::never()).await
+    }
+
+    /// Dispatch a direct human-initiated scroll (e.g. from the live desktop takeover page).
+    pub async fn dispatch_scroll(
+        &self,
+        x_norm: f64,
+        y_norm: f64,
+        dx: f64,
+        dy: f64,
+        monitor: Option<&str>,
+    ) -> Result<()> {
+        let state = self.inner.backend.desktop_state().await?;
+        self.record_window(&state);
+        self.clear_virtual_cursor();
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
+        self.inner.backend.pointer_scroll(pt, (min_x, min_y), dx, dy, StopToken::never()).await
+    }
+
+    /// Dispatch direct human-initiated text typing (e.g. from the live desktop takeover page).
+    pub async fn dispatch_type(&self, text: &str) -> Result<()> {
+        validate_type_text(text)?;
+        self.inner.backend.send_text(text, StopToken::never()).await
+    }
+
+    /// Dispatch a direct human-initiated key combo (e.g. from the live desktop takeover page).
+    pub async fn dispatch_key(&self, raw_combo: &str) -> Result<()> {
+        let combo = parse_key_combo(raw_combo)?;
+        self.inner.backend.send_key(&combo, StopToken::never()).await
+    }
+
+    fn backend(&self) -> &dyn ComputerBackend {
+        self.inner.backend.as_ref()
+    }
+
+    fn window_suffix(&self) -> String {
+        match self.last_window_label() {
+            Some(label) => format!(" in {label}"),
+            None => String::new(),
+        }
+    }
+
+    fn active_app_name(state: &DesktopState) -> Option<String> {
+        state.active_window.as_ref().and_then(|w| {
+            if !w.class.is_empty() {
+                Some(w.class.clone())
+            } else if !w.title.is_empty() {
+                Some(w.title.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Query live desktop state after a mutating action and build a compact structured delta
+    /// reporting the active window class, title, and whether focus changed.
+    async fn post_action_delta(&self, before: Option<&WindowInfo>) -> String {
+        let Ok(after_state) = self.inner.backend.desktop_state().await else {
+            return String::new();
+        };
+        self.record_window(&after_state);
+
+        let before_addr = before.map(|w| w.address.as_str());
+        let after_win = after_state.active_window.as_ref();
+        let after_addr = after_win.map(|w| w.address.as_str());
+        let focus_changed = match (before_addr, after_addr) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            (None, None) => false,
+            _ => true,
+        };
+
+        match after_win {
+            Some(w) => {
+                let title = clean_single_line(&w.title, 80);
+                format!(
+                    "\n[delta] active_window: class={} title={:?} focus_changed={focus_changed}",
+                    if w.class.is_empty() { "unknown" } else { w.class.as_str() },
+                    title
+                )
+            }
+            None => format!("\n[delta] active_window: none focus_changed={focus_changed}"),
+        }
+    }
+
+    fn check_mutating_gate(&self, ctx: &ToolCtx) -> Option<ToolOutput> {
+        if ctx.unattended {
+            return Some(ToolOutput::error(
+                "Desktop input is not allowed during unattended runs.",
+            ));
+        }
+        if ctx.read_only {
+            return Some(ToolOutput::error(
+                "Desktop input is not allowed on a read-only channel.",
+            ));
+        }
+        if ctx.cancel.is_cancelled() {
+            return Some(ToolOutput::error("Cancelled."));
+        }
+        if self.is_paused() {
+            if self.inner.interference_triggered.load(Ordering::SeqCst) {
+                return Some(ToolOutput::error(INTERFERENCE_ERROR_MSG));
+            }
+            return Some(ToolOutput::error(
+                "Desktop control is paused by the user. Wait until they resume control before sending input.",
+            ));
+        }
+        if self.is_approval_pending() {
+            return Some(ToolOutput::error(APPROVAL_PENDING_ERROR_MSG));
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl ToolProvider for ComputerHost {
+    async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        vec![
+            Arc::new(ScreenshotTool(self.clone())),
+            Arc::new(CropTool(self.clone())),
+            Arc::new(SnapshotTool(self.clone())),
+            Arc::new(WindowsTool(self.clone())),
+            Arc::new(AnnotateTool(self.clone())),
+            Arc::new(WaitTool(self.clone())),
+            Arc::new(FocusTool(self.clone())),
+            Arc::new(ClickTool(self.clone())),
+            Arc::new(MoveTool(self.clone())),
+            Arc::new(DragTool(self.clone())),
+            Arc::new(ScrollTool(self.clone())),
+            Arc::new(TypeTool(self.clone())),
+            Arc::new(KeyTool(self.clone())),
+        ]
+    }
+}
+
+fn clean_single_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let compact = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    match compact.char_indices().nth(max_chars) {
+        Some((at, _)) => format!("{}...", &compact[..at]),
+        None => compact,
+    }
+}
+
+fn coord_arg(args: &Value, key: &str) -> std::result::Result<f64, String> {
+    let val = args
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| format!("Missing numeric `{key}` (0..=1000)."))?;
+    if !val.is_finite() || !(0.0..=1000.0).contains(&val) {
+        return Err(format!("`{key}` must be between 0 and 1000."));
+    }
+    Ok(val)
+}
+
+fn monitor_arg(args: &Value) -> Option<&str> {
+    args.get("monitor").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn window_arg(args: &Value) -> Option<&str> {
+    args.get("window").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn optional_ref_arg(args: &Value) -> std::result::Result<Option<u32>, String> {
+    match args.get("ref") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| n >= 1 && n <= u64::from(u32::MAX))
+                .ok_or_else(|| "Invalid `ref`: expected a positive integer from `computer__snapshot`.".to_string())?;
+            Ok(Some(n as u32))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PointerTargetArgs {
+    Ref(u32),
+    Coords { x: f64, y: f64 },
+}
+
+fn parse_pointer_target(args: &Value) -> std::result::Result<PointerTargetArgs, String> {
+    if let Some(ref_id) = optional_ref_arg(args)? {
+        return Ok(PointerTargetArgs::Ref(ref_id));
+    }
+    let x = coord_arg(args, "x")?;
+    let y = coord_arg(args, "y")?;
+    Ok(PointerTargetArgs::Coords { x, y })
+}
+
+fn crop_radius_arg(args: &Value) -> std::result::Result<f64, String> {
+    let val = match args.get("radius") {
+        None | Some(Value::Null) => 160.0,
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| "`radius` must be a number between 100 and 300.".to_string())?,
+    };
+    if !val.is_finite() || !(100.0..=300.0).contains(&val) {
+        return Err("`radius` must be between 100 and 300.".into());
+    }
+    Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// 1. computer__screenshot
+// ---------------------------------------------------------------------------
+
+struct ScreenshotTool(ComputerHost);
+
+#[async_trait]
+impl Tool for ScreenshotTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__screenshot".into(),
+            description: "Capture a screenshot of the Wayland desktop (or one window via `window: \"active\" | \"0x...\"`) and attach it to the next step. Pointer coordinates use a 0..1000 normalized grid on the monitor.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "monitor": { "type": "string", "description": "Optional monitor name from computer__windows (defaults to focused monitor)." },
+                    "window": { "type": "string", "description": "Optional window target (`\"active\"` or hex address `\"0x...\"`) to capture only that window's bounds at higher detail." }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        if let Some(win) = window_arg(args) {
+            return RiskDecision::read_only(format!("computer screenshot (window {win})"));
+        }
+        let mon = monitor_arg(args).unwrap_or("focused monitor");
+        RiskDecision::read_only(format!("computer screenshot ({mon})"))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+        let mon = monitor_arg(&args);
+        let win_target = window_arg(&args);
+        let state = self.0.backend().desktop_state().await.ok();
+        if let Some(ref st) = state {
+            self.0.record_window(st);
+        }
+
+        if let Some(win_sel) = win_target {
+            let Some(ref st) = state else {
+                return ToolOutput::error("Could not query desktop windows for window-scoped screenshot.");
+            };
+            let target_win = if win_sel.eq_ignore_ascii_case("active") {
+                match st.active_window.as_ref() {
+                    Some(w) => w,
+                    None => return ToolOutput::error("No active window to capture."),
+                }
+            } else {
+                let valid = match validate_window_address(win_sel) {
+                    Ok(a) => a,
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                };
+                match st
+                    .windows
+                    .iter()
+                    .find(|w| w.address.eq_ignore_ascii_case(&valid))
+                    .or_else(|| {
+                        st.active_window
+                            .as_ref()
+                            .filter(|w| w.address.eq_ignore_ascii_case(&valid))
+                    }) {
+                    Some(w) => w,
+                    None => {
+                        return ToolOutput::error(format!(
+                            "Window {valid} not found. Use `computer__windows` to list open windows."
+                        ));
+                    }
+                }
+            };
+            if target_win.width <= 0 || target_win.height <= 0 {
+                return ToolOutput::error(format!(
+                    "Window {} has empty bounds and cannot be captured.",
+                    target_win.address
+                ));
+            }
+            let rect = CaptureRect {
+                x: target_win.x,
+                y: target_win.y,
+                width: target_win.width as u32,
+                height: target_win.height as u32,
+            };
+            let shot = match self
+                .0
+                .capture_region_for_model(rect, self.0.config().max_width, DEFAULT_SCREENSHOT_QUALITY, &ctx.cancel)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => return ToolOutput::error(format!("Window screenshot failed: {e:#}")),
+            };
+            let img = match load_image_bytes(&shot.bytes) {
+                Ok(i) => i,
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Captured window screenshot could not be encoded: {e:#}"
+                    ));
+                }
+            };
+            let mode_note = if self.0.dry_run() { " [dry_run enabled]" } else { "" };
+            let mapping_note = match window_monitor_bounds(target_win, &st.monitors) {
+                Ok((m, x0, y0, x1, y1)) => format!(
+                    " on {} covering monitor 0..1000 region x=[{x0:.0}..{x1:.0}], y=[{y0:.0}..{y1:.0}]",
+                    m.name
+                ),
+                Err(_) => String::new(),
+            };
+            let summary = format!(
+                "Captured window screenshot of {} [{}]{mapping_note} ({} KB){mode_note}. Pointer coordinates use monitor 0..1000 (map window top-left/bottom-right into the region above, or use `computer__snapshot` refs).",
+                target_win.label(),
+                target_win.address,
+                shot.bytes.len().div_ceil(1024),
+            );
+            return ToolOutput::untrusted(summary).with_images(vec![img]);
+        }
+
+        let shot = match self.0.capture_for_model(mon, DEFAULT_SCREENSHOT_QUALITY, &ctx.cancel).await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Screenshot failed: {e:#}")),
+        };
+        let img = match load_image_bytes(&shot.bytes) {
+            Ok(i) => i,
+            Err(e) => return ToolOutput::error(format!("Captured screenshot could not be encoded: {e:#}")),
+        };
+        let mon_label = shot.monitor.as_deref().unwrap_or("default");
+        let active = state
+            .as_ref()
+            .and_then(|s| s.active_window.as_ref())
+            .map(|w| format!("; active window: {} [{}]", w.label(), w.address))
+            .unwrap_or_default();
+        let mode_note = if self.0.dry_run() { " [dry_run enabled]" } else { "" };
+        // Deliberately omit raw pixel dimensions here so small VLMs do not confuse pixel
+        // dimensions with the normalized 0..1000 pointer coordinate grid.
+        let summary = format!(
+            "Captured desktop screenshot on {mon_label} ({} KB){active}{mode_note}. Coordinates for pointer actions are normalized 0..1000 (0,0 top-left; 1000,1000 bottom-right).",
+            shot.bytes.len().div_ceil(1024),
+        );
+        ToolOutput::untrusted(summary).with_images(vec![img])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. computer__crop
+// ---------------------------------------------------------------------------
+
+struct CropTool(ComputerHost);
+
+#[async_trait]
+impl Tool for CropTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__crop".into(),
+            description: "Capture a 512x512 native-detail magnified view around normalized (x, y) with subtle outer-edge 0..1000 tick marks for pinpointing small UI targets.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "Horizontal center in 0..1000." },
+                    "y": { "type": "number", "description": "Vertical center in 0..1000." },
+                    "radius": { "type": "number", "description": "Half-width in normalized 0..1000 units (100..300, default 160)." },
+                    "monitor": { "type": "string", "description": "Optional monitor name." }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
+        let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+        RiskDecision::read_only(format!("computer crop ({x:.0}, {y:.0})"))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+        let x = match coord_arg(&args, "x") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let y = match coord_arg(&args, "y") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let radius = match crop_radius_arg(&args) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let mon_opt = monitor_arg(&args);
+
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
+        };
+        self.0.record_window(&state);
+        let monitor = match select_monitor(&state.monitors, mon_opt) {
+            Ok(m) => m.clone(),
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+
+        let (x0, y0, x1, y1) = crop_region_bounds(x, y, radius);
+        let rect = normalized_box_to_rect(x0, y0, x1, y1, &monitor);
+
+        // Capture full native detail of the sub-rectangle (max_width = 0) before rendering 512x512 crop.
+        let shot = match self
+            .0
+            .capture_region_for_model(rect, 0, DEFAULT_CROP_QUALITY, &ctx.cancel)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Crop capture failed: {e:#}")),
+        };
+
+        let raw = shot.bytes;
+        let rendered = match tokio::task::spawn_blocking(move || {
+            render_crop_512(&raw, x0, y0, x1, y1, false, DEFAULT_CROP_QUALITY)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return ToolOutput::error(format!("Crop render failed: {e:#}")),
+            Err(e) => return ToolOutput::error(format!("Crop task panicked: {e}")),
+        };
+
+        let img = match load_image_bytes(&rendered) {
+            Ok(i) => i,
+            Err(e) => return ToolOutput::error(format!("Cropped image could not be encoded: {e:#}")),
+        };
+
+        let summary = format!(
+            "Captured magnified crop on {} ({} KB) covering monitor 0..1000 region x=[{x0:.0}..{x1:.0}], y=[{y0:.0}..{y1:.0}]. Outer-edge tick marks indicate 0..1000 monitor coordinates.",
+            monitor.name,
+            rendered.len().div_ceil(1024),
+        );
+        ToolOutput::untrusted(summary).with_images(vec![img])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. computer__snapshot
+// ---------------------------------------------------------------------------
+
+struct SnapshotTool(ComputerHost);
+
+#[async_trait]
+impl Tool for SnapshotTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__snapshot".into(),
+            description: "Read a bounded, read-only AT-SPI2 accessibility tree snapshot of the active window and return clickable element refs for computer__click/move/scroll/type. Sensitive password/secret fields are scrubbed.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value) -> RiskDecision {
+        RiskDecision::read_only("computer snapshot")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+        let state = self.0.backend().desktop_state().await.ok();
+        if let Some(ref st) = state {
+            self.0.record_window(st);
+        }
+        let active_window = state.as_ref().and_then(|s| s.active_window.as_ref());
+        let raw_snap = match self.0.a11y_backend().snapshot(active_window).await {
+            Ok(s) => s,
+            Err(e) => {
+                return ToolOutput::untrusted(format!(
+                    "Accessibility snapshot unavailable ({e:#}); fall back to `computer__screenshot` and `computer__crop`."
+                ));
+            }
+        };
+        let clean = sanitize_snapshot(raw_snap, active_window.map(|w| w.address.as_str()));
+        let text = format_snapshot_for_model(&clean, active_window);
+        self.0.store_snapshot(clean);
+        ToolOutput::untrusted(text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. computer__windows
+// ---------------------------------------------------------------------------
+
+struct WindowsTool(ComputerHost);
+
+#[async_trait]
+impl Tool for WindowsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__windows".into(),
+            description: "List Hyprland monitors, active window, and open windows with addresses and bounds.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value) -> RiskDecision {
+        RiskDecision::read_only("computer windows")
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not query desktop windows: {e:#}")),
+        };
+        self.0.record_window(&state);
+
+        let mut lines = Vec::new();
+        lines.push("Monitors:".into());
+        for m in &state.monitors {
+            let star = if m.focused { " (focused)" } else { "" };
+            lines.push(format!(
+                "  - {} {}x{} @ {},{} scale {:.2}{star}",
+                m.name, m.width, m.height, m.x, m.y, m.scale
+            ));
+        }
+        if let Some(ref w) = state.active_window {
+            lines.push(format!("Active window: {} [{}] ws={}", w.label(), w.address, w.workspace));
+        } else {
+            lines.push("Active window: none".into());
+        }
+        lines.push("Windows:".into());
+        for w in state.windows.iter().take(40) {
+            let star = if w.focused { "*" } else { " " };
+            lines.push(format!(
+                " {star} {} ws={} {}x{}@{},{} {}",
+                w.address,
+                w.workspace,
+                w.width,
+                w.height,
+                w.x,
+                w.y,
+                w.label()
+            ));
+        }
+        if state.windows.len() > 40 {
+            lines.push(format!("  ... and {} more windows", state.windows.len() - 40));
+        }
+        ToolOutput::untrusted(lines.join("\n"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. computer__focus
+// ---------------------------------------------------------------------------
+
+struct FocusTool(ComputerHost);
+
+#[async_trait]
+impl Tool for FocusTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__focus".into(),
+            description: "Focus a desktop window by its hex address from computer__windows.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string", "description": "Window hex address, e.g. 0x55a12bc." }
+                },
+                "required": ["address"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let raw = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        match validate_window_address(raw) {
+            Ok(addr) => RiskDecision::ask(
+                format!("computer focus {addr}"),
+                "switches keyboard and pointer focus on the desktop",
+            ),
+            Err(e) => RiskDecision::deny(format!("computer focus {raw}"), e.to_string()),
+        }
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let raw = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        let addr = match validate_window_address(raw) {
+            Ok(a) => a,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!("[dry_run] Would focus window {addr}."));
+        }
+        let before = self
+            .0
+            .backend()
+            .desktop_state()
+            .await
+            .ok()
+            .and_then(|s| s.active_window);
+        // Clear any Show-Me markers and stale virtual-cursor baseline as the action begins.
+        self.0.clear_virtual_cursor();
+        self.0.overlay_sink().emit(OverlaySignal::Clear);
+        if let Err(e) = self.0.backend().focus_window(&addr).await {
+            return ToolOutput::error(format!("Could not focus window {addr}: {e:#}"));
+        }
+        let delta = self.0.post_action_delta(before.as_ref()).await;
+        ToolOutput::ok(format!("Focused window {addr}{}.{delta}", self.0.window_suffix()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. computer__click
+// ---------------------------------------------------------------------------
+
+struct ClickTool(ComputerHost);
+
+#[async_trait]
+impl Tool for ClickTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__click".into(),
+            description: "Click the desktop pointer at a `ref` from computer__snapshot OR at normalized 0..1000 (x, y) coordinates on the focused or named monitor.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "integer", "minimum": 1, "description": "Optional element ref from computer__snapshot (overrides x/y)." },
+                    "x": { "type": "number", "description": "Horizontal coordinate in 0..1000 (left to right)." },
+                    "y": { "type": "number", "description": "Vertical coordinate in 0..1000 (top to bottom)." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)." },
+                    "double": { "type": "boolean", "description": "Send a double-click (default: false)." },
+                    "monitor": { "type": "string", "description": "Optional monitor name." }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => return RiskDecision::deny("computer click", e),
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => return RiskDecision::deny("computer click", e.to_string()),
+        };
+        let dbl = if args.get("double").and_then(|v| v.as_bool()).unwrap_or(false) { "double-" } else { "" };
+        let target_desc = match target {
+            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
+                Some(lbl) => format!("ref#{id} ({lbl})"),
+                None => format!("ref#{id}"),
+            },
+            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
+        };
+        RiskDecision::ask(
+            format!("computer {dbl}click {target_desc} [{btn}]{}", self.0.window_suffix(), btn = btn.as_str()),
+            "injects a real mouse click on the desktop",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let target = match parse_pointer_target(&args) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mon = monitor_arg(&args);
+
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
+        };
+        self.0.record_window(&state);
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (pt, target_mon, desc, overlay_label) = match target {
+            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
+                Ok((pt, el, mon_name)) => {
+                    let lbl = if el.label.is_empty() {
+                        format!("ref#{ref_id} ({})", el.role)
+                    } else {
+                        format!("ref#{ref_id} ({} {:?})", el.role, el.label)
+                    };
+                    let ov = if el.label.is_empty() {
+                        format!("Click ref#{ref_id}")
+                    } else {
+                        format!("Click {:?}", el.label)
+                    };
+                    (pt, mon_name, lbl, ov)
+                }
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
+                Ok((pt, m)) => {
+                    let ov = if double {
+                        "Double-click".to_string()
+                    } else if btn == MouseButton::Right {
+                        "Right-click".to_string()
+                    } else {
+                        "Click".to_string()
+                    };
+                    (pt, m.name, format!("({x:.0}, {y:.0})"), ov)
+                }
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+        };
+
+        let lx = min_x + pt.x as f64;
+        let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
+            return refused;
+        }
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!(
+                "[dry_run] Would {}click {} at {desc} -> pixel ({}, {}) on {target_mon}.",
+                if double { "double-" } else { "" },
+                btn.as_str(),
+                pt.x,
+                pt.y,
+            ));
+        }
+
+        let prev = self.0.overlay_trail_origin();
+        let _acting = ActingGuard::enter(
+            self.0.overlay_sink(),
+            lx,
+            ly,
+            prev.map(|p| p.0),
+            prev.map(|p| p.1),
+            overlay_label,
+            ComputerHost::active_app_name(&state),
+        );
+
+        let _interference = self.0.enter_pointer_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Err(e) = self.0.backend().pointer_click(pt, (min_x, min_y), btn, double, stop).await {
+            return ToolOutput::error(format!("Click failed: {e:#}"));
+        }
+        drop(_interference);
+        self.0.record_overlay_pos(lx, ly);
+        drop(_acting);
+
+        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        ToolOutput::ok(format!(
+            "{} {} at {desc} -> ({}, {}) on {target_mon}.{delta}",
+            if double { "Double-clicked" } else { "Clicked" },
+            btn.as_str(),
+            pt.x,
+            pt.y,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. computer__move
+// ---------------------------------------------------------------------------
+
+struct MoveTool(ComputerHost);
+
+#[async_trait]
+impl Tool for MoveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__move".into(),
+            description: "Move the desktop pointer to a `ref` from computer__snapshot OR to normalized 0..1000 (x, y) coordinates without clicking.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "integer", "minimum": 1, "description": "Optional element ref from computer__snapshot (overrides x/y)." },
+                    "x": { "type": "number", "description": "Horizontal coordinate in 0..1000." },
+                    "y": { "type": "number", "description": "Vertical coordinate in 0..1000." },
+                    "monitor": { "type": "string", "description": "Optional monitor name." }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => return RiskDecision::deny("computer move", e),
+        };
+        let target_desc = match target {
+            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
+                Some(lbl) => format!("ref#{id} ({lbl})"),
+                None => format!("ref#{id}"),
+            },
+            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
+        };
+        RiskDecision::ask(
+            format!("computer move {target_desc}{}", self.0.window_suffix()),
+            "moves the desktop pointer (which can also change focus-follows-mouse)",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let target = match parse_pointer_target(&args) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let mon = monitor_arg(&args);
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
+        };
+        self.0.record_window(&state);
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (pt, target_mon, desc) = match target {
+            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
+                Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
+                Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+        };
+        let lx = min_x + pt.x as f64;
+        let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
+            return refused;
+        }
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!(
+                "[dry_run] Would move pointer to {desc} -> ({}, {}) on {target_mon}.",
+                pt.x, pt.y
+            ));
+        }
+
+        let prev = self.0.overlay_trail_origin();
+        let _acting = ActingGuard::enter(
+            self.0.overlay_sink(),
+            lx,
+            ly,
+            prev.map(|p| p.0),
+            prev.map(|p| p.1),
+            "Move".into(),
+            ComputerHost::active_app_name(&state),
+        );
+
+        let _interference = self.0.enter_pointer_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Err(e) = self.0.backend().pointer_move(pt, (min_x, min_y), stop).await {
+            return ToolOutput::error(format!("Pointer move failed: {e:#}"));
+        }
+        drop(_interference);
+        self.0.record_overlay_pos(lx, ly);
+        drop(_acting);
+
+        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        ToolOutput::ok(format!("Moved pointer to {desc} -> ({}, {}) on {target_mon}.{delta}", pt.x, pt.y))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. computer__drag
+// ---------------------------------------------------------------------------
+
+struct DragTool(ComputerHost);
+
+#[async_trait]
+impl Tool for DragTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__drag".into(),
+            description: "Drag the desktop pointer from (from_x, from_y) to (to_x, to_y) in normalized 0..1000 coordinates.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "from_x": { "type": "number" },
+                    "from_y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "monitor": { "type": "string" }
+                },
+                "required": ["from_x", "from_y", "to_x", "to_y"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let fx = match coord_arg(args, "from_x") {
+            Ok(v) => v,
+            Err(e) => return RiskDecision::deny("computer drag", e),
+        };
+        let fy = match coord_arg(args, "from_y") {
+            Ok(v) => v,
+            Err(e) => return RiskDecision::deny("computer drag", e),
+        };
+        let tx = match coord_arg(args, "to_x") {
+            Ok(v) => v,
+            Err(e) => return RiskDecision::deny("computer drag", e),
+        };
+        let ty = match coord_arg(args, "to_y") {
+            Ok(v) => v,
+            Err(e) => return RiskDecision::deny("computer drag", e),
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => return RiskDecision::deny("computer drag", e.to_string()),
+        };
+        RiskDecision::ask(
+            format!(
+                "computer drag ({fx:.0}, {fy:.0}) -> ({tx:.0}, {ty:.0}) [{}]{}",
+                btn.as_str(),
+                self.0.window_suffix()
+            ),
+            "drags across the desktop with a held mouse button",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let fx = match coord_arg(&args, "from_x") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let fy = match coord_arg(&args, "from_y") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let tx = match coord_arg(&args, "to_x") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let ty = match coord_arg(&args, "to_y") {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        let mon = monitor_arg(&args);
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
+        };
+        self.0.record_window(&state);
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (from_pt, target) = match normalized_to_abs(fx, fy, &state.monitors, mon) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        let (to_pt, _) = match normalized_to_abs(tx, ty, &state.monitors, mon) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        let flx = min_x + from_pt.x as f64;
+        let fly = min_y + from_pt.y as f64;
+        let tlx = min_x + to_pt.x as f64;
+        let tly = min_y + to_pt.y as f64;
+        if let Some(refused) = self
+            .0
+            .check_own_overlay_targets(&[(flx, fly), (tlx, tly)])
+            .await
+        {
+            return refused;
+        }
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!(
+                "[dry_run] Would drag {} from ({fx:.0}, {fy:.0}) to ({tx:.0}, {ty:.0}) on {}.",
+                btn.as_str(),
+                target.name
+            ));
+        }
+
+        let _acting = ActingGuard::enter(
+            self.0.overlay_sink(),
+            tlx,
+            tly,
+            Some(flx),
+            Some(fly),
+            "Drag".into(),
+            ComputerHost::active_app_name(&state),
+        );
+
+        let _interference = self.0.enter_pointer_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Err(e) = self.0.backend().pointer_drag(from_pt, to_pt, (min_x, min_y), btn, stop).await {
+            return ToolOutput::error(format!("Drag failed: {e:#}"));
+        }
+        drop(_interference);
+        self.0.record_overlay_pos(tlx, tly);
+        drop(_acting);
+
+        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        ToolOutput::ok(format!(
+            "Dragged {} from ({fx:.0}, {fy:.0}) to ({tx:.0}, {ty:.0}) on {}.{delta}",
+            btn.as_str(),
+            target.name
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. computer__scroll
+// ---------------------------------------------------------------------------
+
+struct ScrollTool(ComputerHost);
+
+#[async_trait]
+impl Tool for ScrollTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__scroll".into(),
+            description: "Scroll at a `ref` from computer__snapshot OR at normalized 0..1000 (x, y) coordinates. Positive dy scrolls down; negative dy scrolls up.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "integer", "minimum": 1, "description": "Optional element ref from computer__snapshot (overrides x/y)." },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "dx": { "type": "number", "description": "Horizontal scroll amount (default: 0)." },
+                    "dy": { "type": "number", "description": "Vertical scroll amount (positive = down, negative = up)." },
+                    "monitor": { "type": "string" }
+                },
+                "required": ["dy"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => return RiskDecision::deny("computer scroll", e),
+        };
+        let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if !dx.is_finite() || !dy.is_finite() {
+            return RiskDecision::deny("computer scroll", "Scroll deltas must be finite numbers.");
+        }
+        let target_desc = match target {
+            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
+                Some(lbl) => format!("ref#{id} ({lbl})"),
+                None => format!("ref#{id}"),
+            },
+            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
+        };
+        RiskDecision::ask(
+            format!("computer scroll {target_desc} dx={dx:.0} dy={dy:.0}{}", self.0.window_suffix()),
+            "injects mouse wheel scroll events on the desktop",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let target = match parse_pointer_target(&args) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(-500.0, 500.0);
+        let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(-500.0, 500.0);
+        let mon = monitor_arg(&args);
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
+        };
+        self.0.record_window(&state);
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        let (pt, target_mon, desc) = match target {
+            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
+                Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
+                Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            },
+        };
+        let lx = min_x + pt.x as f64;
+        let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
+            return refused;
+        }
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!(
+                "[dry_run] Would scroll dx={dx:.0} dy={dy:.0} at {desc} on {target_mon}."
+            ));
+        }
+
+        let prev = self.0.overlay_trail_origin();
+        let _acting = ActingGuard::enter(
+            self.0.overlay_sink(),
+            lx,
+            ly,
+            prev.map(|p| p.0),
+            prev.map(|p| p.1),
+            "Scroll".into(),
+            ComputerHost::active_app_name(&state),
+        );
+
+        let _interference = self.0.enter_pointer_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Err(e) = self.0.backend().pointer_scroll(pt, (min_x, min_y), dx, dy, stop).await {
+            return ToolOutput::error(format!("Scroll failed: {e:#}"));
+        }
+        drop(_interference);
+        self.0.record_overlay_pos(lx, ly);
+        drop(_acting);
+
+        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        ToolOutput::ok(format!("Scrolled dx={dx:.0} dy={dy:.0} at {desc} on {target_mon}.{delta}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. computer__type
+// ---------------------------------------------------------------------------
+
+struct TypeTool(ComputerHost);
+
+fn parse_type_key(args: &Value) -> std::result::Result<Option<KeyCombo>, String> {
+    match args.get("key") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "`key` must be a key combo string such as `Return` or `Tab`.".to_string())?;
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            parse_key_combo(raw).map(Some).map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for TypeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__type".into(),
+            description: "Type text into the focused window (optionally clicking an AT-SPI2 `ref` first, clearing with ctrl+a + BackSpace via `clear: true`, and pressing a trailing `key` such as `Return`).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Plain text to type (newlines and tabs allowed)." },
+                    "ref": { "type": "integer", "minimum": 1, "description": "Optional element ref from computer__snapshot to click before typing." },
+                    "clear": { "type": "boolean", "description": "If true, send ctrl+a then BackSpace before typing." },
+                    "key": { "type": "string", "description": "Optional trailing key combo to press after typing (e.g. Return, Tab)." }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if let Err(e) = validate_type_text(text) {
+            return RiskDecision::deny("computer type", e.to_string());
+        }
+        let ref_id = match optional_ref_arg(args) {
+            Ok(r) => r,
+            Err(e) => return RiskDecision::deny("computer type", e),
+        };
+        let clear = match args.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return RiskDecision::deny("computer type", "`clear` must be a boolean."),
+            },
+        };
+        let trailing_key = match parse_type_key(args) {
+            Ok(k) => k,
+            Err(e) => return RiskDecision::deny("computer type", e),
+        };
+        let preview = excerpt(text, 120);
+        let mut extras = Vec::new();
+        if let Some(id) = ref_id {
+            extras.push(format!("ref#{id}"));
+        }
+        if clear {
+            extras.push("clear".into());
+        }
+        if let Some(k) = trailing_key {
+            extras.push(format!("then {}", k.canonical));
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extras.join(", "))
+        };
+        RiskDecision::ask(
+            format!("computer type {:?}{extra_str}{}", preview, self.0.window_suffix()),
+            "types keystrokes into the currently focused desktop window",
+        )
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if let Err(e) = validate_type_text(text) {
+            return ToolOutput::error(e.to_string());
+        }
+        let ref_id = match optional_ref_arg(&args) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let clear = match args.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return ToolOutput::error("`clear` must be a boolean."),
+            },
+        };
+        let trailing_key = match parse_type_key(&args) {
+            Ok(k) => k,
+            Err(e) => return ToolOutput::error(e),
+        };
+
+        let before_state = self.0.backend().desktop_state().await.ok();
+        if let Some(ref st) = before_state {
+            self.0.record_window(st);
+        }
+
+        let resolved_ref = if let Some(id) = ref_id {
+            let Some(ref st) = before_state else {
+                return ToolOutput::error("Could not read desktop state to validate snapshot ref.");
+            };
+            let (min_x, min_y, _, _) = desktop_bounds(&st.monitors);
+            match self.0.resolve_ref(id, st) {
+                Ok((pt, el, _mon)) => Some((pt, (min_x, min_y), el)),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            }
+        } else {
+            None
+        };
+
+        if let Some((pt, origin, _)) = resolved_ref.as_ref() {
+            let lx = origin.0 + pt.x as f64;
+            let ly = origin.1 + pt.y as f64;
+            if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
+                return refused;
+            }
+        }
+
+        if self.0.dry_run() {
+            let mut steps = Vec::new();
+            if let Some((_, _, ref el)) = resolved_ref {
+                steps.push(format!("click ref#{}", el.r#ref));
+            }
+            if clear {
+                steps.push("clear (ctrl+a, BackSpace)".into());
+            }
+            steps.push(format!("type {} character(s)", text.chars().count()));
+            if let Some(ref k) = trailing_key {
+                steps.push(format!("press {}", k.canonical));
+            }
+            return ToolOutput::ok(format!(
+                "[dry_run] Would {}{}.",
+                steps.join(", "),
+                self.0.window_suffix()
+            ));
+        }
+
+        let interference = self.0.enter_pointer_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Some((pt, origin, el)) = resolved_ref {
+            let lx = origin.0 + pt.x as f64;
+            let ly = origin.1 + pt.y as f64;
+            let prev = self.0.overlay_trail_origin();
+            let app = before_state.as_ref().and_then(ComputerHost::active_app_name);
+            let _acting = ActingGuard::enter(
+                self.0.overlay_sink(),
+                lx,
+                ly,
+                prev.map(|p| p.0),
+                prev.map(|p| p.1),
+                if el.label.is_empty() {
+                    format!("Focus ref#{}", el.r#ref)
+                } else {
+                    format!("Focus {:?}", el.label)
+                },
+                app,
+            );
+            if let Err(e) = self
+                .0
+                .backend()
+                .pointer_click(pt, origin, MouseButton::Left, false, stop.clone())
+                .await
+            {
+                return ToolOutput::error(format!("Focus click for typing failed: {e:#}"));
+            }
+            self.0.record_overlay_pos(lx, ly);
+        } else {
+            // Clear any Show-Me markers the moment typing begins without a pointer click.
+            self.0.overlay_sink().emit(OverlaySignal::Clear);
+        }
+
+        // Re-baseline interference detection to the current live cursor before typing so
+        // pre-action mouse movement never trips, while mouse movement during typing still aborts.
+        interference.rebaseline((self.0.cursor_sampler())());
+
+        if clear {
+            let select_all = match parse_key_combo("ctrl+a") {
+                Ok(c) => c,
+                Err(e) => return ToolOutput::error(e.to_string()),
+            };
+            let backspace = match parse_key_combo("BackSpace") {
+                Ok(c) => c,
+                Err(e) => return ToolOutput::error(e.to_string()),
+            };
+            if let Err(e) = self.0.backend().send_key(&select_all, stop.clone()).await {
+                return ToolOutput::error(format!("Clear (ctrl+a) failed: {e:#}"));
+            }
+            if let Err(e) = self.0.backend().send_key(&backspace, stop.clone()).await {
+                return ToolOutput::error(format!("Clear (BackSpace) failed: {e:#}"));
+            }
+        }
+
+        if let Err(e) = self.0.backend().send_text(text, stop.clone()).await {
+            return ToolOutput::error(format!("Typing failed: {e:#}"));
+        }
+
+        if let Some(ref combo) = trailing_key
+            && let Err(e) = self.0.backend().send_key(combo, stop).await
+        {
+            return ToolOutput::error(format!("Trailing key {} failed: {e:#}", combo.canonical));
+        }
+
+        let before_win = before_state.as_ref().and_then(|s| s.active_window.as_ref());
+        let delta = self.0.post_action_delta(before_win).await;
+        let key_note = trailing_key
+            .as_ref()
+            .map(|k| format!(" and pressed {}", k.canonical))
+            .unwrap_or_default();
+        ToolOutput::ok(format!(
+            "Typed {} character(s){key_note}{}.{delta}",
+            text.chars().count(),
+            self.0.window_suffix()
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. computer__key
+// ---------------------------------------------------------------------------
+
+struct KeyTool(ComputerHost);
+
+#[async_trait]
+impl Tool for KeyTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__key".into(),
+            description: "Send a validated key or modifier combo to the focused window (e.g. Return, Escape, ctrl+l, alt+Tab).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "combo": { "type": "string", "description": "Key or modifier+key combo, e.g. Return, ctrl+c, ctrl+shift+t." }
+                },
+                "required": ["combo"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
+        match parse_key_combo(raw) {
+            Ok(combo) => RiskDecision::ask(
+                format!("computer key {}{}", combo.canonical, self.0.window_suffix()),
+                "sends a key combination to the currently focused desktop window",
+            ),
+            Err(e) => RiskDecision::deny(format!("computer key {raw}"), e.to_string()),
+        }
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
+        let combo = match parse_key_combo(raw) {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!("[dry_run] Would press {}{}.", combo.canonical, self.0.window_suffix()));
+        }
+        let before = self
+            .0
+            .backend()
+            .desktop_state()
+            .await
+            .ok()
+            .and_then(|s| s.active_window);
+        // Clear any Show-Me markers the moment a keystroke action begins, and re-baseline
+        // interference detection to the current live cursor so pre-action mouse movement never trips.
+        self.0.overlay_sink().emit(OverlaySignal::Clear);
+        let _interference = self.0.enter_keyboard_interference_scope();
+        let stop = self.0.stop_token(ctx);
+        if let Err(e) = self.0.backend().send_key(&combo, stop).await {
+            return ToolOutput::error(format!("Key press failed: {e:#}"));
+        }
+        drop(_interference);
+        let delta = self.0.post_action_delta(before.as_ref()).await;
+        ToolOutput::ok(format!("Pressed {}{}.{delta}", combo.canonical, self.0.window_suffix()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. computer__wait
+// ---------------------------------------------------------------------------
+
+struct WaitTool(ComputerHost);
+
+fn wait_seconds_arg(args: &Value) -> std::result::Result<f64, String> {
+    let val = match args.get("seconds") {
+        None | Some(Value::Null) => 2.0,
+        Some(v) => v.as_f64().ok_or_else(|| "`seconds` must be a number between 0.1 and 30.".to_string())?,
+    };
+    if !val.is_finite() || !(0.1..=30.0).contains(&val) {
+        return Err("`seconds` must be between 0.1 and 30.".into());
+    }
+    Ok(val)
+}
+
+#[async_trait]
+impl Tool for WaitTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__wait".into(),
+            description: "Wait briefly (0.1 to 30 seconds, default 2) for a page or app to finish loading before taking the next screenshot. Read-only and never asks for approval.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "seconds": { "type": "number", "description": "Seconds to wait (0.1 to 30, default 2)." }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let secs = wait_seconds_arg(args).unwrap_or(2.0);
+        RiskDecision::read_only(format!("computer wait ({secs:.1}s)"))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+        let secs = match wait_seconds_arg(&args) {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(e),
+        };
+        if self.0.dry_run() {
+            return ToolOutput::ok(format!("[dry_run] Would wait {secs:.1}s."));
+        }
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => ToolOutput::error("Cancelled."),
+            _ = tokio::time::sleep(std::time::Duration::from_secs_f64(secs)) => {
+                ToolOutput::ok(format!("Waited {secs:.1}s."))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. computer__annotate (Constrained "Show Me" numbered markers)
+// ---------------------------------------------------------------------------
+
+const MAX_ANNOTATE_MARKERS: usize = 6;
+const MIN_MARKER_EXTENT: f64 = 10.0;
+const MAX_MARKER_EXTENT: f64 = 400.0;
+const DEFAULT_ANNOTATE_DURATION_SECS: u64 = 25;
+const MIN_ANNOTATE_DURATION_SECS: u64 = 5;
+const MAX_ANNOTATE_DURATION_SECS: u64 = 30;
+
+fn optional_marker_extent(args: &Value, key: &str) -> std::result::Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let val = v.as_f64().ok_or_else(|| {
+                format!(
+                    "`{key}` must be a number between {MIN_MARKER_EXTENT:.0} and {MAX_MARKER_EXTENT:.0} normalized units."
+                )
+            })?;
+            if !val.is_finite() || !(MIN_MARKER_EXTENT..=MAX_MARKER_EXTENT).contains(&val) {
+                return Err(format!(
+                    "`{key}` must be between {MIN_MARKER_EXTENT:.0} and {MAX_MARKER_EXTENT:.0} normalized units (oversized boxes are rejected)."
+                ));
+            }
+            Ok(Some(val))
+        }
+    }
+}
+
+fn annotate_duration_secs(args: &Value) -> std::result::Result<u64, String> {
+    match args.get("duration_secs") {
+        None | Some(Value::Null) => Ok(DEFAULT_ANNOTATE_DURATION_SECS),
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                Ok(n.clamp(MIN_ANNOTATE_DURATION_SECS, MAX_ANNOTATE_DURATION_SECS))
+            } else if let Some(n) = v.as_i64() {
+                Ok(n.clamp(MIN_ANNOTATE_DURATION_SECS as i64, MAX_ANNOTATE_DURATION_SECS as i64) as u64)
+            } else if let Some(f) = v.as_f64() && f.is_finite() {
+                Ok(f.round().clamp(MIN_ANNOTATE_DURATION_SECS as f64, MAX_ANNOTATE_DURATION_SECS as f64) as u64)
+            } else {
+                Err(format!(
+                    "`duration_secs` must be a number between {MIN_ANNOTATE_DURATION_SECS} and {MAX_ANNOTATE_DURATION_SECS}."
+                ))
+            }
+        }
+    }
+}
+
+struct AnnotateTool(ComputerHost);
+
+#[async_trait]
+impl Tool for AnnotateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer__annotate".into(),
+            description: "Highlight 1 to 6 on-screen targets with numbered rings (1..6) to guide the user without sending OS input, or pass `clear: true` to dismiss markers. Markers show numbers only (no text, HTML, or custom colors); explain each numbered step in your plain chat reply.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "clear": {
+                        "type": "boolean",
+                        "description": "If true, clear all active on-screen Show-Me markers."
+                    },
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_ANNOTATE_MARKERS,
+                        "description": "1 to 6 targets to highlight with numbered rings (1..6). Explain each numbered step in your plain chat reply.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Element ref from computer__snapshot (resolves center and bounding box)."
+                                },
+                                "x": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1000,
+                                    "description": "Horizontal coordinate in normalized 0..1000 monitor units."
+                                },
+                                "y": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1000,
+                                    "description": "Vertical coordinate in normalized 0..1000 monitor units."
+                                },
+                                "width": {
+                                    "type": "number",
+                                    "minimum": 10,
+                                    "maximum": 400,
+                                    "description": "Optional bounding box width in 10..400 normalized units."
+                                },
+                                "height": {
+                                    "type": "number",
+                                    "minimum": 10,
+                                    "maximum": 400,
+                                    "description": "Optional bounding box height in 10..400 normalized units."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "duration_secs": {
+                        "type": "integer",
+                        "minimum": MIN_ANNOTATE_DURATION_SECS,
+                        "maximum": MAX_ANNOTATE_DURATION_SECS,
+                        "description": "Auto-clear timeout in seconds (clamped to 5..30, default 25)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskDecision {
+        if args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return RiskDecision::read_only("computer annotate (clear)");
+        }
+        let count = args
+            .get("targets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        RiskDecision::read_only(format!(
+            "computer annotate ({count} marker{})",
+            if count == 1 { "" } else { "s" }
+        ))
+    }
+
+    fn returns_untrusted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("Cancelled.");
+        }
+
+        let clear = match args.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return ToolOutput::error("`clear` must be a boolean."),
+            },
+        };
+        if clear {
+            self.0.overlay_sink().emit(OverlaySignal::Clear);
+            return ToolOutput::ok("Cleared on-screen markers.");
+        }
+
+        let duration_secs = match annotate_duration_secs(&args) {
+            Ok(d) => d,
+            Err(e) => return ToolOutput::error(e),
+        };
+
+        let Some(raw_targets) = args.get("targets").and_then(|v| v.as_array()) else {
+            return ToolOutput::error(
+                "Missing `targets` array (1 to 6 markers) or set `clear: true`.",
+            );
+        };
+        if raw_targets.is_empty() {
+            return ToolOutput::error("`targets` must contain between 1 and 6 markers.");
+        }
+        if raw_targets.len() > MAX_ANNOTATE_MARKERS {
+            return ToolOutput::error(format!(
+                "`targets` cannot contain more than {MAX_ANNOTATE_MARKERS} markers (got {}).",
+                raw_targets.len()
+            ));
+        }
+
+        // Only query desktop_state when at least one target uses an accessibility `ref`.
+        let mut cached_state: Option<DesktopState> = None;
+        let mut markers = Vec::with_capacity(raw_targets.len());
+
+        for (idx, item) in raw_targets.iter().enumerate() {
+            let number = (idx + 1) as u32;
+            if !item.is_object() {
+                return ToolOutput::error(format!(
+                    "Target #{number} must be an object with `ref` or `x` and `y`."
+                ));
+            }
+            // Anti-spoofing: strictly extract only `ref` or normalized `x`, `y`, `width`, `height`.
+            // Any arbitrary text, HTML, or color styling fields are ignored.
+            let ref_id = match optional_ref_arg(item) {
+                Ok(r) => r,
+                Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+            };
+            if let Some(id) = ref_id {
+                if cached_state.is_none() {
+                    match self.0.backend().desktop_state().await {
+                        Ok(st) => {
+                            self.0.record_window(&st);
+                            cached_state = Some(st);
+                        }
+                        Err(e) => {
+                            return ToolOutput::error(format!(
+                                "Could not read desktop geometry to resolve ref#{id}: {e:#}"
+                            ));
+                        }
+                    }
+                }
+                let Some(state) = cached_state.as_ref() else {
+                    return ToolOutput::error("Could not read desktop geometry.");
+                };
+                match self.0.resolve_ref_normalized(id, state) {
+                    Ok((x, y, w, h, _el)) => {
+                        markers.push(OverlayMarkerSpec {
+                            index: number,
+                            x,
+                            y,
+                            width: Some(w),
+                            height: Some(h),
+                        });
+                    }
+                    Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+                }
+            } else {
+                let x = match coord_arg(item, "x") {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+                };
+                let y = match coord_arg(item, "y") {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+                };
+                let width = match optional_marker_extent(item, "width") {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+                };
+                let height = match optional_marker_extent(item, "height") {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
+                };
+                markers.push(OverlayMarkerSpec {
+                    index: number,
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+
+        let count = markers.len();
+        self.0.overlay_sink().emit(OverlaySignal::ShowMe {
+            markers,
+            label: None,
+            clear_after_secs: duration_secs,
+        });
+
+        let range_note = if count == 1 {
+            "marker #1".to_string()
+        } else {
+            format!("markers #1..#{count}")
+        };
+        ToolOutput::ok(format!(
+            "Displayed {count} numbered on-screen {range_note} for {duration_secs}s. Explain each numbered step in your plain chat reply (markers show numbers only, never text)."
+        ))
+    }
+}

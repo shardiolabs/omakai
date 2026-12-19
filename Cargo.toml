@@ -13,6 +13,7 @@ omakai-proto = { path = "crates/omakai-proto" }
 omakai-core = { path = "crates/omakai-core" }
 omakai-model = { path = "crates/omakai-model" }
 omakai-browser = { path = "crates/omakai-browser" }
+omakai-computer = { path = "crates/omakai-computer" }
 omakai-mcp = { path = "crates/omakai-mcp" }
 omakai-skills = { path = "crates/omakai-skills" }
 omakai-omarchy = { path = "crates/omakai-omarchy" }
@@ -40,6 +41,7 @@ rmcp = "3.12"
 clap = { version = "4", features = ["derive"] }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
 
 [profile.release]

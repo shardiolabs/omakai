@@ -15,6 +15,7 @@ pub struct Config {
     pub approvals: ApprovalConfig,
     pub mcp: McpConfig,
     pub browser: BrowserConfig,
+    pub computer: ComputerConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
     pub spaces: SpacesConfig,
@@ -487,6 +488,64 @@ impl Default for SubagentsConfig {
 /// the sudoers rule names it, and a path from a file the user can write would not do.
 pub const ROOT_HELPER: &str = "/usr/local/lib/omakai/omakai-root";
 
+/// Pointer movement and typing speed profile for Wayland computer use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerSpeed {
+    /// Curved Bézier pointer glide and natural typing cadence.
+    Human,
+    /// Short, brisk Bézier pointer glide and quick typing cadence.
+    Fast,
+    /// Immediate pointer jump and fast burst typing (default unless `humanized = true`).
+    #[default]
+    Instant,
+}
+
+/// Native Wayland/Hyprland desktop computer use (`computer__*` deferred tools). Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComputerConfig {
+    /// Set true to expose `computer__*` deferred tools and the `computer-use` skill.
+    pub enabled: bool,
+    /// Dry-run mode: validate and report planned pointer/keyboard actions without injecting
+    /// real input into the desktop.
+    pub dry_run: bool,
+    /// Simulate natural human-like interaction (curved pointer movement and character-by-character
+    /// typing cadence). Off by default. Kept for backward compatibility; when `pointer_speed`
+    /// is unset, `humanized = true` selects `PointerSpeed::Human` and `humanized = false`
+    /// selects `PointerSpeed::Instant`.
+    pub humanized: bool,
+    /// Pointer movement and typing speed (`human`, `fast`, or `instant`). When omitted,
+    /// falls back to `humanized` (`true` -> `human`, `false` -> `instant`).
+    #[serde(default)]
+    pub pointer_speed: Option<PointerSpeed>,
+    /// Maximum screenshot width in pixels sent to the vision model (default: 1024).
+    pub max_width: u32,
+}
+
+impl ComputerConfig {
+    /// Effective pointer speed, honoring explicit `pointer_speed` and falling back to legacy `humanized`.
+    pub fn effective_pointer_speed(&self) -> PointerSpeed {
+        self.pointer_speed.unwrap_or(if self.humanized {
+            PointerSpeed::Human
+        } else {
+            PointerSpeed::Instant
+        })
+    }
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: false,
+            humanized: false,
+            pointer_speed: None,
+            max_width: 1024,
+        }
+    }
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         omakai_proto::paths::config_dir().join("config.toml")
@@ -634,5 +693,32 @@ model = "c"
         let c = Config::load_from(&p).unwrap();
         assert!(!c.skills.include_omarchy);
         assert_eq!(c.skills.disabled, ["find-files", "omarchy-themes"]);
+    }
+
+    #[test]
+    fn computer_humanized_defaults_false_and_parses() {
+        let def = Config::default();
+        assert!(!def.computer.enabled);
+        assert!(!def.computer.dry_run);
+        assert!(!def.computer.humanized);
+        assert_eq!(def.computer.max_width, 1024);
+        assert_eq!(def.computer.pointer_speed, None);
+        assert_eq!(def.computer.effective_pointer_speed(), PointerSpeed::Instant);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[computer]\nhumanized = true\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.computer.humanized);
+        assert_eq!(c.computer.effective_pointer_speed(), PointerSpeed::Human);
+
+        std::fs::write(&p, "[computer]\npointer_speed = \"fast\"\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.computer.pointer_speed, Some(PointerSpeed::Fast));
+        assert_eq!(c.computer.effective_pointer_speed(), PointerSpeed::Fast);
+
+        std::fs::write(&p, "[computer]\nhumanized = true\npointer_speed = \"instant\"\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.computer.effective_pointer_speed(), PointerSpeed::Instant);
     }
 }
