@@ -3,8 +3,10 @@
 
 mod hub;
 pub mod keeper;
+mod local_models;
 mod self_tools;
 mod server;
+mod switch;
 
 pub use hub::Hub;
 pub use server::{Daemon, Parts};
@@ -362,6 +364,7 @@ pub async fn build(config: Config) -> Result<Built> {
         let preferred = Box::new(move || omakai_model::preferred_recipe(&config, &omakai_model::Dirs::from_env()));
         keeper::Keeper::new(models.clone(), hub.clone(), model_config, preferred, paths::state_dir().join("keep"))
     };
+    let switches = Arc::new(switch::Switches::default());
     let self_tools = self_tools::SelfTools::new(
         config.clone(),
         hub.clone(),
@@ -370,6 +373,7 @@ pub async fn build(config: Config) -> Result<Built> {
         skills.clone(),
         store.clone(),
         keeper.clone(),
+        switches.clone(),
     );
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
@@ -413,6 +417,7 @@ pub async fn build(config: Config) -> Result<Built> {
         skills,
         vault: vault_store,
         keeper: keeper.clone(),
+        switches,
     });
     if let Some(channels) = daemon.channels() {
         self_tools.set_channels(channels);

@@ -328,7 +328,7 @@ async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => match picker.on_key(key) {
                     Outcome::Stay => {}
                     Outcome::Close => return Ok(None),
-                    Outcome::Use(name) => switch = Some(client.send(Call::ModelUse { name, download_ok: None }).await?),
+                    Outcome::Use(name) => switch = Some(client.send(Call::ModelUse { name, download_ok: None, engine_ok: None }).await?),
                 },
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e).context("Reading the keyboard failed"),

@@ -501,7 +501,7 @@ impl App {
                         vec![]
                     }
                     Outcome::Use(name) => {
-                        let request = self.request(Call::ModelUse { name, download_ok: None });
+                        let request = self.request(Call::ModelUse { name, download_ok: None, engine_ok: None });
                         self.switch = Some(request.id);
                         vec![request]
                     }
@@ -2226,7 +2226,7 @@ mod tests {
         // Keys go to the picker, not the input box.
         app.on_key(key(KeyCode::Down));
         let sent = app.on_key(key(KeyCode::Enter));
-        assert_eq!(sent[0].call, Call::ModelUse { name: "long".into(), download_ok: None });
+        assert_eq!(sent[0].call, Call::ModelUse { name: "long".into(), download_ok: None, engine_ok: None });
         assert_eq!(app.input, "");
         event(&mut app, sent[0].id, Event::Progress { stage: "start".into(), message: "Starting long".into() });
         let Overlay::Models(picker) = &app.overlay else { panic!() };

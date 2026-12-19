@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use omakai_core::SwitchProgress;
+use omakai_core::{Agreement, SwitchProgress};
 use omakai_proto::RecipeInfo;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -172,9 +172,9 @@ pub(crate) trait Provider: Send + Sync {
     async fn serving(&self, name: &str) -> Result<Serving>;
 
     /// Everything that can be settled before the running model is touched: does it fit,
-    /// is it downloaded. `download_ok` is the download command the person read and agreed
-    /// to, when the model comes with one that did not ship with Omakai.
-    async fn prepare(&self, name: &str, download_ok: Option<&str>, progress: &mpsc::Sender<SwitchProgress>) -> Result<()>;
+    /// is it downloaded, would it run anything nobody agreed to. `agreed` is what the person
+    /// read and agreed to, when the model comes from a recipe that did not ship with Omakai.
+    async fn prepare(&self, name: &str, agreed: &Agreement, progress: &mpsc::Sender<SwitchProgress>) -> Result<()>;
 
     /// Start `name` and wait until it serves.
     async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving>;

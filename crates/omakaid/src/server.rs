@@ -54,6 +54,8 @@ pub struct Parts {
     /// The vault the tools use: it holds the secrets given for one session only.
     pub vault: Arc<omakai_vault::Vault>,
     pub keeper: Arc<crate::keeper::Keeper>,
+    /// The model switch a turn asked for, run once it has ended.
+    pub(crate) switches: Arc<crate::switch::Switches>,
 }
 
 pub struct Daemon {
@@ -95,6 +97,24 @@ impl omakai_channels::Host for ChannelHost {
 
     fn answer(&self, approval_id: &str, decision: omakai_proto::Decision) -> bool {
         self.0.upgrade().is_some_and(|d| d.parts.hub.resolve(approval_id, decision))
+    }
+
+    async fn after_turn(&self, _channel: &str, session: &str) -> Option<omakai_channels::AfterTurn> {
+        // The daemon is not held while the switch runs: it may be stopping meanwhile.
+        let mut outcome = self.0.upgrade()?.parts.switches.take_for_channel(session)?;
+        let outcome = loop {
+            if let Some(done) = outcome.borrow().clone() {
+                break done;
+            }
+            outcome.changed().await.ok()?;
+        };
+        Some(match outcome.follow_up_note() {
+            Some(note) => {
+                self.0.upgrade()?.parts.switches.expect_follow_up(session);
+                omakai_channels::AfterTurn::Continue(note)
+            }
+            None => omakai_channels::AfterTurn::Tell(outcome.told()),
+        })
     }
 
     fn approval_mode(&self) -> omakai_proto::ApprovalMode {
@@ -460,7 +480,7 @@ impl Daemon {
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
 
             Call::ModelList => Ok(Reply::Models { models: p.models.list().await? }),
-            Call::ModelUse { name, download_ok } => {
+            Call::ModelUse { name, download_ok, engine_ok } => {
                 let (tx, mut progress) = mpsc::channel::<SwitchProgress>(16);
                 let forward = {
                     let out = out.clone();
@@ -471,7 +491,8 @@ impl Daemon {
                         }
                     })
                 };
-                let result = p.keeper.use_recipe(&name, download_ok.as_deref(), tx).await;
+                let agreed = omakai_core::Agreement { download: download_ok, engine: engine_ok };
+                let result = p.keeper.use_recipe(&name, &agreed, tx).await;
                 let _ = forward.await;
                 p.hub.touch();
                 if result.is_ok() {
@@ -615,7 +636,7 @@ impl Daemon {
         self: &Arc<Self>,
         id: u64,
         origin: Origin,
-        params: omakai_proto::PromptParams,
+        mut params: omakai_proto::PromptParams,
         out: &mpsc::Sender<Frame>,
         closed: CancellationToken,
     ) -> Result<Reply, Failure> {
@@ -656,6 +677,16 @@ impl Daemon {
         {
             return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
         }
+        // A model switch this session asked for failed after its turn ended, with nobody
+        // there to read it: the next message carries the news.
+        if let Some(session) = &params.session
+            && let Some(note) = p.switches.begin_turn(session)
+        {
+            params.text = format!("{note}\n\n{}", params.text);
+        }
+        // What a turn that continues after a switch is started with: the same origin and
+        // the same asking as this one.
+        let follow = Follow { origin: origin.clone(), cwd: params.cwd.clone(), space: params.space.clone(), asking: params.asking };
 
         let cancel = closed.child_token();
         let (tx, mut events) = mpsc::channel::<Event>(256);
@@ -693,9 +724,21 @@ impl Daemon {
         if let Some(session) = &known {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
             p.hub.end(session);
+            p.switches.end_turn(session);
             p.keeper.touch();
-            // A follow-up is the likeliest next question: read ahead only after a clean turn.
-            if matches!(&result, Ok(Ok(Reply::Turn { stopped: omakai_proto::StopReason::Done, .. }))) {
+            let ended = matches!(&result, Ok(Ok(Reply::Turn { stopped, .. })) if *stopped != omakai_proto::StopReason::Cancelled);
+            let switch = p.switches.take_for(session);
+            if let Some(pending) = switch.clone() {
+                if ended {
+                    self.after_turn_switch(pending, follow);
+                } else {
+                    // A stop ends everything the turn set going.
+                    tracing::info!(model = %pending.recipe, "the turn that asked for a switch was stopped or failed; no switch");
+                }
+            }
+            // A follow-up is the likeliest next question: read ahead only after a clean
+            // turn, and not for a model about to be replaced.
+            if switch.is_none() && matches!(&result, Ok(Ok(Reply::Turn { stopped: omakai_proto::StopReason::Done, .. }))) {
                 tokio::spawn(crate::prime(
                     p.agent.clone(),
                     p.hub.clone(),
@@ -709,6 +752,108 @@ impl Daemon {
             Ok(Err(e)) => Err(Failure::new("turn_failed", format!("{e:#}"))),
             Err(e) => Err(Failure::new("internal", format!("the turn crashed: {e}"))),
         }
+    }
+}
+
+/// Where a turn came from and how it asked, kept for the turn that continues after a
+/// model switch it asked for.
+struct Follow {
+    origin: Origin,
+    cwd: Option<String>,
+    space: Option<String>,
+    asking: Option<omakai_proto::Asking>,
+}
+
+impl Daemon {
+    /// Run the switch `pending` once no turn holds the model, and see that the
+    /// conversation learns how it went (see `crate::switch`).
+    fn after_turn_switch(self: &Arc<Self>, pending: crate::switch::Pending, follow: Follow) {
+        match follow.origin {
+            Origin::Trigger => tracing::warn!(model = %pending.recipe, "an unattended run asked for a switch; dropped"),
+            Origin::Channel(_) => {
+                // The channel's loop waits for this and starts the follow-up itself, as
+                // one of its own turns with the channel's own mode.
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                self.parts.switches.wait_in_channel(&pending.session, rx);
+                let daemon = self.clone();
+                tokio::spawn(async move {
+                    let outcome = daemon.run_switch(&pending).await;
+                    let _ = tx.send(Some(outcome));
+                });
+            }
+            Origin::Desktop => {
+                tokio::spawn(self.clone().continue_at_desktop(pending, follow));
+            }
+        }
+    }
+
+    /// Wait until no turn or read-ahead holds the model, then switch as `omakai model use`
+    /// does, agreeing to nothing (`model__use` refused what needs an agreement).
+    async fn run_switch(&self, pending: &crate::switch::Pending) -> crate::switch::Outcome {
+        use crate::switch::Outcome;
+        let p = &self.parts;
+        while p.hub.busy() {
+            if self.shutdown_token.is_cancelled() {
+                return Outcome::Failed { recipe: pending.recipe.clone(), why: "Omakai was stopping.".into(), running: None };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        tracing::info!(model = %pending.recipe, "switching, as a turn asked");
+        let (tx, mut progress) = mpsc::channel::<SwitchProgress>(16);
+        let log = tokio::spawn(async move {
+            while let Some(step) = progress.recv().await {
+                tracing::info!(stage = %step.stage, "{}", step.message);
+            }
+        });
+        let result = p.keeper.use_recipe(&pending.recipe, &omakai_core::Agreement::default(), tx).await;
+        let _ = log.await;
+        p.hub.touch();
+        match result {
+            Ok(model) => {
+                tracing::info!(model = %model.recipe, "switched, as a turn asked");
+                tokio::spawn(crate::prime(p.agent.clone(), p.hub.clone(), None, std::time::Duration::ZERO));
+                Outcome::Switched { recipe: model.recipe }
+            }
+            Err(e) => {
+                let running = p.models.active().await.map(|m| m.recipe);
+                tracing::warn!(model = %pending.recipe, "the switch a turn asked for failed: {e:#}");
+                let why = format!("{e:#}");
+                Outcome::Failed { recipe: pending.recipe.clone(), why: if why.ends_with('.') { why } else { format!("{why}.") }, running }
+            }
+        }
+    }
+
+    /// At the desktop the client may be gone: the follow-up turn runs here and is stored
+    /// in the session, where the chat shows it when the session is opened again.
+    fn continue_at_desktop(self: Arc<Self>, pending: crate::switch::Pending, follow: Follow) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let outcome = self.run_switch(&pending).await;
+            let switches = &self.parts.switches;
+            let Some(note) = outcome.follow_up_note() else {
+                switches.leave_note(&pending.session, outcome.told());
+                return;
+            };
+            switches.expect_follow_up(&pending.session);
+            let params = omakai_proto::PromptParams {
+                session: Some(pending.session.clone()),
+                text: note,
+                cwd: follow.cwd,
+                space: follow.space,
+                unattended: None,
+                asking: follow.asking,
+            };
+            let (out, mut frames) = mpsc::channel::<Frame>(256);
+            let drain = tokio::spawn(async move { while frames.recv().await.is_some() {} });
+            let result = self.prompt(0, Origin::Desktop, params, &out, self.shutdown_token.child_token()).await;
+            drop(out);
+            let _ = drain.await;
+            if let Err(failure) = result {
+                // The person started a turn first, or the model went away: the news waits.
+                switches.drop_follow_up(&pending.session);
+                switches.leave_note(&pending.session, outcome.told());
+                tracing::info!(code = failure.code, "the turn after a switch did not run");
+            }
+        })
     }
 }
 

@@ -2,7 +2,7 @@
 //! a turn runs the loop keeps listening, because the next message may be the answer to an
 //! approval or a request to stop.
 
-use crate::{Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
+use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
@@ -67,6 +67,8 @@ struct Conversation {
 enum Note {
     Event(Event),
     Done(Result<Reply, String>),
+    /// What follows a turn that asked for a model switch.
+    After(AfterTurn),
 }
 
 struct Turn {
@@ -631,6 +633,17 @@ impl Runner {
         notes: &mpsc::Sender<Note>,
     ) {
         match note {
+            Note::After(AfterTurn::Tell(text)) => {
+                let _ = self.say(&text).await;
+            }
+            Note::After(AfterTurn::Continue(text)) => {
+                // After whatever the person sent meanwhile, never in the middle of it.
+                if turn.is_some() {
+                    conv.fallback_prompts.push(text);
+                } else {
+                    self.start_turn(&text, turn, conv, notes);
+                }
+            }
             Note::Event(Event::Session { session }) => {
                 self.remember(&session);
                 if let Some(running) = turn {
@@ -928,6 +941,14 @@ impl Runner {
                         self.remember(&session);
                         let text = text.trim();
                         let _ = self.say(if text.is_empty() { "Done." } else { text }).await;
+                        // A switch the turn asked for runs now, and may take minutes: the
+                        // loop keeps listening, and hears how it went as a note.
+                        let (host, name, notes) = (self.host.clone(), self.name.clone(), notes.clone());
+                        tokio::spawn(async move {
+                            if let Some(after) = host.after_turn(&name, &session).await {
+                                let _ = notes.send(Note::After(after)).await;
+                            }
+                        });
                     }
                     Ok(_) => {}
                     Err(why) => {

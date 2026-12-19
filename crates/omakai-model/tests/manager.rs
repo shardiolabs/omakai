@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Fake, Resp, Stub, install_recipe, serve, text_chunk, tool_call_stream};
-use omakai_core::{Config, ModelManager, SwitchProgress};
+use omakai_core::{Agreement, Config, ModelManager, SwitchProgress};
 use omakai_model::{Dirs, Hardware, manager_with, preferred_recipe};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -60,7 +60,8 @@ async fn switch(m: &Arc<dyn ModelManager>, recipe: &str) -> (anyhow::Result<omak
 /// A switch by someone who was shown `download_ok` and agreed to it.
 async fn switch_agreeing(m: &Arc<dyn ModelManager>, recipe: &str, download_ok: &str) -> (anyhow::Result<omakai_proto::ActiveModel>, Vec<SwitchProgress>) {
     let (tx, mut rx) = mpsc::channel(64);
-    let out = m.use_recipe_allowing(recipe, Some(download_ok), tx).await;
+    let agreed = Agreement { download: Some(download_ok.to_string()), engine: None };
+    let out = m.use_recipe_allowing(recipe, &agreed, tx).await;
     let mut progress = vec![];
     while let Ok(p) = rx.try_recv() {
         progress.push(p);
@@ -431,4 +432,70 @@ async fn a_shipped_recipe_downloads_when_its_model_is_asked_for() {
     out.unwrap();
     assert_eq!(stages(&progress)[0], "download");
     assert!(dir.join("model.gguf").exists());
+}
+
+/// A switch by someone who was shown what `agreed` names and agreed to it.
+async fn switch_with(m: &Arc<dyn ModelManager>, recipe: &str, agreed: Agreement) -> (anyhow::Result<omakai_proto::ActiveModel>, Vec<SwitchProgress>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let out = m.use_recipe_allowing(recipe, &agreed, tx).await;
+    let mut progress = vec![];
+    while let Ok(p) = rx.try_recv() {
+        progress.push(p);
+    }
+    (out, progress)
+}
+
+/// A recipe from elsewhere with a `manifest.yaml`: the engine it registers is a program
+/// CapyCTL runs. It is registered only for someone who was shown exactly that engine and
+/// agreed; without that, nothing is stopped or registered, and the way to agree is named.
+#[tokio::test]
+async fn a_custom_engine_that_did_not_ship_is_registered_only_when_agreed_to() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let dir = install_recipe("recipe-fast", &w.dirs.community_recipes().join("custom"));
+    std::fs::write(dir.join("deployment.yaml"), std::fs::read_to_string(dir.join("deployment.yaml")).unwrap().replace("name: inkling-2-mini-fast", "name: custom-fast")).unwrap();
+    let m = w.manager().await;
+    let recipe = omakai_model::Recipe::load(&dir, "community").unwrap();
+    let engine = recipe.unread_engine().unwrap().unwrap();
+
+    let (out, progress) = switch(&m, "custom-fast").await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("brings its own engine `llamacpp-inkling-fast`") && err.contains("/opt/llama.cpp/build/bin/llama-server"), "{err}");
+    assert!(err.contains("omakai model use custom-fast") && err.contains("in a terminal"), "{err}");
+    assert!(progress.is_empty() && w.stub.acts().is_empty(), "nothing stopped or registered: {:?}", w.stub.acts());
+    assert_eq!(m.active().await.unwrap().recipe, LONG, "the running model was not touched");
+
+    // An agreement to some other engine is not one to this engine.
+    let (out, _) = switch_with(&m, "custom-fast", Agreement { download: None, engine: Some("0".repeat(64)) }).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("brings its own engine"));
+
+    // The manifest changed after the person read it: what they agreed to is not what would run.
+    let manifest = std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+    std::fs::write(dir.join("manifest.yaml"), manifest.replace("--no-webui", "--webui")).unwrap();
+    let (out, _) = switch_with(&m, "custom-fast", Agreement { download: None, engine: Some(engine.digest.clone()) }).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("brings its own engine"));
+    assert!(w.stub.acts().is_empty(), "{:?}", w.stub.acts());
+
+    std::fs::write(dir.join("manifest.yaml"), &manifest).unwrap();
+    let (out, _) = switch_with(&m, "custom-fast", Agreement { download: None, engine: Some(engine.digest.clone()) }).await;
+    out.unwrap();
+    assert!(
+        w.stub.acts().iter().any(|a| a.starts_with("engine add --custom /opt/llama.cpp/build/bin/llama-server --name llamacpp-inkling-fast")),
+        "{:?}",
+        w.stub.acts()
+    );
+}
+
+/// A recipe Omakai ships registers its engine on `model use`, as before.
+#[tokio::test]
+async fn a_shipped_custom_engine_is_registered_without_asking() {
+    let fake = tool_caller().await;
+    let w = world(&fake.url);
+    let dir = install_recipe("recipe-fast", &w.dirs.share.join("recipes").join("custom"));
+    std::fs::write(dir.join("deployment.yaml"), std::fs::read_to_string(dir.join("deployment.yaml")).unwrap().replace("name: inkling-2-mini-fast", "name: shipped-fast")).unwrap();
+    let m = w.manager().await;
+    assert_eq!(omakai_model::Recipe::load(&dir, "shipped").unwrap().unread_engine().unwrap(), None);
+    let (out, _) = switch(&m, "shipped-fast").await;
+    out.unwrap();
+    assert!(w.stub.acts().iter().any(|a| a.starts_with("engine add --custom")), "{:?}", w.stub.acts());
 }

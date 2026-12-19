@@ -3,13 +3,16 @@
 //! Exposed through `find_tools` / `call_tool` (leaving the fixed 6-tool prompt untouched):
 //! - Read-only introspection (`Risk::ReadOnly`): `omakai__status`, `omakai__sessions`,
 //!   `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`,
-//!   `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+//!   `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`,
+//!   and from `crate::local_models`: `capyctl__status`, `recipe__browse`, `recipe__hf_files`.
 //! - Validated mutations (`Risk::Ask` / `ask_always`): `model__keep`, `mcp__enable`,
 //!   `mcp__disable`, `mcp__remove`, `channel__send_image`, `channel__send_file`, `site__remove`,
 //!   `skill__write`, `skill__enable`, `skill__disable`, `skill__remove`, `skill__reload`,
-//!   `trigger__add`, `trigger__enable`, `trigger__disable`, `trigger__remove`, `trigger__run`.
+//!   `trigger__add`, `trigger__enable`, `trigger__disable`, `trigger__remove`, `trigger__run`,
+//!   and from `crate::local_models`: `recipe__add`, `recipe__create`, `model__use` (which
+//!   switches only after the turn that asks has ended).
 //!
-//! Intentionally NOT exposed as model tools: `yolo`, `approve`, `daemon`, `model use/stop`,
+//! Intentionally NOT exposed as model tools: `yolo`, `approve`, `daemon`, `model stop`,
 //! `channel add/remove/approvals`, `mcp add/login/secret`, and `vault add/remove/totp`.
 //!
 //! Every tool that changes something refuses by itself when nobody is there to be asked
@@ -33,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-const OUTPUT_CAP_BYTES: usize = 16_000;
+pub(crate) const OUTPUT_CAP_BYTES: usize = 16_000;
 /// For the `omakai` commands that only edit a trigger file.
 const TRIGGER_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 /// What `omakai trigger run` may take beyond the trigger's own limit: its `when` check
@@ -48,7 +51,7 @@ const TRIGGER_DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// `auto` mode the question goes to the person and never to the decision model. Every
 /// plain `Ask` in this file is made here; the ones that always ask are kept from the
 /// model by `always_ask` already.
-fn ask_person(summary: impl Into<String>, reason: impl Into<String>) -> RiskDecision {
+pub(crate) fn ask_person(summary: impl Into<String>, reason: impl Into<String>) -> RiskDecision {
     RiskDecision::ask(summary, reason).no_auto()
 }
 
@@ -57,6 +60,8 @@ fn ask_person(summary: impl Into<String>, reason: impl Into<String>) -> RiskDeci
 #[derive(Clone)]
 pub struct SelfTools {
     inner: Arc<SelfDeps>,
+    /// The local-model tools (`model__use`, `recipe__*`, `capyctl__status`).
+    local: Arc<crate::local_models::LocalDeps>,
 }
 
 struct SelfDeps {
@@ -87,6 +92,10 @@ pub(crate) struct TestDirs {
     pub home: PathBuf,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub recipe_dirs: omakai_model::Dirs,
+    pub hardware: omakai_model::Hardware,
+    pub hf_base: String,
+    pub nvidia_smi: String,
 }
 
 impl SelfTools {
@@ -99,8 +108,27 @@ impl SelfTools {
         skills: Arc<omakai_skills::Skills>,
         store: Arc<Store>,
         keeper: Arc<Keeper>,
+        switches: Arc<crate::switch::Switches>,
     ) -> Self {
+        let hardware = Arc::new(OnceLock::new());
+        {
+            // Learned once: the GPU and RAM a written recipe is sized for.
+            let hardware = hardware.clone();
+            tokio::spawn(async move {
+                let _ = hardware.set(omakai_model::Hardware::detect().await);
+            });
+        }
+        let local = Arc::new(crate::local_models::LocalDeps {
+            config: config.clone(),
+            models: models.clone(),
+            switches,
+            dirs: omakai_model::Dirs::from_env(),
+            hardware,
+            hf_base: omakai_model::hf::DEFAULT_BASE.into(),
+            nvidia_smi: "nvidia-smi".into(),
+        });
         Self {
+            local,
             inner: Arc::new(SelfDeps {
                 config,
                 hub,
@@ -131,9 +159,20 @@ impl SelfTools {
         skills: Arc<omakai_skills::Skills>,
         store: Arc<Store>,
         keeper: Arc<Keeper>,
+        switches: Arc<crate::switch::Switches>,
         dirs: TestDirs,
     ) -> Self {
+        let local = Arc::new(crate::local_models::LocalDeps {
+            config: config.clone(),
+            models: models.clone(),
+            switches,
+            dirs: dirs.recipe_dirs,
+            hardware: Arc::new(OnceLock::from(dirs.hardware)),
+            hf_base: dirs.hf_base,
+            nvidia_smi: dirs.nvidia_smi,
+        });
         Self {
+            local,
             inner: Arc::new(SelfDeps {
                 config,
                 hub,
@@ -162,7 +201,7 @@ impl SelfTools {
 impl ToolProvider for SelfTools {
     async fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let d = self.inner.clone();
-        vec![
+        let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(StatusTool(d.clone())),
             Arc::new(SessionsTool(d.clone())),
             Arc::new(ModelListTool(d.clone())),
@@ -192,7 +231,9 @@ impl ToolProvider for SelfTools {
             Arc::new(TriggerToggleTool { deps: d.clone(), enable: false }),
             Arc::new(TriggerRemoveTool(d.clone())),
             Arc::new(TriggerRunTool(d)),
-        ]
+        ];
+        tools.extend(crate::local_models::tools(self.local.clone()));
+        tools
     }
 }
 
@@ -250,7 +291,7 @@ impl ToolProvider for Shadowed {
 /// in a read-only channel. The agent refuses these before a tool runs; a tool that changes
 /// Omakai itself does not rely on that alone, because an allow-list written for a trigger
 /// was never meant to cover it.
-fn refused_here(ctx: &ToolCtx, tool: &str) -> Option<ToolOutput> {
+pub(crate) fn refused_here(ctx: &ToolCtx, tool: &str) -> Option<ToolOutput> {
     if ctx.unattended {
         return Some(ToolOutput::error(format!(
             "Not run: `{tool}` changes Omakai itself, and nobody is here to approve it. A trigger cannot do this. Do not retry it or try another way; say in your answer that the user has to ask for it in a chat."
@@ -264,7 +305,7 @@ fn refused_here(ctx: &ToolCtx, tool: &str) -> Option<ToolOutput> {
     None
 }
 
-fn cap_text(text: &str, max_bytes: usize) -> String {
+pub(crate) fn cap_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
@@ -464,7 +505,7 @@ impl Tool for ModelListTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "model__list".into(),
-            description: "List available Omakai models (recipes and configured endpoints), showing which is active, context size, location, and whether each fits this machine. Read-only. Note: switching (`omakai model use <name>`) or stopping (`omakai model stop`) must be run by the user.".into(),
+            description: "List available Omakai models (recipes and configured endpoints), showing which is active, context size, location, and whether each fits this machine. Read-only. Switch with model__use, which runs after your answer; stopping (`omakai model stop`) must be run by the user.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
@@ -2575,17 +2616,22 @@ mod tests {
             anyhow::bail!("unused")
         }
         async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> {
-            Ok(vec![RecipeInfo {
-                name: "qwen4".into(),
+            let row = |name: &str, source: &str| RecipeInfo {
+                name: name.into(),
                 provider: "capyctl".into(),
                 description: "Test".into(),
                 context_tokens: Some(32_768),
-                active: true,
                 downloaded: true,
-                unfit_reason: None,
-                source: "shipped".into(),
+                source: source.into(),
                 ..Default::default()
-            }])
+            };
+            Ok(vec![
+                RecipeInfo { active: true, ..row("qwen4", "shipped") },
+                row("written-one", "user"),
+                RecipeInfo { unfit_reason: Some("needs 24000 MiB of GPU memory, this machine has 8192 MiB".into()), ..row("too-big", "community") },
+                RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..row("needs-capy", "shipped") },
+                RecipeInfo { downloaded: false, ..row("scripted", "community") },
+            ])
         }
         async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> {
             anyhow::bail!("unused")
@@ -2619,6 +2665,8 @@ mod tests {
         trig_dir: PathBuf,
         /// Where the stand-in for the `omakai` binary writes the arguments it was run with.
         cli_calls: PathBuf,
+        switches: Arc<crate::switch::Switches>,
+        recipe_dirs: omakai_model::Dirs,
     }
 
     impl Fixture {
@@ -2720,6 +2768,31 @@ mod tests {
             &format!("#!/bin/sh\necho \"$@\" >> '{}'\necho ran\n", cli_calls.display()),
         );
 
+        // Recipes as the local-model tools find them: one written for Hugging Face, one
+        // from a repository whose model a command of its own fetches.
+        let recipe_dirs = omakai_model::Dirs {
+            config: config_dir.clone(),
+            data: home.join(".local/share/omakai"),
+            share: root.join("share"),
+            cache: home.join(".cache/omakai"),
+        };
+        let written = recipe_dirs.user_recipes().join("written-one");
+        std::fs::create_dir_all(&written).unwrap();
+        std::fs::write(written.join("deployment.yaml"), "name: written-one\nengine: llamacpp\nmodel: {hf: org/model@abc}\n").unwrap();
+        std::fs::write(written.join("omakai.toml"), "download_mib = 4800\n").unwrap();
+        let scripted = recipe_dirs.community_recipes().join("scripted");
+        std::fs::create_dir_all(&scripted).unwrap();
+        std::fs::write(scripted.join("deployment.yaml"), "name: scripted\nengine: llamacpp\nmodel: scripted-model\n").unwrap();
+        std::fs::write(scripted.join("omakai.toml"), "[download]\ncommand = \"bash fetch.sh\"\ncheck_path = \"model.gguf\"\n").unwrap();
+        let shipped = recipe_dirs.share.join("recipes/qwen4");
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(shipped.join("deployment.yaml"), "name: qwen4\nengine: llamacpp\nmodel: qwen4-model\n").unwrap();
+        std::fs::write(shipped.join("omakai.toml"), "tool_call_score = \"113/140\"\n").unwrap();
+
+        let switches = Arc::new(crate::switch::Switches::default());
+        let mut config = config;
+        // No CapyCTL and no GPU program here: the tools must say so, not fail.
+        config.capyctl.binary = root.join("no-capyctl").to_string_lossy().to_string();
         let self_tools = SelfTools::for_test(
             config,
             hub,
@@ -2728,6 +2801,7 @@ mod tests {
             skills,
             store,
             keeper,
+            switches.clone(),
             TestDirs {
                 triggers_dir: trig_dir.clone(),
                 triggers_state_dir: trig_state,
@@ -2735,11 +2809,15 @@ mod tests {
                 home: home.clone(),
                 config_dir: config_dir.clone(),
                 state_dir: state_dir.clone(),
+                recipe_dirs: recipe_dirs.clone(),
+                hardware: omakai_model::Hardware { gpu_mib: Some(8192), ram_mib: Some(32768) },
+                hf_base: "http://127.0.0.1:1".into(),
+                nvidia_smi: root.join("no-nvidia-smi").to_string_lossy().to_string(),
             },
         );
         let tools = self_tools.tools().await;
         let ctx = ToolCtx::new("s1", root.clone(), CancellationToken::new());
-        Fixture { _dir: dir, self_tools, tools, ctx, home, config_dir, state_dir, trig_dir, cli_calls }
+        Fixture { _dir: dir, self_tools, tools, ctx, home, config_dir, state_dir, trig_dir, cli_calls, switches, recipe_dirs }
     }
 
     /// One call of every tool that changes something, and whether it asks even with yolo on.
@@ -2764,17 +2842,24 @@ mod tests {
             ("trigger__run", json!({"name": "daily-check"}), true),
             ("channel__send_image", json!({"path": png, "channel": "telegram"}), true),
             ("channel__send_file", json!({"path": pdf, "channel": "telegram"}), true),
+            ("model__use", json!({"name": "written-one"}), false),
+            ("recipe__add", json!({"names": ["gemma4-26b-8gib-8x16k"]}), false),
+            ("recipe__create", json!({"name": "new-model", "hf_repo": "org/New-GGUF", "file": "new.gguf", "revision": REV, "size_gb": 4.0}), false),
         ]
     }
+
+    const REV: &str = "41e8a94d15d62070b36cf4553a0250717ecf46b8";
 
     #[tokio::test]
     async fn self_tools_cover_read_only_queries_skill_write_and_trigger_reads() {
         let f = fixture().await;
         let ctx = &f.ctx;
 
-        // Finding one of these tools taints nothing; an output that carries outside text says so itself.
+        // Finding one of these tools taints nothing; an output that carries outside text says so
+        // itself. Only what lists a repository on the internet is untrusted whatever it says.
         for t in &f.tools {
-            assert_eq!(t.returns_untrusted(), Some(false), "{}", t.spec().name);
+            let outside = ["recipe__browse", "recipe__hf_files"].contains(&t.spec().name.as_str());
+            assert_eq!(t.returns_untrusted(), Some(outside), "{}", t.spec().name);
         }
 
         // ReadOnly introspection tools work without asking.
@@ -2875,6 +2960,9 @@ mod tests {
             "site__remove",
             "channel__send_file",
             "channel__send_image",
+            "model__use",
+            "recipe__add",
+            "recipe__create",
         ] {
             assert!(changing.iter().any(|(n, ..)| *n == name), "{name} is not checked above");
         }
@@ -2893,6 +2981,9 @@ mod tests {
             ("trigger__list", json!({})),
             ("trigger__show", json!({"name": "daily-check"})),
             ("trigger__log", json!({"name": "daily-check"})),
+            ("capyctl__status", json!({})),
+            ("recipe__browse", json!({})),
+            ("recipe__hf_files", json!({"repo": "org/New-GGUF"})),
         ];
         for (name, args) in &looks {
             assert_eq!(f.tool(name).risk(args).risk, Risk::ReadOnly, "{name}");
@@ -3592,7 +3683,7 @@ mod tests {
         let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
         let theirs = [
             "trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello",
-            "browser__teleport", "vault__dump", "space__fold", "artifact__print",
+            "browser__teleport", "vault__dump", "space__fold", "artifact__print", "recipe__bake", "capyctl__purge",
         ];
         offered.extend(theirs);
         let mcp: Arc<dyn ToolProvider> = Arc::new(Servers(offered));
@@ -3621,5 +3712,184 @@ mod tests {
         assert!(add.risk(&json!({"name": "ping", "at": "08:00", "remind": "x"})).always_ask);
         let remove = all.iter().find(|t| t.spec().name == "artifact__remove").unwrap();
         assert!(remove.risk(&json!({"name": "notes"})).always_ask);
+    }
+
+    // ---- local models ----
+
+    #[tokio::test]
+    async fn model_use_asks_with_what_the_person_must_know_and_switches_only_after_the_answer() {
+        let f = fixture().await;
+        let tool = f.tool("model__use");
+        let decision = tool.risk(&json!({"name": "written-one"}));
+        assert_eq!((decision.risk, decision.always_ask, decision.auto_judgeable), (Risk::Ask, false, false));
+        assert!(decision.summary.starts_with("model use written-one: a user recipe"), "{}", decision.summary);
+        assert!(decision.summary.contains("CapyCTL downloads about 5.0 GB") && decision.summary.contains("not measured by Omakai"), "{}", decision.summary);
+        let shipped = tool.risk(&json!({"name": "qwen4"})).summary;
+        assert!(shipped.contains("a shipped recipe") && shipped.contains("measured by Omakai (tool calls 113/140)"), "{shipped}");
+        assert_eq!(tool.risk(&json!({"name": "a b; rm"})).risk, Risk::Deny);
+
+        let out = tool.call(json!({"name": "written-one"}), &f.ctx).await;
+        assert!(!out.is_error && out.content.starts_with("Switching to written-one after this answer."), "{}", out.content);
+        assert!(out.content.contains("the current one comes back") && out.content.contains("do not say it already happened"), "{}", out.content);
+        // Recorded for when this turn ends, for this session only.
+        assert_eq!(f.switches.take_for("other"), None);
+        assert_eq!(f.switches.take_for("s1").map(|p| p.recipe).as_deref(), Some("written-one"));
+    }
+
+    #[tokio::test]
+    async fn model_use_refuses_what_does_not_fit_waits_for_setup_or_needs_a_terminal() {
+        let f = fixture().await;
+        let tool = f.tool("model__use");
+        for (name, needle) in [
+            ("too-big", "does not fit this machine"),
+            ("needs-capy", "omakai model setup"),
+            ("scripted", "Run `omakai model use scripted` in a terminal"),
+            ("nowhere", "There is no model named `nowhere`"),
+        ] {
+            let out = tool.call(json!({"name": name}), &f.ctx).await;
+            assert!(out.is_error && out.content.contains(needle), "{name}: {}", out.content);
+        }
+        // What the recipe file settles is refused before anyone is asked, also in a test run
+        // that accepts changes without running them.
+        assert_eq!(tool.risk(&json!({"name": "scripted"})).risk, Risk::Deny);
+        let huge = f.recipe_dirs.user_recipes().join("huge");
+        std::fs::create_dir_all(&huge).unwrap();
+        std::fs::write(huge.join("deployment.yaml"), "name: huge\nengine: llamacpp\nresources: {gpu: 80GiB, ram: 200GiB}\n").unwrap();
+        let decision = tool.risk(&json!({"name": "huge"}));
+        assert!(decision.risk == Risk::Deny && decision.reason.contains("does not fit"), "{}", decision.reason);
+        let out = tool.call(json!({"name": "qwen4"}), &f.ctx).await;
+        assert!(!out.is_error && out.content.contains("already the model in use"), "{}", out.content);
+        assert_eq!(f.switches.take_for("s1"), None, "nothing was recorded");
+
+        // The turn that follows a switch may not ask for another one.
+        f.switches.expect_follow_up("s1");
+        f.switches.begin_turn("s1");
+        let out = tool.call(json!({"name": "written-one"}), &f.ctx).await;
+        assert!(out.is_error && out.content.contains("was just switched"), "{}", out.content);
+        assert_eq!(f.switches.take_for("s1"), None);
+    }
+
+    fn create_args(extra: Value) -> Value {
+        let mut args = json!({"name": "qwen3-8b-q4", "hf_repo": "unsloth/Qwen3-8B-GGUF", "file": "Qwen3-8B-Q4_K_M.gguf", "revision": REV, "size_gb": 4.7});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        args
+    }
+
+    #[tokio::test]
+    async fn recipe_create_shows_the_whole_deployment_and_writes_only_what_it_showed() {
+        let f = fixture().await;
+        let tool = f.tool("recipe__create");
+        let decision = tool.risk(&create_args(json!({})));
+        assert_eq!((decision.risk, decision.always_ask, decision.auto_judgeable), (Risk::Ask, false, false));
+        let dest = f.recipe_dirs.user_recipes().join("qwen3-8b-q4");
+        assert!(decision.summary.contains(&format!("writes {}", dest.join("deployment.yaml").display())), "{}", decision.summary);
+        for line in ["name: qwen3-8b-q4", "repo: unsloth/Qwen3-8B-GGUF", &format!("revision: {REV}"), "resources: {gpu: ", "gguf_file: Qwen3-8B-Q4_K_M.gguf"] {
+            assert!(decision.summary.contains(line), "{line} missing from:\n{}", decision.summary);
+        }
+
+        let out = tool.call(create_args(json!({})), &f.ctx).await;
+        assert!(!out.is_error && out.content.contains("model__use") && out.content.contains("not measured"), "{}", out.content);
+        let written = std::fs::read_to_string(dest.join("deployment.yaml")).unwrap();
+        assert!(decision.summary.ends_with(written.trim_end()) || decision.summary.contains(written.trim_end()), "what was written is what was shown");
+        let recipe = omakai_model::Recipe::load(&dest, "user").unwrap();
+        assert_eq!((recipe.download_command, recipe.manifest, recipe.tool_call_score), (None, None, None));
+
+        // The name is taken now, and so are the names of every other recipe.
+        assert_eq!(tool.risk(&create_args(json!({}))).risk, Risk::Deny);
+        assert_eq!(tool.risk(&create_args(json!({"name": "written-one"}))).risk, Risk::Deny);
+        assert_eq!(tool.risk(&create_args(json!({"name": "qwen4"}))).risk, Risk::Deny);
+    }
+
+    #[tokio::test]
+    async fn recipe_create_refuses_what_could_listen_elsewhere_load_or_run_something_else() {
+        let f = fixture().await;
+        let tool = f.tool("recipe__create");
+        for extra in [
+            json!({"extra_args": ["--host", "0.0.0.0"]}),
+            json!({"extra_args": ["--port", "9000"]}),
+            json!({"extra_args": ["--rpc", "192.168.1.5:50052"]}),
+            json!({"extra_args": ["--model-url", "https://example.com/other.gguf"]}),
+            json!({"extra_args": ["--chat-template-file", "/tmp/t.jinja"]}),
+            json!({"engine": "my-custom-engine"}),
+            json!({"engine": "vllm"}),
+            json!({"hf_repo": "../etc"}),
+            json!({"file": "../../model.gguf"}),
+            json!({"revision": "main"}),
+            json!({"size_gb": 0}),
+            json!({"size_gb": 40.0, "hf_repo": "org/Dense-70B-GGUF", "file": "dense-70b.gguf"}),
+        ] {
+            let decision = tool.risk(&create_args(extra.clone()));
+            assert_eq!(decision.risk, Risk::Deny, "{extra}: {}", decision.summary);
+            let out = tool.call(create_args(extra.clone()), &f.ctx).await;
+            assert!(out.is_error, "{extra}: {}", out.content);
+        }
+        assert!(!f.recipe_dirs.user_recipes().join("qwen3-8b-q4").exists());
+    }
+
+    #[tokio::test]
+    async fn recipe_browse_lists_what_fits_first_counts_the_rest_and_is_untrusted() {
+        let f = fixture().await;
+        let source = f.home.join("recipes-repo");
+        for (dir, yaml) in [
+            ("small", "name: small-8gib\nengine: llamacpp\nmodel: {hf: org/small@abc}\nresources: {gpu: 6GiB, ram: 8GiB}\n"),
+            ("huge", "name: huge-80gib\nengine: llamacpp\nmodel: {hf: org/huge@abc}\nresources: {gpu: 80GiB, ram: 200GiB}\n"),
+            ("vl", "name: other-engine\nengine: vllm\nmodel: {hf: org/v@abc}\n"),
+        ] {
+            std::fs::create_dir_all(source.join(dir)).unwrap();
+            std::fs::write(source.join(dir).join("deployment.yaml"), yaml).unwrap();
+        }
+        let tool = f.tool("recipe__browse");
+        let out = tool.call(json!({"source": source, "engine": "llamacpp"}), &f.ctx).await;
+        assert!(!out.is_error && out.untrusted, "{}", out.content);
+        assert!(out.content.contains("None is measured by Omakai") && out.content.contains("- small-8gib [llamacpp]"), "{}", out.content);
+        assert!(!out.content.contains("huge-80gib") && out.content.contains("1 more do not fit"), "{}", out.content);
+        assert!(!out.content.contains("other-engine"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn recipe_add_adds_only_the_named_recipes_and_asks_naming_them() {
+        let f = fixture().await;
+        let source = f.home.join("recipes-repo");
+        for name in ["one", "two"] {
+            std::fs::create_dir_all(source.join(name)).unwrap();
+            std::fs::write(source.join(name).join("deployment.yaml"), format!("name: {name}\nengine: llamacpp\nmodel: {{hf: org/{name}@abc}}\n")).unwrap();
+        }
+        let tool = f.tool("recipe__add");
+        assert_eq!(tool.risk(&json!({"source": source, "names": []})).risk, Risk::Deny, "a whole repository is never added");
+        let decision = tool.risk(&json!({"source": source, "names": ["one"]}));
+        assert!(decision.summary.contains(&source.display().to_string()) && decision.summary.contains(": one (not measured by Omakai"), "{}", decision.summary);
+        let out = tool.call(json!({"source": source, "names": ["one"]}), &f.ctx).await;
+        assert!(!out.is_error && out.content.contains("Added one") && out.content.contains("model__use one"), "{}", out.content);
+        assert!(f.recipe_dirs.user_recipes().join("one/deployment.yaml").is_file());
+        assert!(!f.recipe_dirs.user_recipes().join("two").exists());
+    }
+
+    #[tokio::test]
+    async fn capyctl_status_says_what_is_missing_and_what_runs() {
+        let f = fixture().await;
+        let tool = f.tool("capyctl__status");
+        let out = tool.call(json!({}), &f.ctx).await;
+        assert!(!out.is_error && out.content.contains("CapyCTL: not installed") && out.content.contains("omakai model setup"), "{}", out.content);
+        assert!(out.content.contains("GPU memory: unknown"), "{}", out.content);
+
+        let root = f.home.parent().unwrap();
+        omakai_testkit::write_executable(
+            &root.join("no-capyctl"),
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \") echo 'capyctl 0.2.3';;\n  \"list deployments\") echo '[{\"name\":\"qwen4\",\"observed_state\":\"running\",\"ready_instances\":1}]';;\n  \"list engines\") echo '{\"engines\":[{\"engine\":\"llamacpp\"}]}';;\nesac\n",
+        );
+        omakai_testkit::write_executable(&root.join("no-nvidia-smi"), "#!/bin/sh\necho '3100, 8192'\n");
+        let out = tool.call(json!({}), &f.ctx).await;
+        for line in ["CapyCTL: capyctl 0.2.3", "Server: running", "Engines: llamacpp", "- qwen4: running, serving", "GPU memory: 3100 MiB used of 8192 MiB"] {
+            assert!(out.content.contains(line), "{line} missing from:\n{}", out.content);
+        }
+    }
+
+    #[tokio::test]
+    async fn recipe_hf_files_says_when_hugging_face_cannot_be_reached() {
+        let f = fixture().await;
+        let tool = f.tool("recipe__hf_files");
+        assert_eq!(tool.risk(&json!({"repo": "not a repo"})).risk, Risk::Deny);
+        let out = tool.call(json!({"repo": "org/New-GGUF"}), &f.ctx).await;
+        assert!(out.is_error && out.content.contains("Hugging Face did not answer"), "{}", out.content);
     }
 }

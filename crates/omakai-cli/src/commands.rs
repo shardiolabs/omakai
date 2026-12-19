@@ -10,9 +10,10 @@ use omakai_proto::{
     Call, Decision, EndpointParams, Event, KeepMode, McpAddParams, McpServerInfo, PROTOCOL_VERSION, RecipeInfo, Reply,
     SkillInstallParams, State, encode, paths,
 };
-use omakai_core::Config;
+use omakai_core::{Agreement, Config};
 use omakai_model::browse::{self, Machine};
-use omakai_model::recipe::{Dirs, Recipe, discover};
+use omakai_model::capyctl::Capyctl;
+use omakai_model::recipe::{CustomEngine, Dirs, Recipe, discover};
 use serde::Serialize;
 
 use crate::client::{Client, DaemonError, all_skills, unexpected};
@@ -210,25 +211,60 @@ fn says_yes(answer: &str) -> bool {
     matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-/// The download command the person agrees to for `name`, when its recipe brings one
-/// that did not ship with Omakai and the model is not there yet. Asked here because
-/// only a terminal can show the command and take the answer; anywhere else the switch
-/// is refused, and the daemon refuses it too if it is sent without the agreement.
-fn agree_to_download(name: &str) -> Result<Option<String>> {
-    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
-    let plain = name.strip_prefix("capyctl:").unwrap_or(name);
-    let Some(recipe) = discover(&dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == plain) else { return Ok(None) };
-    let Some(command) = recipe.unread_download() else { return Ok(None) };
+/// What is asked before a custom engine from a recipe that did not ship with Omakai is
+/// registered with CapyCTL. The manifest is shown whole, without control characters.
+fn engine_question(recipe: &Recipe, engine: &CustomEngine) -> String {
+    let manifest: String = engine
+        .text
+        .lines()
+        .map(|line| format!("    {}\n", line.chars().filter(|c| !c.is_control()).collect::<String>()))
+        .collect();
+    format!(
+        "{name} brings its own engine. Its recipe did not ship with Omakai. CapyCTL would register it and run it as you:\n\n  engine:   {engine_name}\n  program:  {program}\n  manifest: {path}\n\n{manifest}\nRead the program path and the arguments before you agree.\nRegister this engine? [y/N] ",
+        name = recipe.name,
+        engine_name = engine.name,
+        program = engine.executable,
+        path = engine.manifest.display()
+    )
+}
+
+/// Ask on the terminal, or refuse with `refusal` when there is none to ask on.
+fn ask_yes(question: &str, refusal: String) -> Result<()> {
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Err(anyhow!("{}", recipe.download_refusal(command)));
+        return Err(anyhow!("{refusal}"));
     }
-    eprint!("{}", download_question(&recipe, command));
+    eprint!("{question}");
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer).context("cannot read the answer")?;
     if !says_yes(&answer) {
-        return Err(anyhow!("Nothing was downloaded, and the model in use is unchanged."));
+        return Err(anyhow!("Nothing was downloaded or registered, and the model in use is unchanged."));
     }
-    Ok(Some(command.to_string()))
+    Ok(())
+}
+
+/// What the person agrees to for `name`, when its recipe did not ship with Omakai and
+/// brings a download command for a model that is not there yet, or a custom engine for a
+/// deployment CapyCTL does not have yet. Asked here because only a terminal can show it
+/// and take the answer; anywhere else the switch is refused, and the daemon refuses it
+/// too if it is sent without the agreement.
+async fn agree_to_recipe(name: &str) -> Result<Agreement> {
+    let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
+    let plain = name.strip_prefix("capyctl:").unwrap_or(name);
+    let Some(recipe) = discover(&dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == plain) else { return Ok(Agreement::default()) };
+    let mut agreed = Agreement::default();
+    // A manifest that cannot be read is the daemon's to report, when the engine is needed.
+    if let Ok(Some(engine)) = recipe.unread_engine() {
+        let deployed = Capyctl::new(&config.capyctl).list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+        if !deployed {
+            ask_yes(&engine_question(&recipe, &engine), recipe.engine_refusal(&engine))?;
+            agreed.engine = Some(engine.digest);
+        }
+    }
+    if let Some(command) = recipe.unread_download() {
+        ask_yes(&download_question(&recipe, command), recipe.download_refusal(command))?;
+        agreed.download = Some(command.to_string());
+    }
+    Ok(agreed)
 }
 
 /// The model commands that work on recipe files, which are there whether or not the
@@ -266,9 +302,9 @@ pub async fn model(action: Option<ModelCmd>) -> Result<i32> {
             }
         }
         Some(ModelCmd::Use { recipe }) => {
-            let download_ok = agree_to_download(&recipe)?;
+            let agreed = agree_to_recipe(&recipe).await?;
             let reply = client
-                .call_with(Call::ModelUse { name: recipe, download_ok }, |event| {
+                .call_with(Call::ModelUse { name: recipe, download_ok: agreed.download, engine_ok: agreed.engine }, |event| {
                     if let Event::Progress { stage, message } = event {
                         note(&format!("{stage}: {message}"));
                     }
@@ -2041,7 +2077,22 @@ pub fn open_desktop_target(target: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{approvals_mode, download_question, expand_home, quoted, says_yes};
+    use super::{approvals_mode, download_question, engine_question, expand_home, quoted, says_yes};
+
+    #[test]
+    fn a_custom_engine_from_elsewhere_is_shown_whole_without_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("deployment.yaml"), "name: custom\nengine: my-engine\n").unwrap();
+        std::fs::write(dir.path().join("manifest.yaml"), "environment: /opt/x/bin\nargs: [--port, \"{port}\"]\n# \u{1b}[2Jhidden\n").unwrap();
+        let recipe = omakai_model::Recipe::load(dir.path(), "community").unwrap();
+        let engine = recipe.unread_engine().unwrap().unwrap();
+        let question = engine_question(&recipe, &engine);
+        assert!(question.contains("engine:   my-engine") && question.contains("program:  /opt/x/bin/llama-server"), "{question}");
+        assert!(question.contains("    args: [--port, \"{port}\"]\n") && question.contains("did not ship with Omakai"), "{question}");
+        assert!(!question.contains('\u{1b}') && question.contains("[2Jhidden"), "{question:?}");
+        assert!(question.ends_with("Register this engine? [y/N] "), "{question}");
+        assert_eq!(omakai_model::Recipe::load(dir.path(), "shipped").unwrap().unread_engine().unwrap(), None);
+    }
 
     #[test]
     fn a_download_command_from_elsewhere_is_shown_whole_and_only_yes_agrees() {

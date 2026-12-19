@@ -38,10 +38,10 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 
 ## Built-in management tools
 
-When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `recipe__*`, `capyctl__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
 
-- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
-- **Changing** asks first: `model__keep`, `site__remove`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
+- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `capyctl__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+- **Changing** asks first: `model__keep`, `model__use` (the switch runs after the answer; see [Models](models.md#ask-omakai-to-do-it)), `recipe__add`, `recipe__create`, `site__remove`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
 - **Asked every time, even with yolo on:** `trigger__add`, `trigger__run`, `skill__write` (a new skill or a replacement), removing a skill, a trigger or an MCP server, and `channel__send_image` and `channel__send_file`.
 
 The question shows everything the call will do. For a trigger that is its schedule, its action, its whole `when` command, its condition, the commands it may run unattended, its Space, the channel it sends to, its description, its time limit, and whether it replaces a trigger you already have. A trigger whose `when` or `command` the shell rules refuse (anything as root, for example) is not added. For a skill it is the name, the whole description and the body; a body longer than 1,500 characters is cut there, the question says how many characters are not shown, and that skill is marked as not read in full (see [skills](skills.md#teach-it-something)). For a file or an image it is the full path of the file that will be uploaded and the chat it goes to.

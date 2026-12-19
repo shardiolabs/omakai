@@ -245,6 +245,45 @@ impl Recipe {
         )
     }
 
+    /// The engine this recipe registers with CapyCTL before its first deploy, when it brings
+    /// a `manifest.yaml`. The manifest is read once here; what is shown, compared and
+    /// registered all come from these bytes.
+    pub fn custom_engine(&self) -> Result<Option<CustomEngine>> {
+        let Some(manifest) = &self.manifest else { return Ok(None) };
+        let name = self
+            .engine
+            .clone()
+            .ok_or_else(|| anyhow!("recipe {} has a manifest.yaml but no `engine:` in deployment.yaml to name the custom engine", self.name))?;
+        let text = std::fs::read_to_string(manifest).with_context(|| format!("cannot read {}", manifest.display()))?;
+        let environment = yaml_scalars(&text).get("environment").cloned().ok_or_else(|| {
+            anyhow!("{} has no `environment:` (the directory holding llama-server), so the engine cannot be registered", manifest.display())
+        })?;
+        let executable = format!("{}/llama-server", environment.trim_end_matches('/'));
+        let digest = engine_digest(&executable, &text);
+        Ok(Some(CustomEngine { name, executable, manifest: manifest.clone(), text, digest }))
+    }
+
+    /// The custom engine that must be read and agreed to before it is registered: one from
+    /// a recipe that did not ship with Omakai. Whether it would be registered at all (the
+    /// deployment may exist already) is for the caller to tell.
+    pub fn unread_engine(&self) -> Result<Option<CustomEngine>> {
+        if self.source == "shipped" {
+            return Ok(None);
+        }
+        self.custom_engine()
+    }
+
+    /// Said in place of registering such an engine where nobody can be shown it and asked.
+    pub fn engine_refusal(&self, engine: &CustomEngine) -> String {
+        format!(
+            "{name} brings its own engine `{engine_name}`, which CapyCTL would register and run as the program {program} with the arguments in {manifest}. Its recipe did not ship with Omakai, so the engine is registered only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the engine and asks.",
+            name = self.name,
+            engine_name = engine.name,
+            program = engine.executable,
+            manifest = engine.manifest.display()
+        )
+    }
+
     /// The description with what a person must know about fetching the model after it.
     pub fn about(&self) -> String {
         match self.weights.note() {
@@ -294,6 +333,32 @@ impl Recipe {
             needs_setup: None,
         }
     }
+}
+
+/// A custom engine a recipe registers with CapyCTL: a program CapyCTL runs with the
+/// arguments its manifest gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomEngine {
+    /// The engine's name, `engine:` in deployment.yaml.
+    pub name: String,
+    /// The program registered, from the manifest's `environment:`.
+    pub executable: String,
+    pub manifest: PathBuf,
+    /// The manifest as it was read.
+    pub text: String,
+    /// What a person agrees to: the SHA-256 of the program path and the manifest, so a
+    /// manifest changed after the agreement is a different engine.
+    pub digest: String,
+}
+
+/// The digest of a custom engine: its program path and its manifest, byte for byte.
+pub fn engine_digest(executable: &str, manifest: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(executable.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(manifest.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Every recipe, sorted by name. Search order, first name wins: the user's

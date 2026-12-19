@@ -533,7 +533,7 @@ fn model_use_shows_progress_then_the_new_model() {
     assert!(run.stderr.contains("Stopping max"), "{}", run.stderr);
     assert!(run.stderr.contains("Starting fast"), "{}", run.stderr);
     assert_eq!(run.stdout.trim(), "Now using fast (32k context, local).");
-    assert_eq!(fake.calls(), [Call::ModelUse { name: "fast".into(), download_ok: None }]);
+    assert_eq!(fake.calls(), [Call::ModelUse { name: "fast".into(), download_ok: None, engine_ok: None }]);
 }
 
 #[test]
@@ -807,8 +807,35 @@ fn model_use_refuses_an_unread_download_command_without_a_terminal() {
     assert_eq!(fake.run(&["model", "use", "scripted"]).code, 0);
     assert_eq!(
         fake.calls(),
-        [Call::ModelUse { name: "gemma4-8gib".into(), download_ok: None }, Call::ModelUse { name: "scripted".into(), download_ok: None }]
+        [Call::ModelUse { name: "gemma4-8gib".into(), download_ok: None, engine_ok: None }, Call::ModelUse { name: "scripted".into(), download_ok: None, engine_ok: None }]
     );
+}
+
+/// A recipe from elsewhere with a `manifest.yaml` registers an engine, a program CapyCTL
+/// runs. `model use` shows it and asks, which takes a terminal; without one it refuses
+/// before the daemon is asked. Once CapyCTL has the deployment, nothing is registered.
+#[test]
+fn model_use_refuses_an_unread_custom_engine_without_a_terminal() {
+    let fake = Fake::start(|r| {
+        vec![ok(r.id, Reply::Model { model: ActiveModel { recipe: "custom".into(), model: "custom".into(), context_tokens: 32768, location: "local".into() } })]
+    });
+    let dir = fake.config().join("recipes/custom");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deployment.yaml"), "name: custom\nengine: my-engine\nmodel: {hf: org/model@abc}\n").unwrap();
+    std::fs::write(dir.join("manifest.yaml"), "kind: custom_engine\nenvironment: /opt/elsewhere/bin\nargs: [--host, \"{host}\"]\n").unwrap();
+    fake.stub("capyctl", r#"case "$1 $2" in "list deployments") echo '[]';; esac"#);
+
+    for answer in [None, Some("y\n")] {
+        let run = fake.run_with_stdin(&["model", "use", "custom"], answer);
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert!(run.stderr.contains("brings its own engine `my-engine`") && run.stderr.contains("/opt/elsewhere/bin/llama-server"), "{}", run.stderr);
+        assert!(run.stderr.contains("Run `omakai model use custom` in a terminal"), "{}", run.stderr);
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+    fake.stub("capyctl", r#"case "$1 $2" in "list deployments") echo '[{"name":"custom","observed_state":"stopped","ready_instances":0}]';; esac"#);
+    assert_eq!(fake.run(&["model", "use", "custom"]).code, 0);
+    assert_eq!(fake.calls(), [Call::ModelUse { name: "custom".into(), download_ok: None, engine_ok: None }]);
 }
 
 // ---- model setup ----
@@ -970,7 +997,7 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
         ]
     );
     assert!(!fake.dir.path().join("run/model-setup").exists(), "the downloaded installer is removed");
-    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into(), download_ok: None }));
+    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into(), download_ok: None, engine_ok: None }));
 
     // The daemon is told where CapyCTL and its key file are; the key is not in the file.
     let config = std::fs::read_to_string(fake.config().join("config.toml")).unwrap();

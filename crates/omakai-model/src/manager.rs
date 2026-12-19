@@ -10,7 +10,7 @@ use crate::recipe::{Dirs, Hardware};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use omakai_core::config::EndpointEntry;
-use omakai_core::{CancellationToken, ChatRequest, Config, Message, ModelClient, ModelManager, SwitchProgress, ToolSpec};
+use omakai_core::{Agreement, CancellationToken, ChatRequest, Config, Message, ModelClient, ModelManager, SwitchProgress, ToolSpec};
 use omakai_proto::{ActiveModel, RecipeInfo};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -434,15 +434,15 @@ impl ModelManager for Manager {
     }
 
     async fn use_recipe(&self, recipe: &str, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
-        self.use_recipe_allowing(recipe, None, progress).await
+        self.use_recipe_allowing(recipe, &Agreement::default(), progress).await
     }
 
-    async fn use_recipe_allowing(&self, recipe: &str, download_ok: Option<&str>, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
+    async fn use_recipe_allowing(&self, recipe: &str, agreed: &Agreement, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
         let _one_at_a_time = self.switching.lock().await;
         let catalog = self.catalog().await;
         let wanted = self.resolve(&catalog, recipe)?;
         let provider = &self.providers[wanted.provider];
-        provider.prepare(&wanted.name, download_ok, &progress).await?;
+        provider.prepare(&wanted.name, agreed, &progress).await?;
 
         let up = self.up(&catalog, Some(wanted.provider)).await?;
         // What to go back to: the model that was serving before, when it is another one.
