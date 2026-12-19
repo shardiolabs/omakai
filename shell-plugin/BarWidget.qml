@@ -161,16 +161,33 @@ BarWidget {
   readonly property color textColor: Commons.Color.popups.text
   readonly property color dimColor: Qt.darker(textColor, 1.5)
 
-  // Nerd Font (md-) glyphs: dots_horizontal, shield_alert, robot_off, power_plug_off,
-  // robot_confused, sleep, and cube_outline (Omakai's logo is a cube) when idle or loading. Omarchy's Agents widget is a robot,
-  // so the resting icon must not be one.
+  // Nerd Font (md-) glyphs for non-resting states (thinking, approval, asleep, errors).
+  // When resting (idle, loading, starting), the bar renders Omakai's monochrome origami samurai
+  // silhouette tinted to the active shell foreground colour so it follows every theme.
+  readonly property bool useBrandIcon: phase === "idle" || phase === "loading" || phase === "starting"
+
   readonly property string glyph: phase === "thinking" ? "\u{F01D8}"
     : phase === "waiting_approval" ? "\u{F0ECC}"
     : phase === "model_down" ? "\u{F16A7}"
     : phase === "asleep" ? "\u{F04B2}"
     : phase === "stopped" ? "\u{F06A6}"
     : phase === "missing" ? "\u{F169F}"
-    : "\u{F01A7}"
+    : ""
+
+  function brandBarSvg(col) {
+    var hex = String(col || "#ffffff")
+    if (hex.length === 9 && hex.charAt(0) === "#") hex = "#" + hex.slice(3)
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+      + '<path fill="' + hex + '" fill-rule="evenodd" d="'
+      + 'M 2 1 L 12 8 L 22 1 L 20 8 L 23 11 L 21 12 L 23 16 L 18 18 L 20 21 L 12 23 '
+      + 'L 4 21 L 6 18 L 1 16 L 3 12 L 1 11 L 4 8 Z '
+      + 'M 5 11 L 12 10 L 19 11 L 17 15.5 L 12 18 L 7 15.5 Z '
+      + 'M 7 18 L 12 20 L 17 18 L 12 22 Z '
+      + 'M 8 3.5 L 12 2 L 16 3.5 L 12 6 Z '
+      + 'M 7.5 12 H 10.5 V 15 H 7.5 Z M 13.5 12 H 16.5 V 15 H 13.5 Z"/>'
+      + '</svg>'
+    return "data:image/svg+xml;utf8," + encodeURIComponent(svg)
+  }
 
   readonly property string phaseText: phase === "thinking" ? "Thinking…"
     : phase === "waiting_approval" ? "Needs your approval"
@@ -771,7 +788,9 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.glyph
+    text: root.useBrandIcon ? "" : root.glyph
+    hasVisualContent: root.useBrandIcon || text !== ""
+    fixedWidth: root.useBrandIcon ? Style.bar.iconSlot : -1
     active: root.phase === "waiting_approval"
     dimmed: root.phase === "model_down" || root.phase === "asleep" || root.phase === "stopped" || root.phase === "missing" || root.phase === "starting"
     tooltipText: root.popupOpen ? "" : "Omakai: " + root.plain(root.phaseText)
@@ -785,6 +804,18 @@ BarWidget {
         if (root.popupOpen && root.view === "ask") root.close()
         else root.showView("ask")
       }
+    }
+
+    Image {
+      visible: root.useBrandIcon
+      anchors.centerIn: parent
+      width: Style.bar.iconSize
+      height: Style.bar.iconSize
+      scale: button.pressScale
+      source: root.useBrandIcon ? root.brandBarSvg(button.active && button.useActiveColor ? button.activeColor : button.foreground) : ""
+      sourceSize.width: Math.max(32, Math.round(Style.bar.iconSize * 2))
+      sourceSize.height: Math.max(32, Math.round(Style.bar.iconSize * 2))
+      smooth: true
     }
   }
 
@@ -920,7 +951,7 @@ BarWidget {
       width: parent.width
       spacing: Style.space(10)
 
-      // The cube, the name, what is loaded, and what Omakai is doing.
+      // The samurai, the name, what is loaded, and what Omakai is doing.
       Item {
         width: parent.width
         height: Math.max(logo.height, names.implicitHeight)
@@ -934,7 +965,7 @@ BarWidget {
           source: Qt.resolvedUrl("logo.svg")
           sourceSize.width: 136
           sourceSize.height: 136
-          smooth: false
+          smooth: true
           opacity: root.phase === "idle" || root.phase === "thinking" || root.phase === "waiting_approval" ? 1 : 0.55
         }
 
