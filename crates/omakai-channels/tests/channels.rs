@@ -381,7 +381,7 @@ fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
     Setup { write, sent, daemon, chat, live, stop, _dir: dir }
@@ -967,7 +967,7 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1035,7 +1035,7 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1095,7 +1095,7 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1220,7 +1220,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1270,7 +1270,7 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        on_ask: None,
+        on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
 
@@ -1771,7 +1771,7 @@ impl Typing {
             new_session_after: Duration::from_secs(3600),
             live: Arc::new(Mutex::new(Live::default())),
             max_backoff: Duration::from_millis(20),
-            on_ask: None,
+            on_mode: None,
         };
         tokio::spawn(runner.run(stop.clone()));
         Self { write, sent, chat, daemon, stop, _dir: dir }
@@ -2144,7 +2144,7 @@ impl Channel for Wide {
     }
 }
 
-/// A runner in the given mode whose `/mode ask` is recorded instead of written to a file.
+/// A runner in the given mode whose `/mode` saves are recorded instead of written to a file.
 fn start_in_mode(yolo: bool, auto: bool, read_only: bool) -> (Setup, Arc<AtomicUsize>) {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
@@ -2167,7 +2167,7 @@ fn start_in_mode(yolo: bool, auto: bool, read_only: bool) -> (Setup, Arc<AtomicU
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
-        on_ask: Some(Arc::new(move || {
+        on_mode: Some(Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })),
@@ -2184,54 +2184,40 @@ async fn asking_of_next_turn(s: &mut Setup, text: &str) -> Option<Asking> {
 }
 
 #[tokio::test]
-async fn a_chat_message_never_makes_its_channel_ask_less() {
-    // Every spelling someone might try, in every mode a channel can be in.
-    let loosening = ["/mode yolo", "/mode auto", "/MODE YOLO", "/mode  Yolo", "/mode auto please", "/mode yolo\n/mode yolo"];
-
-    // From ask: neither auto nor yolo.
+async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
+    // From ask: can switch to auto, yolo, and back to ask (case-insensitive).
     let (mut s, saved) = start_in_mode(false, false, false);
     s.say("/mode");
     let shown = s.next().await;
-    assert!(shown.contains("Mode: ask") && shown.contains("omakai channel approvals test"), "{shown}");
-    for text in loosening {
-        s.say(text);
-        let reply = s.next().await;
-        assert!(reply.contains("Not changed") && reply.contains("omakai channel approvals test"), "{text}: {reply}");
-        assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask), "{text}");
-    }
-    assert_eq!(saved.load(Ordering::SeqCst), 0, "nothing was written to the channel file");
-    s.stop.cancel();
-
-    // From auto: not to yolo. To ask is allowed, written down, and there is no way back.
-    let (mut s, saved) = start_in_mode(false, true, false);
-    s.say("/mode");
-    assert!(s.next().await.contains("Mode: auto"));
-    s.say("/mode yolo");
-    let reply = s.next().await;
-    assert!(reply.contains("Not changed") && reply.contains("omakai channel approvals test yolo"), "{reply}");
+    assert!(shown.contains("Mode: ask") && shown.contains("/mode ask"), "{shown}");
+    s.say("/mode auto");
+    assert!(s.next().await.contains("Mode set to auto"));
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
     assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Auto));
-    assert_eq!(saved.load(Ordering::SeqCst), 0);
-    s.say("/mode ask");
-    assert!(s.next().await.contains("Mode set to ask"));
-    assert_eq!(saved.load(Ordering::SeqCst), 1);
-    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask));
-    s.say("/mode auto");
-    assert!(s.next().await.contains("Not changed"));
-    assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Ask));
-    s.stop.cancel();
 
-    // From yolo: stricter only as far as ask; auto is still the owner's to set.
-    let (mut s, saved) = start_in_mode(true, false, false);
-    s.say("/mode auto");
-    assert!(s.next().await.contains("Not changed"));
-    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Never));
+    s.say("/MODE YOLO");
+    assert!(s.next().await.contains("Mode set to yolo"));
+    assert_eq!(saved.load(Ordering::SeqCst), 2);
+    assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Never));
+
     s.say("/mode ask");
     assert!(s.next().await.contains("Mode set to ask"));
-    assert_eq!(saved.load(Ordering::SeqCst), 1);
-    assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Ask));
-    s.say("/mode yolo");
-    assert!(s.next().await.contains("Not changed"));
-    assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Ask));
+    assert_eq!(saved.load(Ordering::SeqCst), 3);
+    assert_eq!(asking_of_next_turn(&mut s, "back").await, Some(Asking::Ask));
+
+    // Re-sending the current mode is a no-op that does not rewrite the file.
+    s.say("/mode ask");
+    assert!(s.next().await.contains("Already in ask mode"));
+    assert_eq!(saved.load(Ordering::SeqCst), 3);
+
+    // Unknown mode is rejected without changing the mode.
+    s.say("/mode bogus");
+    assert!(s.next().await.contains("Unknown mode"));
+    assert_eq!(saved.load(Ordering::SeqCst), 3);
+
+    // `/clear` resets the conversation just like `/new`.
+    s.say("/clear");
+    assert_eq!(s.next().await, "Started a new conversation.");
     s.stop.cancel();
 
     // Read-only: nothing moves it, not even `ask`, which would let changes be approved.
@@ -2256,7 +2242,7 @@ async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_
     s.say("browse first");
     tokio::time::sleep(Duration::from_millis(80)).await;
     s.say("/mode ask");
-    s.say("/mode yolo");
+    s.say("/mode auto");
     s.say("after");
 
     let mut replies = Vec::new();
@@ -2265,26 +2251,26 @@ async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_
     }
     assert_eq!(replies[0], "echo: browse first");
     assert!(replies[1].contains("Mode set to ask"), "{replies:?}");
-    assert!(replies[2].contains("Not changed"), "{replies:?}");
+    assert!(replies[2].contains("Mode set to auto"), "{replies:?}");
     assert_eq!(replies[3], "echo: after");
 
     // Neither command, nor the message behind them, was handed to the model as text.
     assert!(s.daemon.steers.lock().unwrap().is_empty(), "{:?}", s.daemon.steers.lock().unwrap());
     let prompts = s.daemon.prompts.lock().unwrap();
     let asked: Vec<(String, Option<Asking>)> = prompts.iter().map(|p| (p.text.clone(), p.asking)).collect();
-    // The turn that was running kept the mode it began with; the one from the queue asks.
-    assert_eq!(asked, [("browse first".to_string(), Some(Asking::Never)), ("after".to_string(), Some(Asking::Ask))]);
-    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    // The turn that was running kept the mode it began with; the one from the queue uses auto.
+    assert_eq!(asked, [("browse first".to_string(), Some(Asking::Never)), ("after".to_string(), Some(Asking::Auto))]);
+    assert_eq!(saved.load(Ordering::SeqCst), 2);
     s.stop.cancel();
 }
 
 #[tokio::test]
-async fn mode_ask_from_the_chat_is_written_to_the_channel_file_and_nothing_looser_is() {
+async fn mode_changes_from_chat_are_written_to_the_channel_file_except_read_only() {
     use omakai_channels::Manager;
     use omakai_channels::store::ChannelFile;
 
-    // One channel per starting mode; each receives the same three messages.
-    for (start, end) in [("ask", "ask"), ("auto", "ask"), ("yolo", "ask"), ("read_only", "read_only")] {
+    // One channel per starting mode; each receives the same five messages ending on `/mode auto`.
+    for (start, end) in [("ask", "auto"), ("auto", "auto"), ("yolo", "auto"), ("read_only", "read_only")] {
         let polls = Arc::new(AtomicUsize::new(0));
         let poll_c = polls.clone();
         let sends = Arc::new(AtomicUsize::new(0));

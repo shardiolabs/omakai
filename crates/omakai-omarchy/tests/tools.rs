@@ -1332,3 +1332,19 @@ async fn a_stopped_root_command_says_it_may_still_be_running() {
     assert!(shell.reports_after_stop(), "the loop must wait for these words");
     assert!(!machine.tools().await[2].reports_after_stop(), "with root off a stopped command is simply dropped");
 }
+
+#[tokio::test]
+async fn shell_tool_risk_marks_omakai_self_control_as_always_ask() {
+    let machine = Machine::new();
+    let shell = &machine.tools().await[2];
+    for cmd in ["omakai mode yolo", "omakai approve a1", "omakai yolo on", "bash -c 'omakai mode auto'"] {
+        let decision = shell.risk(&json!({ "command": cmd }));
+        assert_eq!(decision.risk, Risk::Ask, "{cmd}");
+        assert!(decision.always_ask, "ShellTool::risk must mark always_ask: {cmd}");
+        assert!(!decision.auto_judgeable, "ShellTool::risk must not auto-judge: {cmd}");
+    }
+    let normal = shell.risk(&json!({ "command": "mkdir -p /tmp/hello_world" }));
+    assert_eq!(normal.risk, Risk::Ask);
+    assert!(!normal.always_ask);
+    assert!(normal.auto_judgeable);
+}

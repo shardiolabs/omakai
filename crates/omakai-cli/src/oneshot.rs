@@ -49,7 +49,7 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             Some(line) = next_answer(&mut answers), if waiting.is_some() => {
                 if let Some(approval) = waiting.take() {
                     // A question about a web site can be answered for good, although it always asks.
-                    let once_only = approval.always_ask && approval.site.is_none();
+                    let once_only = !allows_always(&approval);
                     match parse_answer(&line, once_only) {
                         Some(decision) => {
                             client.send(Call::Approve { approval_id: approval.id, decision }).await?;
@@ -58,7 +58,7 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                             if once_only {
                                 eprint!("Please answer y or n (this action always asks): ");
                             } else {
-                                eprint!("Please answer y, s or n: ");
+                                eprint!("Please answer y, s (always) or n: ");
                             }
                             waiting = Some(approval);
                         }
@@ -93,10 +93,10 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                         out.end_line();
                         // A question about a web site can be answered for good; any other
                         // question that always asks is for this once.
-                        let choices = match (&approval.site, approval.always_ask) {
-                            (Some(_), _) => "[y]es / [s] always / [n]o",
-                            (None, true) => "[y]es (once) / [n]o",
-                            (None, false) => "[y]es / [s]ession / [n]o",
+                        let choices = if allows_always(&approval) {
+                            "[y]es / [s] always / [n]o"
+                        } else {
+                            "[y]es (once) / [n]o"
                         };
                         eprint!("Allow {}? ({})  {choices}: ", approval.summary, approval.reason);
                         answers.get_or_insert_with(stdin_lines);
@@ -262,10 +262,14 @@ fn read_hidden_line(prompt: &str) -> String {
     line.trim().to_string()
 }
 
-fn parse_answer(line: &str, always_ask: bool) -> Option<Decision> {
+fn allows_always(approval: &Approval) -> bool {
+    !approval.always_ask || approval.site.is_some()
+}
+
+fn parse_answer(line: &str, once_only: bool) -> Option<Decision> {
     match line.trim().to_lowercase().as_str() {
         "y" | "yes" => Some(Decision::Allow),
-        "s" | "session" if !always_ask => Some(Decision::AllowSession),
+        "s" | "session" | "a" | "always" if !once_only => Some(Decision::AllowSession),
         // Just pressing Enter is the safe answer.
         "n" | "no" | "" => Some(Decision::Deny),
         _ => None,
@@ -374,7 +378,11 @@ mod tests {
         assert_eq!(parse_answer("y\n", false), Some(Decision::Allow));
         assert_eq!(parse_answer(" YES ", false), Some(Decision::Allow));
         assert_eq!(parse_answer("s", false), Some(Decision::AllowSession));
+        assert_eq!(parse_answer("a", false), Some(Decision::AllowSession));
+        assert_eq!(parse_answer("always", false), Some(Decision::AllowSession));
         assert_eq!(parse_answer("s", true), None);
+        assert_eq!(parse_answer("a", true), None);
+        assert_eq!(parse_answer("always", true), None);
         assert_eq!(parse_answer("session", true), None);
         assert_eq!(parse_answer("y", true), Some(Decision::Allow));
         assert_eq!(parse_answer("n", false), Some(Decision::Deny));

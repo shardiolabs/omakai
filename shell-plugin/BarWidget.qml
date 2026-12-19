@@ -15,7 +15,7 @@ import qs.Ui
 //                                          one Event object per line, then a
 //                                          final "turn" or "error" line; --space
 //                                          when a Space is picked in Settings
-//   approve   omakai approve <id> [--deny]
+//   approve   omakai approve <id> [--always | --deny]
 //   mode      omakai mode ask|auto|yolo    how changes are approved; the current one
 //                                          is `approval_mode` in the state (`yolo`
 //                                          alone from an older daemon)
@@ -533,8 +533,16 @@ BarWidget {
     }
   }
 
-  function approve(id, allow) {
-    run(allow ? ["approve", String(id)] : ["approve", String(id), "--deny"])
+  function approve(id, decision) {
+    if (decision === "deny") run(["approve", String(id), "--deny"])
+    else if (decision === "always") run(["approve", String(id), "--always"])
+    else run(["approve", String(id)])
+  }
+
+  function approvalAllowsAlways(item) {
+    if (!item) return false
+    if (item.site) return true
+    return !item.always_ask
   }
 
   function respondSecret(req, secret, username, save) {
@@ -1098,7 +1106,7 @@ BarWidget {
 
             Label {
               width: parent.width
-              text: approval.modelData.always_ask ? "Omakai wants to run (always asks)" : "Omakai wants to run"
+              text: !root.approvalAllowsAlways(approval.modelData) ? "Omakai wants to run (always asks)" : "Omakai wants to run"
               color: root.dimColor
               font.pixelSize: Style.font.caption
             }
@@ -1121,12 +1129,18 @@ BarWidget {
                 text: "Allow"
                 bordered: true
                 selected: true
-                onClicked: root.approve(approval.modelData.id, true)
+                onClicked: root.approve(approval.modelData.id, "allow")
+              }
+              Button {
+                visible: root.approvalAllowsAlways(approval.modelData)
+                text: "Always"
+                bordered: true
+                onClicked: root.approve(approval.modelData.id, "always")
               }
               Button {
                 text: "Deny"
                 bordered: true
-                onClicked: root.approve(approval.modelData.id, false)
+                onClicked: root.approve(approval.modelData.id, "deny")
               }
             }
           }

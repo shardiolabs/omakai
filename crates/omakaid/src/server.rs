@@ -663,6 +663,68 @@ impl Daemon {
         }
     }
 
+    /// Effective approval mode for a channel web view (`/s/<token>`), checking the channel's
+    /// configured mode when present and falling back to the daemon's runtime mode.
+    fn effective_web_mode(&self, channel: Option<&str>) -> omakai_proto::ApprovalMode {
+        if let Some(ch) = channel {
+            let ch_path = omakai_proto::paths::config_dir().join("channels").join(format!("{ch}.toml"));
+            if let Ok(file) = omakai_channels::store::load(&ch_path) {
+                if file.yolo() {
+                    return omakai_proto::ApprovalMode::Yolo;
+                }
+                if file.auto() {
+                    return omakai_proto::ApprovalMode::Auto;
+                }
+            }
+        }
+        self.parts.hub.approval_mode()
+    }
+
+    /// Current effective approval mode string for `/s/<token>`.
+    pub fn web_approval_mode(&self, channel: &str, may_control: bool) -> String {
+        if !may_control {
+            return "read-only".into();
+        }
+        self.effective_web_mode(Some(channel)).as_str().into()
+    }
+
+    /// Switch approval mode (`ask`, `auto`, or `yolo`) from `/s/<token>` without editing
+    /// `config.toml`. Read-only channels stay read-only.
+    pub fn set_web_approval_mode(
+        &self,
+        channel: Option<&str>,
+        may_control: bool,
+        raw: &str,
+    ) -> Result<omakai_proto::ApprovalMode, String> {
+        if !may_control {
+            let ch = channel.unwrap_or("channel");
+            return Err(format!(
+                "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+            ));
+        }
+        let Some(next) = omakai_proto::ApprovalMode::parse(raw) else {
+            return Err(format!("Unknown mode `{raw}`. Use ask, auto, or yolo."));
+        };
+        if let Err(e) = self.parts.hub.set_mode(next) {
+            return Err(format!("Could not save approval mode: {e}"));
+        }
+        if let Some(ch) = channel {
+            let ch_dir = omakai_proto::paths::config_dir().join("channels");
+            let ch_path = ch_dir.join(format!("{ch}.toml"));
+            if let Ok(mut file) = omakai_channels::store::load(&ch_path)
+                && !file.read_only()
+            {
+                file.approvals = next.as_str().into();
+                if omakai_channels::store::save(&ch_dir, ch, &file).is_ok()
+                    && let Some(mgr) = self.channels.get()
+                {
+                    mgr.reload();
+                }
+            }
+        }
+        Ok(next)
+    }
+
     /// Run a turn. `origin` is where it came from, as the caller inside the daemon knows
     /// it: a session the turn starts keeps it for good.
     async fn prompt(
@@ -725,9 +787,8 @@ impl Daemon {
             Origin::Channel(ch) => Some(ch.clone()),
             Origin::Desktop | Origin::Trigger | Origin::Subagent(_) => None,
         };
-        let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
-            && !p.hub.begin_origin(session, is_channel)
+            && !p.hub.begin_origin(session, browser_owner.as_deref())
         {
             return Err(Failure::new("busy", format!("Session {session} is already running a turn.")));
         }
@@ -743,10 +804,32 @@ impl Daemon {
         let follow = Follow { origin: origin.clone(), cwd: params.cwd.clone(), space: params.space.clone(), asking: params.asking };
 
         let cancel = closed.child_token();
+        // Ensure hub busy state, switches, and turns registry are always released even if the
+        // caller's future is dropped mid-turn (e.g. a connection timeout or disconnect).
+        struct TurnCleanup<'a> {
+            daemon: &'a Daemon,
+            cancel: CancellationToken,
+            session: Option<String>,
+        }
+        impl Drop for TurnCleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(session) = self.session.take() {
+                    self.cancel.cancel();
+                    self.daemon.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&session);
+                    self.daemon.parts.hub.end(&session);
+                    self.daemon.parts.switches.end_turn(&session);
+                    self.daemon.parts.keeper.touch();
+                }
+            }
+        }
+        let mut cleanup = TurnCleanup {
+            daemon: self,
+            cancel: cancel.clone(),
+            session: params.session.clone(),
+        };
         let (tx, mut events) = mpsc::channel::<Event>(256);
         // New sessions get their id from the agent: learn it from the first event.
-        let mut known = params.session.clone();
-        if let Some(session) = &known {
+        if let Some(session) = &cleanup.session {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
         }
 
@@ -757,10 +840,10 @@ impl Daemon {
         };
 
         while let Some(event) = events.recv().await {
-            if let (Event::Session { session }, None) = (&event, &known) {
-                p.hub.begin_origin(session, is_channel);
+            if let (Event::Session { session }, None) = (&event, &cleanup.session) {
+                p.hub.begin_origin(session, browser_owner.as_deref());
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
-                known = Some(session.clone());
+                cleanup.session = Some(session.clone());
             }
             if let Event::ToolStarted { ref tool, .. } = event
                 && tool.starts_with("browser__")
@@ -775,13 +858,13 @@ impl Daemon {
         }
 
         let result = turn.await;
-        if let Some(session) = &known {
-            self.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
-            p.hub.end(session);
-            p.switches.end_turn(session);
+        if let Some(session) = cleanup.session.take() {
+            self.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&session);
+            p.hub.end(&session);
+            p.switches.end_turn(&session);
             p.keeper.touch();
             let ended = matches!(&result, Ok(Ok(Reply::Turn { stopped, .. })) if *stopped != omakai_proto::StopReason::Cancelled);
-            let switch = p.switches.take_for(session);
+            let switch = p.switches.take_for(&session);
             if let Some(pending) = switch.clone() {
                 if ended {
                     self.after_turn_switch(pending, follow);
@@ -796,7 +879,7 @@ impl Daemon {
                 tokio::spawn(crate::prime(
                     p.agent.clone(),
                     p.hub.clone(),
-                    Some(session.clone()),
+                    Some(session),
                     std::time::Duration::from_millis(400),
                 ));
             }

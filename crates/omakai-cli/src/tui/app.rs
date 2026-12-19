@@ -60,6 +60,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
+    ("clear", "start a new session (same as /new)", Runs::Native),
 ];
 /// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
 /// Only the ones that work from the chat; a test checks each against the `omakai` command.
@@ -767,12 +768,17 @@ impl App {
         // must never answer an approval.
         let settled = self.approval_shown.is_none_or(|shown| shown.elapsed() >= APPROVAL_GRACE);
         if let Some(approval) = self.approvals.front().filter(|_| self.input.is_empty() && settled) {
+            let allow_always = approval_allows_always(approval);
             let decision = match key.code {
                 // An always-ask command the window was too small to show whole cannot be allowed.
                 KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
-                // What always asks cannot be allowed for the session. A web site can be
-                // allowed for good, and the question says so.
-                KeyCode::Char('s' | 'S') if !approval.always_ask || approval.site.is_some() => Some(Decision::AllowSession),
+                // What always asks cannot be allowed for the session, except a web site.
+                // Accept both `s` and `a` ("always").
+                KeyCode::Char('s' | 'S' | 'a' | 'A')
+                    if allow_always && !(approval.always_ask && self.approval_hidden) =>
+                {
+                    Some(Decision::AllowSession)
+                }
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -1326,11 +1332,11 @@ impl App {
                 self.quit = true;
                 self.cancel_turn()
             }
-            "new" if self.busy() => {
-                self.notice("A turn is still running. Press Esc to stop it, then /new.");
+            "new" | "clear" if self.busy() => {
+                self.notice("A turn is still running. Press Esc to stop it, then /new or /clear.");
                 vec![]
             }
-            "new" => {
+            "new" | "clear" => {
                 self.session = None;
                 self.steer_reqs.clear();
                 self.entries.clear();
@@ -2064,6 +2070,11 @@ fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
     }
 }
 
+/// Whether an inline approval supports "Allow always" (`Decision::AllowSession`).
+fn approval_allows_always(approval: &Approval) -> bool {
+    !approval.always_ask || approval.site.is_some()
+}
+
 fn from_transcript(entry: TranscriptEntry) -> Entry {
     match entry.role.as_str() {
         "user" => Entry::User(entry.text),
@@ -2467,6 +2478,19 @@ mod tests {
         let sent = app.on_key(key(KeyCode::Char('s')));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].call, Call::Approve { approval_id: "a".into(), decision: Decision::AllowSession });
+
+        // `a` ("always") also answers site approvals, and `/clear` resets the session like `/new`.
+        let (mut app, id) = running();
+        let about_a_site = Approval { site: Some("shop.example".into()), always_ask: true, ..approval("b") };
+        event(&mut app, id, Event::ApprovalRequested { approval: about_a_site });
+        std::thread::sleep(APPROVAL_GRACE);
+        let sent = app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "b".into(), decision: Decision::AllowSession });
+        let mut app = App::new(false, None);
+        app.session = Some("s1".into());
+        type_text(&mut app, "/clear");
+        assert_eq!(app.session, None);
     }
 
     #[test]
@@ -2981,8 +3005,9 @@ mod tests {
         let (question, keys) = app.approval_prompt().unwrap();
         assert!(question.starts_with("[VAULT · always asks] Allow vault exec"));
         assert_eq!(keys, "[y]es (once)  [n]o");
-        // Pressing `s` must be ignored for always_ask approvals.
+        // Pressing `s` or `a` must be ignored for always_ask vault approvals.
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
+        assert!(app.on_key(key(KeyCode::Char('a'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
         let sent = app.on_key(key(KeyCode::Char('y')));
         assert_eq!(sent[0].call, Call::Approve { approval_id: "v1".into(), decision: Decision::Allow });

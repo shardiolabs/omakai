@@ -556,9 +556,9 @@ pub fn full_update_risk(allowed: bool) -> Verdict {
 /// Why a shell command must ALWAYS ask the person (never bypassed by `yolo`, `AllowSession`,
 /// or `auto` mode), or `None` for ordinary commands.
 ///
-/// Any command naming Omakai's own CLI or config/state/runtime files (such as `omakai mode yolo`
-/// or `omakai approve ...`) could escalate approval mode or modify settings, so it must always
-/// be confirmed directly by the person.
+/// Any command naming Omakai's own CLI or config/state/runtime files (such as `omakai mode yolo`,
+/// `omakai approve ...`, or `omakai yolo on`) could change who decides later or escalate
+/// approval mode, so it must always be confirmed directly by the person.
 pub fn always_ask_reason(command: &str) -> Option<&'static str> {
     if omakai_core::names_omakai(command) {
         return Some(OWN_FILES);
@@ -567,7 +567,8 @@ pub fn always_ask_reason(command: &str) -> Option<&'static str> {
 }
 
 /// Convert a shell [`Verdict`] into a [`RiskDecision`], promoting `Ask` commands that name
-/// Omakai's own CLI or config/state/runtime files to [`RiskDecision::ask_always`].
+/// Omakai's own CLI or config/state/runtime files (such as `omakai mode ...` or
+/// `omakai approve ...`) to [`RiskDecision::ask_always`].
 pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
     match verdict.risk {
         Risk::ReadOnly => RiskDecision::read_only(command),
@@ -585,7 +586,8 @@ pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
 }
 
 /// Classify a `bash -lc` command directly into a [`RiskDecision`], returning
-/// [`RiskDecision::ask_always`] for self-control/self-escalation commands.
+/// [`RiskDecision::ask_always`] for self-control/self-escalation commands such as
+/// `omakai mode ...`, `omakai approve ...`, and `omakai yolo on`.
 pub fn shell_risk_decision(command: &str) -> RiskDecision {
     shell_verdict_decision(shell_risk(command), command)
 }
@@ -2079,6 +2081,8 @@ mod tests {
             "omakai yolo on",
             "bash -c 'omakai resume'",
             r#"om"ak"ai resume"#,
+            "bash -c 'omakai mode yolo'",
+            r#"om"ak"ai mode yolo"#,
             r"om\akai approve ap-123",
             "/usr/local/bin/omakai mode yolo",
         ] {
@@ -2093,7 +2097,10 @@ mod tests {
             assert!(!dec.auto_judgeable, "shell_risk_decision must disallow auto for {cmd}");
         }
 
-        for ordinary in ["ls -la", "git status", "echo hello"] {
+        let benign = shell_risk_decision("mkdir -p /tmp/omakai_test_unrelated");
+        assert!(benign.always_ask, "path naming omakai still requires always_ask");
+
+        for ordinary in ["ls -la", "git status", "echo hello", "mkdir -p /tmp/hello_world"] {
             assert!(always_ask_reason(ordinary).is_none(), "{ordinary}");
             let dec = shell_risk_decision(ordinary);
             assert_eq!(dec.risk, Risk::Ask, "{ordinary}");

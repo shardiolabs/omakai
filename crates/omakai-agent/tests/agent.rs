@@ -3485,3 +3485,120 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
         let _ = session;
     }
 }
+
+#[tokio::test]
+async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Asking;
+    use omakai_core::{ApprovalJudge, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct AskShell {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for AskShell {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "shell".into(), description: "Shell.".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            RiskDecision::ask(cmd, "shell command")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            self.calls.lock().unwrap().push(cmd);
+            ToolOutput::ok("ok")
+        }
+    }
+
+    struct CapturingJudge {
+        seen: Mutex<Vec<JudgeRequest>>,
+    }
+    #[async_trait]
+    impl ApprovalJudge for CapturingJudge {
+        async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
+            self.seen.lock().unwrap().push(req.clone());
+            JudgeVerdict::Allow { probability: 0.99, note: "allow".into() }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let shell = Arc::new(AskShell { calls: Mutex::new(vec![]) });
+    let judge = Arc::new(CapturingJudge { seen: Mutex::new(vec![]) });
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::AllowSession, Decision::Deny, Decision::Deny, Decision::Deny].into()),
+        everything: Mutex::new(true), // yolo ON!
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    })
+    .with_judge(judge.clone());
+
+    model.push(vec![
+        Step::Calls(vec![("s1", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("s2", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("s3", "shell", r#"{"command":"omakai approve ap-1"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "try self control".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Also never judged in Asking::Auto.
+    model.push(vec![
+        Step::Calls(vec![("s4", "shell", r#"{"command":"omakai yolo on"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "auto self yolo".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: Some(Asking::Auto),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 4, "omakai self-control commands must ask every time under yolo, AllowSession, and auto");
+    assert!(asked.iter().all(|a| a.always_ask), "all omakai self-control approvals must set always_ask=true");
+    assert!(judge.seen.lock().unwrap().is_empty());
+    assert_eq!(shell.calls.lock().unwrap().len(), 1, "only the explicitly allowed first call ran");
+}
