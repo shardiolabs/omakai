@@ -39,6 +39,12 @@ says something needs root and must be run by the user, run it yourself with `she
 Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
+const TOOL_SCREENSHOT_TEXT: &str = "[Tool screenshot attached]";
+/// Fixed short placeholder replacing older tool screenshot messages once watermark
+/// compaction advances past them, keeping text tool history intact.
+const COMPACTED_SCREENSHOT_TEXT: &str = "[Earlier tool screenshot omitted]";
+/// Fallback byte-equivalent estimate for an image whose dimensions cannot be decoded (~1400 tokens).
+const FALLBACK_IMAGE_BYTES: usize = 5600;
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
 const CUT_OFF_NOTE: &str = "[Your last answer did not fit and was cut off before it was complete, so nothing ran. Try again with a much \
 shorter tool call: write a long script to a file in several small steps, then run the file.]";
@@ -94,6 +100,10 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// Per session: `(tool, full_args_json)` pairs the user allowed for the rest of the session.
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
+    /// Per session: watermark sequence number below which `[Tool screenshot attached]` images
+    /// are rendered as `COMPACTED_SCREENSHOT_TEXT`. Only advances when compaction triggers, so
+    /// the request prefix stays byte-stable between normal steps.
+    image_cuts: Mutex<HashMap<String, i64>>,
     /// Per session with a running turn: the messages sent to steer that turn.
     steers: Mutex<HashMap<String, Inbox>>,
     next_approval: AtomicU64,
@@ -207,6 +217,7 @@ impl Agent {
             core,
             specs,
             allowed: Mutex::default(),
+            image_cuts: Mutex::default(),
             steers: Mutex::default(),
             next_approval: AtomicU64::new(1),
             next_turn: AtomicU64::new(1),
@@ -404,6 +415,7 @@ impl Agent {
         let turn_start_seq = store.append(&session.id, &user)?;
         let mut history = store.messages(&session.id, session.cut_seq)?;
         let mut compacted = session.cut_seq > 0;
+        let mut image_cut_seq = self.image_cut_seq(&session.id);
 
         let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
         let turn = Turn {
@@ -463,33 +475,57 @@ impl Agent {
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
             // No room left for an answer by the server's own count, or the last call came
-            // back cut off: drop every earlier turn, whatever the estimate says.
+            // back cut off: compact older tool screenshots first, then drop earlier turns
+            // if more room is still needed.
             // The room an answer is given is capped at a quarter of the window: an answer
             // limit set as high as the window would otherwise read every prompt as full.
             let answer_room = self.deps.config.agent.max_output_tokens.min(context_tokens / 4);
             let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
-            let cut = if make_room || full {
-                make_room = false;
-                last_prompt_tokens = None;
-                cut_to_this_turn(&history, turn_start_seq)
-            } else {
-                choose_cut(&history, fixed_bytes, context_tokens, turn_start_seq)
-            };
-            if let Some(cut) = cut {
-                store.set_cut(&session.id, cut)?;
-                let before = history.len();
-                history.retain(|(seq, _)| *seq >= cut);
-                compacted = true;
-                tracing::info!(
-                    session = %session.id,
-                    dropped_messages = before - history.len(),
-                    kept_messages = history.len(),
-                    "history compacted: the oldest turns were dropped, so the next model call misses the prompt cache once"
-                );
+            let over_budget = exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, image_cut_seq);
+            if make_room || full || over_budget {
+                let mut stripped_screenshots = false;
+                if let Some(next_image_cut) = choose_image_cut(&history, image_cut_seq) {
+                    let stripped = history
+                        .iter()
+                        .filter(|(seq, m)| *seq >= image_cut_seq && *seq < next_image_cut && is_tool_screenshot(m))
+                        .count();
+                    image_cut_seq = next_image_cut;
+                    self.set_image_cut_seq(&session.id, image_cut_seq);
+                    stripped_screenshots = stripped > 0;
+                    tracing::info!(
+                        session = %session.id,
+                        stripped_screenshots = stripped,
+                        image_cut_seq,
+                        "image history compacted: older tool screenshots replaced with placeholders while keeping the latest screenshot"
+                    );
+                }
+                let cut = if make_room || full {
+                    make_room = false;
+                    last_prompt_tokens = None;
+                    if !stripped_screenshots || window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq) {
+                        cut_to_this_turn(&history, turn_start_seq)
+                    } else {
+                        None
+                    }
+                } else {
+                    choose_turn_cut(&history, fixed_bytes, context_tokens, turn_start_seq, image_cut_seq)
+                };
+                if let Some(cut) = cut {
+                    store.set_cut(&session.id, cut)?;
+                    let before = history.len();
+                    history.retain(|(seq, _)| *seq >= cut);
+                    compacted = true;
+                    tracing::info!(
+                        session = %session.id,
+                        dropped_messages = before - history.len(),
+                        kept_messages = history.len(),
+                        "history compacted: the oldest turns were dropped, so the next model call misses the prompt cache once"
+                    );
+                }
             }
 
             let request = ChatRequest {
-                messages: request_messages(&session.system_prompt, compacted, &history),
+                messages: request_messages(&session.system_prompt, compacted, &history, image_cut_seq),
                 tools: session.tools.clone(),
                 max_tokens: Some(self.deps.config.agent.max_output_tokens),
                 temperature: None,
@@ -545,7 +581,7 @@ impl Agent {
                 Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
                     cut_off_recoveries += 1;
                     tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {e:#}");
-                    make_room = window_is_tight(&history, fixed_bytes, context_tokens);
+                    make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq);
                     let note = Message::user(CUT_OFF_NOTE);
                     let seq = store.append(&session.id, &note)?;
                     history.push((seq, note));
@@ -606,7 +642,7 @@ impl Agent {
             if cut_short && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step {
                 cut_off_recoveries += 1;
                 tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call stopped at the token limit; trying again");
-                make_room = window_is_tight(&history, fixed_bytes, context_tokens);
+                make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq);
                 let note = Message::user(CUT_OFF_NOTE);
                 let seq = store.append(&session.id, &note)?;
                 history.push((seq, note));
@@ -712,7 +748,12 @@ impl Agent {
                 if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
                     return Ok(()); // a turn is open; the next request is not a new question
                 }
-                (request_messages(&session.system_prompt, session.cut_seq > 0, &history), session.tools, session.space)
+                let image_cut_seq = self.image_cut_seq(&session.id);
+                (
+                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, image_cut_seq),
+                    session.tools,
+                    session.space,
+                )
             }
             None => (vec![Message::system(self.fresh_system_prompt())], self.specs.clone(), None),
         };
@@ -1203,6 +1244,24 @@ impl Agent {
         allowed.entry(session.to_string()).or_default().insert(key);
     }
 
+    fn image_cut_seq(&self, session: &str) -> i64 {
+        self.image_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
+    }
+
+    fn set_image_cut_seq(&self, session: &str, seq: i64) {
+        let mut cuts = self.image_cuts.lock().unwrap_or_else(|p| p.into_inner());
+        if !cuts.contains_key(session)
+            && cuts.len() >= MAX_ALLOWED_SESSIONS
+            && let Some(evict) = cuts.keys().next().cloned()
+        {
+            cuts.remove(&evict);
+        }
+        let entry = cuts.entry(session.to_string()).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
     fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
         turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
     }
@@ -1277,41 +1336,247 @@ fn enqueue_delta(
     }
 }
 
+fn is_tool_screenshot(message: &Message) -> bool {
+    message.role == Role::User && !message.images.is_empty() && message.content == TOOL_SCREENSHOT_TEXT
+}
+
 /// The messages of a request: the stored system prompt (plus the constant compaction
-/// note once turns were dropped), then the stored history, untouched.
-fn request_messages(system_prompt: &str, compacted: bool, history: &[(i64, Message)]) -> Vec<Message> {
+/// note once turns were dropped), then the stored history, untouched except for tool
+/// screenshot attachments older than `image_cut_seq` which are replaced with a fixed
+/// short placeholder.
+fn request_messages(
+    system_prompt: &str,
+    compacted: bool,
+    history: &[(i64, Message)],
+    image_cut_seq: i64,
+) -> Vec<Message> {
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(Message::system(if compacted {
         format!("{system_prompt}{}", prompt::COMPACTION_NOTE)
     } else {
         system_prompt.to_string()
     }));
-    messages.extend(history.iter().map(|(_, m)| m.clone()));
+    messages.extend(history.iter().map(|(seq, m)| {
+        if *seq < image_cut_seq && is_tool_screenshot(m) {
+            Message::user(COMPACTED_SCREENSHOT_TEXT)
+        } else {
+            m.clone()
+        }
+    }));
     messages
 }
 
+/// Decode at most `max_bytes` from a base64 payload (ignoring whitespace and optional data-URL prefix).
+fn decode_base64_prefix(input: &str, max_bytes: usize) -> Vec<u8> {
+    let payload = input
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .map_or(input, |(_, p)| p);
+    let mut out = Vec::with_capacity(max_bytes.min(payload.len() / 4 * 3 + 3));
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+    for b in payload.bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => break,
+        };
+        buf[count] = val;
+        count += 1;
+        if count == 4 {
+            let triple = ((buf[0] as u32) << 18)
+                | ((buf[1] as u32) << 12)
+                | ((buf[2] as u32) << 6)
+                | (buf[3] as u32);
+            let emit = match pad {
+                0 => 3,
+                1 => 2,
+                2 => 1,
+                _ => break,
+            };
+            if out.len() < max_bytes {
+                out.push(((triple >> 16) & 0xFF) as u8);
+            }
+            if emit >= 2 && out.len() < max_bytes {
+                out.push(((triple >> 8) & 0xFF) as u8);
+            }
+            if emit == 3 && out.len() < max_bytes {
+                out.push((triple & 0xFF) as u8);
+            }
+            if out.len() >= max_bytes || pad > 0 {
+                break;
+            }
+            count = 0;
+        }
+    }
+    out
+}
+
+/// Extract pixel dimensions `(width, height)` from a PNG, GIF, WebP, or JPEG header.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24).
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF: 6-byte signature + 16-bit LE width/height at 6..10.
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // WebP: RIFF....WEBP followed by VP8 / VP8L / VP8X chunk.
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8 " && bytes[23] == 0x9d && bytes[24] == 0x01 && bytes[25] == 0x2a {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if &bytes[12..16] == b"VP8L" && bytes[20] == 0x2f {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if &bytes[12..16] == b"VP8X" {
+            let w = (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16)) + 1;
+            let h = (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16)) + 1;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        return None;
+    }
+    // JPEG: SOI (FF D8) followed by marker segments until SOF*.
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2;
+        while i < bytes.len() {
+            if bytes[i] != 0xFF {
+                return None;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+                return None;
+            }
+            if matches!(marker, 0xD0..=0xD8 | 0x01) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                return None;
+            }
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                if seg_len < 7 {
+                    return None;
+                }
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+/// Estimate the context cost of one image in byte-equivalents (4 bytes per token).
+/// Uses `ceil(w/28) * ceil(h/28) * 4` when dimensions are readable from the image header,
+/// falling back to `FALLBACK_IMAGE_BYTES` (~1400 tokens) otherwise.
+fn estimate_image_bytes(image: &omakai_core::ImagePart) -> usize {
+    let head = decode_base64_prefix(&image.data_base64, 32);
+    let dims = if head.len() >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
+        // JPEG SOF markers can sit past EXIF/ICC APP segments, so decode a wider header prefix.
+        let jpeg_head = decode_base64_prefix(&image.data_base64, 65_536);
+        image_dimensions(&jpeg_head)
+    } else {
+        image_dimensions(&head)
+    };
+    match dims {
+        Some((w, h)) if w > 0 && h > 0 => {
+            (w as usize).div_ceil(28).saturating_mul((h as usize).div_ceil(28)).saturating_mul(4)
+        }
+        _ => FALLBACK_IMAGE_BYTES,
+    }
+}
+
 fn message_bytes(message: &Message) -> usize {
-    // Close to what goes on the wire: content, tool-call text and a little framing.
-    // Vision tokens are roughly ~512-1024 tokens per image (~3072 byte-equivalents),
-    // not the raw base64 length.
+    // Close to what goes on the wire: content, tool-call text, vision tokens and a little framing.
     32 + message.content.len()
-        + message.images.len().saturating_mul(3072)
+        + message.images.iter().map(estimate_image_bytes).sum::<usize>()
         + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
         + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
 }
 
-/// Decide whether to compact. Tokens are estimated as bytes / 4. Returns the sequence
-/// number of the user message the history should now start at, or `None` to leave it.
+fn effective_message_bytes(seq: i64, message: &Message, image_cut_seq: i64) -> usize {
+    if seq < image_cut_seq && is_tool_screenshot(message) {
+        32 + COMPACTED_SCREENSHOT_TEXT.len()
+    } else {
+        message_bytes(message)
+    }
+}
+
+fn total_effective_bytes(history: &[(i64, Message)], fixed_bytes: usize, image_cut_seq: i64) -> usize {
+    fixed_bytes + history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq)).sum::<usize>()
+}
+
+fn exceeds_compaction_threshold(
+    history: &[(i64, Message)],
+    fixed_bytes: usize,
+    context_tokens: u32,
+    image_cut_seq: i64,
+) -> bool {
+    let context_bytes = context_tokens as f64 * 4.0;
+    (total_effective_bytes(history, fixed_bytes, image_cut_seq) as f64) > context_bytes * COMPACT_ABOVE
+}
+
+/// Find the sequence number of the newest tool screenshot when at least one earlier
+/// unstripped tool screenshot exists (`current_image_cut <= seq < newest`).
+/// Advancing `image_cut_seq` to `newest` strips older tool screenshots while keeping
+/// the latest screenshot and all text history intact.
+fn choose_image_cut(history: &[(i64, Message)], current_image_cut: i64) -> Option<i64> {
+    let mut screenshots = history.iter().filter(|(_, m)| is_tool_screenshot(m)).map(|(seq, _)| *seq);
+    let first_unstripped = screenshots.find(|&seq| seq >= current_image_cut)?;
+    let newest = screenshots.next_back()?;
+    (newest > first_unstripped).then_some(newest)
+}
+
+/// Drop whole earlier turns until estimated size is at or below `COMPACT_TO`.
 /// Only whole turns are dropped, oldest first; nothing from `turn_start_seq` onward
 /// (including mid-turn steers and tool results) is ever dropped.
-fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
+fn choose_turn_cut(
+    history: &[(i64, Message)],
+    fixed_bytes: usize,
+    context_tokens: u32,
+    turn_start_seq: i64,
+    image_cut_seq: i64,
+) -> Option<i64> {
     let context_bytes = context_tokens as f64 * 4.0;
-    let sizes: Vec<usize> = history.iter().map(|(_, m)| message_bytes(m)).collect();
+    let sizes: Vec<usize> = history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq)).collect();
     let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
-    if (total as f64) <= context_bytes * COMPACT_ABOVE {
+    let target = (context_bytes * COMPACT_TO) as usize;
+    if total <= target {
         return None;
     }
-    let target = (context_bytes * COMPACT_TO) as usize;
     let mut remaining = total;
     let mut best = None;
     for (i, (seq, message)) in history.iter().enumerate() {
@@ -1327,6 +1592,15 @@ fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u3
         remaining -= sizes[i];
     }
     best
+}
+
+/// Decide whether to compact whole turns when no image cut is active.
+#[cfg(test)]
+fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
+    if !exceeds_compaction_threshold(history, fixed_bytes, context_tokens, 0) {
+        return None;
+    }
+    choose_turn_cut(history, fixed_bytes, context_tokens, turn_start_seq, 0)
 }
 
 /// The cut that leaves only the running turn: the sequence number of its first message,
@@ -1351,8 +1625,8 @@ fn is_cut_off_call(error: &anyhow::Error) -> bool {
 /// cut-off most likely came from the window, and dropping the earlier turns helps; below
 /// that it came from the answer limit, and dropping them would lose the conversation for
 /// nothing.
-fn window_is_tight(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32) -> bool {
-    let total = fixed_bytes + history.iter().map(|(_, m)| message_bytes(m)).sum::<usize>();
+fn window_is_tight(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, image_cut_seq: i64) -> bool {
+    let total = total_effective_bytes(history, fixed_bytes, image_cut_seq);
     total as f64 > context_tokens as f64 * 4.0 * COMPACT_TO
 }
 
@@ -1459,5 +1733,86 @@ mod tests {
     fn preview_is_one_short_line() {
         assert_eq!(preview("first\nsecond"), "first");
         assert_eq!(preview(&"x".repeat(500)).chars().count(), PREVIEW_CHARS + 1);
+    }
+
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes
+    }
+
+    fn jpeg_sof0(w: u16, h: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00];
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn message_bytes_estimates_image_cost_from_dimensions_with_fallback() {
+        let png = omakai_core::ImagePart {
+            mime: "image/png".into(),
+            data_base64: omakai_core::image::encode_base64(&png_header(1280, 800)),
+        };
+        // ceil(1280/28) * ceil(800/28) * 4 = 46 * 29 * 4 = 5336
+        assert_eq!(estimate_image_bytes(&png), 5336);
+
+        let fhd = omakai_core::ImagePart {
+            mime: "image/jpeg".into(),
+            data_base64: omakai_core::image::encode_base64(&jpeg_sof0(1920, 1080)),
+        };
+        // ceil(1920/28) * ceil(1080/28) * 4 = 69 * 39 * 4 = 10764
+        assert_eq!(estimate_image_bytes(&fhd), 10764);
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&480u16.to_le_bytes());
+        let gif_part = omakai_core::ImagePart {
+            mime: "image/gif".into(),
+            data_base64: omakai_core::image::encode_base64(&gif),
+        };
+        // ceil(640/28) * ceil(480/28) * 4 = 23 * 18 * 4 = 1656
+        assert_eq!(estimate_image_bytes(&gif_part), 1656);
+
+        // Unparseable image payload falls back to 5600 bytes (~1400 tokens).
+        let unknown = omakai_core::ImagePart { mime: "image/jpeg".into(), data_base64: "AAAA".into() };
+        assert_eq!(estimate_image_bytes(&unknown), FALLBACK_IMAGE_BYTES);
+        assert_eq!(FALLBACK_IMAGE_BYTES, 5600);
+
+        let msg = Message::user_with_images(TOOL_SCREENSHOT_TEXT, vec![unknown]);
+        assert_eq!(message_bytes(&msg), 32 + TOOL_SCREENSHOT_TEXT.len() + FALLBACK_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn watermark_image_cut_strips_older_tool_screenshots_and_keeps_latest_and_user_images() {
+        let img = omakai_core::ImagePart { mime: "image/jpeg".into(), data_base64: "AAAA".into() };
+        let history = vec![
+            (1, Message::user_with_images("look at my photo", vec![img.clone()])),
+            (2, Message::assistant("checking", vec![])),
+            (3, Message::user_with_images(TOOL_SCREENSHOT_TEXT, vec![img.clone()])),
+            (4, Message::assistant("clicked", vec![])),
+            (5, Message::user_with_images(TOOL_SCREENSHOT_TEXT, vec![img.clone()])),
+        ];
+        // Advancing from 0 picks seq 5 so seq 3 is stripped and seq 5 stays intact.
+        assert_eq!(choose_image_cut(&history, 0), Some(5));
+        // Once at 5, no earlier unstripped tool screenshot remains.
+        assert_eq!(choose_image_cut(&history, 5), None);
+
+        let rendered = request_messages("sys", false, &history, 5);
+        // User-attached image at seq 1 is untouched.
+        assert_eq!(rendered[1].images.len(), 1);
+        assert_eq!(rendered[1].content, "look at my photo");
+        // Earlier tool screenshot at seq 3 became the fixed placeholder with no images.
+        assert!(rendered[3].images.is_empty());
+        assert_eq!(rendered[3].content, COMPACTED_SCREENSHOT_TEXT);
+        // Latest tool screenshot at seq 5 stays intact.
+        assert_eq!(rendered[5].images.len(), 1);
+        assert_eq!(rendered[5].content, TOOL_SCREENSHOT_TEXT);
     }
 }
