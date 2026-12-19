@@ -115,6 +115,12 @@ tailscale_port = 8443          # HTTPS port `tailscale serve` uses for it
 live_bind = ""                 # where the live view listens: a loopback address, 127.0.0.1:18443 when empty
 live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on
 live_allowed_users = []        # Tailscale logins that may open the live view and the secret form; empty means the owner of this machine, see channels.md
+
+[computer]
+enabled = false                # set true to expose native zero-root Wayland desktop tools (`computer__*`); see computer-use.md
+dry_run = false                # validate and report planned pointer/keyboard actions without injecting real input
+pointer_speed = "instant"      # "human", "fast", or "instant" (falls back to `humanized` when omitted)
+max_width = 1024               # maximum screenshot width in pixels sent to the vision model
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.

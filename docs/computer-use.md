@@ -1,0 +1,63 @@
+# Computer use
+
+Omakai can see and drive native Wayland/Hyprland applications through deferred `computer__*` tools. It is off by default and needs no root privileges, `/dev/uinput`, or background input daemons.
+
+## Requirements
+
+- A running Hyprland / wlroots Wayland session exposing `zwlr_virtual_pointer_v1`.
+- `grim` for screenshots, `wtype` for keyboard input, and `hyprctl` for monitor/window geometry (all included on Omarchy).
+- Optional: `python3`, `python-gobject`, and `at-spi2-core` for `computer__snapshot` AT-SPI2 accessibility tree grounding. If unavailable, `computer__snapshot` falls back cleanly and the model uses `computer__screenshot` and `computer__crop`.
+- A vision-capable model (such as Qwen or Gemma 4 with its `mmproj` projector — see [Models](models.md)) so the model can inspect the screenshots and crops attached by `computer__screenshot` and `computer__crop`.
+
+## Enabling it
+
+Add a `[computer]` section to `~/.config/omakai/config.toml` and restart `omakaid`:
+
+```toml
+[computer]
+enabled = true
+dry_run = false
+pointer_speed = "instant"   # "human", "fast", or "instant"
+max_width = 1024
+```
+
+Enabling `[computer]` exposes the `computer__*` tools and loads the `computer-use` skill.
+
+Set `dry_run = true` to test the vision loop safely: `computer__screenshot`, `computer__crop`, `computer__snapshot`, and `computer__windows` still inspect the real desktop, while clicks, drags, scrolls, focus changes, typing, and key combos validate their inputs and report the planned action without injecting real events.
+
+Set `pointer_speed` to control pointer movement and typing cadence: `"instant"` (default), `"fast"`, or `"human"` (curved cubic Bezier pointer glides with minimum-jerk velocity and character-by-character typing cadence). When `pointer_speed` is unset, legacy `humanized = true` maps to `"human"`.
+
+## Tools
+
+Discover them with `find_tools: computer` (only exposed while `[computer] enabled = true`):
+
+| Tool | Risk | What it does |
+|---|---|---|
+| `computer__screenshot` | Read-only (untrusted) | Captures the focused or named monitor, or a single window (`window: "active"` or `"0x..."`), via `grim` and attaches a bounded JPEG (`max_width`, default `1024`) to the next model step. |
+| `computer__crop` | Read-only (untrusted) | Captures a `512x512` native-detail JPEG zoom around normalized `(x, y)` (`radius` `100..300`, default `160`) with outer-edge `0..1000` tick marks. |
+| `computer__snapshot` | Read-only (untrusted) | Reads a bounded, read-only AT-SPI2 accessibility tree of the focused window (max 120 interactive nodes, depth 12, 800 ms timeout) and returns clickable `[ref]` IDs. Never reads `Value`, `Text`, `EditableText`, or clipboard interfaces, and scrubs password/secret/PIN/token/card fields and their subtrees. |
+| `computer__windows` | Read-only (untrusted) | Lists monitors, active window, and open windows with Hyprland addresses and bounds. |
+| `computer__wait` | Read-only | Waits 0.1-30 seconds (default 2s) for a page or app to settle before the next observation. |
+| `computer__annotate` | Read-only | "Show me" guidance mode: emits constrained numbered ring targets (1 to 6 targets by `ref` or normalized `(x, y)` and optional `width`/`height` in `10..400`, auto-clearing after `5..30`s, default `25`s, or `clear: true`) without injecting mouse or keyboard input or carrying freeform text. |
+| `computer__focus` | Ask | Focuses a window by validated hex address (`0x...`). |
+| `computer__click` | Ask | Clicks at a `[ref]` from `computer__snapshot` or normalized `0..1000` `(x, y)` coordinates on the focused or named monitor via `zwlr_virtual_pointer_v1`. |
+| `computer__move` | Ask | Moves the pointer to a `[ref]` or normalized `0..1000` `(x, y)` coordinates. |
+| `computer__drag` | Ask | Drags from `(from_x, from_y)` to `(to_x, to_y)` and always releases the button on cancel or error. |
+| `computer__scroll` | Ask | Sends vertical/horizontal scroll wheel events at a `[ref]` or `(x, y)`. |
+| `computer__type` | Ask | Types validated plain text into the focused window via `wtype -` (stdin, never a shell), with optional `ref`, `clear`, and trailing `key`. |
+| `computer__key` | Ask | Sends an allowlisted key or modifier combo (e.g. `Return`, `Escape`, `ctrl+l`, `alt+Tab`) via `wtype`. |
+
+## Approvals and safety
+
+- **Streamlined approval model.** Every mutating `computer__*` call uses `Ask` (invalid inputs are denied):
+  - **`ask` (default):** prompts before each mutating desktop action.
+  - **`auto`:** consults the decision model for pointer and focus actions even after `computer__screenshot` or `computer__snapshot` taints the session, stripping untrusted window titles and accessibility labels from the summary and failing closed to asking you when unsure or unreachable. Tainted `computer__type` and `computer__key` still ask you in `auto` mode.
+  - **`yolo`:** allows mutating `computer__*` actions without prompting.
+  - **`Allow always` (`AllowSession`):** answering Always (or `s` in chat) on a `computer__*` prompt allows desktop control for the rest of the current session.
+  - **Hard boundaries:** unattended triggers and read-only channels always refuse `computer__*` mutations. Commands naming Omakai's own CLI or config/state/runtime files always ask and are never bypassed by `yolo`, `AllowSession`, or `auto`; `shell`, `sudo`, `vault__*`, and `Deny` rules keep their stricter protections.
+- **Wrong-window `ref` guard.** Before acting on or marking a `[ref]` from `computer__snapshot`, Omakai verifies the live active window address still matches the cached snapshot; if focus changed, it refuses and asks for a fresh snapshot.
+- **Pointer interference detection.** During an active desktop action, Omakai checks the live cursor position over Hyprland's Unix socket. Moving the physical mouse by more than 18 logical pixels immediately pauses desktop control and releases held buttons.
+- **Own-surface guard and pending-approval lock.** Before dispatching pointer input, Omakai queries Hyprland layer surfaces (`j/layers`, failing closed on socket/parse error) and refuses targets on Omakai's interactive surfaces. While any approval or secret request is pending in the daemon, agent-initiated pointer and keyboard input is locked out across all sessions.
+- **Session tainting.** Screenshots, crops, snapshots, and window lists mark the session untrusted so non-computer tools (`shell`, `omarchy`, `hyprctl`, MCP) still require explicit approval.
+- **Zero root.** Pointer events go directly over the Wayland compositor Unix socket using `zwlr_virtual_pointer_v1`, and pressed buttons are released automatically if a call fails or is cancelled.
+- **No stuck prompt cache.** While `[computer] enabled = false`, zero tools are registered and the `computer-use` skill is hidden from the model.

@@ -74,6 +74,7 @@ omakai doctor                     verify your installation
 | [Using Omakai](docs/usage.md) | Chat TUI, approvals, auto mode, yolo, sessions |
 | [Models](docs/models.md) | Keystone (formerly CapyCTL), Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
 | [Browser navigation](docs/browser.md) | Headless/managed Chrome, snapshots, site permissions, live takeover |
+| [Computer use](docs/computer-use.md) | Inspect and drive native Wayland/Hyprland applications |
 | [Channels](docs/channels.md) | Telegram bots, WhatsApp Agents, steering, `/mode`, `/spaces`, live browser view |
 | [Spaces and Artifacts](docs/spaces.md) | Persistent workspaces, versioned artifacts, live preview panel |
 | [Skills](docs/skills.md) | Built-in skills and authoring your own |
