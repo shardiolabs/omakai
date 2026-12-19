@@ -249,6 +249,11 @@ pub fn status_lines(s: &Status) -> Vec<String> {
     if s.keep == omakai_proto::KeepMode::AlwaysOn {
         out.push("keep     always on".into());
     }
+    if s.desktop_emergency_stopped {
+        out.push("desktop  paused (emergency stop). Resume with: omakai resume".into());
+    } else if s.desktop_paused {
+        out.push("desktop  paused".into());
+    }
     if !s.pending_approvals.is_empty() {
         let list: Vec<String> = s.pending_approvals.iter().map(|a| format!("{} {}", a.id, a.summary)).collect();
         out.push(format!("approve  {}", list.join(" · ")));
@@ -270,10 +275,16 @@ pub fn status_lines(s: &Status) -> Vec<String> {
 /// One line for `omakai watch` without `--json`.
 pub fn status_brief(s: &Status) -> String {
     let model = s.model.as_ref().map(|m| m.recipe.as_str()).or(s.asleep.as_deref()).unwrap_or("no model");
-    match s.pending_approvals.len() {
-        0 => format!("{} · {}", state(s.state), model),
-        n => format!("{} · {} · {} to approve", state(s.state), model, n),
+    let mut parts = vec![state(s.state).to_string(), model.to_string()];
+    if s.desktop_emergency_stopped {
+        parts.push("desktop paused (emergency stop)".into());
+    } else if s.desktop_paused {
+        parts.push("desktop paused".into());
     }
+    if !s.pending_approvals.is_empty() {
+        parts.push(format!("{} to approve", s.pending_approvals.len()));
+    }
+    parts.join(" · ")
 }
 
 /// The cells of one recipe row; shared by `model list` and the picker.
@@ -881,5 +892,39 @@ mod tests {
         assert_eq!(mcp_target_shown("https://me:pw@example.com"), "https://…@example.com");
         assert_eq!(mcp_target_shown("run postgresql://me:p@ss@db.example:5432/app?k=v --ro"), "run postgresql://…@db.example:5432/app?… --ro");
         assert_eq!(mcp_target_shown("postgresql://me:p/w@db.example/app"), "postgresql://…@db.example/app");
+    }
+
+    #[test]
+    fn status_renders_desktop_pause_and_emergency_stop() {
+        let base = Status {
+            protocol: 1,
+            version: "0.1.0".into(),
+            state: State::Idle,
+            model: Some(ActiveModel { recipe: "fast".into(), model: "fast".into(), context_tokens: 32768, location: "local".into() }),
+            pending_approvals: vec![],
+            pending_secrets: vec![],
+            busy_sessions: vec![],
+            yolo: false,
+            approval_mode: Default::default(),
+            keep: Default::default(),
+            asleep: None,
+            model_problem: None,
+            artifacts_url: None,
+            fixed_prompt_tokens: None,
+            computer_enabled: false,
+            desktop_paused: false,
+            desktop_emergency_stopped: false,
+            desktop_overlay: None,
+        };
+        assert!(!status_lines(&base).iter().any(|l| l.starts_with("desktop")));
+        assert_eq!(status_brief(&base), "idle · fast");
+
+        let paused = Status { desktop_paused: true, ..base.clone() };
+        assert!(status_lines(&paused).iter().any(|l| l == "desktop  paused"));
+        assert_eq!(status_brief(&paused), "idle · fast · desktop paused");
+
+        let stopped = Status { desktop_paused: true, desktop_emergency_stopped: true, ..base };
+        assert!(status_lines(&stopped).iter().any(|l| l == "desktop  paused (emergency stop). Resume with: omakai resume"));
+        assert_eq!(status_brief(&stopped), "idle · fast · desktop paused (emergency stop)");
     }
 }

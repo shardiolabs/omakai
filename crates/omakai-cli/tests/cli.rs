@@ -162,6 +162,10 @@ fn status(state: State) -> Status {
         model_problem: None,
         artifacts_url: None,
         fixed_prompt_tokens: None,
+        computer_enabled: false,
+        desktop_paused: false,
+        desktop_emergency_stopped: false,
+        desktop_overlay: None,
     }
 }
 
@@ -2576,4 +2580,246 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     let sent = seen.lock().unwrap();
     assert_eq!(sent.len(), sent_before + 1, "expected the failure to be delivered: {sent:?}");
     assert!(sent[sent_before].contains("<b>daily-brief failed</b>"), "{}", sent[sent_before]);
+}
+
+#[test]
+fn stop_and_resume_control_desktop_emergency_stop_and_status_reports_it() {
+    let emergency = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let emergency_for_fake = emergency.clone();
+    let fake = Fake::start(move |r| {
+        let mut s = status(State::Idle);
+        match r.call {
+            Call::EmergencyStop => {
+                emergency_for_fake.store(true, std::sync::atomic::Ordering::SeqCst);
+                s.desktop_paused = true;
+                s.desktop_emergency_stopped = true;
+                vec![ok(r.id, Reply::Status { status: s })]
+            }
+            Call::DesktopResume => {
+                emergency_for_fake.store(false, std::sync::atomic::Ordering::SeqCst);
+                s.desktop_paused = false;
+                s.desktop_emergency_stopped = false;
+                vec![ok(r.id, Reply::Status { status: s })]
+            }
+            Call::Status => {
+                let stopped = emergency_for_fake.load(std::sync::atomic::Ordering::SeqCst);
+                s.desktop_paused = stopped;
+                s.desktop_emergency_stopped = stopped;
+                vec![ok(r.id, Reply::Status { status: s })]
+            }
+            Call::Subscribe => {
+                let stopped = Status { desktop_paused: true, desktop_emergency_stopped: true, ..status(State::Idle) };
+                let paused = Status { desktop_paused: true, desktop_emergency_stopped: false, ..status(State::Idle) };
+                vec![
+                    ev(r.id, Event::Status { status: stopped }),
+                    ev(r.id, Event::Status { status: paused }),
+                    ok(r.id, Reply::Ok),
+                ]
+            }
+            _ => vec![ok(r.id, Reply::Ok)],
+        }
+    });
+
+    // `omakai stop` sends Call::EmergencyStop and prints the resume instruction.
+    let stop = fake.run(&["stop"]);
+    assert_eq!(stop.code, 0, "stderr={}", stop.stderr);
+    assert_eq!(stop.stdout.trim(), "Stopped. Desktop control is paused. Resume with: omakai resume");
+
+    // `omakai status` reports emergency stop clearly and names `omakai resume`.
+    let st_stopped = fake.run(&["status"]);
+    assert_eq!(st_stopped.code, 0, "stderr={}", st_stopped.stderr);
+    assert!(
+        st_stopped.stdout.contains("desktop  paused (emergency stop). Resume with: omakai resume"),
+        "{}",
+        st_stopped.stdout
+    );
+
+    // `omakai watch` shows both emergency-stop and viewer-pause states briefly.
+    let watch = fake.run(&["watch"]);
+    assert_eq!(watch.code, 0, "stderr={}", watch.stderr);
+    let watch_lines: Vec<&str> = watch.stdout.lines().collect();
+    assert_eq!(watch_lines, ["idle · fast · desktop paused (emergency stop)", "idle · fast · desktop paused"]);
+
+    // `omakai resume` sends Call::DesktopResume and prints confirmation.
+    let resume = fake.run(&["resume"]);
+    assert_eq!(resume.code, 0, "stderr={}", resume.stderr);
+    assert_eq!(resume.stdout.trim(), "Desktop control resumed.");
+
+    // After resume, `omakai status` no longer shows the paused desktop line.
+    let st_resumed = fake.run(&["status"]);
+    assert_eq!(st_resumed.code, 0, "stderr={}", st_resumed.stderr);
+    assert!(!st_resumed.stdout.contains("desktop  paused"), "{}", st_resumed.stdout);
+
+    assert_eq!(
+        fake.calls(),
+        [Call::EmergencyStop, Call::Status, Call::Subscribe, Call::DesktopResume, Call::Status]
+    );
+}
+
+#[test]
+fn voice_json_plain_async_override_and_empty_speech() {
+    let fake = Fake::down();
+    let wav_perm_log = fake.dir.path().join("wav-mode");
+
+    // Stub `pw-record`: verify exact flags, check 0600 permissions, write dummy WAV bytes.
+    fake.stub(
+        "pw-record",
+        &format!(
+            r#"printf '%s\n' "$*" >> "$STUB_LOG"
+wav=""
+for arg in "$@"; do wav="$arg"; done
+if [ -f "$wav" ]; then
+  ls -l "$wav" > "{}"
+fi
+printf 'RIFF\0\0\0\0WAVEfmt ' > "$wav"
+"#,
+            wav_perm_log.display()
+        ),
+    );
+
+    // Stub `superwhisper` returning direct JSON with surrounding whitespace.
+    fake.stub(
+        "superwhisper",
+        r#"if [ "$1" = "transcribe" ] && [ -s "$2" ]; then
+  printf '{"text":"  open the browser  "}\n'
+else
+  exit 1
+fi"#,
+    );
+
+    // Works with no daemon running: `omakai voice` never contacts the daemon.
+    let as_json = fake.run(&["voice", "--json"]);
+    assert_eq!(as_json.code, 0, "stderr={}", as_json.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(as_json.stdout.trim()).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "transcript": "open the browser" }));
+
+    let plain = fake.run(&["voice"]);
+    assert_eq!(plain.code, 0, "stderr={}", plain.stderr);
+    assert_eq!(plain.stdout.trim(), "open the browser");
+
+    // Verify recorder received exact expected flags and private 0600 temp file.
+    let log = fake.log();
+    assert!(log.contains("--format=s16 --rate=16000 --channels=1"), "log={log}");
+    let mode_line = std::fs::read_to_string(&wav_perm_log).unwrap();
+    assert!(mode_line.starts_with("-rw-------"), "expected 0600 WAV file, got: {mode_line}");
+
+    // Verify temp WAV file was cleaned up on exit.
+    let tmp_dir = fake.dir.path().join("run/tmp");
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
+    assert!(remaining.is_empty(), "expected temp WAV cleanup, found: {remaining:?}");
+
+    // Verify async `superwhisper transcribe` -> `superwhisper read` polling flow.
+    fake.stub(
+        "superwhisper",
+        r#"if [ "$1" = "transcribe" ] && [ -s "$2" ]; then
+  printf '{"ok":true,"session_id":7}\n'
+elif [ "$1" = "read" ]; then
+  printf '{"session_id":7,"text":"check my calendar"}\n'
+else
+  exit 1
+fi"#,
+    );
+    let async_run = fake.run(&["voice", "--json"]);
+    assert_eq!(async_run.code, 0, "stderr={}", async_run.stderr);
+    assert_eq!(async_run.stdout.trim(), r#"{"transcript":"check my calendar"}"#);
+
+    // Verify `OMAKAI_VOICE_STT` override works with a custom local transcriber.
+    let custom_stt = fake.dir.path().join("custom-stt");
+    omakai_testkit::write_executable(
+        &custom_stt,
+        "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ] && [ -s \"$2\" ]; then printf '  custom stt reply  \\n'; else exit 1; fi\n",
+    );
+    let mut cmd = fake.command(&["voice", "--json"]);
+    cmd.env("OMAKAI_VOICE_STT", &custom_stt);
+    let override_run = Run::from(cmd.stdin(Stdio::null()).output().unwrap());
+    assert_eq!(override_run.code, 0, "stderr={}", override_run.stderr);
+    assert_eq!(override_run.stdout.trim(), r#"{"transcript":"custom stt reply"}"#);
+
+    // Verify empty / whitespace-only transcript exits non-zero with "No speech detected." and cleans up WAV.
+    fake.stub("superwhisper", r#"printf '{"text":"   \\n\\t  "}\n'"#);
+    let empty = fake.run(&["voice", "--json"]);
+    assert_eq!(empty.code, 1, "stdout={}", empty.stdout);
+    assert_eq!(empty.stderr.trim(), "No speech detected.");
+    assert!(empty.stdout.is_empty(), "stdout={}", empty.stdout);
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
+    assert!(remaining.is_empty(), "expected temp WAV cleanup on error, found: {remaining:?}");
+}
+
+#[test]
+fn voice_missing_recorder_returns_plain_error() {
+    let fake = Fake::down();
+    let mut cmd = fake.command(&["voice", "--json"]);
+    // Empty bin-only PATH ensures no real pw-record/parecord/arecord is visible.
+    cmd.env("PATH", fake.dir.path().join("bin"));
+    let run = Run::from(cmd.stdin(Stdio::null()).output().unwrap());
+    assert_eq!(run.code, 1, "stdout={}", run.stdout);
+    assert!(run.stdout.is_empty(), "stdout={}", run.stdout);
+    assert!(
+        run.stderr.contains("pw-record") && run.stderr.contains("parecord") && run.stderr.contains("arecord"),
+        "stderr={}",
+        run.stderr
+    );
+}
+
+#[test]
+fn voice_sigterm_stops_recorder_with_sigint_and_transcribes() {
+    let fake = Fake::down();
+    let ready = fake.dir.path().join("recorder-ready");
+
+    // Stub `pw-record`: write a ready marker, wait until SIGINT arrives, then flush WAV and exit.
+    fake.stub(
+        "pw-record",
+        &format!(
+            r#"wav=""
+for arg in "$@"; do wav="$arg"; done
+trap 'printf "RIFFflushed" > "$wav"; printf "got-sigint\n" >> "$STUB_LOG"; exit 0' INT
+printf 'ready\n' > "{}"
+while true; do
+  sleep 1 &
+  wait $!
+done
+"#,
+            ready.display()
+        ),
+    );
+    fake.stub(
+        "superwhisper",
+        r#"if [ "$1" = "transcribe" ] && [ "$(cat "$2")" = "RIFFflushed" ]; then
+  printf '{"transcript":"stopped cleanly by signal"}\n'
+else
+  exit 1
+fi"#,
+    );
+
+    let child = fake
+        .command(&["voice", "--max-secs", "30", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for the stubbed recorder to be live and trapping SIGINT.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(std::time::Instant::now() < deadline, "stub pw-record never became ready");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Send SIGTERM to `omakai voice` (the same signal the floating capsule Stop click sends).
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM to omakai voice");
+
+    let run = Run::from(child.wait_with_output().unwrap());
+    assert_eq!(run.code, 0, "stderr={}", run.stderr);
+    assert_eq!(run.stdout.trim(), r#"{"transcript":"stopped cleanly by signal"}"#);
+    assert!(fake.log().contains("got-sigint"), "expected recorder to receive SIGINT, log={}", fake.log());
+
+    // Confirm the temporary WAV file was cleaned up.
+    let tmp_dir = fake.dir.path().join("run/tmp");
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
+    assert!(remaining.is_empty(), "expected temp WAV cleanup after SIGTERM, found: {remaining:?}");
 }

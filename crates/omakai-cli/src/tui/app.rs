@@ -58,6 +58,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("schedules", "the same as /schedule", Runs::Native),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
+    ("stop", "emergency stop: pause desktop control and cancel running turns", Runs::Cli),
+    ("resume", "resume desktop control after a pause or emergency stop", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
     ("clear", "start a new session (same as /new)", Runs::Native),
@@ -1007,7 +1009,7 @@ impl App {
             if known {
                 self.input.clear();
                 let has_args = command.trim().contains(char::is_whitespace);
-                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "help" | "status" | "doctor" | "artifacts")
+                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "stop" | "resume" | "help" | "status" | "doctor" | "artifacts")
                     || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
                 if (self.busy() || self.waiting_cli) && !immediate {
                     let note = format!("Queued {text} for when this turn finishes.");
@@ -2128,6 +2130,10 @@ mod tests {
             model_problem: None,
             artifacts_url: None,
             fixed_prompt_tokens: None,
+            computer_enabled: false,
+            desktop_paused: false,
+            desktop_emergency_stopped: false,
+            desktop_overlay: None,
         }
     }
 
