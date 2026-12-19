@@ -122,6 +122,14 @@ enabled = false                # set true to expose native zero-root Wayland des
 dry_run = false                # validate and report planned pointer/keyboard actions without injecting real input
 pointer_speed = "instant"      # "human", "fast", or "instant" (falls back to `humanized` when omitted)
 max_width = 1024               # maximum screenshot width in pixels sent to the vision model
+remote_view = false            # serve live desktop and voice page (`/d/<token>`) to channels over Tailscale HTTPS (requires enabled = true)
+tts_url = ""                   # optional OpenAI-compatible `/v1` TTS base URL for `/d/<token>/voice` replies; empty uses browser speech
+tts_model = "fishaudio/s2-pro" # TTS model sent to `{tts_url}/audio/speech`
+tts_voice = ""                 # optional voice name sent to `{tts_url}/audio/speech`
+tts_api_key_env = ""           # optional env var holding the Bearer key for `tts_url`
+tts_api_key_file = ""          # optional private file holding the Bearer key for `tts_url`
+tts_ref_audio = ""             # optional reference audio path or data URI for zero-shot voice cloning (e.g. Fish Audio S2-Pro)
+tts_ref_text = ""              # transcript of `tts_ref_audio` when required by the TTS server
 ```
 
 On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.
