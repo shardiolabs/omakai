@@ -3665,10 +3665,11 @@ mod tests {
         let spaces_dir = tempfile::tempdir().unwrap();
         let spaces: Arc<dyn ToolProvider> =
             omakai_spaces::SpacesHost::new(Arc::new(omakai_spaces::Spaces::new(spaces_dir.path().to_path_buf())));
-        // Stand-ins for the browser and the vault, under the names their tools have.
+        // Stand-ins for the browser, computer, and vault, under the names their tools have.
         let browser: Arc<dyn ToolProvider> = Arc::new(BuiltIn(vec!["browser__open", "browser__fill_login"]));
+        let computer: Arc<dyn ToolProvider> = Arc::new(BuiltIn(vec!["computer__screenshot", "computer__click"]));
         let vault: Arc<dyn ToolProvider> = Arc::new(BuiltIn(vec!["vault__list", "vault__request", "vault__exec"]));
-        let built_in: Vec<Arc<dyn ToolProvider>> = vec![browser, vault, Arc::new(f.self_tools.clone())];
+        let built_in: Vec<Arc<dyn ToolProvider>> = vec![browser, computer, vault, Arc::new(f.self_tools.clone())];
 
         let mut own: Vec<String> = Vec::new();
         for provider in built_in.iter().chain([&spaces]) {
@@ -3683,7 +3684,7 @@ mod tests {
         let mut offered: Vec<&'static str> = own.iter().map(|name| &*Box::leak(name.clone().into_boxed_str())).collect();
         let theirs = [
             "trigger__fire", "skill__lint", "channel__post", "model__pull", "mcp__ping", "site__open", "omakai__hello",
-            "browser__teleport", "vault__dump", "space__fold", "artifact__print", "recipe__bake", "capyctl__purge",
+            "browser__teleport", "computer__warp", "vault__dump", "space__fold", "artifact__print", "recipe__bake", "capyctl__purge",
         ];
         offered.extend(theirs);
         let mcp: Arc<dyn ToolProvider> = Arc::new(Servers(offered));

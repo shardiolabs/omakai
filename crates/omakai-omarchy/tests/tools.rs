@@ -630,6 +630,46 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
     assert_eq!(omakai_omarchy::notify_approval_with(&browser, &machine.options(), Duration::from_millis(600)).await, None);
     let log = std::fs::read_to_string(machine.bin().join("notify.log")).unwrap();
     assert_eq!(log.lines().filter(|line| *line == "--action").count(), 1, "{log}");
+    assert!(log.contains("This one always asks."), "{log}");
+
+    // Normal computer__click (always_ask: false) shows summary/reason and offers Allow/Always/Deny,
+    // never claiming "This one always asks.".
+    let machine = Machine::new();
+    machine.stub("omarchy-notification-send", NOTIFY_STUB);
+    std::fs::write(machine.bin().join("click"), "Allow for session").unwrap();
+    let computer_normal = Approval {
+        tool: "computer__click".into(),
+        summary: "computer click (500, 500) [left]".into(),
+        reason: "injects a real mouse click on the desktop (Always covers desktop control for the rest of this session.)".into(),
+        always_ask: false,
+        ..approval()
+    };
+    assert_eq!(
+        omakai_omarchy::notify_approval_with(&computer_normal, &machine.options(), Duration::from_secs(5)).await,
+        Some(Decision::AllowSession)
+    );
+    let log = std::fs::read_to_string(machine.bin().join("notify.log")).unwrap();
+    assert!(!log.contains("This one always asks."), "{log}");
+    assert!(log.contains("computer click (500, 500)"), "{log}");
+
+    // Even when a computer__click approval is announce-only (always_ask: true, e.g. from a channel),
+    // it omits the misleading "This one always asks." phrase because Always is offered in chat/popup.
+    let machine = Machine::new();
+    machine.stub("omarchy-notification-send", NOTIFY_STUB);
+    std::fs::write(machine.bin().join("click"), "Deny").unwrap();
+    let computer_channel = Approval {
+        tool: "computer__click".into(),
+        summary: "computer click (500, 500) [left]".into(),
+        always_ask: true,
+        ..approval()
+    };
+    assert_eq!(
+        omakai_omarchy::notify_approval_with(&computer_channel, &machine.options(), Duration::from_secs(5)).await,
+        Some(Decision::Deny)
+    );
+    let log = std::fs::read_to_string(machine.bin().join("notify.log")).unwrap();
+    assert!(!log.contains("This one always asks."), "{log}");
+    assert_eq!(log.lines().filter(|line| *line == "--action").count(), 1, "{log}");
 }
 
 #[tokio::test]

@@ -699,7 +699,7 @@ impl Tool for ShellTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match string_arg(args, "command", "ls -la") {
-            Ok(command) => decision(self.verdict(command), command.to_string()),
+            Ok(command) => policy::shell_verdict_decision(self.verdict(command), command),
             // Still Ask: the shell tool is never below it. `call` returns the error.
             Err(_) => RiskDecision::ask("shell (invalid arguments)", "the arguments could not be read"),
         }

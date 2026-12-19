@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// The bundled skill that is only offered while `[browser] enabled = true`.
 pub(crate) const BROWSER_SKILL: &str = "browser-navigation";
 
+/// The bundled skill that is only offered while `[computer] enabled = true`.
+pub(crate) const COMPUTER_SKILL: &str = "computer-use";
+
 /// The bundled skill that is only offered while `[vault] enabled = true`.
 pub(crate) const VAULT_SKILL: &str = "vault";
 
@@ -57,6 +60,9 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
     if !config.browser.enabled {
         hidden.push(Hidden { name: BROWSER_SKILL, says_disabled: false });
     }
+    if !config.computer.enabled {
+        hidden.push(Hidden { name: COMPUTER_SKILL, says_disabled: true });
+    }
     if !config.vault.enabled {
         hidden.push(Hidden { name: VAULT_SKILL, says_disabled: true });
     }
@@ -76,7 +82,8 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
 }
 
 /// Hides feature-gated skills (`browser-navigation` while `[browser] enabled = false`,
-/// `vault` while `[vault] enabled = false`, `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`,
+/// `computer-use` while `[computer] enabled = false`, `vault` while `[vault] enabled = false`,
+/// `spaces` while `[spaces] tools = false`, `root-commands` while `[sudo] enabled = false`,
 /// `sub-agents` while `[subagents] enabled = false`) so a disabled feature adds nothing to the fixed
 /// system prompt or skill index and the default prompt cache stays unchanged.
 struct FilteredSkills {
@@ -209,6 +216,7 @@ pub struct Built {
     pub mcp: Arc<omakai_mcp::McpHost>,
     pub hub: Arc<Hub>,
     pub browser: Arc<omakai_browser::BrowserHost>,
+    pub computer: Arc<omakai_computer::ComputerHost>,
     models: Arc<dyn ModelManager>,
     config: Config,
     agent: Arc<omakai_agent::Agent>,
@@ -375,11 +383,13 @@ pub async fn build(config: Config) -> Result<Built> {
         keeper.clone(),
         switches.clone(),
     );
+    let computer = omakai_computer::ComputerHost::new(&config);
+    hub.attach_computer(computer.clone());
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
     let deferred = deferred_tools(
         mcp.clone(),
-        vec![browser.clone(), vault, Arc::new(self_tools.clone())],
+        vec![browser.clone(), computer.clone(), vault, Arc::new(self_tools.clone())],
         config.spaces.tools.then_some(spaces_host as Arc<dyn omakai_core::ToolProvider>),
     );
     let spaces_for_ctx = spaces.clone();
@@ -434,7 +444,7 @@ pub async fn build(config: Config) -> Result<Built> {
             })
         }));
     }
-    Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
+    Ok(Built { daemon, mcp, hub, browser, computer, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
 impl Built {
@@ -658,6 +668,7 @@ mod tests {
         let filtered = FilteredSkills { inner: Arc::new(Two), hidden: hidden_skills(&config) };
         assert!(filtered.load(SUBAGENTS_SKILL).unwrap_err().to_string().contains("is disabled"));
         config.subagents.enabled = true;
+        config.computer.enabled = true;
         assert!(hidden_skills(&config).is_empty());
     }
 
@@ -675,7 +686,7 @@ mod tests {
             async move { tool.call(serde_json::json!({ "name": name }), &ctx).await }
         };
 
-        for name in [VAULT_SKILL, SPACES_SKILL, SUBAGENTS_SKILL] {
+        for name in [COMPUTER_SKILL, VAULT_SKILL, SPACES_SKILL, SUBAGENTS_SKILL] {
             let out = load(name).await;
             assert!(out.is_error);
             assert_eq!(out.content, refusal(name), "{name}");

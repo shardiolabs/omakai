@@ -160,10 +160,18 @@ pub(crate) async fn notify_approval_in(
     // An approval that always asks is only announced here: it can be refused from the
     // toast, and is allowed where the whole command is shown.
     let announce_only = approval.always_ask;
+    // Only claim "This one always asks." when `always_ask` is set and Always is not offered
+    // (site-scoped and computer__* approvals still offer Always in the chat/bar popup).
+    let offers_always = approval.site.is_some() || approval.tool.starts_with("computer__");
     let (headline, body) = if announce_only {
+        let body = if offers_always {
+            "Answer it in the chat or the bar popup, where the whole command is shown.".to_string()
+        } else {
+            "This one always asks. Answer it in the chat or the bar popup, where the whole command is shown.".to_string()
+        };
         (
             format!("Omakai: approval waiting for {} ({short_id})", one_line(&approval.tool, 40)),
-            "This one always asks. Answer it in the chat or the bar popup, where the whole command is shown.".to_string(),
+            body,
         )
     } else {
         let mut body = one_line(&approval.summary, 300);
