@@ -428,6 +428,21 @@ async fn a_sub_agent_cannot_start_sub_agents_or_find_the_tool() {
 }
 
 #[tokio::test]
+async fn a_sub_agent_cannot_switch_the_model_its_parent_is_using() {
+    let h = harness(on(|_| {}));
+    h.model.script("PARENT", vec![run("p1", &["TASK-A find a better model"]), say("done")]);
+    h.model.script(
+        "TASK-A",
+        vec![call("a0", "call_tool", json!({"name": "model__use", "arguments": {"name": "other"}})), say("gemma would suit")],
+    );
+    h.ask("PARENT delegate").await;
+
+    let sub = h.model.requests("TASK-A");
+    let refused = &support::tool_results(&sub[1])[0];
+    assert!(refused.contains("A sub-agent cannot switch the model"), "{refused}");
+}
+
+#[tokio::test]
 async fn a_sub_agent_stops_at_its_step_limit_which_never_exceeds_the_parents() {
     // The parent may take 3 steps; the sub-agent setting allows 20, so 3 it is.
     let h = harness(on(|c| {

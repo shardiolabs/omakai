@@ -813,6 +813,11 @@ impl Agent {
         {
             return fail(subagents::RUN_TOOL, refusal);
         }
+        // A switch runs after the turn that asked for it, and a sub-agent's turn is not
+        // the conversation's: the model it would change is the one its parent is using.
+        if target == Some("model__use") && turn.sub.is_some() {
+            return fail("model__use", "A sub-agent cannot switch the model. Say in your result which model would suit, and the main conversation can switch.".to_string());
+        }
 
         match call.name.as_str() {
             "find_tools" => {
