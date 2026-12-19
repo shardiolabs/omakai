@@ -1,0 +1,1424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Omakai · Live Desktop</title>
+<style>
+  /* Shared with desktop_live.html: keep the two blocks up to the "page" marker the same. */
+  :root {
+    --bg: #0a0c10; --stage: #06070a; --surface: #11141a; --raised: #181c24; --hover: #202632;
+    --line: rgba(255,255,255,.07); --line-strong: rgba(255,255,255,.13);
+    --text: #e7eaf0; --muted: #8a92a3; --faint: #5b6373;
+    --blue: 122,162,247; --green: 158,206,106; --amber: 224,175,104; --orange: 255,158,100;
+    --red: 247,118,142; --violet: 187,154,247; --cyan: 125,207,255; --grey: 138,146,163;
+    --state: var(--green);
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  body[data-state="control"] { --state: var(--amber); }
+  body[data-state="thinking"] { --state: var(--violet); }
+  body[data-state="approval"] { --state: var(--orange); }
+  body[data-state="listening"] { --state: var(--green); }
+  body[data-state="hearing"] { --state: var(--red); }
+  body[data-state="speaking"] { --state: var(--cyan); }
+  body[data-state="wait"], body[data-state="offline"] { --state: var(--amber); }
+  body[data-state="idle"], body[data-state="ended"] { --state: var(--grey); }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+    background: var(--stage); color: var(--text);
+    font: 14px/1.35 var(--sans); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  }
+  svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+  .top {
+    position: relative; flex-shrink: 0; display: flex; align-items: center; gap: 12px;
+    padding: calc(10px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 10px calc(14px + env(safe-area-inset-left));
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  .top::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+    background: linear-gradient(90deg, transparent, rgba(var(--state), .9) 20%, rgba(var(--state), .9) 80%, transparent);
+    opacity: .55; transition: opacity .3s ease;
+  }
+  body[data-state="thinking"] .top::after, body[data-state="wait"] .top::after, body[data-state="offline"] .top::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(var(--state), .95) 50%, transparent 100%);
+    background-size: 45% 100%; background-repeat: no-repeat; opacity: 1; animation: sweep 1.5s ease-in-out infinite;
+  }
+  body[data-state="approval"] .top::after { opacity: 1; animation: blink 1s ease-in-out infinite; }
+  body[data-state="idle"] .top::after, body[data-state="ended"] .top::after { opacity: .2; }
+
+  .beacon { position: relative; width: 9px; height: 9px; border-radius: 50%; background: rgb(var(--state)); flex-shrink: 0; margin: 0 3px; transition: background .25s ease; }
+  .beacon::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%; background: rgb(var(--state));
+    animation: ping 1.9s cubic-bezier(0, 0, .2, 1) infinite;
+  }
+  body[data-state="idle"] .beacon::after, body[data-state="ended"] .beacon::after, body[data-state="control"] .beacon::after { animation: none; opacity: 0; }
+  body[data-state="approval"] .beacon::after, body[data-state="hearing"] .beacon::after { animation-duration: 1s; }
+
+  .ident { flex: 1; min-width: 0; }
+  .title { font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { margin-top: 2px; display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+  .state { flex-shrink: 0; font: 600 10.5px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: rgb(var(--state)); transition: color .25s ease; }
+  .sub { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 11.5px; }
+  .brand { display: none; font: 500 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--faint); }
+
+  .stage {
+    position: relative; flex: 1; min-height: 0; overflow: hidden;
+    background-color: var(--stage);
+    background-image: radial-gradient(rgba(255,255,255,.05) 1px, transparent 1px);
+    background-size: 22px 22px; background-position: center;
+  }
+  .frame { position: absolute; inset: 8px; display: flex; align-items: center; justify-content: center; }
+  #screen {
+    display: block; max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+    box-shadow: 0 0 0 1px var(--line-strong), 0 18px 50px rgba(0,0,0,.6);
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    transition: box-shadow .2s ease, opacity .3s ease, filter .3s ease;
+  }
+  body.ctl #screen { cursor: crosshair; box-shadow: 0 0 0 2px rgb(var(--amber)), 0 0 0 6px rgba(var(--amber), .16), 0 18px 50px rgba(0,0,0,.6); }
+  body[data-state="ended"] #screen { opacity: .3; filter: grayscale(1); }
+  .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; color: var(--muted); font-size: 14px; }
+  .spin { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: rgb(var(--state)); animation: spin .9s linear infinite; }
+  .empty.done .spin { display: none; }
+
+  .notice {
+    position: absolute; z-index: 5; top: 10px; left: 10px; right: 10px; margin: 0 auto; max-width: 560px;
+    display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 10px 10px 10px 12px;
+    --tone: var(--red);
+    background: rgba(17,20,26,.94); border: 1px solid rgba(var(--tone), .45); border-left: 3px solid rgb(var(--tone)); border-radius: 12px;
+    box-shadow: 0 12px 36px rgba(0,0,0,.55); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    animation: drop .22s ease-out;
+  }
+  .notice[data-kind="warn"] { --tone: var(--amber); }
+  .notice[data-kind="info"] { --tone: var(--blue); }
+  .n-ico { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; color: rgb(var(--tone)); }
+  .n-body { flex: 1 1 0; min-width: 0; }
+  .n-title { font-size: 13px; font-weight: 600; }
+  .n-text { margin-top: 1px; font-size: 13px; color: #c3c9d5; overflow-wrap: anywhere; }
+  .n-text:empty { display: none; }
+  .n-detail {
+    flex: 1 1 100%; min-width: 0; padding: 8px 10px; max-height: 30vh; overflow: auto; border-radius: 8px;
+    background: rgba(0,0,0,.4); border: 1px solid var(--line); color: var(--muted);
+    font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+  }
+  .n-btn {
+    flex-shrink: 0; height: 30px; padding: 0 9px; border-radius: 8px; border: 1px solid transparent; background: transparent;
+    color: var(--muted); font: 600 12px var(--sans); cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    transition: background .15s ease, color .15s ease;
+  }
+  .n-btn:hover { background: var(--hover); color: var(--text); }
+  .n-btn svg { width: 14px; height: 14px; transition: transform .18s ease; }
+  .n-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .n-btn.x { width: 30px; padding: 0; justify-content: center; }
+
+  .dock {
+    flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+    background: var(--surface); border-top: 1px solid var(--line);
+  }
+  .dock > * { min-width: 0; }
+  .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .grow { flex: 1 1 0; min-width: 0; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-shrink: 0;
+    height: 44px; padding: 0 14px; border-radius: 11px; border: 1px solid var(--line-strong);
+    background: var(--raised); color: var(--text); font: 600 14px/1 var(--sans); white-space: nowrap;
+    cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none;
+    transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .2s ease, transform .08s ease, opacity .15s ease;
+  }
+  .btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+  .btn:hover { background: var(--hover); }
+  .btn:active { transform: scale(.97); }
+  .btn:focus-visible, .n-btn:focus-visible, .field:focus-visible { outline: 2px solid rgb(var(--blue)); outline-offset: 2px; }
+  .btn:disabled { opacity: .4; cursor: default; transform: none; }
+  .btn.sq { width: 44px; padding: 0; }
+  .btn.key { font: 600 12px var(--mono); padding: 0 11px; color: #c3c9d5; }
+  .btn.primary { background: rgb(var(--blue)); border-color: transparent; color: #0a1022; }
+  .btn.primary:hover { background: #8fb1f9; }
+  .btn.hold { background: rgb(var(--amber)); border-color: transparent; color: #1c1405; }
+  .btn.hold:hover { background: #e8bd7d; }
+  .btn.go { background: rgb(var(--green)); border-color: transparent; color: #0d1a04; }
+  .btn.go:hover { background: #add97f; }
+  .btn.danger { background: rgba(var(--red), .1); border-color: rgba(var(--red), .38); color: rgb(var(--red)); }
+  .btn.danger:hover { background: rgba(var(--red), .18); }
+  .field {
+    flex: 1 1 0; min-width: 0; height: 44px; padding: 0 13px; border-radius: 11px;
+    border: 1px solid var(--line-strong); background: var(--bg); color: var(--text);
+    font: 16px var(--sans); outline: none; transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .field::placeholder { color: var(--faint); }
+  .field:disabled { opacity: .4; }
+  .field:focus { border-color: rgba(var(--blue), .8); box-shadow: 0 0 0 3px rgba(var(--blue), .16); }
+
+  @keyframes ping { 0% { transform: scale(1); opacity: .65; } 80%, 100% { transform: scale(2.9); opacity: 0; } }
+  @keyframes sweep { 0% { background-position: -80% 0; } 100% { background-position: 180% 0; } }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes drop { from { transform: translateY(-8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes rise { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+  @media (min-width: 900px) {
+    .top { padding-left: 20px; padding-right: 20px; }
+    .brand { display: block; }
+    .frame { inset: 20px; }
+    .field { font-size: 14px; }
+    .dock {
+      align-self: center; width: min(1040px, calc(100% - 40px)); margin-bottom: 18px; padding: 10px;
+      border: 1px solid var(--line-strong); border-radius: 16px; box-shadow: 0 16px 44px rgba(0,0,0,.55);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+
+  /* page: desktop view */
+  .top .btn { height: 38px; padding: 0 11px; font-size: 13px; border-radius: 10px; }
+  .mode-wrap { position: relative; flex-shrink: 0; }
+  .mode-btn { gap: 6px; padding: 0 10px; font-weight: 600; }
+  .mode-btn svg { width: 15px; height: 15px; }
+  .mode-btn .mode-caret { width: 13px; height: 13px; opacity: .75; transition: transform .15s ease; }
+  .mode-btn[aria-expanded="true"] .mode-caret { transform: rotate(180deg); }
+  .mode-btn[data-mode="ask"] { color: rgb(var(--blue)); border-color: rgba(var(--blue), .42); background: rgba(var(--blue), .10); }
+  .mode-btn[data-mode="auto"] { color: rgb(var(--cyan)); border-color: rgba(var(--cyan), .42); background: rgba(var(--cyan), .10); }
+  .mode-btn[data-mode="yolo"] { color: rgb(var(--amber)); border-color: rgba(var(--amber), .50); background: rgba(var(--amber), .13); }
+  .mode-btn[data-mode="read-only"] { color: var(--muted); border-color: var(--line); background: transparent; cursor: default; }
+  .mode-menu {
+    position: absolute; right: 0; top: calc(100% + 8px); z-index: 40;
+    width: 248px; padding: 6px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    box-shadow: 0 16px 40px rgba(0,0,0,.65); display: flex; flex-direction: column; gap: 4px;
+    animation: drop .16s ease-out;
+  }
+  .mode-menu[hidden] { display: none; }
+  .mode-item {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px;
+    padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg);
+    font: inherit; text-align: left; cursor: pointer;
+  }
+  .mode-item:hover, .mode-item:focus-visible { background: rgba(255,255,255,.07); outline: none; }
+  .mode-item[aria-checked="true"] { background: rgba(255,255,255,.06); }
+  .mode-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .mode-dot[data-m="ask"] { background: rgb(var(--blue)); }
+  .mode-dot[data-m="auto"] { background: rgb(var(--cyan)); }
+  .mode-dot[data-m="yolo"] { background: rgb(var(--amber)); }
+  .mode-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .mode-name { font-size: 13px; font-weight: 600; color: var(--fg); }
+  .mode-sub { font-size: 11px; color: var(--muted); line-height: 1.3; }
+  .mode-chk { width: 16px; height: 16px; flex-shrink: 0; color: rgb(var(--green)); opacity: 0; }
+  .mode-item[aria-checked="true"] .mode-chk { opacity: 1; }
+  #spk-btn { color: var(--muted); }
+  #spk-btn.ok { color: rgb(var(--green)); border-color: rgba(var(--green), .4); background: rgba(var(--green), .1); }
+  #ripple {
+    position: absolute; width: 30px; height: 30px; border-radius: 50%; pointer-events: none;
+    border: 2px solid rgb(var(--amber)); background: rgba(var(--amber), .25);
+    transform: translate(-50%, -50%) scale(.4); opacity: 0; transition: transform 240ms ease-out, opacity 240ms ease-out;
+  }
+  #ripple.show { transform: translate(-50%, -50%) scale(1.25); opacity: 1; }
+
+  #reply-toast {
+    display: none; position: absolute; z-index: 4; left: 10px; right: 10px; bottom: 10px; max-width: 560px; max-height: 52%;
+    flex-direction: column; background: rgba(17,20,26,.94); border: 1px solid var(--line-strong); border-radius: 14px;
+    box-shadow: 0 14px 40px rgba(0,0,0,.55); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    animation: rise .22s ease-out;
+  }
+  #reply-toast.show { display: flex; }
+  .toast-head { display: flex; align-items: flex-start; gap: 8px; padding: 8px 8px 4px 13px; flex-shrink: 0; }
+  #toast-label { flex: 1; min-width: 0; padding-top: 7px; font: 600 11.5px/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+  #toast-body {
+    padding: 0 13px 12px; font-size: 14px; line-height: 1.52; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+  }
+  #toast-body p { margin: 0 0 8px; }
+  #toast-body p:last-child, #toast-body ul:last-child, #toast-body ol:last-child, #toast-body pre:last-child, #toast-body blockquote:last-child { margin-bottom: 0; }
+  #toast-body .md-h { margin: 10px 0 5px; font-size: 13.5px; font-weight: 700; color: var(--fg); letter-spacing: .01em; }
+  #toast-body .md-h:first-child { margin-top: 0; }
+  #toast-body ul, #toast-body ol { margin: 0 0 8px; padding-left: 19px; }
+  #toast-body li { margin: 3px 0; }
+  #toast-body strong { color: #f6f8fc; font-weight: 650; }
+  #toast-body em { font-style: italic; color: #dbe2ef; }
+  #toast-body code {
+    padding: 1px 5px; border-radius: 5px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.08);
+    font: 12.5px/1.4 var(--mono); color: #cfe6ff;
+  }
+  #toast-body pre {
+    margin: 6px 0 8px; padding: 9px 10px; border-radius: 9px; overflow-x: auto;
+    background: rgba(0,0,0,.44); border: 1px solid var(--line); white-space: pre;
+  }
+  #toast-body pre code { padding: 0; border: 0; background: transparent; color: #dbe6f7; font-size: 12px; }
+  #toast-body blockquote { margin: 6px 0 8px; padding: 2px 0 2px 10px; border-left: 2px solid var(--line-strong); color: var(--muted); }
+  #toast-body hr { margin: 8px 0; border: 0; border-top: 1px solid var(--line); }
+  #toast-body a { color: rgb(var(--blue)); text-decoration: underline; text-underline-offset: 2px; }
+
+  #approval-bar {
+    display: none; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 10px;
+    margin: 0 calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); padding: 12px; border-radius: 14px;
+    background: linear-gradient(180deg, rgba(var(--orange), .17), rgba(var(--orange), .07)), var(--surface);
+    border: 1px solid rgba(var(--orange), .65);
+  }
+  #approval-bar.show { display: flex; animation: rise .25s ease-out, alarm 1.6s ease-in-out .25s infinite; }
+  .ap-head { flex: 1 1 100%; display: flex; align-items: center; gap: 8px; min-width: 0; color: rgb(var(--orange)); }
+  .ap-head svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .ap-badge { flex-shrink: 0; font: 700 11px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: #1f1004; background: rgb(var(--orange)); padding: 4px 7px; border-radius: 6px; }
+  .ap-hint { min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-text {
+    flex: 1 1 100%; min-width: 0; max-height: 22vh; overflow: auto; padding: 9px 11px; border-radius: 9px;
+    background: rgba(0,0,0,.38); border: 1px solid rgba(var(--orange), .25); color: #ffe4d2;
+    font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .ap-actions { flex: 1 1 100%; display: flex; flex-wrap: nowrap; gap: 8px; min-width: 0; }
+  .ap-split { position: relative; flex: 1 1 50%; min-width: 0; display: flex; }
+  .ap-split > #ap-allow { flex: 1 1 auto; min-width: 0; height: 46px; padding: 0 12px; }
+  .ap-split.has-more > #ap-allow { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .ap-caret {
+    flex: 0 0 44px; width: 44px; height: 46px; padding: 0;
+    border-top-left-radius: 0; border-bottom-left-radius: 0;
+    border-left: 1px solid rgba(11, 31, 14, .28);
+  }
+  .ap-caret svg { transition: transform .15s ease; }
+  .ap-caret[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .ap-menu {
+    position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
+    min-width: max(100%, 248px); max-width: min(86vw, 340px); padding: 6px;
+    border-radius: 12px; background: var(--surface); border: 1px solid var(--border-hi);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .65); display: flex; flex-direction: column; gap: 4px;
+    animation: rise .16s ease-out;
+  }
+  .ap-menu[hidden] { display: none; }
+  .ap-item {
+    display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 46px;
+    padding: 9px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg);
+    font: inherit; text-align: left; cursor: pointer;
+  }
+  .ap-item:hover, .ap-item:focus-visible { background: rgba(255, 255, 255, .08); outline: none; }
+  .ap-item svg { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; color: rgb(var(--green)); }
+  #ap-always svg { color: rgb(var(--blue)); }
+  .ap-item-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .ap-item-title { font-size: 13.5px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+  .ap-item-sub { font-size: 11.5px; color: var(--muted); line-height: 1.3; overflow-wrap: anywhere; }
+  #ap-deny { flex: 1 1 50%; min-width: 0; height: 46px; padding: 0 12px; }
+  @keyframes alarm {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(var(--orange), .5), 0 14px 40px rgba(0,0,0,.5); }
+    55% { box-shadow: 0 0 0 8px rgba(var(--orange), 0), 0 14px 40px rgba(0,0,0,.5); }
+  }
+
+  #keys-bar { display: none; flex: 1 1 100%; flex-wrap: wrap; gap: 8px; animation: rise .2s ease-out; }
+  #keys-bar.show { display: flex; }
+  #keys-bar .typing, #keys-bar .keys { flex: 1 1 100%; }
+  #keys-bar .keys .btn { flex: 1 1 0; }
+  .prompt, .actions { flex: 1 1 100%; }
+  .wide-only { display: none; }
+
+  #mic-btn { --lvl: 0; min-width: 100px; transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .1s linear, transform .08s ease; }
+  #mic-btn.live { background: rgba(var(--green), .12); border-color: rgba(var(--green), .5); color: rgb(var(--green)); box-shadow: 0 0 0 calc(var(--lvl) * 7px) rgba(var(--green), .22); }
+  #mic-btn.hearing { background: rgb(var(--red)); border-color: transparent; color: #2b0710; box-shadow: 0 0 0 calc(2px + var(--lvl) * 8px) rgba(var(--red), .3); }
+  #mic-btn.speaking { background: rgba(var(--cyan), .14); border-color: rgba(var(--cyan), .55); color: rgb(var(--cyan)); }
+  #mic-btn.speaking svg { animation: talk .55s ease-in-out infinite alternate; }
+  @keyframes talk { from { transform: scaleY(.55); } to { transform: scaleY(1.1); } }
+
+  @media (min-width: 900px) {
+    #reply-toast { left: 20px; right: auto; bottom: 20px; width: 520px; }
+    #approval-bar { align-self: center; width: min(1040px, calc(100% - 40px)); margin: 0 0 12px; padding: 14px; }
+    .ap-text { flex: 1 1 0; }
+    .ap-actions { flex: 0 0 auto; flex-wrap: nowrap; }
+    .ap-split { flex: 0 0 auto; }
+    .ap-split > #ap-allow { min-width: 104px; }
+    .ap-menu { left: auto; right: 0; min-width: 264px; }
+    #ap-deny { flex: 0 0 auto; min-width: 104px; }
+    #keys-bar { flex-wrap: nowrap; }
+    #keys-bar .typing { flex: 1 1 0; }
+    #keys-bar .keys { flex: 0 0 auto; }
+    #keys-bar .keys .btn { flex: 0 0 auto; }
+    .prompt { flex: 1 1 0; }
+    .actions { flex: 0 0 auto; }
+    .actions .grow { flex: 0 0 auto; }
+    .wide-only { display: inline; }
+    #send-btn.sq { width: auto; padding: 0 14px; }
+  }
+</style>
+</head>
+<body data-state="wait">
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M5 4l6.5 15.5 2.3-6.7 6.7-2.3z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5l10 6.5-10 6.5z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 15.5H3zM12 10v4.5M12 17.2v.1"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-checks" viewBox="0 0 24 24"><path d="M2.5 12.5l4 4 8.5-9M12 15.5l1 1 8.5-9"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10.5v3M8 7.5v9M12 4.5v15M16 7.5v9M20 10.5v3"/></symbol>
+  <symbol id="i-vol" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5l5 4v-13l-5 4zM16 9.5a3.8 3.8 0 0 1 0 5M18.6 7a7.4 7.4 0 0 1 0 10"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5l5 4v-13l-5 4zM16.5 9.5l4.5 5M21 9.5l-4.5 5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7 3v5.5c0 4.6-3 7.7-7 9-4-1.3-7-4.4-7-9V6.5z"/></symbol>
+</svg>
+
+<header class="top">
+  <span class="beacon" id="dot"></span>
+  <div class="ident">
+    <div class="title" id="win-title">Live desktop</div>
+    <div class="meta"><span class="state" id="state">Connecting</span><span class="sub" id="status-sub">Connecting...</span></div>
+  </div>
+  <span class="brand">Omakai / desktop</span>
+  <div class="mode-wrap" id="mode-wrap">
+    <button id="mode-btn" class="btn mode-btn" type="button" data-mode="ask" aria-haspopup="menu" aria-expanded="false" title="Approval mode"><svg aria-hidden="true"><use href="#i-shield"/></svg><span id="mode-label">Ask</span><svg class="mode-caret" id="mode-caret" aria-hidden="true"><use href="#i-down"/></svg></button>
+    <div id="mode-menu" class="mode-menu" role="menu" hidden>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="ask" aria-checked="true"><span class="mode-dot" data-m="ask"></span><span class="mode-copy"><span class="mode-name">Ask</span><span class="mode-sub">Ask before every change</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="auto" aria-checked="false"><span class="mode-dot" data-m="auto"></span><span class="mode-copy"><span class="mode-name">Auto</span><span class="mode-sub">Decision model approves routine steps</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="yolo" aria-checked="false"><span class="mode-dot" data-m="yolo"></span><span class="mode-copy"><span class="mode-name">Yolo</span><span class="mode-sub">Run changes without asking</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+    </div>
+  </div>
+  <button id="spk-btn" class="btn ok" type="button" title="Toggle spoken replies" aria-pressed="true"><svg aria-hidden="true"><use id="spk-icon" href="#i-vol"/></svg><span id="spk-label">Voice: On</span></button>
+</header>
+
+<main class="stage">
+  <div class="empty" id="placeholder"><span class="spin"></span><span>Loading live desktop stream...</span></div>
+  <div class="frame">
+    <img id="screen" alt="Live Wayland desktop" draggable="false" hidden>
+    <div id="ripple"></div>
+  </div>
+  <div class="notice" id="notice" role="status" aria-live="polite" data-kind="error" hidden>
+    <svg class="n-ico" aria-hidden="true"><use id="noticeIcon" href="#i-alert"/></svg>
+    <div class="n-body">
+      <div class="n-title" id="noticeTitle"></div>
+      <div class="n-text" id="noticeText"></div>
+    </div>
+    <button class="n-btn" id="noticeMore" type="button" aria-expanded="false" hidden>Details<svg aria-hidden="true"><use href="#i-down"/></svg></button>
+    <button class="n-btn x" id="noticeClose" type="button" aria-label="Dismiss"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    <pre class="n-detail" id="noticeDetail" hidden></pre>
+  </div>
+  <div id="reply-toast" role="status" aria-live="polite">
+    <div class="toast-head">
+      <span id="toast-label">Omakai</span>
+      <button id="toast-close" class="n-btn x" type="button" title="Dismiss" aria-label="Dismiss"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="toast-body"></div>
+  </div>
+</main>
+
+<section id="approval-bar" role="alertdialog" aria-labelledby="ap-title" aria-describedby="ap-summary">
+  <div class="ap-head">
+    <svg aria-hidden="true"><use href="#i-alert"/></svg>
+    <span class="ap-badge" id="ap-title">Approval needed</span>
+    <span class="ap-hint">Omakai is waiting for your answer</span>
+  </div>
+  <div class="ap-text" id="ap-summary"></div>
+  <div class="ap-actions">
+    <div class="ap-split" id="ap-split">
+      <button id="ap-allow" class="btn go" type="button"><svg aria-hidden="true"><use href="#i-check"/></svg><span>Allow</span></button>
+      <button id="ap-more" class="btn go ap-caret" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More allow options" hidden><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+      <div id="ap-menu" class="ap-menu" role="menu" hidden>
+        <button id="ap-once" class="ap-item" type="button" role="menuitem">
+          <svg aria-hidden="true"><use href="#i-check"/></svg>
+          <span class="ap-item-copy"><span class="ap-item-title">Allow once</span><span class="ap-item-sub">Approve this single action</span></span>
+        </button>
+        <button id="ap-always" class="ap-item" type="button" role="menuitem">
+          <svg aria-hidden="true"><use href="#i-checks"/></svg>
+          <span class="ap-item-copy"><span class="ap-item-title" id="ap-always-label">Always</span><span class="ap-item-sub" id="ap-always-sub">Allow for this session</span></span>
+        </button>
+      </div>
+    </div>
+    <button id="ap-deny" class="btn danger" type="button"><svg aria-hidden="true"><use href="#i-x"/></svg><span>Deny</span></button>
+  </div>
+</section>
+
+<div class="dock">
+  <div id="keys-bar">
+    <div class="row typing">
+      <input class="field" id="desk-text" type="text" placeholder="Type into focused desktop window..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+      <button class="btn" id="desk-send" type="button">Type</button>
+    </div>
+    <div class="row keys">
+      <button class="btn key" type="button" data-key="Return">Enter</button>
+      <button class="btn key" type="button" data-key="Escape">Esc</button>
+      <button class="btn key" type="button" data-key="Tab">Tab</button>
+      <button class="btn key" type="button" data-key="BackSpace">Bksp</button>
+    </div>
+  </div>
+  <div class="row prompt">
+    <button id="mic-btn" class="btn" type="button" title="Tap once for hands-free voice"><svg aria-hidden="true"><use id="mic-icon" href="#i-mic"/></svg><span id="mic-label">Talk</span></button>
+    <input class="field" id="prompt-input" type="text" placeholder="Ask or steer Omakai..." autocomplete="off">
+    <button id="send-btn" class="btn primary sq" type="button" title="Send" aria-label="Send"><span class="wide-only">Send</span><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+  </div>
+  <div class="row actions">
+    <button id="stop-btn" class="btn danger grow" type="button"><svg aria-hidden="true"><use href="#i-stop"/></svg><span>Stop</span></button>
+    <button id="ctrl-btn" class="btn primary grow" type="button"><svg aria-hidden="true"><use id="ctrl-icon" href="#i-cursor"/></svg><span id="ctrl-label">Take control</span></button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const MAY_CONTROL = __MAY_CONTROL__;
+  const base = location.pathname.replace(/\/$/, "");
+  const PAGE_TITLE = document.title;
+  const winTitle = document.getElementById("win-title");
+  const stateEl = document.getElementById("state");
+  const statusSub = document.getElementById("status-sub");
+  const spkBtn = document.getElementById("spk-btn");
+  const spkLabel = document.getElementById("spk-label");
+  const spkIcon = document.getElementById("spk-icon");
+  const modeWrap = document.getElementById("mode-wrap");
+  const modeBtn = document.getElementById("mode-btn");
+  const modeLabel = document.getElementById("mode-label");
+  const modeCaret = document.getElementById("mode-caret");
+  const modeMenu = document.getElementById("mode-menu");
+  const modeItems = Array.from(modeMenu.querySelectorAll(".mode-item"));
+  const ctrlBtn = document.getElementById("ctrl-btn");
+  const ctrlLabel = document.getElementById("ctrl-label");
+  const ctrlIcon = document.getElementById("ctrl-icon");
+  const stopBtn = document.getElementById("stop-btn");
+  const apBar = document.getElementById("approval-bar");
+  const apSummary = document.getElementById("ap-summary");
+  const apSplit = document.getElementById("ap-split");
+  const apAllow = document.getElementById("ap-allow");
+  const apMore = document.getElementById("ap-more");
+  const apMenu = document.getElementById("ap-menu");
+  const apOnce = document.getElementById("ap-once");
+  const apAlways = document.getElementById("ap-always");
+  const apAlwaysLabel = document.getElementById("ap-always-label");
+  const apAlwaysSub = document.getElementById("ap-always-sub");
+  const apDeny = document.getElementById("ap-deny");
+  const screen = document.getElementById("screen");
+  const ripple = document.getElementById("ripple");
+  const placeholder = document.getElementById("placeholder");
+  const keysBar = document.getElementById("keys-bar");
+  const deskText = document.getElementById("desk-text");
+  const deskSend = document.getElementById("desk-send");
+  const micBtn = document.getElementById("mic-btn");
+  const micLabel = document.getElementById("mic-label");
+  const micIcon = document.getElementById("mic-icon");
+  const promptInput = document.getElementById("prompt-input");
+  const sendBtn = document.getElementById("send-btn");
+  const toast = document.getElementById("reply-toast");
+  const toastLabel = document.getElementById("toast-label");
+  const toastBody = document.getElementById("toast-body");
+  const toastClose = document.getElementById("toast-close");
+  const notice = document.getElementById("notice");
+  const noticeIcon = document.getElementById("noticeIcon");
+  const noticeTitle = document.getElementById("noticeTitle");
+  const noticeText = document.getElementById("noticeText");
+  const noticeDetail = document.getElementById("noticeDetail");
+  const noticeMore = document.getElementById("noticeMore");
+
+  let inControl = false;
+  let stopped = false;
+  let endedText = "Live desktop session ended.";
+  let offline = false;
+  let inFlightPrompts = 0;
+  let seq = 0;
+  let lastBlobUrl = null;
+  let currentApprovalId = null;
+  let announcedApprovalId = null;
+  let noticeTimer = null;
+  let toastTimer = null;
+  let toastTransient = false;
+
+  // Hands-free voice & talk-back state
+  let speakReplies = true;
+  let handsFree = false;
+  let mediaStream = null;
+  let audioCtx = null;
+  let analyser = null;
+  let vadTimer = null;
+  let recorder = null;
+  let recChunks = [];
+  let speechFrames = 0;
+  let speechStartAt = 0;
+  let lastVoiceAt = 0;
+  let noiseFloor = 0.012;
+  let speakingNow = false;
+  let speakCooldownUntil = 0;
+  let activeAudioEl = null;
+  let uploading = false;
+
+  if (!MAY_CONTROL) {
+    ctrlBtn.hidden = true;
+    modeCaret.hidden = true;
+    modeBtn.disabled = true;
+  }
+
+  let approvalMode = MAY_CONTROL ? "ask" : "read-only";
+  const MODE_LABELS = { ask: "Ask", auto: "Auto", yolo: "Yolo", "read-only": "Read-only" };
+  function closeModeMenu() {
+    modeMenu.hidden = true;
+    modeBtn.setAttribute("aria-expanded", "false");
+  }
+  function setModeUI(mode) {
+    const m = MODE_LABELS[mode] ? mode : (MAY_CONTROL ? "ask" : "read-only");
+    approvalMode = m;
+    modeBtn.dataset.mode = m;
+    modeLabel.textContent = MODE_LABELS[m];
+    modeCaret.hidden = !MAY_CONTROL || m === "read-only";
+    modeBtn.disabled = stopped || !MAY_CONTROL || m === "read-only";
+    for (const item of modeItems) {
+      item.setAttribute("aria-checked", item.dataset.mode === m ? "true" : "false");
+    }
+  }
+  setModeUI(approvalMode);
+  modeBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (modeBtn.disabled) return;
+    const open = modeMenu.hidden;
+    modeMenu.hidden = !open;
+    modeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  for (const item of modeItems) {
+    item.addEventListener("click", async () => {
+      const wanted = item.dataset.mode;
+      closeModeMenu();
+      if (!wanted || wanted === approvalMode || !MAY_CONTROL || stopped) return;
+      modeBtn.disabled = true;
+      try {
+        const data = await postJson("mode", { mode: wanted });
+        setModeUI(data.mode || wanted);
+        showToast("Mode", `Approval mode set to ${MODE_LABELS[data.mode || wanted] || wanted}.`, 2200, false);
+      } catch (e) {
+        notifyError("Mode not changed", e);
+      } finally {
+        modeBtn.disabled = stopped || !MAY_CONTROL || approvalMode === "read-only";
+      }
+    });
+  }
+  document.addEventListener("click", (ev) => {
+    if (!modeMenu.hidden && !modeWrap.contains(ev.target)) closeModeMenu();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !modeMenu.hidden) closeModeMenu();
+  });
+
+  // Window titles, transcripts and errors are always set as plain text; replies go through
+  // renderMarkdown, which HTML-escapes every input character first and emits only safe tags.
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
+    }[c]));
+  }
+  function formatInline(raw) {
+    const codes = [];
+    let s = escapeHtml(raw).replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = codes.push(`<code>${code}</code>`) - 1;
+      return `\u0000C${idx}\u0000`;
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => (
+      `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+    ));
+    s = s.replace(/\*\*([^*\n]+(?:\*(?!\*)[^*\n]*)*)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+    return s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)] || "");
+  }
+  function renderMarkdown(src) {
+    const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      if (/^```/.test(line.trim())) {
+        const buf = [];
+        i += 1;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          buf.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        out.push(`<pre><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+        continue;
+      }
+      if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) {
+        out.push("<hr>");
+        i += 1;
+        continue;
+      }
+      const h = line.match(/^\s*#{1,4}\s+(.+)$/);
+      if (h) {
+        out.push(`<div class="md-h">${formatInline(h[1].trim())}</div>`);
+        i += 1;
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        const buf = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          buf.push(formatInline(lines[i].replace(/^\s*>\s?/, "")));
+          i += 1;
+        }
+        out.push(`<blockquote>${buf.join("<br>")}</blockquote>`);
+        continue;
+      }
+      if (/^\s*[-*\u2022]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*\u2022]\s+/.test(lines[i])) {
+          items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*\u2022]\s+/, ""))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+          items.push(`<li>${formatInline(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
+          i += 1;
+        }
+        out.push(`<ol>${items.join("")}</ol>`);
+        continue;
+      }
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^```/.test(lines[i].trim()) &&
+        !/^\s*(?:#{1,4}\s+|[-*\u2022]\s+|\d+[.)]\s+|>\s?|-{3,}\s*$|\*{3,}\s*$)/.test(lines[i])
+      ) {
+        para.push(formatInline(lines[i]));
+        i += 1;
+      }
+      out.push(`<p>${para.join("<br>")}</p>`);
+    }
+    return out.join("");
+  }
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastTransient = false;
+    toast.classList.remove("show");
+  }
+  function showToast(label, text, autoHideMs, markdown) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastTransient = Boolean(autoHideMs);
+    toastLabel.textContent = label;
+    if (markdown) {
+      toastBody.innerHTML = renderMarkdown(text);
+    } else {
+      toastBody.textContent = text;
+    }
+    toastBody.scrollTop = 0;
+    toast.classList.add("show");
+    if (autoHideMs) {
+      toastTimer = setTimeout(hideToast, autoHideMs);
+    }
+  }
+  toastClose.addEventListener("click", hideToast);
+
+  function hideNotice() {
+    clearTimeout(noticeTimer);
+    notice.hidden = true;
+  }
+  function notify(kind, title, text, detail) {
+    clearTimeout(noticeTimer);
+    const hasDetail = !!detail && detail !== text;
+    notice.dataset.kind = kind;
+    noticeIcon.setAttribute("href", kind === "info" ? "#i-info" : "#i-alert");
+    noticeTitle.textContent = title;
+    noticeText.textContent = text || "";
+    noticeDetail.textContent = hasDetail ? detail : "";
+    noticeDetail.hidden = true;
+    noticeMore.hidden = !hasDetail;
+    noticeMore.setAttribute("aria-expanded", "false");
+    notice.hidden = false;
+    if (kind === "info") noticeTimer = setTimeout(hideNotice, 4000);
+  }
+  // A failed request shows what the server said, with the full line behind "Details".
+  function notifyError(title, e) {
+    notify("error", title, e.detail || e.message || "Request failed.", e.message);
+  }
+  noticeMore.addEventListener("click", () => {
+    const open = noticeDetail.hidden;
+    noticeDetail.hidden = !open;
+    noticeMore.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.getElementById("noticeClose").addEventListener("click", hideNotice);
+
+  function isRecording() {
+    return Boolean(recorder && recorder.state === "recording");
+  }
+
+  function currentState() {
+    if (stopped) return ["ended", "Ended", endedText];
+    if (offline) return ["offline", "Reconnecting", "Trying to reach Omakai..."];
+    if (currentApprovalId) return ["approval", "Approval needed", "Answer below to continue"];
+    if (inControl) return ["control", "In control", "Tap the screen to click"];
+    if (speakingNow) return ["speaking", "Speaking", "Omakai is replying aloud"];
+    if (handsFree && isRecording()) return ["hearing", "Hearing you", "Pause to send"];
+    if (uploading || inFlightPrompts > 0) return ["thinking", "Thinking", "Working on your request"];
+    if (handsFree) return ["listening", "Listening", "Hands-free: just talk"];
+    if (seq === 0) return ["wait", "Connecting", "Loading live desktop stream..."];
+    return ["live", "Live", "Watching live desktop"];
+  }
+
+  function updateStatusText() {
+    const [key, label, detail] = currentState();
+    document.body.dataset.state = key;
+    stateEl.textContent = label;
+    statusSub.textContent = detail;
+    document.title = key === "approval" ? "Approval needed · Omakai" : PAGE_TITLE;
+  }
+
+  function updateMicButton() {
+    micBtn.classList.remove("live", "hearing", "speaking");
+    let icon = "#i-mic";
+    if (!handsFree) {
+      micLabel.textContent = "Talk";
+    } else if (speakingNow) {
+      micLabel.textContent = "Speaking";
+      micBtn.classList.add("speaking");
+      icon = "#i-wave";
+    } else if (isRecording()) {
+      micLabel.textContent = "Hearing";
+      micBtn.classList.add("hearing");
+    } else {
+      micLabel.textContent = "Listening";
+      micBtn.classList.add("live");
+    }
+    micIcon.setAttribute("href", icon);
+    micBtn.setAttribute("aria-pressed", handsFree ? "true" : "false");
+    updateStatusText();
+  }
+
+  function setControlUI(active) {
+    inControl = active && MAY_CONTROL;
+    ctrlLabel.textContent = inControl ? "Resume agent" : "Take control";
+    ctrlIcon.setAttribute("href", inControl ? "#i-play" : "#i-cursor");
+    ctrlBtn.className = inControl ? "btn hold grow" : "btn primary grow";
+    document.body.classList.toggle("ctl", inControl);
+    keysBar.classList.toggle("show", inControl);
+    updateStatusText();
+  }
+
+  function closeApprovalMenu() {
+    apMenu.hidden = true;
+    apMore.setAttribute("aria-expanded", "false");
+  }
+
+  function hideApproval() {
+    currentApprovalId = null;
+    closeApprovalMenu();
+    apMore.hidden = true;
+    apSplit.classList.remove("has-more");
+    apBar.classList.remove("show");
+  }
+
+  function setEnded(text) {
+    stopped = true;
+    endedText = text;
+    hideApproval();
+    closeModeMenu();
+    document.body.classList.remove("ctl");
+    keysBar.classList.remove("show");
+    for (const el of [ctrlBtn, stopBtn, micBtn, sendBtn, promptInput, modeBtn]) el.disabled = true;
+    updateStatusText();
+  }
+
+  function stopSpeaking() {
+    if (activeAudioEl) {
+      try { activeAudioEl.pause(); } catch (_) {}
+      activeAudioEl = null;
+    }
+    if ("speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+    speakingNow = false;
+    updateMicButton();
+  }
+
+  function cleanForSpeech(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```/g, " code block ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, "link")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 600);
+  }
+
+  async function speakBack(text, audioB64, audioMime) {
+    if (!speakReplies) return;
+    stopSpeaking();
+
+    if (audioB64 && audioMime) {
+      try {
+        const bin = atob(audioB64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: audioMime });
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        activeAudioEl = audio;
+        speakingNow = true;
+        updateMicButton();
+        await new Promise((resolve) => {
+          const done = () => {
+            URL.revokeObjectURL(url);
+            if (activeAudioEl === audio) activeAudioEl = null;
+            speakingNow = false;
+            speakCooldownUntil = performance.now() + 450;
+            updateMicButton();
+            resolve();
+          };
+          audio.onended = done;
+          audio.onerror = done;
+          audio.play().catch(done);
+        });
+        return;
+      } catch (_) {
+        speakingNow = false;
+      }
+    }
+
+    const spoken = cleanForSpeech(text);
+    if (!spoken || !("speechSynthesis" in window)) return;
+    speakingNow = true;
+    updateMicButton();
+    try {
+      const utt = new SpeechSynthesisUtterance(spoken);
+      utt.rate = 1.04;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const en = voices.find((v) => /^en/i.test(v.lang) && /natural|samantha|google|aria|siri/i.test(v.name))
+        || voices.find((v) => /^en/i.test(v.lang));
+      if (en) utt.voice = en;
+      const done = () => {
+        speakingNow = false;
+        speakCooldownUntil = performance.now() + 450;
+        updateMicButton();
+      };
+      utt.onend = done;
+      utt.onerror = done;
+      window.speechSynthesis.speak(utt);
+    } catch (_) {
+      speakingNow = false;
+      updateMicButton();
+    }
+  }
+
+  spkBtn.addEventListener("click", () => {
+    speakReplies = !speakReplies;
+    spkLabel.textContent = speakReplies ? "Voice: On" : "Voice: Off";
+    spkIcon.setAttribute("href", speakReplies ? "#i-vol" : "#i-mute");
+    spkBtn.classList.toggle("ok", speakReplies);
+    spkBtn.setAttribute("aria-pressed", speakReplies ? "true" : "false");
+    if (!speakReplies) stopSpeaking();
+  });
+
+  function httpError(path, res, raw, data) {
+    const detail = data.error || data.message || raw.trim().slice(0, 300) || res.statusText || "request failed";
+    const err = new Error(`POST /${path} failed (HTTP ${res.status}): ${detail}`);
+    err.detail = detail;
+    return err;
+  }
+
+  async function postJson(path, body) {
+    const res = await fetch(`${base}/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const raw = await res.text();
+    let data = {};
+    try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+    if (!res.ok) throw httpError(path, res, raw, data);
+    return data;
+  }
+
+  // The reply goes in the card; a failed neural voice is its own banner when Voice is on,
+  // so it is not lost in the text and can be opened for the exact error.
+  function showReply(label, data) {
+    const reply = data.reply || "Done.";
+    showToast(label, reply, data.steered ? 2400 : 0, !data.steered);
+    if (speakReplies && data.tts_error) {
+      notify(
+        "warn",
+        "Spoken reply fell back",
+        "The configured voice could not speak this reply. The browser voice is used when Voice is on.",
+        `[TTS error: ${data.tts_error}]`,
+      );
+    }
+    return reply;
+  }
+
+  async function waitForJob(jobId) {
+    let failures = 0;
+    while (!stopped) {
+      await new Promise((r) => setTimeout(r, 600));
+      if (stopped) return null;
+      try {
+        const res = await fetch(`${base}/job?id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
+        const raw = await res.text();
+        let data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+        if (res.status === 403) {
+          setEnded("Live desktop session ended.");
+          return null;
+        }
+        if (!res.ok) throw httpError("job", res, raw, data);
+        failures = 0;
+        if (data.status === "running") continue;
+        if (data.status === "done") return data;
+        if (data.status === "error") {
+          const err = new Error(data.error || "Request failed.");
+          err.detail = data.error || "Request failed.";
+          throw err;
+        }
+      } catch (e) {
+        if (e && e.detail && /HTTP 40[04]/.test(e.message || "")) throw e;
+        if (e && e.detail && !/Load failed|Failed to fetch|NetworkError/i.test(e.message || "")) throw e;
+        failures += 1;
+        if (failures >= 30) throw e;
+      }
+    }
+    return null;
+  }
+
+  async function pollFrame() {
+    while (!stopped) {
+      try {
+        const res = await fetch(`${base}/frame?seq=${seq}`, { cache: "no-store" });
+        if (res.status === 403 || res.status === 404) {
+          setEnded("Live desktop session ended.");
+          stopHandsFree();
+          return;
+        }
+        if (offline) {
+          offline = false;
+          updateStatusText();
+        }
+        if (res.status === 200) {
+          seq += 1;
+          const win = res.headers.get("X-Window") || "Wayland desktop";
+          const paused = res.headers.get("X-Paused") === "1";
+          winTitle.textContent = win;
+          if (seq === 1 || paused !== inControl) setControlUI(paused);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          screen.src = url;
+          screen.hidden = false;
+          placeholder.hidden = true;
+          if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+          lastBlobUrl = url;
+        }
+      } catch (_) {
+        if (!stopped) {
+          offline = true;
+          updateStatusText();
+        }
+      }
+      await new Promise((r) => setTimeout(r, 260));
+    }
+  }
+
+  async function pollState() {
+    while (!stopped) {
+      try {
+        const res = await fetch(`${base}/state`, { cache: "no-store" });
+        if (res.ok && !stopped) {
+          const st = await res.json();
+          if (st.window) winTitle.textContent = st.window;
+          if (st.approval_mode) setModeUI(st.approval_mode);
+          if (Boolean(st.paused) !== inControl) setControlUI(Boolean(st.paused));
+          const list = Array.isArray(st.pending_approvals) ? st.pending_approvals : [];
+          if (list.length > 0 && MAY_CONTROL) {
+            if (toastTransient) hideToast();
+            const first = list[0];
+            const changed = currentApprovalId !== first.id;
+            currentApprovalId = first.id;
+            const summary = first.summary || first.tool || "Action awaiting approval";
+            apSummary.textContent = summary;
+            const canAlways = first.allow_always === true || (!first.always_ask || Boolean(first.site));
+            if (changed) closeApprovalMenu();
+            apMore.hidden = !canAlways;
+            apSplit.classList.toggle("has-more", canAlways);
+            if (canAlways) {
+              if (first.site) {
+                apAlwaysLabel.textContent = `Always on ${first.site}`;
+                apAlwaysSub.textContent = "Remember this site until removed";
+              } else if (String(first.tool || "").startsWith("computer__")) {
+                apAlwaysLabel.textContent = "Always (this session)";
+                apAlwaysSub.textContent = "Allow desktop actions until this session ends";
+              } else {
+                apAlwaysLabel.textContent = "Always (this session)";
+                apAlwaysSub.textContent = "Allow identical actions in this session";
+              }
+            }
+            apBar.classList.add("show");
+            if (announcedApprovalId !== currentApprovalId) {
+              announcedApprovalId = currentApprovalId;
+              if (speakReplies && handsFree) {
+                speakBack(`Approval needed: ${summary}`, null, null);
+              }
+            }
+          } else {
+            announcedApprovalId = null;
+            hideApproval();
+          }
+          updateStatusText();
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
+
+  ctrlBtn.addEventListener("click", async () => {
+    ctrlBtn.disabled = true;
+    try {
+      const data = await postJson("control", { active: !inControl });
+      setControlUI(Boolean(data.paused));
+    } catch (e) {
+      notifyError("Control not changed", e);
+    } finally {
+      ctrlBtn.disabled = stopped;
+    }
+  });
+
+  stopBtn.addEventListener("click", async () => {
+    try {
+      stopHandsFree();
+      stopSpeaking();
+      await postJson("stop", {});
+      setEnded("Stopped. Session closed.");
+      hideNotice();
+      showToast("Stopped", "Paused desktop control and ended this live link.");
+    } catch (e) {
+      notifyError("Not stopped", e);
+    }
+  });
+
+  async function answerApproval(decision, allow) {
+    const id = currentApprovalId;
+    if (!id) return;
+    closeApprovalMenu();
+    const buttons = [apAllow, apMore, apOnce, apAlways, apDeny];
+    for (const b of buttons) b.disabled = true;
+    try {
+      await postJson("approve", { id, decision, allow });
+      if (currentApprovalId === id) hideApproval();
+      updateStatusText();
+    } catch (e) {
+      notifyError("Approval not sent", e);
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  }
+  apAllow.addEventListener("click", () => answerApproval("allow", true));
+  apOnce.addEventListener("click", () => answerApproval("allow", true));
+  apAlways.addEventListener("click", () => answerApproval("always", true));
+  apDeny.addEventListener("click", () => answerApproval("deny", false));
+  apMore.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const open = apMenu.hidden;
+    apMenu.hidden = !open;
+    apMore.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", (ev) => {
+    if (!apMenu.hidden && !apSplit.contains(ev.target)) closeApprovalMenu();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !apMenu.hidden) closeApprovalMenu();
+  });
+
+  function showRipple(clientX, clientY) {
+    const box = screen.parentElement.getBoundingClientRect();
+    ripple.style.left = (clientX - box.left) + "px";
+    ripple.style.top = (clientY - box.top) + "px";
+    ripple.classList.remove("show");
+    void ripple.offsetWidth;
+    ripple.classList.add("show");
+    setTimeout(() => ripple.classList.remove("show"), 260);
+  }
+
+  screen.addEventListener("click", async (ev) => {
+    if (!inControl) {
+      if (MAY_CONTROL && !stopped) notify("info", "Watching only", "Tap Take control below to click or scroll.");
+      return;
+    }
+    const rect = screen.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    showRipple(ev.clientX, ev.clientY);
+    try {
+      await postJson("input", { kind: "click", nx, ny, button: "left" });
+    } catch (e) {
+      notifyError("Click not sent", e);
+    }
+  });
+
+  screen.addEventListener("wheel", async (ev) => {
+    if (!inControl) return;
+    ev.preventDefault();
+    const rect = screen.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    try {
+      await postJson("input", { kind: "scroll", nx, ny, dy: ev.deltaY > 0 ? 40 : -40 });
+    } catch (_) {}
+  }, { passive: false });
+
+  deskSend.addEventListener("click", async () => {
+    const t = deskText.value;
+    if (!t) return;
+    deskText.value = "";
+    try {
+      await postJson("input", { kind: "text", text: t });
+    } catch (e) {
+      notifyError("Text not typed", e);
+    }
+  });
+  deskText.addEventListener("keydown", (ev) => { if (ev.key === "Enter") deskSend.click(); });
+
+  keysBar.querySelectorAll("button[data-key]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await postJson("input", { kind: "key", combo: btn.dataset.key });
+      } catch (e) {
+        notifyError("Key not sent", e);
+      }
+    });
+  });
+
+  async function sendTextPrompt() {
+    const text = promptInput.value.trim();
+    if (!text || stopped) return;
+    promptInput.value = "";
+    sendBtn.disabled = true;
+    setTimeout(() => { sendBtn.disabled = stopped; }, 300);
+    inFlightPrompts += 1;
+    updateStatusText();
+    showToast("Sent", text, 1000);
+    try {
+      let data = await postJson("voice", { text, speak: speakReplies, async: true });
+      if (data.pending && data.job_id) {
+        data = await waitForJob(data.job_id);
+        if (!data) return;
+      }
+      const voiceTag = speakReplies
+        ? (data.tts_error ? " (TTS fallback)" : (data.tts_source ? ` (${data.tts_source})` : ""))
+        : "";
+      const title = data.steered
+        ? (text.startsWith("/") ? "Command" : "Steered active turn")
+        : `Omakai${voiceTag}`;
+      const reply = showReply(title, data);
+      if (speakReplies && !data.steered) {
+        speakBack(reply, data.audio_base64, data.audio_mime);
+      }
+    } catch (e) {
+      if (toastTransient) hideToast();
+      notifyError("Message not sent", e);
+    } finally {
+      inFlightPrompts = Math.max(0, inFlightPrompts - 1);
+      sendBtn.disabled = stopped;
+      updateStatusText();
+    }
+  }
+  sendBtn.addEventListener("click", sendTextPrompt);
+  promptInput.addEventListener("keydown", (ev) => { if (ev.key === "Enter") sendTextPrompt(); });
+
+  function pickRecorderMime() {
+    if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) return "";
+    const prefs = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4", "audio/webm"];
+    return prefs.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  }
+
+  async function uploadUtterance(blob) {
+    if (!blob || blob.size < 1200) return;
+    uploading = true;
+    updateStatusText();
+    showToast("Listening...", "Transcribing speech...", 1400);
+    try {
+      const res = await fetch(`${base}/voice?async=1&speak=${speakReplies ? 1 : 0}`, {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "audio/webm" },
+        body: blob,
+      });
+      const raw = await res.text();
+      let data = {};
+      try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+      if (!res.ok) throw httpError("voice", res, raw, data);
+      if (data.pending && data.job_id) {
+        data = await waitForJob(data.job_id);
+        if (!data) return;
+      }
+      const voiceTag = speakReplies
+        ? (data.tts_error ? " (TTS fallback)" : (data.tts_source ? ` (${data.tts_source})` : ""))
+        : "";
+      const header = data.transcript ? `Heard: "${data.transcript}"${voiceTag}` : `Omakai${voiceTag}`;
+      const reply = showReply(header, data);
+      if (speakReplies && !data.steered) {
+        await speakBack(reply, data.audio_base64, data.audio_mime);
+      }
+    } catch (e) {
+      toast.classList.remove("show");
+      notifyError("Voice not sent", e);
+    } finally {
+      uploading = false;
+      updateMicButton();
+    }
+  }
+
+  function startUtteranceRecorder() {
+    if (!mediaStream || isRecording()) return;
+    const mime = pickRecorderMime();
+    const rec = mime ? new MediaRecorder(mediaStream, { mimeType: mime }) : new MediaRecorder(mediaStream);
+    recChunks = [];
+    speechStartAt = performance.now();
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) recChunks.push(e.data); };
+    rec.onstop = () => {
+      const elapsed = performance.now() - speechStartAt;
+      const mimeUsed = rec.mimeType || mime || "audio/webm";
+      const chunks = recChunks;
+      recChunks = [];
+      if (recorder === rec) recorder = null;
+      updateMicButton();
+      // Ignore accidental clicks/pops shorter than 350ms
+      if (elapsed >= 350 && chunks.length > 0 && !stopped) {
+        uploadUtterance(new Blob(chunks, { type: mimeUsed }));
+      }
+    };
+    recorder = rec;
+    rec.start();
+    updateMicButton();
+  }
+
+  function finishUtteranceRecorder() {
+    if (isRecording()) {
+      try { recorder.stop(); } catch (_) {}
+    }
+  }
+
+  function setMicLevel(level) {
+    micBtn.style.setProperty("--lvl", level.toFixed(2));
+  }
+
+  function stopHandsFree() {
+    handsFree = false;
+    if (vadTimer) {
+      clearInterval(vadTimer);
+      vadTimer = null;
+    }
+    finishUtteranceRecorder();
+    if (mediaStream) {
+      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      analyser = null;
+    }
+    setMicLevel(0);
+    updateMicButton();
+  }
+
+  async function startHandsFree() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      notify("warn", "Voice unavailable", "Hands-free voice needs HTTPS and MediaRecorder support. Use the text box instead.");
+      return;
+    }
+    // Unlock speechSynthesis inside the user's tap gesture (required by iOS Safari / Telegram Mini App)
+    if ("speechSynthesis" in window) {
+      try {
+        const unlock = new SpeechSynthesisUtterance("");
+        unlock.volume = 0;
+        window.speechSynthesis.speak(unlock);
+      } catch (_) {}
+    }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        audioCtx = new AC();
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+        const src = audioCtx.createMediaStreamSource(mediaStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+      }
+      handsFree = true;
+      noiseFloor = 0.014;
+      speechFrames = 0;
+      const samples = analyser ? new Float32Array(analyser.fftSize) : null;
+
+      if (analyser && samples) {
+        vadTimer = setInterval(() => {
+          if (!handsFree || stopped) return;
+          const now = performance.now();
+          // Gate out VAD while Omakai is speaking back so mic never hears its own TTS
+          if (speakingNow || now < speakCooldownUntil) {
+            speechFrames = 0;
+            setMicLevel(0);
+            if (isRecording()) finishUtteranceRecorder();
+            return;
+          }
+          analyser.getFloatTimeDomainData(samples);
+          let sum = 0;
+          for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+          const rms = Math.sqrt(sum / samples.length);
+          const threshold = Math.max(0.022, noiseFloor * 2.6);
+          setMicLevel(Math.min(1, rms * 9));
+
+          if (!isRecording()) {
+            if (rms > threshold) {
+              speechFrames += 1;
+              if (speechFrames >= 2) {
+                lastVoiceAt = now;
+                startUtteranceRecorder();
+              }
+            } else {
+              speechFrames = 0;
+              // Gently adapt ambient noise floor while idle
+              noiseFloor = noiseFloor * 0.94 + rms * 0.06;
+            }
+          } else {
+            if (rms > threshold * 0.72) {
+              lastVoiceAt = now;
+            }
+            const silenceMs = now - lastVoiceAt;
+            const totalMs = now - speechStartAt;
+            if (silenceMs >= 1150 || totalMs >= 20000) {
+              speechFrames = 0;
+              finishUtteranceRecorder();
+            }
+          }
+        }, 80);
+      } else {
+        // Fallback when AudioContext is unavailable: record until user taps again
+        startUtteranceRecorder();
+      }
+      updateMicButton();
+      showToast("Hands-free ready", "Just talk. A pause sends what you said, and Omakai replies aloud.");
+    } catch (e) {
+      stopHandsFree();
+      notify("error", "Microphone not available", "Allow microphone access for this page, then tap Talk again.", e.message || "Permission denied.");
+    }
+  }
+
+  micBtn.addEventListener("click", () => {
+    if (handsFree) {
+      stopSpeaking();
+      stopHandsFree();
+    } else {
+      startHandsFree();
+    }
+  });
+
+  updateStatusText();
+  pollFrame();
+  pollState();
+})();
+</script>
+</body>
+</html>

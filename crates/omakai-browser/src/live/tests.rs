@@ -829,8 +829,10 @@ async fn the_vault_alone_gets_the_secret_form_but_never_the_live_view() {
     let handler: SecretHandler = Arc::new(|_| Box::pin(async { Ok(()) }));
     let host = |browser: bool, vault: bool, public: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let mut all = omakai_core::Config::default();
-        all.browser = config(false, "127.0.0.1:0", public);
+        let mut all = omakai_core::Config {
+            browser: config(false, "127.0.0.1:0", public),
+            ..Default::default()
+        };
         all.browser.enabled = browser;
         all.browser.cdp_url = format!("http://{}", free_port());
         all.vault.enabled = vault;
@@ -1515,5 +1517,605 @@ async fn live_viewer_posts_require_json_content_type() {
         assert_eq!(res.status(), 415, "text/plain Content-Type on /{route}");
     }
     assert!(!cancel.is_cancelled(), "rejected /stop without JSON Content-Type must not cancel turn");
+    live.server.shutdown().await;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FakeControlState {
+    Idle,
+    ViewerTakeover { session_key: String, generation: u64 },
+    EmergencyStopped { generation: u64 },
+}
+
+struct FakeDesktop {
+    control: Mutex<(FakeControlState, u64)>,
+    actions: Mutex<Vec<String>>,
+    /// `(owner_channel, approval)` pairs so tests can exercise owner-scoped approvals.
+    approvals: Mutex<Vec<(String, DesktopApproval)>>,
+}
+
+impl FakeDesktop {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            control: Mutex::new((FakeControlState::Idle, 0)),
+            actions: Mutex::new(Vec::new()),
+            approvals: Mutex::new(vec![(
+                "phone".into(),
+                DesktopApproval {
+                    id: "ap-1".into(),
+                    tool: "computer__click".into(),
+                    summary: "computer click (500, 500)".into(),
+                    always_ask: false,
+                    allow_always: true,
+                    site: None,
+                },
+            )]),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl DesktopProvider for FakeDesktop {
+    async fn capture_jpeg(&self) -> Result<Vec<u8>, String> {
+        Ok(vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9])
+    }
+    fn active_window(&self) -> String {
+        "Alacritty (demo)".into()
+    }
+    fn is_paused(&self) -> bool {
+        !matches!(self.control.lock().unwrap().0, FakeControlState::Idle)
+    }
+    fn is_emergency_stopped(&self) -> bool {
+        matches!(self.control.lock().unwrap().0, FakeControlState::EmergencyStopped { .. })
+    }
+    fn can_viewer_inject(&self, owner: &str) -> bool {
+        matches!(
+            &self.control.lock().unwrap().0,
+            FakeControlState::ViewerTakeover { session_key, .. } if session_key == owner
+        )
+    }
+    fn take_viewer_control(&self, owner: &str) -> Result<(), String> {
+        let mut guard = self.control.lock().unwrap();
+        match &guard.0 {
+            FakeControlState::Idle => {
+                guard.1 += 1;
+                let generation = guard.1;
+                guard.0 = FakeControlState::ViewerTakeover { session_key: owner.to_string(), generation };
+                self.actions.lock().unwrap().push(format!("takeover:{owner}"));
+                Ok(())
+            }
+            FakeControlState::ViewerTakeover { session_key, .. } if session_key == owner => Ok(()),
+            FakeControlState::ViewerTakeover { .. } => Err("Another viewer currently holds desktop control.".into()),
+            FakeControlState::EmergencyStopped { .. } => Err("Desktop is emergency stopped.".into()),
+        }
+    }
+    fn release_viewer_control(&self, owner: &str) -> Result<(), String> {
+        let mut guard = self.control.lock().unwrap();
+        match &guard.0 {
+            FakeControlState::Idle => Ok(()),
+            FakeControlState::ViewerTakeover { session_key, .. } if session_key == owner => {
+                guard.0 = FakeControlState::Idle;
+                self.actions.lock().unwrap().push(format!("release:{owner}"));
+                Ok(())
+            }
+            FakeControlState::ViewerTakeover { .. } => Err("Another viewer currently holds desktop control.".into()),
+            FakeControlState::EmergencyStopped { .. } => Err("Desktop is emergency stopped.".into()),
+        }
+    }
+    fn emergency_stop(&self) {
+        let mut guard = self.control.lock().unwrap();
+        guard.1 += 1;
+        let generation = guard.1;
+        guard.0 = FakeControlState::EmergencyStopped { generation };
+        self.actions.lock().unwrap().push("emergency_stop".into());
+    }
+    fn resume_emergency_stop(&self) {
+        let mut guard = self.control.lock().unwrap();
+        guard.0 = FakeControlState::Idle;
+        self.actions.lock().unwrap().push("resume_emergency_stop".into());
+    }
+    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String> {
+        self.actions.lock().unwrap().push(format!("click:{nx:.2},{ny:.2}:{button}:{double}"));
+        Ok(())
+    }
+    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String> {
+        self.actions.lock().unwrap().push(format!("scroll:{nx:.2},{ny:.2}:{dx:.0},{dy:.0}"));
+        Ok(())
+    }
+    async fn dispatch_text(&self, text: &str) -> Result<(), String> {
+        self.actions.lock().unwrap().push(format!("text:{text}"));
+        Ok(())
+    }
+    async fn dispatch_key(&self, combo: &str) -> Result<(), String> {
+        self.actions.lock().unwrap().push(format!("key:{combo}"));
+        Ok(())
+    }
+    fn pending_approvals(&self, owner: Option<&str>) -> Vec<DesktopApproval> {
+        let Some(owner) = owner else { return Vec::new() };
+        self.approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ch, _)| ch == owner)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+    fn resolve_approval(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        decision: omakai_proto::Decision,
+    ) -> Result<(), String> {
+        let Some(owner) = owner else { return Err("not pending".into()) };
+        let mut list = self.approvals.lock().unwrap();
+        let before = list.len();
+        list.retain(|(ch, a)| !(ch == owner && a.id == id));
+        if list.len() == before {
+            return Err("not pending".into());
+        }
+        let word = match decision {
+            omakai_proto::Decision::Allow => "allow",
+            omakai_proto::Decision::AllowSession => "always",
+            omakai_proto::Decision::Deny => "deny",
+        };
+        self.actions.lock().unwrap().push(format!("approve:{owner}:{id}:{word}"));
+        Ok(())
+    }
+    async fn submit_voice(
+        &self,
+        channel: &str,
+        may_control: bool,
+        audio: Option<(Vec<u8>, String)>,
+        text: Option<String>,
+        want_tts: bool,
+    ) -> Result<DesktopVoiceReply, String> {
+        let transcript = match (text, audio) {
+            (Some(t), _) => t,
+            (None, Some((bytes, mime))) => format!("audio({}B,{mime})", bytes.len()),
+            (None, None) => return Err("empty".into()),
+        };
+        self.actions
+            .lock()
+            .unwrap()
+            .push(format!("voice:{channel}:{may_control}:{want_tts}:{transcript}"));
+        Ok(DesktopVoiceReply {
+            transcript: transcript.clone(),
+            reply: format!("handled: {transcript}"),
+            steered: false,
+            audio_base64: None,
+            audio_mime: None,
+            tts_source: None,
+            tts_error: None,
+        })
+    }
+    fn stop_channel(&self, channel: &str) {
+        self.actions.lock().unwrap().push(format!("stop:{channel}"));
+    }
+}
+
+#[tokio::test]
+async fn live_desktop_route_is_404_without_provider_and_enforces_takeover_readonly_voice_and_stop() {
+    let live = start();
+    let missing = live.http.get(format!("http://{}/d/anything", live.addr)).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+
+    let phone = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    let guest = live.server.desktop_view_url_over("guest", false, true).unwrap();
+    assert_ne!(phone, guest);
+
+    let page = live.http.get(&phone).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page.headers().get("content-security-policy").unwrap().to_str().unwrap().contains("https://web.telegram.org"));
+    assert!(page.text().await.unwrap().contains("Live desktop"));
+
+    let frame = live.http.get(format!("{phone}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(frame.status(), 200);
+    assert_eq!(frame.headers().get("x-window").unwrap(), "Alacritty (demo)");
+    assert_eq!(frame.bytes().await.unwrap().as_ref(), &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]);
+
+    // Input before taking control returns 409 Conflict.
+    let pre = live
+        .http
+        .post(format!("{phone}/input"))
+        .json(&serde_json::json!({"kind": "click", "nx": 0.5, "ny": 0.5}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre.status(), 409);
+
+    // Read-only channel cannot take control or approve.
+    assert_eq!(
+        live.http.post(format!("{guest}/control")).json(&serde_json::json!({"active": true})).send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        live.http.post(format!("{guest}/approve")).json(&serde_json::json!({"id": "ap-1", "allow": true})).send().await.unwrap().status(),
+        403
+    );
+
+    // Writable channel takes control, clicks, approves, and sends text + raw audio voice.
+    assert_eq!(
+        live.http.post(format!("{phone}/control")).json(&serde_json::json!({"active": true})).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        live.http.post(format!("{phone}/input")).json(&serde_json::json!({"kind": "click", "nx": 0.25, "ny": 0.75})).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/approve"))
+            .json(&serde_json::json!({"id": "ap-1", "decision": "always"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        desk.actions.lock().unwrap().iter().any(|a| a == "approve:phone:ap-1:always"),
+        "expected always decision recorded"
+    );
+
+    let v_text = live
+        .http
+        .post(format!("{phone}/voice"))
+        .json(&serde_json::json!({"text": "click save"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_text.status(), 200);
+    assert_eq!(v_text.json::<Value>().await.unwrap()["reply"], "handled: click save");
+
+    let v_audio = live
+        .http
+        .post(format!("{phone}/voice"))
+        .header("content-type", "audio/webm")
+        .body(vec![1u8, 2, 3, 4, 5])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_audio.status(), 200);
+    assert_eq!(v_audio.json::<Value>().await.unwrap()["transcript"], "audio(5B,audio/webm)");
+
+    // Async mode returns 202 immediately with a job_id and passes `speak: false` through.
+    let v_async = live
+        .http
+        .post(format!("{phone}/voice"))
+        .json(&serde_json::json!({"text": "muted turn", "speak": false, "async": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_async.status(), 202);
+    let job_id = v_async.json::<Value>().await.unwrap()["job_id"].as_str().unwrap().to_string();
+    let mut done = None;
+    for _ in 0..40 {
+        let j = live.http.get(format!("{phone}/job?id={job_id}")).send().await.unwrap();
+        assert_eq!(j.status(), 200);
+        let body = j.json::<Value>().await.unwrap();
+        if body["status"] == "done" {
+            done = Some(body);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let done = done.expect("async job should finish");
+    assert_eq!(done["reply"], "handled: muted turn");
+    assert!(
+        desk.actions.lock().unwrap().iter().any(|a| a == "voice:phone:true:false:muted turn"),
+        "expected want_tts=false recorded"
+    );
+
+    // Stop kill-switch pauses desktop and immediately revokes the link.
+    assert_eq!(
+        live.http.post(format!("{phone}/stop")).json(&serde_json::json!({})).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(live.http.get(&phone).send().await.unwrap().status(), 403);
+
+    // Guest link stays valid until revoked.
+    assert_eq!(live.http.get(&guest).send().await.unwrap().status(), 200);
+    live.server.revoke_desktop_links("guest");
+    assert_eq!(live.http.get(&guest).send().await.unwrap().status(), 403);
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_mode_endpoints_work_on_both_browser_and_desktop_views_and_respect_readonly() {
+    struct FakeMode(Mutex<String>);
+    impl ModeProvider for FakeMode {
+        fn approval_mode(&self, _channel: &str, may_control: bool) -> String {
+            if !may_control {
+                return "read-only".into();
+            }
+            self.0.lock().unwrap().clone()
+        }
+        fn set_approval_mode(&self, _channel: &str, may_control: bool, mode: &str) -> Result<String, String> {
+            if !may_control {
+                return Err("read-only".into());
+            }
+            if !matches!(mode, "ask" | "auto" | "yolo") {
+                return Err(format!("unknown mode {mode}"));
+            }
+            *self.0.lock().unwrap() = mode.to_string();
+            Ok(mode.to_string())
+        }
+    }
+
+    let live = start();
+    let mode = Arc::new(FakeMode(Mutex::new("ask".into())));
+    let desk = FakeDesktop::new();
+    live.server.set_mode_provider(mode.clone());
+    live.server.set_desktop_provider(desk.clone());
+
+    // Live browser view (/s/<token>): writable can switch; read-only stays read-only.
+    let (_cancel, browser_url) = live.turn("phone", true);
+    let get_m = live.http.get(format!("{browser_url}/mode")).send().await.unwrap();
+    assert_eq!(get_m.status(), 200);
+    assert_eq!(get_m.json::<Value>().await.unwrap()["mode"], "ask");
+
+    let set_auto = live
+        .http
+        .post(format!("{browser_url}/mode"))
+        .json(&serde_json::json!({"mode": "auto"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_auto.status(), 200);
+    assert_eq!(set_auto.json::<Value>().await.unwrap()["mode"], "auto");
+
+    let bad = live
+        .http
+        .post(format!("{browser_url}/mode"))
+        .json(&serde_json::json!({"mode": "bogus"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Live desktop view (/d/<token>): /state reflects the updated mode and /mode switches to yolo.
+    let desktop_url = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    let st = live.http.get(format!("{desktop_url}/state")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(st["approval_mode"], "auto");
+
+    let set_yolo = live
+        .http
+        .post(format!("{desktop_url}/mode"))
+        .json(&serde_json::json!({"mode": "yolo"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_yolo.status(), 200);
+    assert_eq!(set_yolo.json::<Value>().await.unwrap()["mode"], "yolo");
+
+    // Read-only link cannot change mode on either view.
+    let ro_desk = live.server.desktop_view_url_over("guest", false, true).unwrap();
+    let ro_st = live.http.get(format!("{ro_desk}/state")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(ro_st["approval_mode"], "read-only");
+    let ro_post = live
+        .http
+        .post(format!("{ro_desk}/mode"))
+        .json(&serde_json::json!({"mode": "yolo"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_post.status(), 403);
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn emergency_stop_blocks_remote_desktop_input_and_cannot_be_cleared_by_takeover_release() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+
+    let phone = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    let tablet = live.server.desktop_view_url_over("tablet", true, true).unwrap();
+
+    // `phone` acquires viewer takeover; `phone` can inject input, `tablet` cannot.
+    let take = live
+        .http
+        .post(format!("{phone}/control"))
+        .json(&serde_json::json!({"active": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(take.status(), 200);
+    let body = take.json::<Value>().await.unwrap();
+    assert_eq!(body["paused"], true);
+    assert_eq!(body["in_control"], true);
+    assert_eq!(body["emergency_stopped"], false);
+
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/input"))
+            .json(&serde_json::json!({"kind": "click", "nx": 0.4, "ny": 0.6}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        live.http
+            .post(format!("{tablet}/input"))
+            .json(&serde_json::json!({"kind": "click", "nx": 0.4, "ny": 0.6}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    // `tablet` cannot release `phone`'s takeover lease.
+    assert_eq!(
+        live.http
+            .post(format!("{tablet}/control"))
+            .json(&serde_json::json!({"active": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert!(desk.can_viewer_inject("phone"));
+
+    // Local emergency stop fires: pauses desktop AND blocks remote /d/<token> input.
+    desk.emergency_stop();
+    assert!(desk.is_paused());
+    assert!(desk.is_emergency_stopped());
+    assert!(!desk.can_viewer_inject("phone"));
+
+    let st = live.http.get(format!("{phone}/state")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(st["paused"], true);
+    assert_eq!(st["in_control"], false);
+    assert_eq!(st["emergency_stopped"], true);
+
+    // Remote input MUST be denied (409) during emergency stop even though `paused == true`.
+    let denied_input = live
+        .http
+        .post(format!("{phone}/input"))
+        .json(&serde_json::json!({"kind": "click", "nx": 0.5, "ny": 0.5}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_input.status(), 409);
+
+    // Releasing viewer takeover (or trying to take control again) CANNOT clear emergency stop.
+    let release_resp = live
+        .http
+        .post(format!("{phone}/control"))
+        .json(&serde_json::json!({"active": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(release_resp.status(), 409);
+    assert!(desk.is_emergency_stopped());
+    assert!(desk.is_paused());
+
+    let retake_resp = live
+        .http
+        .post(format!("{phone}/control"))
+        .json(&serde_json::json!({"active": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retake_resp.status(), 409);
+    assert!(desk.is_emergency_stopped());
+    assert!(!desk.can_viewer_inject("phone"));
+
+    // Revoking links while emergency stopped also cannot clear emergency stop.
+    live.server.revoke_desktop_links("tablet");
+    assert!(desk.is_emergency_stopped());
+    assert!(desk.is_paused());
+
+    // Explicit desktop resume clears emergency stop; afterwards takeover works again.
+    desk.resume_emergency_stop();
+    assert!(!desk.is_emergency_stopped());
+    assert!(!desk.is_paused());
+
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/control"))
+            .json(&serde_json::json!({"active": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/input"))
+            .json(&serde_json::json!({"kind": "text", "text": "ok"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // Releasing viewer takeover returns cleanly to Idle.
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/control"))
+            .json(&serde_json::json!({"active": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(!desk.is_paused());
+    assert!(!desk.can_viewer_inject("phone"));
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_desktop_approvals_are_scoped_to_their_authenticated_owner() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    desk.approvals.lock().unwrap().push((
+        "work".into(),
+        DesktopApproval {
+            id: "ap-work".into(),
+            tool: "shell".into(),
+            summary: "rm -rf /tmp/work".into(),
+            always_ask: false,
+            allow_always: true,
+            site: None,
+        },
+    ));
+    live.server.set_desktop_provider(desk.clone());
+
+    let phone = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    let work = live.server.desktop_view_url_over("work", true, true).unwrap();
+
+    // `phone` only sees `ap-1`, never `ap-work`.
+    let phone_state = live.http.get(format!("{phone}/state")).send().await.unwrap().json::<Value>().await.unwrap();
+    let phone_ids: Vec<&str> = phone_state["pending_approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(phone_ids, vec!["ap-1"]);
+    let phone_frame = live.http.get(format!("{phone}/frame")).send().await.unwrap();
+    assert_eq!(phone_frame.headers().get("x-pending").unwrap(), "1");
+
+    // `phone` cannot resolve `work`'s approval.
+    let hijack = live
+        .http
+        .post(format!("{phone}/approve"))
+        .json(&serde_json::json!({"id": "ap-work", "decision": "allow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hijack.status(), 400);
+
+    // `work` still sees and can resolve its own approval.
+    let work_state = live.http.get(format!("{work}/state")).send().await.unwrap().json::<Value>().await.unwrap();
+    let work_ids: Vec<&str> = work_state["pending_approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(work_ids, vec!["ap-work"]);
+
+    let ok = live
+        .http
+        .post(format!("{work}/approve"))
+        .json(&serde_json::json!({"id": "ap-work", "decision": "allow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(desk.actions.lock().unwrap().iter().any(|a| a == "approve:work:ap-work:allow"));
+
     live.server.shutdown().await;
 }

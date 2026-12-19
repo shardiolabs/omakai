@@ -71,6 +71,12 @@ const FRAME_POLL_WAIT: Duration = Duration::from_secs(4);
 const MAX_REQ_BYTES: usize = 8192;
 /// Maximum HTTP POST body for control/input commands and for a Secure Store submission.
 const MAX_BODY_BYTES: usize = 4096;
+/// Maximum HTTP POST body for recorded voice audio on `/d/<token>/voice` (4 MiB).
+const MAX_VOICE_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent live desktop links kept in memory.
+const MAX_DESKTOP_LINKS: usize = 16;
+/// Read timeout for a voice upload on `/d/<token>/voice`.
+const VOICE_BODY_LIMIT: Duration = Duration::from_secs(15);
 /// Posts to one Secure Store link that may fail (no secret, not JSON, the vault refused)
 /// before the link is withdrawn and its request cancelled.
 const MAX_SECRET_ATTEMPTS: u8 = 5;
@@ -80,8 +86,10 @@ const MAX_CONNECTIONS: usize = 32;
 /// The whole request head, and then the whole body, must arrive within these.
 const HEAD_LIMIT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: Duration = Duration::from_secs(3);
-/// One connection, start to finish.
+/// One connection, start to finish (for normal fast routes).
 const CONNECTION_LIMIT: Duration = Duration::from_secs(30);
+/// Full turn + approval wait + TTS synthesis budget for `/d/<token>/prompt` and `/d/<token>/voice`.
+const DESKTOP_TURN_LIMIT: Duration = Duration::from_secs(300);
 /// A takeover waits this long for a tool call in the middle of acting on the page.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
 /// Control goes back to the agent when the viewer that took it has been silent this long
@@ -217,6 +225,102 @@ pub trait ArtifactProvider: Send + Sync {
     fn diff_file(&self, space: &str, file: &str) -> Option<String>;
 }
 
+/// One pending approval surfaced in the `/d/<token>` live desktop viewer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DesktopApproval {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub always_ask: bool,
+    #[serde(default)]
+    pub allow_always: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+/// Response returned by [`DesktopProvider::submit_voice`] after transcribing / running a turn.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DesktopVoiceReply {
+    pub transcript: String,
+    pub reply: String,
+    pub steered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_error: Option<String>,
+}
+
+/// Callback interface wired by `omakaid` so `/d/<token>` can stream the Wayland desktop,
+/// handle touch-to-takeover input, answer approvals, and accept voice/text commands without
+/// coupling `omakai-browser` to `omakai-computer` or `omakaid`.
+#[async_trait::async_trait]
+pub trait DesktopProvider: Send + Sync {
+    async fn capture_jpeg(&self) -> Result<Vec<u8>, String>;
+    fn active_window(&self) -> String;
+    /// True whenever agent desktop mutations are paused (viewer takeover or emergency stop).
+    fn is_paused(&self) -> bool;
+    /// True while an explicit emergency stop is active.
+    fn is_emergency_stopped(&self) -> bool;
+    /// True only when `owner` currently holds an active viewer takeover lease
+    /// (never while `EmergencyStopped` or `Idle`).
+    fn can_viewer_inject(&self, owner: &str) -> bool;
+    /// Acquire viewer takeover for `owner`. Refused while `EmergencyStopped` or held by another viewer.
+    fn take_viewer_control(&self, owner: &str) -> Result<(), String>;
+    /// Release viewer takeover held by `owner`, returning to `Idle`. Never clears `EmergencyStopped`.
+    fn release_viewer_control(&self, owner: &str) -> Result<(), String>;
+    /// Enter `EmergencyStopped`: pause desktop automation, cancel active turns, and deny remote input.
+    fn emergency_stop(&self);
+    /// Clear `EmergencyStopped` and resume desktop automation.
+    fn resume_emergency_stop(&self);
+    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String>;
+    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String>;
+    async fn dispatch_text(&self, text: &str) -> Result<(), String>;
+    async fn dispatch_key(&self, combo: &str) -> Result<(), String>;
+    /// Pending approvals scoped to `owner` (the authenticated `/d/<token>` channel).
+    /// Returns empty when `owner` is `None`.
+    fn pending_approvals(&self, owner: Option<&str>) -> Vec<DesktopApproval>;
+    /// Answer a pending approval only when it belongs to `owner`.
+    fn resolve_approval(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        decision: omakai_proto::Decision,
+    ) -> Result<(), String>;
+    async fn submit_voice(
+        &self,
+        channel: &str,
+        may_control: bool,
+        audio: Option<(Vec<u8>, String)>,
+        text: Option<String>,
+        want_tts: bool,
+    ) -> Result<DesktopVoiceReply, String>;
+    fn stop_channel(&self, channel: &str);
+}
+
+enum DesktopJobState {
+    Running,
+    Done(DesktopVoiceReply),
+    Failed(String),
+}
+
+struct DesktopJob {
+    token: String,
+    created_at: Instant,
+    state: DesktopJobState,
+}
+
+struct PendingDesktopLink {
+    token: String,
+    owner: String,
+    may_control: bool,
+    created_at: Instant,
+    expires_at: Instant,
+}
+
 struct PendingArtifactLink {
     token: String,
     /// The channel the link was sent to, so starting fresh there or removing it ends the link.
@@ -269,6 +373,9 @@ struct Shared {
     artifacts: Mutex<Vec<PendingArtifactLink>>,
     mode_provider: Mutex<Option<Arc<dyn ModeProvider>>>,
     approval_provider: Mutex<Option<Arc<dyn ApprovalProvider>>>,
+    desktop_provider: Mutex<Option<Arc<dyn DesktopProvider>>>,
+    desktop_links: Mutex<Vec<PendingDesktopLink>>,
+    desktop_jobs: Mutex<std::collections::HashMap<String, DesktopJob>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -510,6 +617,9 @@ impl LiveServer {
             artifacts: Mutex::new(Vec::new()),
             mode_provider: Mutex::new(None),
             approval_provider: Mutex::new(None),
+            desktop_provider: Mutex::new(None),
+            desktop_links: Mutex::new(Vec::new()),
+            desktop_jobs: Mutex::new(std::collections::HashMap::new()),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -566,7 +676,7 @@ impl LiveServer {
                         let shared = accept_shared.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = tokio::time::timeout(CONNECTION_LIMIT, handle_conn(stream, shared)).await;
+                            handle_conn(stream, shared).await;
                         });
                     }
                 }
@@ -790,6 +900,71 @@ impl LiveServer {
         lock(&self.shared.artifacts).retain(|l| l.owner != channel);
     }
 
+    /// Register the Wayland desktop provider for `/d/<token>`.
+    pub(crate) fn set_desktop_provider(&self, provider: Arc<dyn DesktopProvider>) {
+        *lock(&self.shared.desktop_provider) = Some(provider);
+    }
+
+    /// Mint (or reuse) a scoped HTTPS link (`/d/<token>`) for `channel` to watch/control the desktop.
+    pub(crate) fn desktop_view_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        self.desktop_view_url_over(channel, may_control, false)
+    }
+
+    /// End every live desktop link made for `channel` and release any takeover lease it held
+    /// (never clears an active emergency stop).
+    pub(crate) fn revoke_desktop_links(&self, channel: &str) {
+        lock(&self.shared.desktop_links).retain(|l| l.owner != channel);
+        let provider = lock(&self.shared.desktop_provider).clone();
+        if let Some(provider) = provider {
+            let _ = provider.release_viewer_control(channel);
+        }
+    }
+
+    fn desktop_view_url_over(&self, channel: &str, may_control: bool, plain_http: bool) -> Option<String> {
+        let provider = lock(&self.shared.desktop_provider).clone()?;
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        if !plain_http && !base.starts_with("https://") {
+            return None;
+        }
+        let now = Instant::now();
+        let (url, expired_owners) = {
+            let mut links = lock(&self.shared.desktop_links);
+            let mut expired = Vec::new();
+            links.retain(|l| {
+                if l.expires_at > now {
+                    true
+                } else {
+                    expired.push(l.owner.clone());
+                    false
+                }
+            });
+            if let Some(existing) = links.iter_mut().find(|l| l.owner == channel) {
+                existing.may_control = may_control;
+                existing.expires_at = extended_expiry(existing.created_at, now);
+                (Some(format!("{base}/d/{}", existing.token)), expired)
+            } else if let Some(token) = new_token() {
+                while links.len() >= MAX_DESKTOP_LINKS {
+                    let evicted = links.remove(0);
+                    expired.push(evicted.owner);
+                }
+                links.push(PendingDesktopLink {
+                    token: token.clone(),
+                    owner: channel.to_string(),
+                    may_control,
+                    created_at: now,
+                    expires_at: now + TOKEN_TTL,
+                });
+                (Some(format!("{base}/d/{token}")), expired)
+            } else {
+                (None, expired)
+            }
+        };
+        for owner in expired_owners {
+            let _ = provider.release_viewer_control(&owner);
+        }
+        url
+    }
+
     /// `plain_http` is for the tests, which have no HTTPS proxy in front of the server.
     fn artifact_view_url_over(&self, channel: &str, space: &str, initial_file: Option<&str>, plain_http: bool) -> Option<String> {
         if lock(&self.shared.artifact_provider).is_none() {
@@ -838,6 +1013,13 @@ impl LiveServer {
         lock(&self.shared.turns).clear();
         lock(&self.shared.secrets).clear();
         lock(&self.shared.artifacts).clear();
+        let desktop_owners: Vec<String> = lock(&self.shared.desktop_links).drain(..).map(|l| l.owner).collect();
+        lock(&self.shared.desktop_jobs).clear();
+        if let Some(provider) = lock(&self.shared.desktop_provider).clone() {
+            for owner in desktop_owners {
+                let _ = provider.release_viewer_control(&owner);
+            }
+        }
         self.shared.release_control();
         // And a takeover still waiting for the browser, which no control records yet.
         self.shared.cdp.release_any_takeover();
@@ -977,7 +1159,12 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &
         }
     }
     let content_len = if method == "POST" { content_len.unwrap_or(0) } else { 0 };
-    if content_len > MAX_BODY_BYTES {
+    let is_voice_upload = method == "POST"
+        && target.starts_with("/d/")
+        && target.split('?').next().is_some_and(|p| p.ends_with("/voice"));
+    let max_body = if is_voice_upload { MAX_VOICE_BODY_BYTES } else { MAX_BODY_BYTES };
+    let body_limit = if is_voice_upload { VOICE_BODY_LIMIT } else { BODY_LIMIT };
+    if content_len > max_body {
         return Err("413 Payload Too Large");
     }
     let body_start = head_end + 4;
@@ -990,7 +1177,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, &
         }
         Ok(())
     };
-    tokio::time::timeout(BODY_LIMIT, read_body).await.map_err(|_| "408 Request Timeout")??;
+    tokio::time::timeout(body_limit, read_body).await.map_err(|_| "408 Request Timeout")??;
     let body = buf[body_start..body_start + content_len].to_vec();
     Ok(Request { method: method.to_string(), target: target.to_string(), origin, content_type, tailscale_user, body })
 }
@@ -1011,6 +1198,19 @@ where
             return;
         }
     };
+    let path = request.target.split_once('?').map_or(request.target.as_str(), |(p, _)| p);
+    // Long-running desktop turns (multi-step tool calls + approval wait + neural TTS) need more
+    // than the 30s default connection limit; every other route keeps the tight CONNECTION_LIMIT.
+    let is_desktop_turn = path.starts_with("/d/")
+        && (path.ends_with("/prompt") || path.ends_with("/voice"));
+    let limit = if is_desktop_turn { DESKTOP_TURN_LIMIT } else { CONNECTION_LIMIT };
+    let _ = tokio::time::timeout(limit, dispatch_request(stream, request, shared)).await;
+}
+
+async fn dispatch_request<S>(mut stream: S, request: Request, shared: Arc<Shared>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
     // Everything lives under a token. There is no index, health or static path to find.
     if let Some(rest) = path.strip_prefix("/v/") {
@@ -1023,6 +1223,12 @@ where
         && lock(&shared.artifact_provider).is_some()
     {
         handle_artifact(&mut stream, &request, rest, &shared).await;
+        return;
+    }
+    if let Some(rest) = path.strip_prefix("/d/")
+        && lock(&shared.desktop_provider).is_some()
+    {
+        handle_desktop(&mut stream, &request, rest, &shared).await;
         return;
     }
     let Some(rest) = path.strip_prefix("/s/") else {
@@ -1306,9 +1512,11 @@ const DEFAULT_CSP: &str = "default-src 'none'; img-src 'self' blob:; style-src '
 /// so a click the visitor was tricked into would take control or stop the task.
 const PAGE_ANCESTORS: &str = "https://web.telegram.org";
 
-/// The live view page: `DEFAULT_CSP` but for who may frame it.
+/// The live view page: `DEFAULT_CSP` but for who may frame it and local blob media playback.
 fn viewer_csp() -> String {
-    DEFAULT_CSP.replace("frame-ancestors 'none'", &format!("frame-ancestors {PAGE_ANCESTORS}"))
+    DEFAULT_CSP
+        .replace("img-src 'self' blob:;", "img-src 'self' blob:; media-src 'self' blob:;")
+        .replace("frame-ancestors 'none'", &format!("frame-ancestors {PAGE_ANCESTORS}"))
 }
 
 async fn write_response<S: AsyncWrite + Unpin>(
@@ -1544,7 +1752,6 @@ async fn handle_approve_post<S: AsyncWrite + Unpin>(
         Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
     }
 }
-
 async fn write_response_csp<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: &str,
@@ -1602,6 +1809,9 @@ const SECRET_HTML: &str = include_str!("secret.html");
 
 /// The mobile Space Artifact viewer page (`/a/<token>`).
 const ARTIFACT_HTML: &str = include_str!("artifact.html");
+
+/// The mobile Live Desktop + Voice page (`/d/<token>`).
+const DESKTOP_HTML: &str = include_str!("desktop_live.html");
 
 fn origin_allowed(request: &Request, shared: &Shared) -> bool {
     let Some(origin) = &request.origin else {
@@ -2083,6 +2293,394 @@ async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Reques
         return;
     }
     let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+}
+
+fn find_desktop_link(shared: &Shared, candidate: &str) -> Option<(String, bool)> {
+    let now = Instant::now();
+    let mut links = lock(&shared.desktop_links);
+    let mut matched = None;
+    for (idx, link) in links.iter().enumerate() {
+        let same = constant_time_eq(link.token.as_bytes(), candidate.as_bytes());
+        if same && link.expires_at > now {
+            matched = Some(idx);
+        }
+    }
+    let idx = matched?;
+    links[idx].expires_at = extended_expiry(links[idx].created_at, now);
+    Some((links[idx].owner.clone(), links[idx].may_control))
+}
+
+fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let query = target.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn voice_reply_json(reply: DesktopVoiceReply) -> Value {
+    let mut out = json!({
+        "ok": true,
+        "transcript": reply.transcript,
+        "reply": reply.reply,
+        "steered": reply.steered,
+    });
+    if let (Some(b64), Some(mime)) = (reply.audio_base64, reply.audio_mime) {
+        out["audio_base64"] = json!(b64);
+        out["audio_mime"] = json!(mime);
+    }
+    if let Some(src) = reply.tts_source {
+        out["tts_source"] = json!(src);
+    }
+    if let Some(err) = reply.tts_error {
+        out["tts_error"] = json!(err);
+    }
+    out
+}
+
+async fn handle_desktop<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    request: &Request,
+    rest: &str,
+    shared: &Arc<Shared>,
+) {
+    let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some((owner, may_control)) = find_desktop_link(shared, token) else {
+        write_refusal(
+            stream,
+            request.method == "GET" && sub.is_empty(),
+            "SESSION ENDED",
+            "Live desktop link ended",
+            "This live desktop link has ended or expired.",
+            Some("Send /screen in chat to open a new live desktop session."),
+            "this live desktop link has ended",
+        )
+        .await;
+        return;
+    };
+    if !shared.user_allowed(request.tailscale_user.as_deref()) {
+        write_refusal(
+            stream,
+            request.method == "GET" && sub.is_empty(),
+            "ACCESS RESTRICTED",
+            "Live desktop is restricted",
+            "This live desktop view is for other Tailscale users.",
+            Some("Open the link from an allowed Tailscale account, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid."),
+            "this live desktop view is for other Tailscale users.",
+        )
+        .await;
+        return;
+    }
+    let post = request.method == "POST";
+    if post && !origin_allowed(request, shared) {
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
+        return;
+    }
+    let Some(provider) = lock(&shared.desktop_provider).clone() else {
+        let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+        return;
+    };
+
+    match (post, sub) {
+        (false, "") => {
+            let html = DESKTOP_HTML.replace("__MAY_CONTROL__", if may_control { "true" } else { "false" });
+            let _ = write_response_csp(stream, "200 OK", "text/html; charset=utf-8", &viewer_csp(), &[], html.as_bytes()).await;
+        }
+        (false, "frame") => match provider.capture_jpeg().await {
+            Ok(jpeg) => {
+                let win = sanitize_header_value(&provider.active_window());
+                let paused = if provider.is_paused() { "1" } else { "0" };
+                let in_control = if may_control && provider.can_viewer_inject(&owner) { "1" } else { "0" };
+                let emergency = if provider.is_emergency_stopped() { "1" } else { "0" };
+                let ctrl = if may_control { "1" } else { "0" };
+                let pending = if may_control { provider.pending_approvals(Some(&owner)).len() } else { 0 }.to_string();
+                let extra = [
+                    ("X-Window", win.as_str()),
+                    ("X-Paused", paused),
+                    ("X-In-Control", in_control),
+                    ("X-Emergency-Stopped", emergency),
+                    ("X-May-Control", ctrl),
+                    ("X-Pending", pending.as_str()),
+                ];
+                let _ = write_response(stream, "200 OK", "image/jpeg", &extra, &jpeg).await;
+            }
+            Err(e) => {
+                respond_json(stream, "503 Service Unavailable", json!({ "error": e })).await;
+            }
+        },
+        (false, "state") => {
+            let approvals = if may_control { provider.pending_approvals(Some(&owner)) } else { Vec::new() };
+            respond_json(
+                stream,
+                "200 OK",
+                json!({
+                    "window": sanitize_header_value(&provider.active_window()),
+                    "paused": provider.is_paused(),
+                    "in_control": may_control && provider.can_viewer_inject(&owner),
+                    "emergency_stopped": provider.is_emergency_stopped(),
+                    "may_control": may_control,
+                    "approval_mode": current_mode(shared, &owner, may_control),
+                    "pending_approvals": approvals,
+                }),
+            )
+            .await;
+        }
+        (true, "mode") => {
+            handle_mode_post(stream, request, shared, &owner, may_control).await;
+        }
+        (false, "job") => {
+            let Some(job_id) = query_param(&request.target, "id").filter(|s| !s.is_empty()) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "missing job id" })).await;
+                return;
+            };
+            let state = {
+                let now = Instant::now();
+                let mut jobs = lock(&shared.desktop_jobs);
+                jobs.retain(|_, j| now.saturating_duration_since(j.created_at) < TOKEN_TTL);
+                let belongs = jobs.get(job_id).is_some_and(|j| constant_time_eq(j.token.as_bytes(), token.as_bytes()));
+                if !belongs {
+                    None
+                } else if matches!(jobs.get(job_id).map(|j| &j.state), Some(DesktopJobState::Running)) {
+                    Some(DesktopJobState::Running)
+                } else {
+                    jobs.remove(job_id).map(|j| j.state)
+                }
+            };
+            match state {
+                None => respond_json(stream, "404 Not Found", json!({ "error": "job not found or expired" })).await,
+                Some(DesktopJobState::Running) => respond_json(stream, "200 OK", json!({ "status": "running" })).await,
+                Some(DesktopJobState::Done(reply)) => {
+                    let mut out = voice_reply_json(reply);
+                    out["status"] = json!("done");
+                    respond_json(stream, "200 OK", out).await;
+                }
+                Some(DesktopJobState::Failed(err)) => {
+                    respond_json(stream, "200 OK", json!({ "status": "error", "error": err })).await;
+                }
+            }
+        }
+        (true, "control") => {
+            if !may_control {
+                respond_json(stream, "403 Forbidden", json!({ "error": "This channel is read-only: you can watch and stop, not take control." })).await;
+                return;
+            }
+            let Some(active) = serde_json::from_slice::<Value>(&request.body).ok().and_then(|v| v.get("active").and_then(Value::as_bool)) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
+                return;
+            };
+            let res = if active {
+                provider.take_viewer_control(&owner)
+            } else {
+                provider.release_viewer_control(&owner)
+            };
+            match res {
+                Ok(()) => {
+                    respond_json(
+                        stream,
+                        "200 OK",
+                        json!({
+                            "paused": provider.is_paused(),
+                            "in_control": provider.can_viewer_inject(&owner),
+                            "emergency_stopped": provider.is_emergency_stopped(),
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    respond_json(
+                        stream,
+                        "409 Conflict",
+                        json!({
+                            "error": e,
+                            "paused": provider.is_paused(),
+                            "in_control": provider.can_viewer_inject(&owner),
+                            "emergency_stopped": provider.is_emergency_stopped(),
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+        (true, "input") => {
+            if !may_control {
+                respond_json(stream, "403 Forbidden", json!({ "error": "This channel is read-only." })).await;
+                return;
+            }
+            if provider.is_emergency_stopped() {
+                respond_json(
+                    stream,
+                    "409 Conflict",
+                    json!({ "error": "Desktop is emergency stopped. Resume on the desktop before sending input." }),
+                )
+                .await;
+                return;
+            }
+            if !provider.can_viewer_inject(&owner) {
+                respond_json(stream, "409 Conflict", json!({ "error": "Tap Take control before sending desktop input." })).await;
+                return;
+            }
+            let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
+                return;
+            };
+            let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("");
+            let res = match kind {
+                "click" => {
+                    let nx = parsed.get("nx").and_then(Value::as_f64).unwrap_or(0.5);
+                    let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
+                    let btn = parsed.get("button").and_then(Value::as_str).unwrap_or("left");
+                    let double = parsed.get("double").and_then(Value::as_bool).unwrap_or(false);
+                    provider.dispatch_click(nx, ny, btn, double).await
+                }
+                "scroll" => {
+                    let nx = parsed.get("nx").and_then(Value::as_f64).unwrap_or(0.5);
+                    let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
+                    let dx = parsed.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                    let dy = parsed.get("dy").and_then(Value::as_f64).unwrap_or(40.0);
+                    provider.dispatch_scroll(nx, ny, dx, dy).await
+                }
+                "text" => {
+                    let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+                    provider.dispatch_text(text).await
+                }
+                "key" => {
+                    let combo = parsed.get("combo").and_then(Value::as_str).unwrap_or("");
+                    provider.dispatch_key(combo).await
+                }
+                _ => Err("unknown input kind".into()),
+            };
+            match res {
+                Ok(()) => respond_json(stream, "200 OK", json!({ "ok": true })).await,
+                Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
+            }
+        }
+        (true, "approve") => {
+            if !may_control {
+                respond_json(stream, "403 Forbidden", json!({ "error": "This channel is read-only." })).await;
+                return;
+            }
+            let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
+                return;
+            };
+            let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                respond_json(stream, "400 Bad Request", json!({ "error": "missing approval id" })).await;
+                return;
+            };
+            let (decision_str, decision) = match parsed.get("decision").and_then(Value::as_str) {
+                Some("allow") => ("allow", omakai_proto::Decision::Allow),
+                Some("always") => ("always", omakai_proto::Decision::AllowSession),
+                Some("deny") => ("deny", omakai_proto::Decision::Deny),
+                Some(other) => {
+                    respond_json(
+                        stream,
+                        "400 Bad Request",
+                        json!({ "error": format!("invalid approval decision `{other}`; expected allow, always, or deny") }),
+                    )
+                    .await;
+                    return;
+                }
+                None => {
+                    if parsed.get("allow").and_then(Value::as_bool).unwrap_or(false) {
+                        ("allow", omakai_proto::Decision::Allow)
+                    } else {
+                        ("deny", omakai_proto::Decision::Deny)
+                    }
+                }
+            };
+            match provider.resolve_approval(Some(&owner), id, decision) {
+                Ok(()) => respond_json(stream, "200 OK", json!({ "ok": true, "decision": decision_str })).await,
+                Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
+            }
+        }
+        (true, "voice") => {
+            if request.body.is_empty() {
+                respond_json(stream, "400 Bad Request", json!({ "error": "empty voice or text request" })).await;
+                return;
+            }
+            let mut want_tts = query_param(&request.target, "speak").is_none_or(|v| v != "0" && v != "false");
+            let mut want_async = query_param(&request.target, "async").is_some_and(|v| v == "1" || v == "true");
+            let (audio, text) = if is_json(request) {
+                let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+                    respond_json(stream, "400 Bad Request", json!({ "error": "invalid JSON" })).await;
+                    return;
+                };
+                if let Some(s) = parsed.get("speak").and_then(Value::as_bool) {
+                    want_tts = s;
+                }
+                if let Some(a) = parsed.get("async").and_then(Value::as_bool) {
+                    want_async = a;
+                }
+                let t = parsed.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                if t.is_none() {
+                    respond_json(stream, "400 Bad Request", json!({ "error": "missing `text`" })).await;
+                    return;
+                }
+                (None, t)
+            } else {
+                let mime = request
+                    .content_type
+                    .as_deref()
+                    .and_then(|ct| ct.split(';').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("audio/webm")
+                    .to_string();
+                (Some((request.body.clone(), mime)), None)
+            };
+            if want_async {
+                let Some(job_id) = new_token() else {
+                    respond_json(stream, "500 Internal Server Error", json!({ "error": "could not allocate job id" })).await;
+                    return;
+                };
+                let now = Instant::now();
+                {
+                    let mut jobs = lock(&shared.desktop_jobs);
+                    jobs.retain(|_, j| now.saturating_duration_since(j.created_at) < TOKEN_TTL);
+                    jobs.insert(
+                        job_id.clone(),
+                        DesktopJob {
+                            token: token.to_string(),
+                            created_at: now,
+                            state: DesktopJobState::Running,
+                        },
+                    );
+                }
+                let shared_bg = Arc::clone(shared);
+                let job_id_bg = job_id.clone();
+                let owner_bg = owner.clone();
+                tokio::spawn(async move {
+                    let result = provider.submit_voice(&owner_bg, may_control, audio, text, want_tts).await;
+                    let mut jobs = lock(&shared_bg.desktop_jobs);
+                    if let Some(job) = jobs.get_mut(&job_id_bg) {
+                        job.state = match result {
+                            Ok(reply) => DesktopJobState::Done(reply),
+                            Err(err) => DesktopJobState::Failed(err),
+                        };
+                    }
+                });
+                respond_json(stream, "202 Accepted", json!({ "ok": true, "pending": true, "job_id": job_id })).await;
+                return;
+            }
+            match provider.submit_voice(&owner, may_control, audio, text, want_tts).await {
+                Ok(reply) => respond_json(stream, "200 OK", voice_reply_json(reply)).await,
+                Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
+            }
+        }
+        (true, "stop") => {
+            provider.emergency_stop();
+            provider.stop_channel(&owner);
+            lock(&shared.desktop_links).retain(|l| !constant_time_eq(l.token.as_bytes(), token.as_bytes()));
+            lock(&shared.desktop_jobs).retain(|_, j| !constant_time_eq(j.token.as_bytes(), token.as_bytes()));
+            respond_json(stream, "200 OK", json!({ "stopped": true, "emergency_stopped": true })).await;
+        }
+        _ => {
+            let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
+        }
+    }
 }
 
 #[cfg(test)]
