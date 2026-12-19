@@ -275,6 +275,12 @@ pub trait Host: Send + Sync {
     /// End every artifact viewer link made for `channel`: its conversation started fresh, or
     /// its loop is stopping (the channel was removed or disabled, or the daemon is stopping).
     fn revoke_artifact_links(&self, _channel: &str) {}
+    /// Mint (or reuse) an HTTPS live desktop + voice link (`/d/<token>`) for `channel`.
+    fn desktop_view_url(&self, _channel: &str, _may_control: bool) -> Option<String> {
+        None
+    }
+    /// End every live desktop link made for `channel`.
+    fn revoke_desktop_links(&self, _channel: &str) {}
     /// The conversation `session` will not be continued (`/new`, a change of mode that
     /// starts fresh, or too long a silence): what was kept for that session alone, such as
     /// a secret entered "for this session only", goes now.

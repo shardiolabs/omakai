@@ -398,7 +398,7 @@ pub async fn build(config: Config) -> Result<Built> {
     let agent = Arc::new(
         omakai_agent::Agent::new(omakai_agent::AgentDeps {
             config: config.clone(),
-            store,
+            store: store.clone(),
             models: models.clone(),
             core_tools,
             deferred,
@@ -432,6 +432,13 @@ pub async fn build(config: Config) -> Result<Built> {
     });
     if let Some(channels) = daemon.channels() {
         self_tools.set_channels(channels);
+    }
+    if config.computer.enabled && config.computer.remote_view {
+        browser.set_desktop_provider(Arc::new(ComputerDesktopProvider {
+            computer: computer.clone(),
+            hub: hub.clone(),
+            daemon: Arc::downgrade(&daemon),
+        }));
     }
     if let Some(ref srv) = artifact_server {
         let daemon_weak = Arc::downgrade(&daemon);
@@ -659,6 +666,567 @@ impl omakai_browser::ApprovalProvider for DaemonApprovalProvider {
     }
 }
 
+/// Adapter connecting `omakai-browser`'s authenticated `/d/<token>` live desktop + voice
+/// viewer to `ComputerHost`, `Hub`, and `Daemon` without adding a crate cycle.
+struct ComputerDesktopProvider {
+    computer: Arc<omakai_computer::ComputerHost>,
+    hub: Arc<Hub>,
+    daemon: std::sync::Weak<Daemon>,
+}
+
+impl ComputerDesktopProvider {
+    fn ensure_viewer_input_allowed(&self) -> std::result::Result<(), String> {
+        if self.hub.is_desktop_emergency_stopped() {
+            return Err("Desktop is emergency stopped. Resume on the desktop before sending input.".into());
+        }
+        if !matches!(self.hub.desktop_control_state(), DesktopControlState::ViewerTakeover { .. }) {
+            return Err("Tap Take control before sending desktop input.".into());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
+    async fn capture_jpeg(&self) -> std::result::Result<Vec<u8>, String> {
+        self.computer.capture_jpeg(None, 72).await.map(|s| s.bytes).map_err(|e| format!("{e:#}"))
+    }
+
+    fn active_window(&self) -> String {
+        self.computer.last_window_label().unwrap_or_else(|| "Wayland desktop".into())
+    }
+
+    fn is_paused(&self) -> bool {
+        self.hub.is_desktop_paused() || self.computer.is_paused()
+    }
+
+    fn is_emergency_stopped(&self) -> bool {
+        self.hub.is_desktop_emergency_stopped()
+    }
+
+    fn can_viewer_inject(&self, owner: &str) -> bool {
+        self.hub.can_viewer_inject(owner)
+    }
+
+    fn take_viewer_control(&self, owner: &str) -> std::result::Result<(), String> {
+        self.hub.take_viewer_control(owner).map(|_| ())
+    }
+
+    fn release_viewer_control(&self, owner: &str) -> std::result::Result<(), String> {
+        self.hub.release_viewer_control(owner).map(|_| ())
+    }
+
+    fn emergency_stop(&self) {
+        if let Some(daemon) = self.daemon.upgrade() {
+            daemon.emergency_stop();
+        } else {
+            self.hub.enter_emergency_stop();
+            self.computer.pause();
+        }
+    }
+
+    fn resume_emergency_stop(&self) {
+        if let Some(daemon) = self.daemon.upgrade() {
+            daemon.desktop_resume();
+        } else {
+            self.hub.resume_desktop();
+            self.computer.resume();
+        }
+    }
+
+    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed()?;
+        let btn = omakai_computer::MouseButton::parse(button).map_err(|e| format!("{e:#}"))?;
+        let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
+        let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
+        self.computer
+            .dispatch_click(x, y, btn, double, None)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed()?;
+        let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
+        let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
+        self.computer
+            .dispatch_scroll(x, y, dx, dy, None)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn dispatch_text(&self, text: &str) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed()?;
+        self.computer.dispatch_type(text).await.map_err(|e| format!("{e:#}"))
+    }
+
+    async fn dispatch_key(&self, combo: &str) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed()?;
+        self.computer.dispatch_key(combo).await.map_err(|e| format!("{e:#}"))
+    }
+
+    fn pending_approvals(&self, owner: Option<&str>) -> Vec<omakai_browser::DesktopApproval> {
+        let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        self.hub
+            .pending_approvals_for_channel(owner)
+            .into_iter()
+            .map(|a| {
+                let allow_always = a.allows_always();
+                omakai_browser::DesktopApproval {
+                    id: a.id,
+                    tool: a.tool,
+                    summary: a.summary,
+                    always_ask: a.always_ask,
+                    allow_always,
+                    site: a.site,
+                }
+            })
+            .collect()
+    }
+
+    fn resolve_approval(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        decision: omakai_proto::Decision,
+    ) -> std::result::Result<(), String> {
+        let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("Approval `{id}` is not pending for this session."));
+        };
+        self.hub.resolve_for_channel(owner, id, decision)
+    }
+
+    async fn submit_voice(
+        &self,
+        channel: &str,
+        may_control: bool,
+        audio: Option<(Vec<u8>, String)>,
+        text: Option<String>,
+        want_tts: bool,
+    ) -> std::result::Result<omakai_browser::DesktopVoiceReply, String> {
+        let transcript = match (text, audio) {
+            (Some(t), _) => t,
+            (None, Some((bytes, mime))) => transcribe_voice_bytes(&bytes, &mime).await?,
+            (None, None) => return Err("No voice audio or text provided.".into()),
+        };
+        let Some(daemon) = self.daemon.upgrade() else {
+            return Err("Daemon is shutting down.".into());
+        };
+        let (reply, steered) = daemon
+            .prompt_from_desktop_view(channel, may_control, transcript.clone())
+            .await?;
+        let (audio_base64, audio_mime, tts_source, tts_error) = if !steered && want_tts {
+            match synthesize_desktop_tts(self.computer.config(), &reply).await {
+                DesktopTtsOutcome::Audio { base64, mime, source } => {
+                    (Some(base64), Some(mime), Some(source), None)
+                }
+                DesktopTtsOutcome::Unconfigured => (None, None, Some("browser".into()), None),
+                DesktopTtsOutcome::Failed(err) => (None, None, Some("browser".into()), Some(err)),
+            }
+        } else {
+            (None, None, None, None)
+        };
+        Ok(omakai_browser::DesktopVoiceReply {
+            transcript,
+            reply,
+            steered,
+            audio_base64,
+            audio_mime,
+            tts_source,
+            tts_error,
+        })
+    }
+
+    fn stop_channel(&self, _channel: &str) {
+        if !self.is_emergency_stopped() {
+            self.emergency_stop();
+        }
+    }
+}
+
+/// Transcribe raw browser-recorded audio locally via `superwhisper transcribe` on PATH
+/// (normalizing WebM/MP4/OGG to 16 kHz mono WAV via `ffmpeg` when available, and polling
+/// `superwhisper read` when `transcribe` returns an async `session_id`).
+async fn transcribe_voice_bytes(bytes: &[u8], mime: &str) -> std::result::Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Recorded audio is empty.".into());
+    }
+    let ext = match mime.to_ascii_lowercase().as_str() {
+        "audio/ogg" | "application/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        _ => "webm",
+    };
+    let dir = omakai_proto::paths::state_dir().join("tmp");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create temp directory: {e}"))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stamp = format!("{}-{nanos}-{n}", std::process::id());
+    let path = dir.join(format!("desktop-voice-{stamp}.{ext}"));
+    let wav_path = dir.join(format!("desktop-voice-{stamp}.wav"));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Cannot write voice temp file: {e}"))?;
+        f.write_all(bytes).map_err(|e| format!("Cannot write voice audio: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, bytes).map_err(|e| format!("Cannot write voice audio: {e}"))?;
+    }
+
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut cleanup = Cleanup(vec![path.clone()]);
+
+    // Convert browser WebM/MP4/OGG recordings to 16 kHz mono WAV when ffmpeg is available
+    // so `superwhisper transcribe` handles every mobile browser codec reliably.
+    let target = if ext != "wav" {
+        cleanup.0.push(wav_path.clone());
+        let converted = tokio::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&path)
+            .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+            .arg(&wav_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success() && wav_path.exists());
+        if converted { wav_path } else { path }
+    } else {
+        path
+    };
+
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    let out = run_superwhisper_until(&[std::ffi::OsStr::new("transcribe"), target.as_os_str()], deadline).await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Voice transcription failed. Try again or send text instead.".into()
+        } else {
+            format!("Voice transcription failed: {err}")
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = match parse_superwhisper_transcribe(&raw)? {
+        SuperwhisperReply::Text(t) => t,
+        SuperwhisperReply::Session(sid) => poll_superwhisper_read(sid, deadline).await?,
+    };
+    if text.is_empty() {
+        return Err("No speech was detected in the recording.".into());
+    }
+    Ok(text)
+}
+
+enum SuperwhisperReply {
+    Text(String),
+    Session(u64),
+}
+
+async fn run_superwhisper_until(
+    args: &[&std::ffi::OsStr],
+    deadline: tokio::time::Instant,
+) -> std::result::Result<std::process::Output, String> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("Voice transcription timed out. Send a shorter clip or text instead.".into());
+    }
+    let child = tokio::process::Command::new("superwhisper")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| {
+            "Local voice transcription requires `superwhisper` on PATH. Use the text box or install superwhisper.".to_string()
+        })?;
+    tokio::time::timeout(remaining, child.wait_with_output())
+        .await
+        .map_err(|_| "Voice transcription timed out. Send a shorter clip or text instead.".to_string())?
+        .map_err(|e| format!("Voice transcription failed: {e}"))
+}
+
+fn parse_superwhisper_transcribe(raw: &str) -> std::result::Result<SuperwhisperReply, String> {
+    if raw.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+    {
+        if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+            return Err("Voice transcription failed. Try again or send text instead.".into());
+        }
+        if let Some(t) = v.get("text").or_else(|| v.get("transcript")).and_then(|s| s.as_str()) {
+            return Ok(SuperwhisperReply::Text(t.trim().to_string()));
+        }
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(true)
+            && let Some(sid) = v.get("session_id").and_then(|n| n.as_u64())
+        {
+            return Ok(SuperwhisperReply::Session(sid));
+        }
+        return Ok(SuperwhisperReply::Text(String::new()));
+    }
+    Ok(SuperwhisperReply::Text(raw.trim().to_string()))
+}
+
+async fn poll_superwhisper_read(
+    expected_session_id: u64,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<String, String> {
+    loop {
+        let out = run_superwhisper_until(&[std::ffi::OsStr::new("read")], deadline).await?;
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed != "null"
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && v.get("session_id").and_then(|n| n.as_u64()) == Some(expected_session_id)
+            {
+                if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+                    return Err("Voice transcription failed. Try again or send text instead.".into());
+                }
+                let text = v
+                    .get("text")
+                    .or_else(|| v.get("raw"))
+                    .or_else(|| v.get("transcript"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                return Ok(text);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Voice transcription timed out. Send a shorter clip or text instead.".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150).min(remaining)).await;
+    }
+}
+
+enum DesktopTtsOutcome {
+    Audio { base64: String, mime: String, source: String },
+    Unconfigured,
+    Failed(String),
+}
+
+/// Optional neural TTS synthesis for `/d/<token>/voice` replies (e.g. Fish Audio `s2-pro`
+/// via an OpenAI-compatible `/v1/audio/speech` endpoint). Returns detailed error diagnostics when
+/// configured TTS fails so the viewer can show why it fell back to browser speech.
+async fn synthesize_desktop_tts(
+    cfg: &omakai_core::config::ComputerConfig,
+    reply: &str,
+) -> DesktopTtsOutcome {
+    let base = cfg.tts_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return DesktopTtsOutcome::Unconfigured;
+    }
+    let clean = strip_markdown_for_tts(reply);
+    if clean.is_empty() {
+        return DesktopTtsOutcome::Unconfigured;
+    }
+    let url = if base.ends_with("/audio/speech") {
+        base.to_string()
+    } else {
+        format!("{base}/audio/speech")
+    };
+    let model = if cfg.tts_model.trim().is_empty() { "fishaudio/s2-pro" } else { cfg.tts_model.trim() };
+    let mut body = serde_json::json!({
+        "model": model,
+        "input": clean,
+        "response_format": "pcm",
+        "stream": true,
+        "stream_format": "audio",
+    });
+    if !cfg.tts_voice.trim().is_empty() {
+        body["voice"] = serde_json::json!(cfg.tts_voice.trim());
+    }
+    let ref_audio_cfg = cfg.tts_ref_audio.trim();
+    if !ref_audio_cfg.is_empty() {
+        match load_tts_ref_audio(ref_audio_cfg) {
+            Ok(data_uri) => {
+                body["ref_audio"] = serde_json::json!(data_uri);
+                if !cfg.tts_ref_text.trim().is_empty() {
+                    body["ref_text"] = serde_json::json!(cfg.tts_ref_text.trim());
+                }
+            }
+            Err(e) => {
+                let msg = format!("Cannot load computer.tts_ref_audio `{ref_audio_cfg}`: {e}");
+                tracing::warn!("{msg}");
+                return DesktopTtsOutcome::Failed(msg);
+            }
+        }
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return DesktopTtsOutcome::Failed(format!("TTS HTTP client init failed: {e}")),
+    };
+    let mut req = client.post(&url).json(&body);
+    let key_file = cfg.tts_api_key_file.trim();
+    if !key_file.is_empty() {
+        match std::fs::read_to_string(key_file) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                req = req.bearer_auth(raw.trim());
+            }
+            Ok(_) => {
+                let msg = format!("computer.tts_api_key_file `{key_file}` is empty");
+                tracing::warn!("{msg}");
+                return DesktopTtsOutcome::Failed(msg);
+            }
+            Err(e) => {
+                let msg = format!("Cannot read computer.tts_api_key_file `{key_file}`: {e}");
+                tracing::warn!("{msg}");
+                return DesktopTtsOutcome::Failed(msg);
+            }
+        }
+    } else {
+        let key_env = cfg.tts_api_key_env.trim();
+        if !key_env.is_empty() {
+            match std::env::var(key_env) {
+                Ok(key) if !key.trim().is_empty() => {
+                    req = req.bearer_auth(key.trim());
+                }
+                _ => {
+                    let msg = format!("TTS API key env var `{key_env}` is not set");
+                    tracing::warn!("{msg}");
+                    return DesktopTtsOutcome::Failed(msg);
+                }
+            }
+        }
+    }
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            let status = r.status();
+            let detail = r.text().await.unwrap_or_default();
+            let snippet: String = detail.trim().chars().take(240).collect();
+            let msg = if snippet.is_empty() {
+                format!("TTS {url} ({model}) returned HTTP {status}")
+            } else {
+                format!("TTS {url} ({model}) returned HTTP {status}: {snippet}")
+            };
+            tracing::warn!("{msg}; falling back to browser speech");
+            return DesktopTtsOutcome::Failed(msg);
+        }
+        Err(e) => {
+            let msg = format!("TTS {url} ({model}) unreachable: {e}");
+            tracing::warn!("{msg}; falling back to browser speech");
+            return DesktopTtsOutcome::Failed(msg);
+        }
+    };
+    let raw = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format!("Failed reading TTS audio stream from {url}: {e}");
+            tracing::warn!("{msg}");
+            return DesktopTtsOutcome::Failed(msg);
+        }
+    };
+    if raw.is_empty() {
+        return DesktopTtsOutcome::Failed(format!("TTS {url} ({model}) returned 0 bytes of audio"));
+    }
+    if raw.len() > 16 * 1024 * 1024 {
+        return DesktopTtsOutcome::Failed(format!(
+            "TTS {url} ({model}) audio exceeded 16 MiB limit ({} bytes)",
+            raw.len()
+        ));
+    }
+    let (bytes, mime) = if raw.starts_with(b"RIFF") && raw.len() >= 12 && &raw[8..12] == b"WAVE" {
+        (raw.to_vec(), "audio/wav")
+    } else if raw.starts_with(b"OggS") {
+        (raw.to_vec(), "audio/ogg")
+    } else if raw.starts_with(b"ID3") || (raw.len() >= 2 && raw[0] == 0xFF && (raw[1] & 0xE0) == 0xE0) {
+        (raw.to_vec(), "audio/mpeg")
+    } else {
+        // Fish Audio S2-Pro streams raw 44.1 kHz mono 16-bit signed PCM.
+        (wrap_pcm16_wav(&raw, 44_100, 1), "audio/wav")
+    };
+    DesktopTtsOutcome::Audio {
+        base64: omakai_core::image::encode_base64(&bytes),
+        mime: mime.to_string(),
+        source: model.to_string(),
+    }
+}
+
+fn load_tts_ref_audio(spec: &str) -> std::result::Result<String, String> {
+    if spec.starts_with("data:") || spec.starts_with("http://") || spec.starts_with("https://") {
+        return Ok(spec.to_string());
+    }
+    let bytes = std::fs::read(spec).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("reference audio file is empty".into());
+    }
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err(format!("reference audio file is too large ({} bytes, max 10 MiB)", bytes.len()));
+    }
+    let mime = if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.starts_with(b"fLaC") {
+        "audio/flac"
+    } else {
+        "audio/mpeg"
+    };
+    Ok(format!("data:{mime};base64,{}", omakai_core::image::encode_base64(&bytes)))
+}
+
+fn wrap_pcm16_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = pcm.len().min(u32::MAX as usize - 36) as u32;
+    let byte_rate = sample_rate.saturating_mul(u32::from(channels)).saturating_mul(2);
+    let block_align = channels.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm[..data_len as usize]);
+    out
+}
+
+fn strip_markdown_for_tts(text: &str) -> String {
+    let cleaned: String = text
+        .replace("**", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned.chars().take(600).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +1390,157 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["bytes", "format", "name", "updated_at", "version"]);
         assert_eq!((art["name"].as_str(), art["format"].as_str(), art["version"].as_u64(), art["bytes"].as_u64()), (Some("note"), Some("md"), Some(1), Some(6)));
+    }
+
+    #[tokio::test]
+    async fn computer_desktop_provider_enforces_emergency_stop_and_owner_scoped_approvals() {
+        use omakai_browser::DesktopProvider;
+        use omakai_core::Approver;
+        use omakai_proto::{Approval, Decision};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(omakai_agent::Store::open(&dir.path().join("omakai.db")).unwrap());
+        let mut config = Config::default();
+        config.approvals.timeout_secs = 0;
+        config.approvals.channel_timeout_secs = 0;
+        config.approvals.notify = false;
+        let hub = Hub::new(&config);
+        let computer = omakai_computer::ComputerHost::new(&config);
+        hub.attach_computer(computer.clone());
+
+        let provider = ComputerDesktopProvider {
+            computer: computer.clone(),
+            hub: hub.clone(),
+            store: store.clone(),
+            daemon: std::sync::Weak::new(),
+        };
+
+        // 1. Emergency stop blocks agent input AND remote viewer input; releasing takeover cannot clear it.
+        provider.take_viewer_control("telegram").unwrap();
+        assert!(provider.is_paused());
+        assert!(computer.is_paused());
+        assert!(provider.can_viewer_inject("telegram"));
+        assert!(!provider.can_viewer_inject("whatsapp"));
+
+        provider.emergency_stop();
+        assert!(provider.is_paused());
+        assert!(computer.is_paused());
+        assert!(provider.is_emergency_stopped());
+        assert!(!provider.can_viewer_inject("telegram"));
+        assert!(provider.dispatch_click(0.5, 0.5, "left", false).await.is_err());
+        assert!(provider.dispatch_text("hello").await.is_err());
+
+        assert!(provider.release_viewer_control("telegram").is_err());
+        assert!(provider.is_emergency_stopped());
+        assert!(computer.is_paused());
+
+        provider.resume_emergency_stop();
+        assert!(!provider.is_emergency_stopped());
+        assert!(!computer.is_paused());
+
+        // 2. Owner-scoped approvals: telegram sees/resolves only telegram's; cannot see or hijack whatsapp or desktop.
+        let tg_sess = store.create_session("sys", &[], &omakai_agent::Origin::Channel("telegram".into())).unwrap().id;
+        let wa_sess = store.create_session("sys", &[], &omakai_agent::Origin::Channel("whatsapp".into())).unwrap().id;
+        let desk_sess = store.create_session("sys", &[], &omakai_agent::Origin::Desktop).unwrap().id;
+
+        assert!(hub.begin_channel(&tg_sess, "telegram"));
+        assert!(hub.begin_channel(&wa_sess, "whatsapp"));
+        assert!(hub.begin(&desk_sess));
+
+        let tg_wait = {
+            let h = hub.clone();
+            let s = tg_sess.clone();
+            tokio::spawn(async move {
+                h.request(Approval {
+                    id: "ap-tg".into(),
+                    session: s,
+                    tool: "computer__click".into(),
+                    summary: "click button".into(),
+                    reason: "desktop click".into(),
+                    always_ask: true,
+                    site: None,
+                })
+                .await
+            })
+        };
+        let wa_wait = {
+            let h = hub.clone();
+            let s = wa_sess.clone();
+            tokio::spawn(async move {
+                h.request(Approval {
+                    id: "ap-wa".into(),
+                    session: s,
+                    tool: "shell".into(),
+                    summary: "rm -rf /tmp/x".into(),
+                    reason: "shell".into(),
+                    always_ask: true,
+                    site: None,
+                })
+                .await
+            })
+        };
+        let desk_wait = {
+            let h = hub.clone();
+            let s = desk_sess.clone();
+            tokio::spawn(async move {
+                h.request(Approval {
+                    id: "ap-desk".into(),
+                    session: s,
+                    tool: "shell".into(),
+                    summary: "echo hi".into(),
+                    reason: "shell".into(),
+                    always_ask: false,
+                    site: None,
+                })
+                .await
+            })
+        };
+
+        // Wait until all three pending approvals are registered in the hub.
+        for _ in 0..50 {
+            if hub.pending_approvals().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(hub.pending_approvals().len(), 3);
+
+        // Unscoped call fails closed.
+        assert!(provider.pending_approvals(None).is_empty());
+        assert!(provider.resolve_approval(None, "ap-tg", Decision::Allow).is_err());
+
+        // Telegram sees only ap-tg (with allow_always=true because tool starts with computer__).
+        let tg_list = provider.pending_approvals(Some("telegram"));
+        assert_eq!(tg_list.len(), 1);
+        assert_eq!(tg_list[0].id, "ap-tg");
+        assert!(tg_list[0].allow_always);
+
+        // WhatsApp sees only ap-wa (with allow_always=false because always_ask=true and no site/computer__).
+        let wa_list = provider.pending_approvals(Some("whatsapp"));
+        assert_eq!(wa_list.len(), 1);
+        assert_eq!(wa_list[0].id, "ap-wa");
+        assert!(!wa_list[0].allow_always);
+
+        // Telegram cannot resolve WhatsApp's or Desktop's approvals.
+        assert!(provider.resolve_approval(Some("telegram"), "ap-wa", Decision::Allow).is_err());
+        assert!(provider.resolve_approval(Some("telegram"), "ap-desk", Decision::Allow).is_err());
+
+        // WhatsApp cannot use AllowSession on an always_ask shell approval.
+        assert!(provider.resolve_approval(Some("whatsapp"), "ap-wa", Decision::AllowSession).is_err());
+
+        // Each owner can resolve its own approval cleanly.
+        assert!(provider.resolve_approval(Some("telegram"), "ap-tg", Decision::AllowSession).is_ok());
+        assert_eq!(tg_wait.await.unwrap(), Decision::AllowSession);
+
+        assert!(provider.resolve_approval(Some("whatsapp"), "ap-wa", Decision::Deny).is_ok());
+        assert_eq!(wa_wait.await.unwrap(), Decision::Deny);
+
+        // Desktop approval is still pending and answered by desktop Hub directly.
+        assert!(hub.resolve("ap-desk", Decision::Allow));
+        assert_eq!(desk_wait.await.unwrap(), Decision::Allow);
+
+        hub.end(&tg_sess);
+        hub.end(&wa_sess);
+        hub.end(&desk_sess);
     }
 }

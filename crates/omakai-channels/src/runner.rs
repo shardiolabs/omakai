@@ -77,6 +77,8 @@ struct Conversation {
     /// Whether this conversation's chat was sent a link to the live view. Only then does
     /// an idle `stop` mean "close it".
     live_link_sent: bool,
+    /// Whether this conversation's chat was sent a link to the live desktop (`/d/<token>`).
+    desktop_link_sent: bool,
     /// Approval mode set via `/mode ask|auto|yolo` in this chat, overriding what the
     /// channel's file held when the loop started.
     mode_override: Option<ApprovalMode>,
@@ -236,6 +238,7 @@ impl Runner {
         // The loop ends when the channel is removed or disabled, or the daemon stops: a link
         // to a Space must not outlive the chat it was sent to.
         self.host.revoke_artifact_links(&self.name);
+        self.host.revoke_desktop_links(&self.name);
         if let Some(mut turn) = turn {
             turn.stop();
             for id in &turn.pending_secrets {
@@ -278,7 +281,7 @@ impl Runner {
 
     /// How this channel asks now: from the live shared handle (when managed), `/mode` in
     /// chat, or as its file said at start. Every turn start reads it here, so one started
-    /// from the queue or after a `/s/<token>` switch asks the same way.
+    /// from the queue or after a `/s/<token>` or `/d/<token>` switch asks the same way.
     fn mode(&self, conv: &Conversation) -> ApprovalMode {
         if let Some(live) = &self.live_mode {
             *live.read().unwrap_or_else(|p| p.into_inner())
@@ -342,11 +345,13 @@ impl Runner {
         // A fresh conversation, as `/new` makes one: nothing allowed under the previous
         // mode carries over.
         self.host.revoke_artifact_links(&self.name);
+        self.host.revoke_desktop_links(&self.name);
         self.forget_session();
         if self.previews {
             self.host.browser_session_ended(&self.name);
         }
         conv.live_link_sent = false;
+        conv.desktop_link_sent = false;
         let desc = match next {
             ApprovalMode::Ask => "ask (asks before changes)",
             ApprovalMode::Auto => "auto (a decision model decides when to ask)",
@@ -499,11 +504,13 @@ impl Runner {
 
         if images.is_empty() && matches!(word, "/new" | "new" | "/clear") {
             self.host.revoke_artifact_links(&self.name);
+            self.host.revoke_desktop_links(&self.name);
             self.forget_session();
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
             conv.live_link_sent = false;
+            conv.desktop_link_sent = false;
             let _ = self.say("Started a new conversation.").await;
             return;
         }
@@ -540,12 +547,34 @@ impl Runner {
             return;
         }
 
-        // Nothing runs, so `stop` can only mean the live view this chat was sent a link to.
+        if images.is_empty() && word == "/screen" {
+            self.handle_screen_command(conv).await;
+            return;
+        }
+
+        // Nothing runs, so `stop` can only mean a live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
-        if images.is_empty() && self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
-            self.host.browser_session_ended(&self.name);
-            conv.live_link_sent = false;
-            let _ = self.say("Closed the live browser view.").await;
+        if images.is_empty()
+            && matches!(word, "stop" | "cancel" | "/stop")
+            && ((self.previews && conv.live_link_sent) || conv.desktop_link_sent)
+        {
+            let closed_browser = self.previews && conv.live_link_sent;
+            let closed_desktop = conv.desktop_link_sent;
+            if closed_browser {
+                self.host.browser_session_ended(&self.name);
+                conv.live_link_sent = false;
+            }
+            if closed_desktop {
+                self.host.revoke_desktop_links(&self.name);
+                conv.desktop_link_sent = false;
+            }
+            let msg = match (closed_browser, closed_desktop) {
+                (true, true) => "Closed the live browser and desktop views.",
+                (true, false) => "Closed the live browser view.",
+                (false, true) => "Closed the live desktop view.",
+                (false, false) => "Stopped.",
+            };
+            let _ = self.say(msg).await;
             return;
         }
 
@@ -909,6 +938,9 @@ impl Runner {
                         turn.browsing.insert(call_id);
                     }
                 }
+                if tool.starts_with("computer__") && !conv.desktop_link_sent {
+                    self.send_live_desktop_link(conv).await;
+                }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
@@ -1233,6 +1265,36 @@ impl Runner {
         }
     }
 
+    async fn send_live_desktop_link(&self, conv: &mut Conversation) -> bool {
+        let Some(url) = self.host.desktop_view_url(&self.name, !self.read_only) else {
+            return false;
+        };
+        let items = vec![MenuItem {
+            label: "Open live desktop".into(),
+            action: MenuAction::OpenUrl(url),
+        }];
+        let header = if self.read_only {
+            "Live desktop (watch-only — this channel is read-only):"
+        } else {
+            "Live desktop — watch, talk, approve, or take control:"
+        };
+        if self.channel.send_menu(header, &items).await.is_ok() {
+            conv.desktop_link_sent = true;
+            true
+        } else {
+            tracing::warn!(channel = %self.name, "could not send live desktop menu");
+            false
+        }
+    }
+
+    async fn handle_screen_command(&self, conv: &mut Conversation) {
+        if !self.send_live_desktop_link(conv).await && self.host.desktop_view_url(&self.name, !self.read_only).is_none() {
+            let _ = self
+                .say("Live desktop view is off. Set `enabled = true` and `remote_view = true` under [computer] in ~/.config/omakai/config.toml and start `omakaid --tailscale`.")
+                .await;
+        }
+    }
+
     /// The session to continue: the last one, unless it has been quiet for too long.
     fn session(&self) -> Option<String> {
         let age = std::fs::metadata(&self.session_file).and_then(|m| m.modified()).ok()?;
@@ -1349,7 +1411,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 }
 
 fn is_control_word(word: &str) -> bool {
-    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/mode" | "/screen" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 /// A word that answers an approval question.
