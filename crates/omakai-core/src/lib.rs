@@ -9,7 +9,7 @@ pub mod tool;
 
 pub use config::Config;
 pub use message::{Message, Role, ToolCall, ToolSpec};
-pub use model::{ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
+pub use model::{Agreement, ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
 pub use omakai_proto as proto;
 pub use omakai_proto::paths;
 pub use skill::{SkillMeta, SkillSource};

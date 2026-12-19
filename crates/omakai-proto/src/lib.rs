@@ -81,6 +81,11 @@ pub enum Call {
         /// that cannot show the command and ask: then nothing of the kind is run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         download_ok: Option<String>,
+        /// The digest of the custom engine (its program and its manifest) that a recipe
+        /// which did not ship with Omakai registers with CapyCTL, as the person was shown it
+        /// and agreed in a terminal. Absent: no such engine is registered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_ok: Option<String>,
     },
     /// Stop the running recipe. -> `Reply::Ok`
     ModelStop,
@@ -746,10 +751,10 @@ mod tests {
     fn model_use_from_an_older_client_agrees_to_no_download_command() {
         let old = r#"{"id":1,"method":"model_use","params":{"name":"fast"}}"#;
         let r: Request = serde_json::from_str(old).unwrap();
-        assert_eq!(r.call, Call::ModelUse { name: "fast".into(), download_ok: None });
+        assert_eq!(r.call, Call::ModelUse { name: "fast".into(), download_ok: None, engine_ok: None });
         // Written as it always was when nothing was agreed to, so an older daemon reads it.
         assert_eq!(serde_json::to_value(&r).unwrap()["params"], serde_json::json!({"name": "fast"}));
-        let agreed = Call::ModelUse { name: "fast".into(), download_ok: Some("bash download.sh".into()) };
+        let agreed = Call::ModelUse { name: "fast".into(), download_ok: Some("bash download.sh".into()), engine_ok: Some("ab12".into()) };
         let text = serde_json::to_string(&Request { id: 2, call: agreed.clone() }).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap().call, agreed);
     }

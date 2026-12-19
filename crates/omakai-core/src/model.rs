@@ -63,6 +63,18 @@ pub struct SwitchProgress {
     pub message: String,
 }
 
+/// What a person read and agreed to before a switch to a recipe that did not ship with
+/// Omakai. Each field is compared, whole, with what the switch is about to run; an empty
+/// one agrees to nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Agreement {
+    /// The recipe's download command, exactly as shown.
+    pub download: Option<String>,
+    /// The digest of the custom engine the recipe registers with CapyCTL (its program and
+    /// its manifest), as shown.
+    pub engine: Option<String>,
+}
+
 /// Owns which model is running: recipes, switching, and the client for the active one.
 #[async_trait]
 pub trait ModelManager: Send + Sync {
@@ -74,11 +86,12 @@ pub trait ModelManager: Send + Sync {
     /// Switch to `recipe`: download if needed, stop the current one, start, run a tool-call
     /// check, and go back to the previous recipe if the check fails.
     async fn use_recipe(&self, recipe: &str, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel>;
-    /// [`ModelManager::use_recipe`] for a person who was shown `download_ok`, the download
-    /// command of a recipe that did not ship with Omakai, and agreed to it. Only that
-    /// command may then run; without it such a command is never run, and the switch says
-    /// how to agree. A manager that downloads nothing of the kind need not override this.
-    async fn use_recipe_allowing(&self, recipe: &str, _download_ok: Option<&str>, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
+    /// [`ModelManager::use_recipe`] for a person who was shown what a recipe that did not
+    /// ship with Omakai would run (its download command, its custom engine) and agreed to
+    /// it. Only what `agreed` names may then run; without it nothing of the kind is run,
+    /// and the switch says how to agree. A manager that runs nothing of the kind need not
+    /// override this.
+    async fn use_recipe_allowing(&self, recipe: &str, _agreed: &Agreement, progress: mpsc::Sender<SwitchProgress>) -> Result<ActiveModel> {
         self.use_recipe(recipe, progress).await
     }
     async fn stop(&self) -> Result<()>;

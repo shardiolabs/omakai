@@ -128,7 +128,7 @@ async fn an_engine_capyctl_does_not_have_is_named_with_the_way_to_register_it() 
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("deployment.yaml"), "name: gemma-fp8\nengine: vllm\nmodel: {hf: org/gemma@abc}\n").unwrap();
     let recipe = Recipe::load(&dir, "community").unwrap();
-    let err = format!("{:#}", capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap_err());
+    let err = format!("{:#}", capyctl(&stub).ensure_deployed(&recipe, &[], None).await.unwrap_err());
     assert!(err.contains("gemma-fp8 needs the engine `vllm`, which is not registered with CapyCTL"), "{err}");
     assert!(err.contains("capyctl engine add <path-to-the-engine> --name vllm") && err.contains("omakai model use gemma-fp8"), "{err}");
     assert!(err.contains("profile_not_published"), "keeps CapyCTL's own words: {err}");
@@ -171,7 +171,7 @@ async fn existing_deployment_is_not_created_again() {
     let stub = Stub::new();
     let c = capyctl(&stub);
     let known = c.list().await.unwrap();
-    assert!(!c.ensure_deployed(&fast(), &known).await.unwrap());
+    assert!(!c.ensure_deployed(&fast(), &known, None).await.unwrap());
     assert_eq!(stub.log(), vec!["list deployments --json"]);
 }
 
@@ -179,7 +179,7 @@ async fn existing_deployment_is_not_created_again() {
 async fn missing_deployment_registers_engine_then_deploys() {
     let stub = Stub::new();
     let recipe = fast();
-    assert!(capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap());
+    assert!(capyctl(&stub).ensure_deployed(&recipe, &[], None).await.unwrap());
     assert_eq!(
         stub.log(),
         vec![
@@ -193,7 +193,7 @@ async fn missing_deployment_registers_engine_then_deploys() {
     // An engine that is already registered does not stop the deploy.
     let stub = Stub::new();
     stub.flag("engine-exists", "");
-    assert!(capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap());
+    assert!(capyctl(&stub).ensure_deployed(&recipe, &[], None).await.unwrap());
     assert_eq!(stub.log().len(), 2);
 }
 
@@ -202,7 +202,7 @@ async fn recipe_without_manifest_only_deploys() {
     let stub = Stub::new();
     let tmp = tempfile::tempdir().unwrap();
     let recipe = Recipe::load(&install_recipe("recipe-indexed", tmp.path()), "user").unwrap();
-    capyctl(&stub).ensure_deployed(&recipe, &[]).await.unwrap();
+    capyctl(&stub).ensure_deployed(&recipe, &[], None).await.unwrap();
     assert_eq!(stub.log(), vec![format!("deploy model --file {}", recipe.deployment_file.display())]);
 }
 
