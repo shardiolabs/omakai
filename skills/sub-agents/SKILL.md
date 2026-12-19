@@ -1,6 +1,6 @@
 ---
 name: sub-agents
-description: Hand big reads (many files, long logs) or separate lookups to sub-agents and get back only short results.
+description: Delegate big reads (long logs, many files) or separate lookups; get back short results.
 ---
 
 # Sub-agents

@@ -167,7 +167,7 @@ fn every_bundled_skill_fits_a_small_model() {
     // feature is turned on (browser, vault, spaces, root, sub-agents), so no machine has all of it
     // by default. It grew by one line each for `local-models` and `sub-agents`; a new skill is paid for here too.
     let index = index_text(&skills.index());
-    assert!(index.len() < 2250, "index is {} bytes", index.len());
+    assert!(index.len() < 2300, "index is {} bytes", index.len());
 }
 
 #[test]

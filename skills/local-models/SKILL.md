@@ -1,6 +1,6 @@
 ---
 name: local-models
-description: Local models: what runs and fits, find or add a recipe, write one for a Hugging Face model, switch model.
+description: Switch model; find, add or write a recipe (Hugging Face); what runs and fits this GPU.
 ---
 
 # Local models
