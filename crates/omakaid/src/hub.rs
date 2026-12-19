@@ -18,6 +18,19 @@ struct PendingSecret {
     answer: oneshot::Sender<SecretOutcome>,
 }
 
+/// Explicit desktop control state separating interactive viewer takeover from emergency stop.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DesktopControlState {
+    #[default]
+    Idle,
+    /// An interactive viewer holds the takeover lease; agent mutations are paused
+    /// and only `session_key` may inject input until it releases takeover.
+    ViewerTakeover { session_key: String, generation: u64 },
+    /// An emergency stop is active: agent mutations are paused, active turns were cancelled,
+    /// and remote input injection is denied until explicitly resumed.
+    EmergencyStopped { generation: u64 },
+}
+
 #[derive(Default)]
 struct Inner {
     pending: BTreeMap<String, Pending>,
@@ -31,7 +44,13 @@ struct Inner {
     model_problem: Option<String>,
     loading: bool,
     artifacts_url: Option<String>,
+    desktop_control: DesktopControlState,
+    desktop_generation: u64,
     computer: Option<Arc<omakai_computer::ComputerHost>>,
+    desktop_overlay: Option<omakai_proto::DesktopOverlay>,
+    overlay_capture_hide_depth: usize,
+    overlay_expires_at: Option<tokio::time::Instant>,
+    overlay_seq: u64,
 }
 
 fn sync_computer_approval_pending(inner: &Inner) {
@@ -48,6 +67,7 @@ pub struct Hub {
     timeout: Option<Duration>,
     channel_timeout: Option<Duration>,
     notify: bool,
+    computer_enabled: bool,
     /// Active approval mode (`ask`, `auto`, or `yolo`). Persisted in `mode_file` (and `yolo_file` for compatibility).
     approval_mode: Mutex<ApprovalMode>,
     mode_file: std::path::PathBuf,
@@ -129,6 +149,7 @@ impl Hub {
             timeout: (config.approvals.timeout_secs > 0).then(|| Duration::from_secs(config.approvals.timeout_secs)),
             channel_timeout: (config.approvals.channel_timeout_secs > 0).then(|| Duration::from_secs(config.approvals.channel_timeout_secs)),
             notify: config.approvals.notify,
+            computer_enabled: config.computer.enabled,
             approval_mode: Mutex::new(initial_mode),
             mode_file,
             yolo_file,
@@ -194,12 +215,215 @@ impl Hub {
         self.touch();
     }
 
-    /// Attach the native desktop computer host so pending approval and secret prompts
-    /// immediately lock out agent-initiated pointer and keyboard input.
-    pub fn attach_computer(&self, computer: Arc<omakai_computer::ComputerHost>) {
+    /// Attach the daemon's [`omakai_computer::ComputerHost`] so desktop control state transitions
+    /// update `ComputerHost::pause`/`resume` atomically under the hub lock and live overlay signals
+    /// flow straight into [`Status::desktop_overlay`].
+    pub fn attach_computer(self: &Arc<Self>, computer: Arc<omakai_computer::ComputerHost>) {
+        let weak = Arc::downgrade(self);
+        computer.with_overlay_sink(Arc::new(HubOverlaySink(weak)));
         let mut inner = self.lock();
+        if matches!(inner.desktop_control, DesktopControlState::Idle) {
+            computer.resume();
+        } else {
+            computer.pause();
+        }
         inner.computer = Some(computer);
         sync_computer_approval_pending(&inner);
+    }
+
+    /// Apply a live visual overlay signal emitted by [`omakai_computer::ComputerHost`].
+    pub fn apply_overlay_signal(self: &Arc<Self>, signal: omakai_computer::OverlaySignal) {
+        let mut spawn_expiry: Option<(u64, u64)> = None;
+        {
+            let mut inner = self.lock();
+            match signal {
+                omakai_computer::OverlaySignal::Acting { x, y, from_x, from_y, label, app } => {
+                    inner.overlay_seq = inner.overlay_seq.wrapping_add(1);
+                    inner.overlay_expires_at = None;
+                    inner.desktop_overlay = Some(omakai_proto::DesktopOverlay {
+                        mode: "acting".into(),
+                        x: Some(x),
+                        y: Some(y),
+                        from_x,
+                        from_y,
+                        label: Some(label),
+                        app,
+                        approval_id: None,
+                        markers: Vec::new(),
+                        hide_for_capture: inner.overlay_capture_hide_depth > 0,
+                    });
+                }
+                omakai_computer::OverlaySignal::ShowMe { markers, label, clear_after_secs } => {
+                    inner.overlay_seq = inner.overlay_seq.wrapping_add(1);
+                    let seq = inner.overlay_seq;
+                    let proto_markers: Vec<omakai_proto::OverlayMarker> = markers
+                        .into_iter()
+                        .take(6)
+                        .map(|m| omakai_proto::OverlayMarker {
+                            index: m.index,
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                        })
+                        .collect();
+                    inner.desktop_overlay = Some(omakai_proto::DesktopOverlay {
+                        mode: "show_me".into(),
+                        markers: proto_markers,
+                        label: label.or_else(|| Some("Show me: follow numbered rings".into())),
+                        hide_for_capture: inner.overlay_capture_hide_depth > 0,
+                        ..Default::default()
+                    });
+                    inner.overlay_expires_at =
+                        Some(tokio::time::Instant::now() + Duration::from_secs(clear_after_secs));
+                    spawn_expiry = Some((seq, clear_after_secs));
+                }
+                omakai_computer::OverlaySignal::CaptureHide(hidden) => {
+                    if hidden {
+                        inner.overlay_capture_hide_depth =
+                            inner.overlay_capture_hide_depth.saturating_add(1);
+                    } else {
+                        inner.overlay_capture_hide_depth =
+                            inner.overlay_capture_hide_depth.saturating_sub(1);
+                    }
+                    let is_hidden = inner.overlay_capture_hide_depth > 0;
+                    if let Some(ov) = &mut inner.desktop_overlay {
+                        ov.hide_for_capture = is_hidden;
+                    }
+                }
+                omakai_computer::OverlaySignal::Clear => {
+                    inner.overlay_seq = inner.overlay_seq.wrapping_add(1);
+                    inner.overlay_expires_at = None;
+                    inner.desktop_overlay = None;
+                }
+            }
+        }
+        self.touch();
+
+        if let Some((seq, clear_after_secs)) = spawn_expiry
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let weak = Arc::downgrade(self);
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(clear_after_secs)).await;
+                if let Some(hub) = weak.upgrade() {
+                    let cleared = {
+                        let mut inner = hub.lock();
+                        if inner.overlay_seq == seq {
+                            inner.desktop_overlay = None;
+                            inner.overlay_expires_at = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cleared {
+                        hub.touch();
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn desktop_control_state(&self) -> DesktopControlState {
+        self.lock().desktop_control.clone()
+    }
+
+    pub fn is_desktop_paused(&self) -> bool {
+        let inner = self.lock();
+        !matches!(inner.desktop_control, DesktopControlState::Idle)
+            || inner.computer.as_ref().is_some_and(|c| c.is_paused())
+    }
+
+    pub fn is_desktop_emergency_stopped(&self) -> bool {
+        matches!(self.lock().desktop_control, DesktopControlState::EmergencyStopped { .. })
+    }
+
+    pub fn can_viewer_inject(&self, session_key: &str) -> bool {
+        matches!(
+            &self.lock().desktop_control,
+            DesktopControlState::ViewerTakeover { session_key: holder, .. } if holder == session_key
+        )
+    }
+
+    /// Acquire interactive viewer takeover for `session_key`. Refused while `EmergencyStopped`
+    /// or while another viewer holds the takeover lease.
+    pub fn take_viewer_control(&self, session_key: &str) -> Result<u64, String> {
+        let mut inner = self.lock();
+        match &inner.desktop_control {
+            DesktopControlState::Idle => {
+                inner.desktop_generation += 1;
+                let generation = inner.desktop_generation;
+                inner.desktop_control = DesktopControlState::ViewerTakeover {
+                    session_key: session_key.to_string(),
+                    generation,
+                };
+                if let Some(computer) = &inner.computer {
+                    computer.pause();
+                }
+                drop(inner);
+                self.touch();
+                Ok(generation)
+            }
+            DesktopControlState::ViewerTakeover { session_key: holder, generation } if holder == session_key => {
+                Ok(*generation)
+            }
+            DesktopControlState::ViewerTakeover { .. } => {
+                Err("Another viewer currently holds desktop control.".into())
+            }
+            DesktopControlState::EmergencyStopped { .. } => {
+                Err("Desktop is emergency stopped. Resume on the desktop before taking control.".into())
+            }
+        }
+    }
+
+    /// Release interactive viewer takeover held by `session_key`, returning to `Idle`.
+    /// Never clears `EmergencyStopped` and never releases another viewer's takeover lease.
+    pub fn release_viewer_control(&self, session_key: &str) -> Result<bool, String> {
+        let mut inner = self.lock();
+        match &inner.desktop_control {
+            DesktopControlState::Idle => Ok(false),
+            DesktopControlState::ViewerTakeover { session_key: holder, .. } if holder == session_key => {
+                inner.desktop_control = DesktopControlState::Idle;
+                if let Some(computer) = &inner.computer {
+                    computer.resume();
+                }
+                drop(inner);
+                self.touch();
+                Ok(true)
+            }
+            DesktopControlState::ViewerTakeover { .. } => {
+                Err("Another viewer currently holds desktop control.".into())
+            }
+            DesktopControlState::EmergencyStopped { .. } => {
+                Err("Desktop is emergency stopped. Resume on the desktop to clear it.".into())
+            }
+        }
+    }
+
+    /// Atomically enter `EmergencyStopped` and pause the attached `ComputerHost`.
+    pub fn enter_emergency_stop(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.desktop_generation += 1;
+        let generation = inner.desktop_generation;
+        inner.desktop_control = DesktopControlState::EmergencyStopped { generation };
+        if let Some(computer) = &inner.computer {
+            computer.pause();
+        }
+        drop(inner);
+        self.touch();
+        generation
+    }
+
+    /// Clear `EmergencyStopped` (or any active viewer takeover) and resume the attached `ComputerHost`.
+    pub fn resume_desktop(&self) {
+        let mut inner = self.lock();
+        inner.desktop_control = DesktopControlState::Idle;
+        if let Some(computer) = &inner.computer {
+            computer.resume();
+        }
+        drop(inner);
+        self.touch();
     }
 
     /// Whether any turn or read-ahead prime is running.
@@ -328,6 +552,15 @@ impl Hub {
         true
     }
 
+    /// Whether a desktop notification toast should be sent for `approval`.
+    /// Skipped for `computer__*` approvals only when `[computer] enabled = true` AND at least
+    /// one live `watch` subscriber (such as the bar widget / desktop overlay) is connected; if
+    /// no watcher is running, the toast still fires so approvals are never silently missed.
+    fn should_notify_approval(&self, approval: &Approval) -> bool {
+        let overlay_watcher_active = self.computer_enabled && self.changed.receiver_count() > 0;
+        self.notify && !(overlay_watcher_active && approval.tool.starts_with("computer__"))
+    }
+
     pub async fn status(&self, models: &dyn ModelManager) -> Status {
         let model = models.active().await;
         let model_running = model.is_some();
@@ -351,6 +584,14 @@ impl Hub {
         } else {
             State::Idle
         };
+        let desktop_paused = !matches!(inner.desktop_control, DesktopControlState::Idle)
+            || inner.computer.as_ref().is_some_and(|c| c.is_paused());
+        let desktop_emergency_stopped = matches!(inner.desktop_control, DesktopControlState::EmergencyStopped { .. });
+        let desktop_overlay = compute_desktop_overlay(
+            &inner,
+            desktop_paused,
+            desktop_emergency_stopped,
+        );
         Status {
             protocol: omakai_proto::PROTOCOL_VERSION,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -366,6 +607,10 @@ impl Hub {
             model_problem: inner.model_problem.clone(),
             artifacts_url: inner.artifacts_url.clone(),
             fixed_prompt_tokens: None,
+            computer_enabled: self.computer_enabled,
+            desktop_paused,
+            desktop_emergency_stopped,
+            desktop_overlay,
         }
     }
 }
@@ -397,8 +642,9 @@ impl Approver for Hub {
         self.touch();
 
         // The desktop notification is a second way to answer; whichever comes first wins.
+        let send_notification = self.should_notify_approval(&approval);
         let notification = async {
-            if self.notify {
+            if send_notification {
                 match omakai_omarchy::notify_approval(&approval).await {
                     // The toast may have cut the command short, so for an approval that
                     // always asks it can only refuse. It offers no Allow; this holds even
@@ -464,6 +710,127 @@ impl SecretRequester for Hub {
         drop(_cleanup);
         outcome
     }
+}
+
+/// Bridges [`omakai_computer::OverlaySink`] signals directly into [`Hub`] status broadcasts.
+struct HubOverlaySink(std::sync::Weak<Hub>);
+
+impl omakai_computer::OverlaySink for HubOverlaySink {
+    fn emit(&self, signal: omakai_computer::OverlaySignal) {
+        if let Some(hub) = self.0.upgrade() {
+            hub.apply_overlay_signal(signal);
+        }
+    }
+}
+
+/// Extract normalized `(x, y)` coordinates for a pending `computer__*` approval summary so the
+/// full-screen Quickshell overlay can anchor the approval popover right beside the target.
+fn extract_approval_coords(
+    summary: &str,
+    computer: Option<&omakai_computer::ComputerHost>,
+) -> Option<(f64, f64)> {
+    // 1. Check `ref#<id>` first against the cached AT-SPI2 snapshot.
+    if let Some(rest) = summary.split("ref#").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(ref_id) = digits.parse::<u32>()
+            && let Some(coords) = computer.and_then(|c| c.cached_ref_coords(ref_id))
+        {
+            return Some(coords);
+        }
+    }
+    // 2. Fall back to explicit normalized `(<x>, <y>)` pairs (e.g. `computer click (500, 420)`).
+    let mut search = summary;
+    while let Some(open) = search.find('(') {
+        let after = &search[open + 1..];
+        let Some(close) = after.find(')') else { break };
+        let inside = &after[..close];
+        if let Some((xs, ys)) = inside.split_once(',')
+            && let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>())
+            && (0.0..=1000.0).contains(&x)
+            && (0.0..=1000.0).contains(&y)
+        {
+            return Some((x, y));
+        }
+        search = &after[close + 1..];
+    }
+    None
+}
+
+fn compute_desktop_overlay(
+    inner: &Inner,
+    desktop_paused: bool,
+    desktop_emergency_stopped: bool,
+) -> Option<omakai_proto::DesktopOverlay> {
+    let expired = inner
+        .overlay_expires_at
+        .is_some_and(|exp| tokio::time::Instant::now() >= exp);
+    let active_overlay = if expired {
+        None
+    } else {
+        inner.desktop_overlay.as_ref()
+    };
+
+    if inner.overlay_capture_hide_depth > 0 {
+        let mut hidden = active_overlay.cloned().unwrap_or_else(|| omakai_proto::DesktopOverlay {
+            mode: "acting".into(),
+            ..Default::default()
+        });
+        if hidden.mode == "show_me" {
+            hidden.mode = "acting".into();
+        }
+        hidden.hide_for_capture = true;
+        hidden.markers.clear();
+        return Some(hidden);
+    }
+
+    if desktop_paused || desktop_emergency_stopped {
+        let mut base = active_overlay.cloned().unwrap_or_default();
+        let label = if desktop_emergency_stopped {
+            "Desktop emergency stopped".to_string()
+        } else {
+            "Desktop control paused".to_string()
+        };
+        base.mode = "paused".into();
+        base.label = Some(label);
+        base.approval_id = None;
+        base.markers.clear();
+        base.hide_for_capture = false;
+        return Some(base);
+    }
+
+    if !inner.pending.is_empty() || !inner.pending_secrets.is_empty() {
+        if let Some(first) = inner.pending.values().next()
+            && first.approval.tool.starts_with("computer__")
+        {
+            let approval = &first.approval;
+            let coords = extract_approval_coords(&approval.summary, inner.computer.as_deref())
+                .or_else(|| active_overlay.and_then(|o| o.x.zip(o.y)));
+            return Some(omakai_proto::DesktopOverlay {
+                mode: "approval".into(),
+                x: coords.map(|c| c.0),
+                y: coords.map(|c| c.1),
+                from_x: None,
+                from_y: None,
+                label: Some(approval.summary.clone()),
+                app: inner.computer.as_ref().and_then(|c| c.last_window_label()),
+                approval_id: Some(approval.id.clone()),
+                markers: Vec::new(),
+                hide_for_capture: false,
+            });
+        }
+        // Anti-spoofing: never display Show-Me markers while any approval or secret request is pending.
+        return active_overlay.and_then(|ov| {
+            if ov.mode == "show_me" {
+                None
+            } else {
+                let mut clean = ov.clone();
+                clean.markers.clear();
+                Some(clean)
+            }
+        });
+    }
+
+    active_overlay.cloned()
 }
 
 #[cfg(test)]
@@ -611,7 +978,350 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_approvals_and_secrets_sync_computer_approval_lock() {
+    async fn desktop_control_state_separates_viewer_takeover_from_emergency_stop() {
+        let config = Config::default();
+        let hub = hub(60, 0);
+        let computer = omakai_computer::ComputerHost::new(&config);
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
+        hub.attach_computer(computer.clone());
+
+        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
+        assert!(!computer.is_paused());
+        let st = hub.status(&models).await;
+        assert!(!st.desktop_paused);
+        assert!(!st.desktop_emergency_stopped);
+
+        // Viewer takeover pauses agent mutations and grants injection ONLY to the holder.
+        let gen1 = hub.take_viewer_control("telegram").unwrap();
+        assert_eq!(
+            hub.desktop_control_state(),
+            DesktopControlState::ViewerTakeover { session_key: "telegram".into(), generation: gen1 }
+        );
+        assert!(computer.is_paused());
+        assert!(hub.can_viewer_inject("telegram"));
+        assert!(!hub.can_viewer_inject("whatsapp"));
+        assert!(hub.take_viewer_control("whatsapp").is_err());
+        assert!(hub.release_viewer_control("whatsapp").is_err());
+        let st = hub.status(&models).await;
+        assert!(st.desktop_paused);
+        assert!(!st.desktop_emergency_stopped);
+
+        // Emergency stop replaces takeover, keeps ComputerHost paused, and denies viewer injection.
+        let gen2 = hub.enter_emergency_stop();
+        assert!(gen2 > gen1);
+        assert_eq!(hub.desktop_control_state(), DesktopControlState::EmergencyStopped { generation: gen2 });
+        assert!(computer.is_paused());
+        assert!(hub.is_desktop_emergency_stopped());
+        assert!(!hub.can_viewer_inject("telegram"));
+        let st = hub.status(&models).await;
+        assert!(st.desktop_paused);
+        assert!(st.desktop_emergency_stopped);
+
+        // Releasing viewer takeover or trying to retake MUST NOT clear emergency stop.
+        assert!(hub.release_viewer_control("telegram").is_err());
+        assert!(hub.take_viewer_control("telegram").is_err());
+        assert!(hub.is_desktop_emergency_stopped());
+        assert!(computer.is_paused());
+        assert!(!hub.can_viewer_inject("telegram"));
+
+        // Explicit resume clears emergency stop and unpauses ComputerHost.
+        hub.resume_desktop();
+        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
+        assert!(!computer.is_paused());
+        assert!(!hub.is_desktop_emergency_stopped());
+        let st = hub.status(&models).await;
+        assert!(!st.desktop_paused);
+        assert!(!st.desktop_emergency_stopped);
+
+        // Normal takeover -> release cycle returns cleanly to Idle.
+        let gen3 = hub.take_viewer_control("telegram").unwrap();
+        assert!(gen3 > gen2);
+        assert!(computer.is_paused());
+        assert_eq!(hub.release_viewer_control("telegram"), Ok(true));
+        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
+        assert!(!computer.is_paused());
+    }
+
+    #[tokio::test]
+    async fn desktop_overlay_tracks_acting_capture_hide_approval_and_pause() {
+        let config = Config::default();
+        let hub = hub(60, 0);
+        let computer = omakai_computer::ComputerHost::new(&config);
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
+        hub.attach_computer(computer.clone());
+
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
+
+        // 1. Acting signal propagates coordinates and narration.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::Acting {
+            x: 620.0,
+            y: 180.0,
+            from_x: Some(200.0),
+            from_y: Some(400.0),
+            label: "Click Start".into(),
+            app: Some("chromium".into()),
+        });
+        let ov = hub.status(&models).await.desktop_overlay.expect("acting overlay");
+        assert_eq!(ov.mode, "acting");
+        assert_eq!((ov.x, ov.y), (Some(620.0), Some(180.0)));
+        assert!(!ov.hide_for_capture);
+
+        // 2. CaptureHide(true) forces hide_for_capture even when no acting overlay is set.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::Clear);
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(true));
+        let ov = hub.status(&models).await.desktop_overlay.expect("capture-hide sentinel");
+        assert!(ov.hide_for_capture);
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(false));
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
+
+        // 3. Pending computer__* approval anchors overlay at parsed (x, y) coords.
+        let h_req = hub.clone();
+        let ask = tokio::spawn(async move {
+            h_req
+                .request(Approval {
+                    id: "ap-click".into(),
+                    session: "s1".into(),
+                    tool: "computer__click".into(),
+                    summary: "computer click (512, 340) [left] in chromium".into(),
+                    reason: "injects a real mouse click".into(),
+                    always_ask: false,
+                    site: None,
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let ov = hub.status(&models).await.desktop_overlay.expect("approval overlay");
+        assert_eq!(ov.mode, "approval");
+        assert_eq!((ov.x, ov.y), (Some(512.0), Some(340.0)));
+        assert_eq!(ov.approval_id.as_deref(), Some("ap-click"));
+        assert!(hub.resolve("ap-click", Decision::Deny));
+        assert_eq!(ask.await.unwrap(), Decision::Deny);
+
+        // 4. Emergency stop switches overlay to paused.
+        hub.enter_emergency_stop();
+        let ov = hub.status(&models).await.desktop_overlay.expect("paused overlay");
+        assert_eq!(ov.mode, "paused");
+        hub.resume_desktop();
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn show_me_overlay_populates_markers_enforces_anti_spoofing_and_auto_expires() {
+        let config = Config::default();
+        let hub = hub(60, 0);
+        let computer = omakai_computer::ComputerHost::new(&config);
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
+        hub.attach_computer(computer);
+
+        let mut watcher = hub.subscribe();
+        let sample_markers = vec![
+            omakai_computer::OverlayMarkerSpec {
+                index: 1,
+                x: 187.5,
+                y: 150.0,
+                width: Some(62.5),
+                height: Some(50.0),
+            },
+            omakai_computer::OverlayMarkerSpec {
+                index: 2,
+                x: 500.0,
+                y: 420.0,
+                width: None,
+                height: None,
+            },
+        ];
+
+        // 1. ShowMe populates Status.desktop_overlay with mode == "show_me" and numbered markers.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::ShowMe {
+            markers: sample_markers.clone(),
+            label: None,
+            clear_after_secs: 15,
+        });
+        let ov = hub.status(&models).await.desktop_overlay.expect("show_me overlay");
+        assert_eq!(ov.mode, "show_me");
+        assert_eq!(ov.label.as_deref(), Some("Show me: follow numbered rings"));
+        assert_eq!(ov.markers.len(), 2);
+        assert_eq!(ov.markers[0].index, 1);
+        assert_eq!(ov.markers[0].width, Some(62.5));
+        assert_eq!(ov.markers[1].index, 2);
+        assert!(!ov.hide_for_capture);
+
+        // 2a. CaptureHide(true) suppresses Show-Me markers immediately.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(true));
+        let hidden = hub.status(&models).await.desktop_overlay.expect("capture-hide overlay");
+        assert!(hidden.hide_for_capture);
+        assert_ne!(hidden.mode, "show_me");
+        assert!(hidden.markers.is_empty());
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(false));
+        let restored = hub.status(&models).await.desktop_overlay.expect("restored show_me");
+        assert_eq!(restored.mode, "show_me");
+        assert_eq!(restored.markers.len(), 2);
+
+        // 2b. Pending approval (non-computer AND computer) suppresses Show-Me markers immediately.
+        let h_req = hub.clone();
+        let ask_shell = tokio::spawn(async move { h_req.request(approval("ap-shell", "s1")).await });
+        tokio::task::yield_now().await;
+        let during_shell = hub.status(&models).await.desktop_overlay;
+        assert!(
+            during_shell
+                .as_ref()
+                .is_none_or(|o| o.mode != "show_me" && o.markers.is_empty()),
+            "Show-Me markers must be suppressed during non-computer approval: {during_shell:?}"
+        );
+        assert!(hub.resolve("ap-shell", Decision::Deny));
+        assert_eq!(ask_shell.await.unwrap(), Decision::Deny);
+
+        let h_req2 = hub.clone();
+        let ask_comp = tokio::spawn(async move {
+            h_req2
+                .request(Approval {
+                    id: "ap-comp".into(),
+                    session: "s1".into(),
+                    tool: "computer__click".into(),
+                    summary: "computer click (200, 300) [left]".into(),
+                    reason: "click".into(),
+                    always_ask: false,
+                    site: None,
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let during_comp = hub.status(&models).await.desktop_overlay.expect("approval overlay");
+        assert_eq!(during_comp.mode, "approval");
+        assert!(during_comp.markers.is_empty());
+        assert!(hub.resolve("ap-comp", Decision::Deny));
+        assert_eq!(ask_comp.await.unwrap(), Decision::Deny);
+
+        // 2c. Pending secret request suppresses Show-Me markers immediately.
+        let h_sec = hub.clone();
+        let cancel_sec = CancellationToken::new();
+        let cancel_sec_bg = cancel_sec.clone();
+        let ask_sec = tokio::spawn(async move {
+            h_sec
+                .request_secret(
+                    SecretRequest {
+                        id: "sec-1".into(),
+                        session: "s1".into(),
+                        name: "github".into(),
+                        kind: "token".into(),
+                        origin: None,
+                        username: None,
+                        env_var: None,
+                        prompt: "Enter token".into(),
+                    },
+                    cancel_sec_bg,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let during_sec = hub.status(&models).await.desktop_overlay;
+        assert!(
+            during_sec
+                .as_ref()
+                .is_none_or(|o| o.mode != "show_me" && o.markers.is_empty()),
+            "Show-Me markers must be suppressed during secret request: {during_sec:?}"
+        );
+        assert!(hub.resolve_secret("sec-1", SecretOutcome::Cancelled));
+        let _ = ask_sec.await;
+
+        // 2d. EmergencyStop suppresses Show-Me markers immediately.
+        hub.enter_emergency_stop();
+        let during_stop = hub.status(&models).await.desktop_overlay.expect("paused overlay");
+        assert_eq!(during_stop.mode, "paused");
+        assert!(during_stop.markers.is_empty());
+        hub.resume_desktop();
+
+        // 3. Auto-expiry clears Show-Me markers and notifies subscribers.
+        let _ = watcher.borrow_and_update();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        assert!(watcher.has_changed().unwrap(), "expiry task must call touch() for subscribers");
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
+
+        // 4. Superseding ShowMe with a newer ShowMe invalidates the earlier expiry timer via overlay_seq.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::ShowMe {
+            markers: sample_markers.clone(),
+            label: None,
+            clear_after_secs: 5,
+        });
+        tokio::time::advance(Duration::from_secs(3)).await;
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::ShowMe {
+            markers: vec![omakai_computer::OverlayMarkerSpec {
+                index: 1,
+                x: 750.0,
+                y: 250.0,
+                width: None,
+                height: None,
+            }],
+            label: None,
+            clear_after_secs: 20,
+        });
+        // Past the first 5s timer, the newer 20s overlay must still be active.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        let still_active = hub.status(&models).await.desktop_overlay.expect("newer show_me still active");
+        assert_eq!(still_active.mode, "show_me");
+        assert_eq!(still_active.markers.len(), 1);
+        assert_eq!(still_active.markers[0].x, 750.0);
+
+        // Once the newer 20s timer elapses, it clears cleanly.
+        tokio::time::advance(Duration::from_secs(17)).await;
+        tokio::task::yield_now().await;
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
+    }
+
+    #[tokio::test]
+    async fn computer_enabled_populates_status_and_suppresses_redundant_computer_toasts() {
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
+        let computer_approval = Approval {
+            id: "ap-comp".into(),
+            session: "s1".into(),
+            tool: "computer__click".into(),
+            summary: "computer click (500, 400) [left]".into(),
+            reason: "click".into(),
+            always_ask: false,
+            site: None,
+        };
+        let shell_approval = approval("ap-shell", "s1");
+
+        // Default config: computer disabled, notify enabled -> both tools notify, status reports false.
+        let mut cfg_off = Config::default();
+        cfg_off.approvals.notify = true;
+        cfg_off.computer.enabled = false;
+        let hub_off = Hub::new(&cfg_off);
+        assert!(!hub_off.status(&models).await.computer_enabled);
+        assert!(hub_off.should_notify_approval(&computer_approval));
+        assert!(hub_off.should_notify_approval(&shell_approval));
+
+        // Computer enabled + notify enabled + NO watch subscriber -> toast STILL fires so approvals are not missed.
+        let mut cfg_on = Config::default();
+        cfg_on.approvals.notify = true;
+        cfg_on.computer.enabled = true;
+        let hub_on = Hub::new(&cfg_on);
+        assert!(hub_on.status(&models).await.computer_enabled);
+        assert!(hub_on.should_notify_approval(&computer_approval));
+        assert!(hub_on.should_notify_approval(&shell_approval));
+
+        // Once a live watcher (bar widget / overlay) subscribes, redundant computer__* toasts are suppressed.
+        let _watcher = hub_on.subscribe();
+        assert!(!hub_on.should_notify_approval(&computer_approval));
+        assert!(hub_on.should_notify_approval(&shell_approval));
+        drop(_watcher);
+        assert!(hub_on.should_notify_approval(&computer_approval));
+
+        // Notify disabled -> neither tool notifies even when computer is enabled.
+        let mut cfg_quiet = Config::default();
+        cfg_quiet.approvals.notify = false;
+        cfg_quiet.computer.enabled = true;
+        let hub_quiet = Hub::new(&cfg_quiet);
+        assert!(hub_quiet.status(&models).await.computer_enabled);
+        assert!(!hub_quiet.should_notify_approval(&computer_approval));
+        assert!(!hub_quiet.should_notify_approval(&shell_approval));
+    }
+
+    #[tokio::test]
+    async fn pending_approvals_sync_computer_lock_and_capture_hide_is_refcounted() {
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
         let mut cfg = Config::default();
         cfg.approvals.notify = false;
         cfg.computer.enabled = true;
@@ -622,7 +1332,9 @@ mod tests {
 
         // Pending approval immediately locks ComputerHost until resolved.
         let req_hub = hub.clone();
-        let req_task = tokio::spawn(async move { req_hub.request(approval("ap-lock", "s1")).await });
+        let req_task = tokio::spawn(async move {
+            req_hub.request(approval("ap-lock", "s1")).await
+        });
         tokio::task::yield_now().await;
         assert!(computer.is_approval_pending());
         assert!(hub.resolve("ap-lock", Decision::Allow));
@@ -649,6 +1361,15 @@ mod tests {
         let _ = sec_task.await;
         assert!(!computer.is_approval_pending());
         assert!(!hub.has_pending_secret("sec-lock"));
+
+        // Overlapping CaptureHide(true) calls stay hidden until both emit CaptureHide(false).
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(true));
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(true));
+        assert!(hub.status(&models).await.desktop_overlay.as_ref().is_some_and(|o| o.hide_for_capture));
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(false));
+        assert!(hub.status(&models).await.desktop_overlay.as_ref().is_some_and(|o| o.hide_for_capture));
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::CaptureHide(false));
+        assert!(hub.status(&models).await.desktop_overlay.is_none());
     }
 
     #[tokio::test]

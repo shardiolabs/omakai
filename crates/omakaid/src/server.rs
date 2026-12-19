@@ -49,6 +49,7 @@ pub struct Parts {
     pub models: Arc<dyn ModelManager>,
     pub mcp: Arc<McpHost>,
     pub browser: Arc<omakai_browser::BrowserHost>,
+    pub computer: Arc<omakai_computer::ComputerHost>,
     pub spaces: Arc<omakai_spaces::Spaces>,
     pub skills: Arc<omakai_skills::Skills>,
     /// The vault the tools use: it holds the secrets given for one session only.
@@ -62,6 +63,9 @@ pub struct Daemon {
     parts: Parts,
     /// Cancel tokens of running turns, by session.
     turns: Mutex<HashMap<String, CancellationToken>>,
+    /// Cancel tokens of every in-flight `prompt` call (even before session assignment or while waking a model).
+    active_turns: Mutex<HashMap<u64, CancellationToken>>,
+    next_turn_id: std::sync::atomic::AtomicU64,
     shutdown: Notify,
     shutdown_token: CancellationToken,
     /// Set once, right after the daemon exists: the channels call back into it.
@@ -267,12 +271,49 @@ impl Daemon {
         let daemon = Arc::new(Self {
             parts,
             turns: Mutex::new(HashMap::new()),
+            active_turns: Mutex::new(HashMap::new()),
+            next_turn_id: std::sync::atomic::AtomicU64::new(1),
             shutdown: Notify::new(),
             shutdown_token: CancellationToken::new(),
             channels: std::sync::OnceLock::new(),
         });
         let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(Arc::downgrade(&daemon)))));
         daemon
+    }
+
+    /// Immediately halt desktop automation: enter emergency stop, pause `ComputerHost`,
+    /// and cancel all active turns across desktop, channels, and triggers.
+    pub fn emergency_stop(&self) {
+        self.parts.hub.enter_emergency_stop();
+        self.parts.computer.pause();
+        let session_tokens: Vec<CancellationToken> = self
+            .turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for token in session_tokens {
+            token.cancel();
+        }
+        let active_tokens: Vec<CancellationToken> = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for token in active_tokens {
+            token.cancel();
+        }
+        tracing::info!("desktop emergency stop activated");
+    }
+
+    /// Clear desktop emergency stop / viewer takeover pause and resume `ComputerHost`.
+    pub fn desktop_resume(&self) {
+        self.parts.hub.resume_desktop();
+        self.parts.computer.resume();
+        tracing::info!("desktop control resumed");
     }
 
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
@@ -461,6 +502,14 @@ impl Daemon {
                     }
                     None => Err(Failure::new("not_found", format!("Session {session} has no running turn."))),
                 }
+            }
+            Call::EmergencyStop => {
+                self.emergency_stop();
+                Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
+            }
+            Call::DesktopResume => {
+                self.desktop_resume();
+                Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
             }
 
             // A message from the socket is the desktop's, so it only reaches a turn the
@@ -770,6 +819,19 @@ impl Daemon {
         }
         let p = &self.parts;
         let _work = p.hub.track_work();
+        let active_id = self.next_turn_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let turn_cancel = closed.child_token();
+        self.active_turns.lock().unwrap_or_else(|p| p.into_inner()).insert(active_id, turn_cancel.clone());
+        struct ActiveTurnGuard<'a> {
+            daemon: &'a Daemon,
+            id: u64,
+        }
+        impl Drop for ActiveTurnGuard<'_> {
+            fn drop(&mut self) {
+                self.daemon.active_turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+            }
+        }
+        let _active_guard = ActiveTurnGuard { daemon: self, id: active_id };
         {
             // Asleep, or stopped: a question is reason enough to load it, and the client sees
             // the steps. Always asked, also with a model running: one that is being put to
@@ -791,8 +853,8 @@ impl Daemon {
                 Err(e) => return Err(Failure::new("model_down", format!("The model could not be loaded: {e:#}"))),
             }
         }
-        if closed.is_cancelled() {
-            return Err(Failure::new("cancelled", "The client disconnected before the turn started."));
+        if turn_cancel.is_cancelled() {
+            return Err(Failure::new("cancelled", "The turn was cancelled before it started."));
         }
         p.keeper.touch();
         let browser_owner = match &origin {
@@ -815,7 +877,7 @@ impl Daemon {
         // the same asking as this one.
         let follow = Follow { origin: origin.clone(), cwd: params.cwd.clone(), space: params.space.clone(), asking: params.asking };
 
-        let cancel = closed.child_token();
+        let cancel = turn_cancel.child_token();
         // Ensure hub busy state, switches, and turns registry are always released even if the
         // caller's future is dropped mid-turn (e.g. a connection timeout or disconnect).
         struct TurnCleanup<'a> {
@@ -825,8 +887,8 @@ impl Daemon {
         }
         impl Drop for TurnCleanup<'_> {
             fn drop(&mut self) {
+                self.cancel.cancel();
                 if let Some(session) = self.session.take() {
-                    self.cancel.cancel();
                     self.daemon.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&session);
                     self.daemon.parts.hub.end(&session);
                     self.daemon.parts.switches.end_turn(&session);

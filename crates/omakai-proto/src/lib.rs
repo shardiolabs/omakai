@@ -56,6 +56,11 @@ pub enum Call {
     },
     /// Stop the running turn of a session. -> `Reply::Ok`
     Cancel { session: String },
+    /// Immediately halt desktop automation: enter emergency stop, pause computer input,
+    /// and cancel all active turns until `DesktopResume`. -> `Reply::Status`
+    EmergencyStop,
+    /// Clear desktop emergency stop or pause and resume computer input. -> `Reply::Status`
+    DesktopResume,
     /// Hand a follow-up message to the running turn of a session, which reads it before its
     /// next step. -> `Reply::Ok`; `not_found` when no desktop turn is running there and
     /// `busy` when that turn already holds as many messages as it takes. Either way the
@@ -366,6 +371,8 @@ pub struct ErrorBody {
     pub message: String,
 }
 
+// `Status` stays inline to avoid breaking callers matching `Event::Status { status }`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -416,6 +423,8 @@ pub enum Event {
     Status { status: Status },
 }
 
+// `Status` stays inline to avoid breaking callers matching `Reply::Status { status }`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -539,6 +548,56 @@ pub struct Status {
     /// `Call::Status` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_prompt_tokens: Option<u32>,
+    /// True when desktop computer-use (`[computer] enabled = true`) is turned on.
+    #[serde(default)]
+    pub computer_enabled: bool,
+    /// True while desktop computer-use mutations are paused (pointer interference, takeover, or emergency stop).
+    #[serde(default)]
+    pub desktop_paused: bool,
+    /// True while an explicit emergency stop is active.
+    #[serde(default)]
+    pub desktop_emergency_stopped: bool,
+    /// Live desktop overlay state for the full-screen overlay and floating capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_overlay: Option<DesktopOverlay>,
+}
+
+/// One numbered marker drawn by the desktop overlay in normalized `0..1000` monitor coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayMarker {
+    pub index: u32,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub height: Option<f64>,
+}
+
+/// Live visual overlay state reported on [`Status`] while desktop automation is active or paused.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesktopOverlay {
+    /// `"acting"` | `"approval"` | `"show_me"` | `"paused"`
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub from_x: Option<f64>,
+    #[serde(default)]
+    pub from_y: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub markers: Vec<OverlayMarker>,
+    #[serde(default)]
+    pub hide_for_capture: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1121,5 +1180,80 @@ mod tests {
         let encoded = encode(&with_img);
         assert!(encoded.contains("\"images\""));
         assert_eq!(serde_json::from_str::<Request>(&encoded).unwrap(), with_img);
+    }
+
+    #[test]
+    fn emergency_stop_and_desktop_resume_work_across_versions() {
+        for (call, method) in [(Call::EmergencyStop, "emergency_stop"), (Call::DesktopResume, "desktop_resume")] {
+            let req = Request { id: 12, call: call.clone() };
+            let wire = serde_json::to_value(&req).unwrap();
+            assert_eq!(wire, serde_json::json!({"id": 12, "method": method}));
+            assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), req);
+        }
+
+        // An older daemon's status omits `computer_enabled`, `desktop_paused`, and
+        // `desktop_emergency_stopped`: all default to false.
+        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[]}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert!(!status.computer_enabled);
+        assert!(!status.desktop_paused);
+        assert!(!status.desktop_emergency_stopped);
+
+        // A new daemon's status round-trips these fields.
+        let stopped = Status { computer_enabled: true, desktop_paused: true, desktop_emergency_stopped: true, ..status };
+        let wire = serde_json::to_value(&stopped).unwrap();
+        assert_eq!(wire["computer_enabled"], true);
+        assert_eq!(wire["desktop_paused"], true);
+        assert_eq!(wire["desktop_emergency_stopped"], true);
+        assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), stopped);
+    }
+
+    #[test]
+    fn desktop_overlay_round_trips_and_stays_backward_compatible() {
+        // An older daemon's status omits `desktop_overlay`: it reads as None.
+        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[]}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert_eq!(status.desktop_overlay, None);
+        // When absent, `desktop_overlay` is omitted on the wire so older clients see the same shape.
+        assert!(serde_json::to_value(&status).unwrap().get("desktop_overlay").is_none());
+
+        // Minimal overlay and marker payloads deserialize with defaults for omitted optional fields.
+        let minimal_overlay: DesktopOverlay = serde_json::from_str(r#"{"mode":"paused"}"#).unwrap();
+        assert_eq!(
+            minimal_overlay,
+            DesktopOverlay {
+                mode: "paused".into(),
+                ..DesktopOverlay::default()
+            }
+        );
+        let minimal_marker: OverlayMarker = serde_json::from_str(r#"{"index":1,"x":250.5,"y":750.0}"#).unwrap();
+        assert_eq!(
+            minimal_marker,
+            OverlayMarker { index: 1, x: 250.5, y: 750.0, width: None, height: None }
+        );
+
+        // Full overlay with markers and coordinates round-trips cleanly inside Status.
+        let overlay = DesktopOverlay {
+            mode: "approval".into(),
+            x: Some(512.0),
+            y: Some(384.5),
+            from_x: Some(120.0),
+            from_y: Some(200.0),
+            label: Some("Click Save".into()),
+            app: Some("firefox".into()),
+            approval_id: Some("a42".into()),
+            markers: vec![
+                OverlayMarker { index: 1, x: 100.0, y: 200.0, width: Some(80.0), height: Some(24.0) },
+                OverlayMarker { index: 2, x: 512.0, y: 384.5, width: None, height: None },
+            ],
+            hide_for_capture: true,
+        };
+        let with_overlay = Status { desktop_overlay: Some(overlay.clone()), ..status };
+        let wire = serde_json::to_value(&with_overlay).unwrap();
+        assert_eq!(wire["desktop_overlay"]["mode"], "approval");
+        assert_eq!(wire["desktop_overlay"]["approval_id"], "a42");
+        assert_eq!(wire["desktop_overlay"]["hide_for_capture"], true);
+        assert_eq!(wire["desktop_overlay"]["markers"][0]["width"], 80.0);
+        assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), with_overlay);
     }
 }
