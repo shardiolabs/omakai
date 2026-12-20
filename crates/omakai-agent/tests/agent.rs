@@ -4809,3 +4809,433 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
     let retained_ids: Vec<&str> = retained.iter().map(|e| e.call_id.as_str()).collect();
     assert_eq!(retained_ids, vec!["cap-4", "cap-3", "cap-2"]);
 }
+
+#[tokio::test]
+async fn max_tool_calls_refuses_calls_past_budget_without_running_or_asking() {
+    let mut config = Config::default();
+    config.agent.max_tool_calls = 2;
+    let h = harness(Opts { config, decisions: vec![Decision::Allow], ..Default::default() });
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c1", "omarchy", r#"{"command":"theme current"}"#),
+            ("c2", "find_tools", r#"{"query":"github"}"#),
+            ("c3", "omarchy", r#"{"command":"set nord"}"#),
+        ]),
+        Step::Calls(vec![("c4", "omarchy", r#"{"command":"theme list"}"#)]),
+        Step::Say("Finished with what I had."),
+    ]);
+
+    let turn = h.turn(None, "check and change").await;
+    assert_eq!(turn.stopped, StopReason::Done);
+    assert_eq!(turn.text, "Finished with what I had.");
+    assert_eq!(h.omarchy.calls().len(), 1, "only the first omarchy call should have executed");
+    assert!(h.approver.seen().is_empty(), "budget refusal must happen before asking for approval");
+
+    let reqs = h.model.requests();
+    let results = tool_results(&reqs[2]);
+    assert_eq!(results.len(), 4);
+    assert!(results[2].contains("tool call budget (2)"), "got: {}", results[2]);
+    assert!(results[3].contains("tool call budget (2)"), "got: {}", results[3]);
+}
+
+#[tokio::test]
+async fn max_mutations_counts_only_executed_mutations_and_keeps_read_only_working() {
+    let mut config = Config::default();
+    config.agent.max_mutations = 1;
+    // First `set` is denied by the user (must not consume mutation budget);
+    // second `set` is allowed and executes (consumes the 1 mutation budget);
+    // third `set` is refused by the mutation budget without asking the user;
+    // a read-only call after that still executes cleanly.
+    let h = harness(Opts { config, decisions: vec![Decision::Deny, Decision::Allow], ..Default::default() });
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c1", "omarchy", r#"{"command":"theme current"}"#),
+            ("c2", "omarchy", r#"{"command":"rm everything"}"#),
+            ("c3", "omarchy", r#"{"command":"set one"}"#),
+            ("c4", "omarchy", r#"{"command":"set two"}"#),
+            ("c5", "omarchy", r#"{"command":"set three"}"#),
+            ("c6", "omarchy", r#"{"command":"theme list"}"#),
+        ]),
+        Step::Say("Done within mutation budget."),
+    ]);
+
+    let turn = h.turn(None, "apply changes").await;
+    assert_eq!(turn.stopped, StopReason::Done);
+    // Executed: c1 (read-only), c4 (mutation #1), c6 (read-only).
+    assert_eq!(h.omarchy.calls().len(), 3);
+    assert_eq!(h.omarchy.calls()[0]["command"], "theme current");
+    assert_eq!(h.omarchy.calls()[1]["command"], "set two");
+    assert_eq!(h.omarchy.calls()[2]["command"], "theme list");
+    // Only c3 and c4 asked the approver; c2 was policy-denied and c5 hit mutation budget before asking.
+    assert_eq!(h.approver.seen().len(), 2);
+
+    let reqs = h.model.requests();
+    let results = tool_results(&reqs[1]);
+    assert!(results[1].contains("Refused:"), "policy Deny must stay a policy refusal: {}", results[1]);
+    assert!(results[2].contains("user denied"), "c3 was user-denied: {}", results[2]);
+    assert_eq!(results[3], "theme is nord");
+    assert!(results[4].contains("mutating action budget (1)"), "c5 hit mutation budget: {}", results[4]);
+    assert_eq!(results[5], "theme is nord", "read-only call still succeeds after mutation budget is reached");
+}
+
+#[tokio::test]
+async fn max_active_secs_excludes_human_approval_wait_time() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Approval;
+    use omakai_core::Approver;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct SlowApprover {
+        delay: Duration,
+        seen: Mutex<Vec<Approval>>,
+    }
+
+    #[async_trait]
+    impl Approver for SlowApprover {
+        async fn request(&self, approval: Approval) -> Decision {
+            self.seen.lock().unwrap().push(approval);
+            tokio::time::sleep(self.delay).await;
+            Decision::Allow
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let mut config = Config::default();
+    config.agent.max_active_secs = 1;
+    let omarchy = FakeTool::new("omarchy", "Run an Omarchy command.", "switched to nord");
+    // Human waits longer than `max_active_secs` (1s) before clicking Allow.
+    let approver = Arc::new(SlowApprover { delay: Duration::from_millis(1200), seen: Mutex::default() });
+    let agent = Agent::new(AgentDeps {
+        config,
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![omarchy.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("Theme switched."),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "switch theme".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("waiting on human approval must not trip max_active_secs");
+
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Theme switched.");
+    assert_eq!(approver.seen.lock().unwrap().len(), 1);
+    assert_eq!(omarchy.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn max_active_secs_stops_active_overrun_cleanly_and_keeps_session_usable() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct SlowTool {
+        delay: Duration,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".into(),
+                description: "Takes a while.".into(),
+                parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("slow")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            tokio::time::sleep(self.delay).await;
+            ToolOutput::ok("finished")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let mut config = Config::default();
+    config.agent.max_active_secs = 1;
+    let slow = Arc::new(SlowTool { delay: Duration::from_millis(1150), calls: Mutex::default() });
+    let agent = Agent::new(AgentDeps {
+        config,
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![slow.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Two calls in one step: c1 consumes >1s active time, so c2 must not run and the turn stops cleanly.
+    model.push(vec![
+        Step::Calls(vec![("c1", "slow", r#"{"n":1}"#), ("c2", "slow", r#"{"n":2}"#)]),
+        Step::Say("Still usable."),
+    ]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let collector = tokio::spawn(async move {
+        let mut session = None;
+        while let Some(ev) = rx.recv().await {
+            if let Event::Session { session: s } = ev {
+                session = Some(s);
+            }
+        }
+        session
+    });
+    let err = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "do slow work".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("active time overrun must stop the turn");
+    let session = collector.await.unwrap().expect("session event emitted");
+    assert!(format!("{err:#}").contains("active execution time budget (1s)"), "got: {err:#}");
+    assert_eq!(slow.calls.lock().unwrap().len(), 1, "second call must not execute once active time is exhausted");
+
+    // Stored history ends cleanly with an assistant closing note and every tool call has a result.
+    let history = store.messages(&session, 0).unwrap();
+    assert_eq!(history.last().unwrap().1.role, omakai_core::Role::Assistant);
+    assert!(history.last().unwrap().1.content.contains("active execution time budget"));
+
+    // Follow-up turn on the same session succeeds cleanly.
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(session),
+                text: "continue".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Still usable.");
+}
+
+#[tokio::test]
+async fn repeat_failure_circuit_breaker_trips_respects_args_and_resets_on_success() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedTool {
+        outcomes: Mutex<VecDeque<ToolOutput>>,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl Tool for ScriptedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "flaky".into(),
+                description: "Sometimes fails.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            RiskDecision::read_only(format!("flaky {args}"))
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            self.outcomes.lock().unwrap().pop_front().unwrap_or_else(|| ToolOutput::ok("ok"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let flaky = Arc::new(ScriptedTool {
+        outcomes: Mutex::new(VecDeque::from([
+            // First 2 failures of {a:1,b:2}, then 1 success -> resets counter to 0!
+            ToolOutput::error("err 1"),
+            ToolOutput::error("err 2"),
+            ToolOutput::ok("recovered"),
+            // Next 3 consecutive failures of {a:1,b:2} (including reordered keys {b:2,a:1}) -> trips breaker!
+            ToolOutput::error("err 3"),
+            ToolOutput::error("err 4"),
+            ToolOutput::error("err 5"),
+            // Different args {a:2,b:2} must still run!
+            ToolOutput::ok("other args worked"),
+        ])),
+        calls: Mutex::default(),
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(), // default max_repeat_failures = 3
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![flaky.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    model.push(vec![
+        Step::Calls(vec![
+            ("c1", "flaky", r#"{"a":1,"b":2}"#),
+            ("c2", "flaky", r#"{"b":2,"a":1}"#),
+            ("c3", "flaky", r#"{"a":1,"b":2}"#), // succeeds -> resets consecutive failure count!
+            ("c4", "flaky", r#"{"a":1,"b":2}"#), // fail 1
+            ("c5", "flaky", r#"{"b":2,"a":1}"#), // fail 2 (canonical key matches!)
+            ("c6", "flaky", r#"{"a":1,"b":2}"#), // fail 3
+            ("c7", "flaky", r#"{"b":2,"a":1}"#), // 4th consecutive identical attempt -> short-circuited!
+            ("c8", "flaky", r#"{"a":2,"b":2}"#), // different args -> still runs!
+        ]),
+        Step::Say("Handled blocker."),
+    ]);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "try flaky".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Handled blocker.");
+    // c1..=c6 ran (6 times), c7 was short-circuited, c8 ran -> total 7 actual tool executions.
+    assert_eq!(flaky.calls.lock().unwrap().len(), 7);
+
+    let reqs = model.requests();
+    let results = tool_results(&reqs[1]);
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[2], "recovered");
+    assert!(results[6].contains("already failed 3 times in a row"), "got: {}", results[6]);
+    assert_eq!(results[7], "other args worked");
+
+    // Zero disables the repeat-failure circuit breaker.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(Store::open(&dir2.path().join("omakai.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let flaky2 = Arc::new(ScriptedTool {
+        outcomes: Mutex::new(VecDeque::from([
+            ToolOutput::error("e1"),
+            ToolOutput::error("e2"),
+            ToolOutput::error("e3"),
+            ToolOutput::error("e4"),
+        ])),
+        calls: Mutex::default(),
+    });
+    let mut cfg = Config::default();
+    cfg.agent.max_repeat_failures = 0;
+    let agent2 = Agent::new(AgentDeps {
+        config: cfg,
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![flaky2.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+    model2.push(vec![
+        Step::Calls(vec![
+            ("c1", "flaky", r#"{"a":1}"#),
+            ("c2", "flaky", r#"{"a":1}"#),
+            ("c3", "flaky", r#"{"a":1}"#),
+            ("c4", "flaky", r#"{"a":1}"#),
+        ]),
+        Step::Say("All four ran."),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent2
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "retry freely".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flaky2.calls.lock().unwrap().len(), 4);
+}
