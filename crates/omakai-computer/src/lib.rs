@@ -14,7 +14,8 @@ pub mod wayland;
 
 pub use a11y::{
     A11yBackend, A11yElement, A11ySnapshot, AtSpi2Backend, MAX_A11Y_DEPTH, MAX_A11Y_NODES,
-    element_within_window, normalize_a11y_coords, sanitize_snapshot_for_window,
+    MAX_COLLECTED_A11Y_NODES, SnapshotViewOptions, element_within_window, normalize_a11y_coords,
+    sanitize_snapshot_for_window,
 };
 pub use capture::{
     CROP_OUTPUT_SIZE, CaptureRect, CapturedFrame, CapturedScreen, DEFAULT_CROP_QUALITY,

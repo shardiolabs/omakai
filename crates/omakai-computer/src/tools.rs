@@ -1,8 +1,9 @@
 //! Deferred `computer__*` tools, [`OverlaySink`], and [`ComputerHost`] (`ToolProvider`).
 
 use crate::a11y::{
-    A11yBackend, A11yElement, A11ySnapshot, AtSpi2Backend, element_center_to_abs,
-    element_within_window, format_snapshot_for_model, sanitize_snapshot_for_window,
+    A11yBackend, A11yElement, A11ySnapshot, AtSpi2Backend, MAX_A11Y_NODES, SnapshotViewOptions,
+    element_center_to_abs, element_within_window, format_snapshot_view,
+    sanitize_snapshot_for_window,
 };
 use crate::capture::{
     self, CaptureRect, CapturedFrame, CapturedScreen, DEFAULT_CROP_QUALITY,
@@ -13,10 +14,10 @@ use crate::capture::{
 };
 use crate::keyboard::{self, KeyCombo, parse_key_combo, validate_type_text};
 use crate::preflight::{
-    MAX_OBSERVED_SESSIONS, MonitorLayoutEntry, PendingPin, PreflightBaseline, SessionObservation,
-    insert_bounded, monitor_layout, terminal_text_deny_reason, verify_focus_preflight,
-    verify_keyboard_preflight, verify_live_terminal_guard, verify_pointer_coords_preflight,
-    verify_ref_preflight,
+    MAX_OBSERVED_SESSIONS, MonitorLayoutEntry, ObservedWindow, PendingPin, PreflightBaseline,
+    SessionObservation, insert_bounded, monitor_layout, terminal_text_deny_reason,
+    verify_focus_preflight, verify_keyboard_preflight, verify_live_terminal_guard,
+    verify_pointer_coords_preflight, verify_ref_preflight,
 };
 use crate::wayland::{
     self, AbsPoint, CursorSampler, INTERFERENCE_ERROR_MSG, InterferenceGuard, MouseButton,
@@ -1415,23 +1416,20 @@ impl ComputerHost {
         let before_addr = before.map(|w| w.address.as_str());
         let after_win = after_state.active_window.as_ref();
         let after_addr = after_win.map(|w| w.address.as_str());
-        let focus_changed = match (before_addr, after_addr) {
-            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
-            (None, None) => false,
-            _ => true,
-        };
+        let focus_changed = active_address_changed(before_addr, after_addr);
+        format_active_window_delta(after_win, focus_changed)
+    }
 
-        match after_win {
-            Some(w) => {
-                let title = clean_single_line(&w.title, 80);
-                format!(
-                    "\n[delta] active_window: class={} title={:?} focus_changed={focus_changed}",
-                    if w.class.is_empty() { "unknown" } else { w.class.as_str() },
-                    title
-                )
-            }
-            None => format!("\n[delta] active_window: none focus_changed={focus_changed}"),
+    fn paused_error(&self) -> Option<ToolOutput> {
+        if !self.is_paused() {
+            return None;
         }
+        if self.inner.interference_triggered.load(Ordering::SeqCst) {
+            return Some(ToolOutput::error(INTERFERENCE_ERROR_MSG));
+        }
+        Some(ToolOutput::error(
+            "Desktop control is paused by the user. Wait until they resume control before sending input.",
+        ))
     }
 
     fn check_mutating_gate(&self, ctx: &ToolCtx) -> Option<ToolOutput> {
@@ -1448,13 +1446,8 @@ impl ComputerHost {
         if ctx.cancel.is_cancelled() {
             return Some(ToolOutput::error("Cancelled."));
         }
-        if self.is_paused() {
-            if self.inner.interference_triggered.load(Ordering::SeqCst) {
-                return Some(ToolOutput::error(INTERFERENCE_ERROR_MSG));
-            }
-            return Some(ToolOutput::error(
-                "Desktop control is paused by the user. Wait until they resume control before sending input.",
-            ));
+        if let Some(paused) = self.paused_error() {
+            return Some(paused);
         }
         if self.is_approval_pending() {
             return Some(ToolOutput::error(APPROVAL_PENDING_ERROR_MSG));
@@ -1517,6 +1510,39 @@ fn element_center_normalized(
     let norm_w = (elem.width / mw * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
     let norm_h = (elem.height / mh * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
     Some((norm_x, norm_y, norm_w, norm_h, mon.name.clone()))
+}
+
+fn active_address_changed(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn format_active_window_delta(after_win: Option<&WindowInfo>, focus_changed: bool) -> String {
+    match after_win {
+        Some(w) => {
+            let title = clean_single_line(&w.title, 80);
+            format!(
+                "\n[delta] active_window: class={} title={:?} focus_changed={focus_changed}",
+                if w.class.is_empty() { "unknown" } else { w.class.as_str() },
+                title
+            )
+        }
+        None => format!("\n[delta] active_window: none focus_changed={focus_changed}"),
+    }
+}
+
+fn optional_nonempty_str<'a>(args: &'a Value, key: &str) -> std::result::Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| format!("`{key}` must be a string."))?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Ok(None) } else { Ok(Some(trimmed)) }
+        }
+    }
 }
 
 fn clean_single_line(s: &str, max_chars: usize) -> String {
@@ -1914,34 +1940,138 @@ impl Tool for CropTool {
 
 struct SnapshotTool(ComputerHost);
 
+struct SnapshotArgs {
+    query: Option<String>,
+    offset: usize,
+    limit: usize,
+    cached: bool,
+}
+
+fn parse_snapshot_args(args: &Value) -> std::result::Result<SnapshotArgs, String> {
+    let query = optional_nonempty_str(args, "query")?.map(str::to_string);
+
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "`offset` must be a non-negative integer.".to_string())?;
+            usize::try_from(n).unwrap_or(usize::MAX)
+        }
+    };
+
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => MAX_A11Y_NODES,
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                (n.clamp(1, MAX_A11Y_NODES as u64)) as usize
+            } else if let Some(n) = v.as_i64() {
+                (n.clamp(1, MAX_A11Y_NODES as i64)) as usize
+            } else {
+                return Err(format!(
+                    "`limit` must be an integer between 1 and {MAX_A11Y_NODES}."
+                ));
+            }
+        }
+    };
+
+    let cached = match args.get("cached") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| "`cached` must be a boolean.".to_string())?,
+    };
+
+    Ok(SnapshotArgs { query, offset, limit, cached })
+}
+
 #[async_trait]
 impl Tool for SnapshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer__snapshot".into(),
-            description: "Read a bounded, read-only AT-SPI2 accessibility tree snapshot of the active window and return clickable element refs for computer__click/move/scroll/type. Sensitive password/secret fields are scrubbed.".into(),
+            description: "Read a bounded, read-only AT-SPI2 accessibility tree snapshot of the active window and return clickable element refs for computer__click/move/scroll/type. Supports optional `query`, `offset`, `limit` (1..=120), and `cached: true` pagination over the cached sanitized tree. Sensitive password/secret fields are scrubbed.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter matched against element role or label."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based starting index into matching elements (default 0)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_A11Y_NODES,
+                        "description": "Maximum elements to return in this page (clamped 1..=120, default 120)."
+                    },
+                    "cached": {
+                        "type": "boolean",
+                        "description": "If true, filter/paginate the session's cached sanitized snapshot when the active window has not changed, without re-querying AT-SPI2 (default false)."
+                    }
+                },
                 "additionalProperties": false
             }),
         }
     }
 
-    fn risk(&self, _args: &Value) -> RiskDecision {
-        RiskDecision::read_only("computer snapshot")
+    fn risk(&self, args: &Value) -> RiskDecision {
+        let mut details = Vec::new();
+        if let Ok(Some(q)) = optional_nonempty_str(args, "query") {
+            details.push(format!("query={:?}", excerpt(q, 40)));
+        }
+        if let Some(off) = args.get("offset").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            details.push(format!("offset={off}"));
+        }
+        if args.get("cached").and_then(|v| v.as_bool()).unwrap_or(false) {
+            details.push("cached".into());
+        }
+        if details.is_empty() {
+            RiskDecision::read_only("computer snapshot")
+        } else {
+            RiskDecision::read_only(format!("computer snapshot ({})", details.join(", ")))
+        }
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
         Some(true)
     }
 
-    async fn call(&self, _args: Value, ctx: &ToolCtx) -> ToolOutput {
+    async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error("Cancelled.");
         }
+        let parsed = match parse_snapshot_args(&args) {
+            Ok(a) => a,
+            Err(e) => return ToolOutput::error(e),
+        };
         let state = self.0.backend().desktop_state().await.ok();
         let active_window = state.as_ref().and_then(|s| s.active_window.as_ref());
+
+        if parsed.cached
+            && let Some(live_addr) = active_window.map(|w| w.address.as_str()).filter(|s| !s.is_empty())
+            && let Some(cached_snap) = self
+                .0
+                .session_observation(&ctx.session)
+                .and_then(|o| o.last_snapshot)
+            && !cached_snap.window_address.is_empty()
+            && cached_snap.window_address.eq_ignore_ascii_case(live_addr)
+        {
+            if let Some(ref st) = state {
+                self.0.record_observation(&ctx.session, st);
+            }
+            let opts = SnapshotViewOptions {
+                query: parsed.query.as_deref(),
+                offset: parsed.offset,
+                limit: parsed.limit,
+                from_cache: true,
+            };
+            let text = format_snapshot_view(&cached_snap, active_window, &opts);
+            return ToolOutput::untrusted(text);
+        }
+
         let raw_snap = match self.0.a11y_backend().snapshot(active_window).await {
             Ok(s) => s,
             Err(e) => {
@@ -1954,7 +2084,13 @@ impl Tool for SnapshotTool {
             }
         };
         let clean = sanitize_snapshot_for_window(raw_snap, active_window, None);
-        let text = format_snapshot_for_model(&clean, active_window);
+        let opts = SnapshotViewOptions {
+            query: parsed.query.as_deref(),
+            offset: parsed.offset,
+            limit: parsed.limit,
+            from_cache: false,
+        };
+        let text = format_snapshot_view(&clean, active_window, &opts);
         self.0.store_snapshot(&ctx.session, state.as_ref(), clean);
         ToolOutput::untrusted(text)
     }
@@ -3429,6 +3565,95 @@ impl Tool for KeyTool {
 // 12. computer__wait
 // ---------------------------------------------------------------------------
 
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitCondition {
+    WindowChange,
+    WindowFocus,
+}
+
+impl WaitCondition {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowChange => "window_change",
+            Self::WindowFocus => "window_focus",
+        }
+    }
+}
+
+struct WaitArgs {
+    seconds: f64,
+    until: Option<WaitCondition>,
+    match_class: Option<String>,
+    match_title: Option<String>,
+}
+
+impl WaitArgs {
+    fn condition_summary(&self) -> String {
+        let Some(until) = self.until else {
+            return String::new();
+        };
+        let mut parts = vec![until.as_str().to_string()];
+        if let Some(ref c) = self.match_class {
+            parts.push(format!("class~={c:?}"));
+        }
+        if let Some(ref t) = self.match_title {
+            parts.push(format!("title~={t:?}"));
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowFingerprint {
+    address: String,
+    class: String,
+    title: String,
+}
+
+impl WindowFingerprint {
+    fn from_window(w: &WindowInfo) -> Self {
+        Self {
+            address: w.address.to_ascii_lowercase(),
+            class: w.class.to_ascii_lowercase(),
+            title: w.title.clone(),
+        }
+    }
+
+    fn from_observed(w: &ObservedWindow) -> Self {
+        Self {
+            address: w.address.to_ascii_lowercase(),
+            class: w.class.to_ascii_lowercase(),
+            title: w.title.clone(),
+        }
+    }
+}
+
+fn matches_window_filters(
+    win: Option<&WindowInfo>,
+    match_class: Option<&str>,
+    match_title: Option<&str>,
+) -> bool {
+    if match_class.is_none() && match_title.is_none() {
+        return true;
+    }
+    let Some(w) = win else {
+        return false;
+    };
+    if let Some(c) = match_class
+        && !w.class.to_lowercase().contains(&c.to_lowercase())
+    {
+        return false;
+    }
+    if let Some(t) = match_title
+        && !w.title.to_lowercase().contains(&t.to_lowercase())
+    {
+        return false;
+    }
+    true
+}
+
 struct WaitTool(ComputerHost);
 
 fn wait_seconds_arg(args: &Value) -> std::result::Result<f64, String> {
@@ -3442,16 +3667,51 @@ fn wait_seconds_arg(args: &Value) -> std::result::Result<f64, String> {
     Ok(val)
 }
 
+fn parse_wait_args(args: &Value) -> std::result::Result<WaitArgs, String> {
+    let seconds = wait_seconds_arg(args)?;
+    let until = match optional_nonempty_str(args, "until")? {
+        None => None,
+        Some("window_change") => Some(WaitCondition::WindowChange),
+        Some("window_focus") => Some(WaitCondition::WindowFocus),
+        Some(other) => {
+            return Err(format!(
+                "Invalid `until` {other:?}: expected \"window_change\" or \"window_focus\"."
+            ));
+        }
+    };
+    let match_class = optional_nonempty_str(args, "match_class")?.map(str::to_string);
+    let match_title = optional_nonempty_str(args, "match_title")?.map(str::to_string);
+
+    if until.is_none() && (match_class.is_some() || match_title.is_some()) {
+        return Err(
+            "`match_class` and `match_title` require `until` (\"window_change\" or \"window_focus\")."
+                .into(),
+        );
+    }
+    if until == Some(WaitCondition::WindowFocus) && match_class.is_none() && match_title.is_none() {
+        return Err("`until: \"window_focus\"` requires `match_class` or `match_title`.".into());
+    }
+
+    Ok(WaitArgs { seconds, until, match_class, match_title })
+}
+
 #[async_trait]
 impl Tool for WaitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer__wait".into(),
-            description: "Wait briefly (0.1 to 30 seconds, default 2) for a page or app to finish loading before taking the next screenshot. Read-only and never asks for approval.".into(),
+            description: "Wait (0.1 to 30 seconds, default 2) for a page or app to finish loading, or poll until a window condition holds (`until: \"window_change\" | \"window_focus\"`, optionally filtered by `match_class` / `match_title`) and return early. Read-only and never asks for approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "seconds": { "type": "number", "description": "Seconds to wait (0.1 to 30, default 2)." }
+                    "seconds": { "type": "number", "description": "Fixed sleep duration, or maximum seconds to wait when `until` is set (0.1 to 30, default 2)." },
+                    "until": {
+                        "type": "string",
+                        "enum": ["window_change", "window_focus"],
+                        "description": "Optional early-return condition: \"window_change\" returns when the active window (address, class, or title) changes; \"window_focus\" returns when the active window matches `match_class` and/or `match_title`."
+                    },
+                    "match_class": { "type": "string", "description": "Optional case-insensitive substring that the active window class must contain (used with `until`)." },
+                    "match_title": { "type": "string", "description": "Optional case-insensitive substring that the active window title must contain (used with `until`)." }
                 },
                 "additionalProperties": false
             }),
@@ -3460,6 +3720,9 @@ impl Tool for WaitTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         let secs = wait_seconds_arg(args).unwrap_or(2.0);
+        if let Ok(Some(until)) = optional_nonempty_str(args, "until") {
+            return RiskDecision::read_only(format!("computer wait (up to {secs:.1}s, {until})"));
+        }
         RiskDecision::read_only(format!("computer wait ({secs:.1}s)"))
     }
 
@@ -3471,18 +3734,132 @@ impl Tool for WaitTool {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error("Cancelled.");
         }
-        let secs = match wait_seconds_arg(&args) {
-            Ok(s) => s,
+        let parsed = match parse_wait_args(&args) {
+            Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
+        let secs = parsed.seconds;
+
+        let Some(cond) = parsed.until else {
+            if self.0.dry_run() {
+                return ToolOutput::ok(format!("[dry_run] Would wait {secs:.1}s."));
+            }
+            return tokio::select! {
+                _ = ctx.cancel.cancelled() => ToolOutput::error("Cancelled."),
+                _ = tokio::time::sleep(Duration::from_secs_f64(secs)) => {
+                    self.0.invalidate_retained_frame(&ctx.session);
+                    ToolOutput::ok(format!("Waited {secs:.1}s."))
+                }
+            };
+        };
+
+        let cond_desc = parsed.condition_summary();
         if self.0.dry_run() {
-            return ToolOutput::ok(format!("[dry_run] Would wait {secs:.1}s."));
+            return ToolOutput::ok(format!(
+                "[dry_run] Would wait up to {secs:.1}s until {cond_desc}."
+            ));
         }
-        tokio::select! {
-            _ = ctx.cancel.cancelled() => ToolOutput::error("Cancelled."),
-            _ = tokio::time::sleep(std::time::Duration::from_secs_f64(secs)) => {
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs_f64(secs);
+        let mut baseline: Option<Option<WindowFingerprint>> = self
+            .0
+            .session_observation(&ctx.session)
+            .map(|o| o.active_window.as_ref().map(WindowFingerprint::from_observed));
+
+        loop {
+            let notified = self.0.inner.pause_notify.notified();
+            tokio::pin!(notified);
+            if ctx.cancel.is_cancelled() {
+                return ToolOutput::error("Cancelled.");
+            }
+            if let Some(paused) = self.0.paused_error() {
+                return paused;
+            }
+
+            let state = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return ToolOutput::error("Cancelled."),
+                _ = &mut notified => {
+                    if let Some(paused) = self.0.paused_error() {
+                        return paused;
+                    }
+                    continue;
+                }
+                res = self.0.backend().desktop_state() => match res {
+                    Ok(s) => s,
+                    Err(e) => return ToolOutput::error(format!("Could not read desktop state: {e:#}")),
+                }
+            };
+
+            let live_fp = state.active_window.as_ref().map(WindowFingerprint::from_window);
+            if baseline.is_none() {
+                baseline = Some(live_fp.clone());
+            }
+
+            let matched = match cond {
+                WaitCondition::WindowChange => {
+                    let changed = baseline.as_ref().is_some_and(|b| b != &live_fp);
+                    changed
+                        && matches_window_filters(
+                            state.active_window.as_ref(),
+                            parsed.match_class.as_deref(),
+                            parsed.match_title.as_deref(),
+                        )
+                }
+                WaitCondition::WindowFocus => matches_window_filters(
+                    state.active_window.as_ref(),
+                    parsed.match_class.as_deref(),
+                    parsed.match_title.as_deref(),
+                ),
+            };
+
+            let baseline_addr = baseline
+                .as_ref()
+                .and_then(|opt| opt.as_ref())
+                .map(|fp| fp.address.as_str());
+            let live_addr = state.active_window.as_ref().map(|w| w.address.as_str());
+            let focus_changed = active_address_changed(baseline_addr, live_addr);
+
+            if matched {
                 self.0.invalidate_retained_frame(&ctx.session);
-                ToolOutput::ok(format!("Waited {secs:.1}s."))
+                self.0.record_observation(&ctx.session, &state);
+                let delta = format_active_window_delta(state.active_window.as_ref(), focus_changed);
+                return ToolOutput::untrusted(format!(
+                    "Condition met ({cond_desc}) after {:.2}s.{delta}",
+                    started.elapsed().as_secs_f64()
+                ));
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.0.invalidate_retained_frame(&ctx.session);
+                self.0.record_observation(&ctx.session, &state);
+                let delta = format_active_window_delta(state.active_window.as_ref(), focus_changed);
+                return ToolOutput::untrusted(format!(
+                    "Timed out after {:.1}s waiting for {cond_desc}.{delta}",
+                    started.elapsed().as_secs_f64()
+                ));
+            }
+
+            let sleep_for = WAIT_POLL_INTERVAL.min(remaining);
+            let notified_sleep = self.0.inner.pause_notify.notified();
+            tokio::pin!(notified_sleep);
+            if ctx.cancel.is_cancelled() {
+                return ToolOutput::error("Cancelled.");
+            }
+            if let Some(paused) = self.0.paused_error() {
+                return paused;
+            }
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return ToolOutput::error("Cancelled."),
+                _ = &mut notified_sleep => {
+                    if let Some(paused) = self.0.paused_error() {
+                        return paused;
+                    }
+                }
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     }

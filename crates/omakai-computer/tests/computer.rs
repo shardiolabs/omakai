@@ -2469,3 +2469,299 @@ async fn retained_frame_cache_is_isolated_per_session_and_lru_bounded_globally()
         );
     }
 }
+
+struct CountingFakeA11y {
+    calls: AtomicUsize,
+    elements: Mutex<Vec<A11yElement>>,
+}
+
+impl CountingFakeA11y {
+    fn new(elements: Vec<A11yElement>) -> Self {
+        Self { calls: AtomicUsize::new(0), elements: Mutex::new(elements) }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl A11yBackend for CountingFakeA11y {
+    async fn snapshot(&self, active_window: Option<&WindowInfo>) -> Result<A11ySnapshot> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let addr = active_window.map(|w| w.address.clone()).unwrap_or_default();
+        Ok(A11ySnapshot {
+            window_address: addr,
+            app_name: active_window
+                .map(|w| w.class.clone())
+                .unwrap_or_else(|| "DenseApp".into()),
+            elements: self.elements.lock().unwrap().clone(),
+            truncated: false,
+            note: None,
+            coords_normalized: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn wait_until_window_change_focus_timeout_and_cancellation() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+    let wait = find(&tools, "computer__wait");
+    let ty = find(&tools, "computer__type");
+
+    // Validation errors for malformed conditional wait arguments.
+    assert!(wait.call(json!({"until": "bogus"}), &ctx()).await.is_error);
+    assert!(wait.call(json!({"until": "window_focus"}), &ctx()).await.is_error);
+    assert!(wait.call(json!({"match_class": "Firefox"}), &ctx()).await.is_error);
+
+    // Fixed sleep remains trusted and backward compatible.
+    let plain = wait.call(json!({"seconds": 0.1}), &ctx()).await;
+    assert!(!plain.is_error, "{}", plain.content);
+    assert!(!plain.untrusted, "plain fixed sleep must stay trusted");
+    assert_eq!(plain.content, "Waited 0.1s.");
+
+    // 1. until: "window_change" returns early when focus switches and updates session observation.
+    let backend_bg = backend.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend_bg.set_active(Some(firefox_window(true)));
+    });
+    let started = Instant::now();
+    let changed = wait
+        .call(json!({"seconds": 3.0, "until": "window_change"}), &ctx())
+        .await;
+    let elapsed = started.elapsed();
+    assert!(!changed.is_error, "{}", changed.content);
+    assert!(changed.untrusted, "conditional wait returning live window titles must be untrusted");
+    assert!(elapsed < Duration::from_millis(600), "expected early return, took {elapsed:?}");
+    assert!(changed.content.contains("Condition met (window_change)"), "{}", changed.content);
+    assert!(changed.content.contains("[delta] active_window: class=Firefox"), "{}", changed.content);
+    assert!(changed.content.contains("focus_changed=true"), "{}", changed.content);
+
+    // Session observation was updated by computer__wait, so typing into Firefox succeeds immediately.
+    let typed = ty.call(json!({"text": "hello"}), &ctx()).await;
+    assert!(!typed.is_error, "wait must update session observation: {}", typed.content);
+
+    // 2. until: "window_change" with match_class + match_title ignores intermediate windows and
+    //    returns early only when the matching window appears.
+    let backend_bg2 = backend.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Intermediate unrelated window (does not match match_class="code").
+        backend_bg2.set_active(Some(alacritty_window(true)));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        backend_bg2.set_active(Some(WindowInfo {
+            address: "0x11223344".into(),
+            class: "Code".into(),
+            title: "omakai - Visual Studio Code".into(),
+            workspace: "1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            focused: true,
+            floating: false,
+        }));
+    });
+    let started2 = Instant::now();
+    let filtered = wait
+        .call(
+            json!({
+                "seconds": 3.0,
+                "until": "window_change",
+                "match_class": "code",
+                "match_title": "visual studio"
+            }),
+            &ctx(),
+        )
+        .await;
+    assert!(!filtered.is_error, "{}", filtered.content);
+    assert!(filtered.untrusted);
+    assert!(started2.elapsed() < Duration::from_millis(700), "took {:?}", started2.elapsed());
+    assert!(filtered.content.contains("class=Code"), "{}", filtered.content);
+    assert!(filtered.content.contains("focus_changed=true"), "{}", filtered.content);
+
+    // 3. until: "window_focus" returns immediately when active window already matches.
+    let started3 = Instant::now();
+    let already = wait
+        .call(
+            json!({"seconds": 3.0, "until": "window_focus", "match_class": "CODE", "match_title": "omakai"}),
+            &ctx(),
+        )
+        .await;
+    assert!(!already.is_error, "{}", already.content);
+    assert!(already.untrusted);
+    assert!(started3.elapsed() < Duration::from_millis(150), "took {:?}", started3.elapsed());
+    assert!(already.content.contains("Condition met (window_focus"), "{}", already.content);
+
+    // 4. Timeout cleanly when condition never holds.
+    let timed_out = wait
+        .call(json!({"seconds": 0.2, "until": "window_change"}), &ctx())
+        .await;
+    assert!(!timed_out.is_error, "{}", timed_out.content);
+    assert!(timed_out.untrusted);
+    assert!(timed_out.content.contains("Timed out"), "{}", timed_out.content);
+    assert!(timed_out.content.contains("[delta] active_window: class=Code"), "{}", timed_out.content);
+    assert!(timed_out.content.contains("focus_changed=false"), "{}", timed_out.content);
+
+    // 5. Aborts immediately on turn cancellation.
+    let cancel_ctx = ctx();
+    let token = cancel_ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        token.cancel();
+    });
+    let cancel_started = Instant::now();
+    let cancelled = wait
+        .call(json!({"seconds": 5.0, "until": "window_change"}), &cancel_ctx)
+        .await;
+    assert!(cancelled.is_error, "cancelled wait must error: {}", cancelled.content);
+    assert!(cancelled.content.contains("Cancelled"), "{}", cancelled.content);
+    assert!(cancel_started.elapsed() < Duration::from_millis(250), "took {:?}", cancel_started.elapsed());
+
+    // 6. Aborts immediately when ComputerHost::pause() fires during polling.
+    let host_bg = host.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        host_bg.pause();
+    });
+    let pause_started = Instant::now();
+    let paused = wait
+        .call(json!({"seconds": 5.0, "until": "window_change"}), &ctx())
+        .await;
+    assert!(paused.is_error, "paused wait must abort: {}", paused.content);
+    assert!(paused.content.contains("paused"), "{}", paused.content);
+    assert!(pause_started.elapsed() < Duration::from_millis(250), "took {:?}", pause_started.elapsed());
+    host.resume();
+}
+
+#[tokio::test]
+async fn snapshot_pagination_filtering_cache_reuse_stable_refs_and_secret_scrubbing() {
+    let backend = Arc::new(FakeBackend::default());
+    backend.set_active(Some(firefox_window(true)));
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+
+    // Build a dense 210-element UI tree with sensitive nodes placed past index 120 as well.
+    let mut elements = Vec::new();
+    for i in 1..=210_u32 {
+        let (role, label, x, y) = match i {
+            150 => ("password-text", "Account Password".to_string(), 700.0, 200.0),
+            151 => ("entry", "API Secret Token".to_string(), 700.0, 240.0),
+            185 => ("push button", "Export Diagnostics".to_string(), 800.0, 300.0),
+            _ if i % 15 == 0 => ("check box", format!("Option {i}"), 700.0, 100.0),
+            _ => ("push button", format!("Action {i}"), 700.0, 100.0),
+        };
+        elements.push(A11yElement {
+            r#ref: i,
+            role: role.into(),
+            label,
+            x,
+            y,
+            width: 80.0,
+            height: 40.0,
+            window_address: "0xfeedface".into(),
+        });
+    }
+    let a11y = Arc::new(CountingFakeA11y::new(elements));
+    host.with_a11y_backend(a11y.clone());
+
+    let tools = host.clone().tools().await;
+    let snap = find(&tools, "computer__snapshot");
+    let click = find(&tools, "computer__click");
+
+    // Validation errors on bad argument types.
+    assert!(snap.call(json!({"offset": -1}), &ctx()).await.is_error);
+    assert!(snap.call(json!({"limit": "ten"}), &ctx()).await.is_error);
+    assert!(snap.call(json!({"cached": "yes"}), &ctx()).await.is_error);
+    assert!(snap.call(json!({"query": 42}), &ctx()).await.is_error);
+    assert_eq!(a11y.call_count(), 0);
+
+    // 1. Default snapshot returns first 120 elements (208 sanitized total after scrubbing 2 secrets)
+    //    and keeps default token footprint unchanged.
+    let page1 = snap.call(json!({}), &ctx()).await;
+    assert!(!page1.is_error, "{}", page1.content);
+    assert!(page1.untrusted);
+    assert_eq!(a11y.call_count(), 1);
+    assert!(page1.content.contains("showing 120 of 208 interactive elements, offset=0"), "{}", page1.content);
+    assert!(page1.content.contains("[1] push button \"Action 1\""), "{}", page1.content);
+    assert!(page1.content.contains("[120] check box \"Option 120\""), "{}", page1.content);
+    assert!(!page1.content.contains("[121]"), "page 1 must stop at 120: {}", page1.content);
+    assert!(page1.content.contains("\"offset\": 120"), "{}", page1.content);
+
+    // 2. Paginating with cached: true does NOT re-invoke AT-SPI2 and reaches elements past 120
+    //    with stable ref IDs!
+    let page2 = snap
+        .call(json!({"cached": true, "offset": 120, "limit": 100}), &ctx())
+        .await;
+    assert!(!page2.is_error, "{}", page2.content);
+    assert!(page2.untrusted);
+    assert_eq!(a11y.call_count(), 1, "cached: true on same window must not spawn AT-SPI2 again");
+    assert!(page2.content.contains("[cached]"), "{}", page2.content);
+    assert!(page2.content.contains("showing 88 of 208 interactive elements, offset=120"), "{}", page2.content);
+    assert!(page2.content.contains("[185] push button \"Export Diagnostics\""), "{}", page2.content);
+    assert!(!page2.content.contains("Password"), "password past 120 must be scrubbed: {}", page2.content);
+    assert!(!page2.content.contains("Secret"), "secret past 120 must be scrubbed: {}", page2.content);
+
+    // 3. Query filtering on cached tree matches case-insensitively on label and role without
+    //    re-fetching, preserves original ref 185, and never leaks scrubbed secrets.
+    let q_label = snap
+        .call(json!({"cached": true, "query": "diagnostics"}), &ctx())
+        .await;
+    assert!(!q_label.is_error, "{}", q_label.content);
+    assert_eq!(a11y.call_count(), 1);
+    assert!(q_label.content.contains("[185] push button \"Export Diagnostics\""), "{}", q_label.content);
+
+    let q_role = snap
+        .call(json!({"cached": true, "query": "CHECK BOX", "offset": 2, "limit": 3}), &ctx())
+        .await;
+    assert!(!q_role.is_error, "{}", q_role.content);
+    assert_eq!(a11y.call_count(), 1);
+    assert!(q_role.content.contains("[45] check box \"Option 45\""), "{}", q_role.content);
+    assert!(q_role.content.contains("[60] check box \"Option 60\""), "{}", q_role.content);
+    assert!(q_role.content.contains("[75] check box \"Option 75\""), "{}", q_role.content);
+
+    let q_secret = snap
+        .call(json!({"cached": true, "query": "password"}), &ctx())
+        .await;
+    assert!(!q_secret.is_error, "{}", q_secret.content);
+    assert!(q_secret.content.contains("0 matching elements"), "{}", q_secret.content);
+
+    // 4. Stable ref past index 120 (ref 185 at x=800, y=300, w=80, h=40 -> center 840, 320)
+    //    resolves cleanly in computer__click!
+    let click_185 = click.call(json!({"ref": 185}), &ctx()).await;
+    assert!(!click_185.is_error, "ref past 120 must resolve cleanly: {}", click_185.content);
+    assert_eq!(
+        *backend.actions.lock().unwrap(),
+        vec!["click:840,320:left:false"]
+    );
+
+    // 5. Scrubbed ref (150) cannot be resolved even directly.
+    let click_scrubbed = click.call(json!({"ref": 150}), &ctx()).await;
+    assert!(click_scrubbed.is_error, "scrubbed password ref must never be cached or clickable");
+
+    // 6. When active window changes, cached: true fetches fresh from AT-SPI2!
+    backend.set_active(Some(alacritty_window(true)));
+    *a11y.elements.lock().unwrap() = vec![A11yElement {
+        r#ref: 1,
+        role: "push button".into(),
+        label: "Terminal Tab".into(),
+        x: 200.0,
+        y: 120.0,
+        width: 80.0,
+        height: 40.0,
+        window_address: "0xdeadbeef".into(),
+    }];
+    let after_focus = snap.call(json!({"cached": true}), &ctx()).await;
+    assert!(!after_focus.is_error, "{}", after_focus.content);
+    assert_eq!(
+        a11y.call_count(),
+        2,
+        "cached: true must fetch fresh when active window changed"
+    );
+    assert!(!after_focus.content.contains("[cached]"), "{}", after_focus.content);
+    assert!(after_focus.content.contains("Terminal Tab"), "{}", after_focus.content);
+}
