@@ -39,6 +39,10 @@ struct MockState {
     text_truncated: bool,
     /// What the page answers to the next login fill script, in place of success.
     fill_login_result: Option<Value>,
+    /// Optional overrides for glide, click, and type script results (used to simulate live DOM drift).
+    glide_result: Option<Value>,
+    click_result: Option<Value>,
+    type_result: Option<Value>,
 }
 
 struct MockCdp {
@@ -83,6 +87,9 @@ impl MockCdp {
             refs_truncated: false,
             text_truncated: false,
             fill_login_result: None,
+            glide_result: None,
+            click_result: None,
+            type_result: None,
         }));
 
         let st = state.clone();
@@ -276,6 +283,10 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                     }
                                 }
                             })
+                        } else if expr.contains("__omakai_virtual_pointer") && st.glide_result.is_some() {
+                            json!({ "result": { "value": st.glide_result.take() } })
+                        } else if expr.contains("el.click()") && st.click_result.is_some() {
+                            json!({ "result": { "value": st.click_result.take() } })
                         } else if expr.contains("el.click()") {
                             if let Some(next_url) = st.click_nav_url.take()
                                 && let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -283,6 +294,8 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                                 t.url = next_url;
                             }
                             json!({ "result": { "value": { "ok": true, "tag": "a", "label": "Docs", "url": tab.url } } })
+                        } else if expr.contains("isContentEditable") && st.type_result.is_some() {
+                            json!({ "result": { "value": st.type_result.take() } })
                         } else if expr.contains("isContentEditable") {
                             json!({ "result": { "value": { "ok": true, "tag": "input", "url": tab.url } } })
                         } else if expr.contains("window.scrollBy") || expr.contains("window.scrollTo") {
@@ -1959,6 +1972,204 @@ async fn fill_login_treats_a_refusal_from_the_page_script_as_failure() {
         let again = fill.call(args.clone(), &ctx()).await;
         assert!(again.is_error && again.content.contains("no approval is on record"), "{}", again.content);
     }
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn click_and_type_revalidate_full_security_fingerprint_and_invalidate_refs_on_drift() {
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = enabled_config(&mock.base_url);
+    config.computer.humanized = false;
+    let host = BrowserHost::with_profile(&config, dir.path().join("plain"));
+
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let click = find_tool(&host, "browser__click").await;
+    let ty = find_tool(&host, "browser__type").await;
+
+    let set_search_page = |mock: &MockCdp| {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].url = "https://shop.example/search".into();
+        st.snapshot_refs = Some(vec![
+            json!({
+                "ref": 1,
+                "tag": "input",
+                "type": "search",
+                "role": "",
+                "label": "Search",
+                "href": "",
+                "guarded": false,
+                "action": "https://shop.example/go"
+            }),
+            json!({
+                "ref": 2,
+                "tag": "button",
+                "type": "",
+                "role": "",
+                "label": "Go",
+                "href": "",
+                "guarded": false,
+                "action": "https://shop.example/go"
+            }),
+            json!({
+                "ref": 3,
+                "tag": "input",
+                "type": "submit",
+                "role": "",
+                "label": "Submit",
+                "href": "",
+                "guarded": false,
+                "action": "https://shop.example/sub"
+            }),
+        ]);
+    };
+
+    // 1. Plain type: sends full fingerprint (type, guarded, action) and invalidates cached refs on same-URL password/guarded drift.
+    set_search_page(&mock);
+    assert!(!snapshot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(ty.risk(&json!({ "ref": 1, "text": "cats" })).risk, Risk::Ask);
+    assert_eq!(click.risk(&json!({ "ref": 2 })).risk, Risk::Ask);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.cdp_calls.clear();
+        st.type_result = Some(json!({
+            "ok": false,
+            "staleRef": true,
+            "error": "Element ref changed since the last snapshot (field type or guarded status changed). Run browser__snapshot again before acting."
+        }));
+    }
+    let out = ty.call(json!({ "ref": 1, "text": "cats", "submit": true }), &ctx()).await;
+    assert!(out.is_error, "expected refusal on guarded/type drift: {}", out.content);
+    assert!(
+        out.content.contains("field type or guarded status") && out.content.contains("browser__snapshot"),
+        "{}",
+        out.content
+    );
+    // The evaluated type script must embed the exact expected type, guarded flag, and form action.
+    let type_expr = mock
+        .state
+        .lock()
+        .unwrap()
+        .cdp_calls
+        .iter()
+        .find_map(|(m, p)| {
+            (m == "Runtime.evaluate")
+                .then(|| p.get("expression").and_then(Value::as_str))
+                .flatten()
+                .filter(|e| e.contains("isContentEditable"))
+                .map(str::to_string)
+        })
+        .expect("type_js was evaluated");
+    assert!(type_expr.contains(r#"cur.type !== "search""#), "{type_expr}");
+    assert!(type_expr.contains("cur.guarded !== false"), "{type_expr}");
+    assert!(type_expr.contains(r#"cur.action !== "https://shop.example/go""#), "{type_expr}");
+
+    // Cached refs for the tab MUST be invalidated after mismatch so follow-up actions deny until re-snapshot.
+    assert_eq!(ty.risk(&json!({ "ref": 1, "text": "cats" })).risk, Risk::Deny);
+    assert_eq!(click.risk(&json!({ "ref": 2 })).risk, Risk::Deny);
+
+    // 2. Plain click: sends full fingerprint (including submitter formaction) and invalidates cached refs on action drift.
+    set_search_page(&mock);
+    assert!(!snapshot.call(json!({}), &ctx()).await.is_error);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.cdp_calls.clear();
+        st.click_result = Some(json!({
+            "ok": false,
+            "staleRef": true,
+            "error": "Element ref changed since the last snapshot (form action destination changed). Run browser__snapshot again before acting."
+        }));
+    }
+    let out = click.call(json!({ "ref": 3 }), &ctx()).await;
+    assert!(out.is_error, "expected refusal on formaction drift: {}", out.content);
+    assert!(
+        out.content.contains("form action destination") && out.content.contains("browser__snapshot"),
+        "{}",
+        out.content
+    );
+    let click_expr = mock
+        .state
+        .lock()
+        .unwrap()
+        .cdp_calls
+        .iter()
+        .find_map(|(m, p)| {
+            (m == "Runtime.evaluate")
+                .then(|| p.get("expression").and_then(Value::as_str))
+                .flatten()
+                .filter(|e| e.contains("el.click()"))
+                .map(str::to_string)
+        })
+        .expect("click_js was evaluated");
+    assert!(click_expr.contains(r#"cur.type !== "submit""#), "{click_expr}");
+    assert!(click_expr.contains("cur.guarded !== false"), "{click_expr}");
+    assert!(click_expr.contains(r#"cur.action !== "https://shop.example/sub""#), "{click_expr}");
+    assert_eq!(click.risk(&json!({ "ref": 3 })).risk, Risk::Deny);
+
+    // 3. Humanized mode: both pointer glide AND post-glide click/type re-verify the full fingerprint.
+    let mut h_config = enabled_config(&mock.base_url);
+    h_config.browser.humanized = true;
+    let h_host = BrowserHost::with_profile(&h_config, dir.path().join("humanized"));
+    let h_snap = find_tool(&h_host, "browser__snapshot").await;
+    let h_click = find_tool(&h_host, "browser__click").await;
+    let h_type = find_tool(&h_host, "browser__type").await;
+
+    // 3a. Mismatch detected during glide aborts BEFORE click_js runs and invalidates cached refs.
+    set_search_page(&mock);
+    assert!(!h_snap.call(json!({}), &ctx()).await.is_error);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.cdp_calls.clear();
+        st.glide_result = Some(json!({
+            "ok": false,
+            "staleRef": true,
+            "error": "Element ref changed since the last snapshot (form action destination changed). Run browser__snapshot again before acting."
+        }));
+    }
+    let out = h_click.call(json!({ "ref": 2 }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("form action destination"), "{}", out.content);
+    let calls = mock.state.lock().unwrap().cdp_calls.clone();
+    assert!(
+        calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("__omakai_virtual_pointer")
+                && e.contains("cur.guarded !== false")
+                && e.contains(r#"cur.action !== "https://shop.example/go""#))),
+        "glide_pointer_js must verify the full fingerprint"
+    );
+    assert!(
+        !calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("el.click()"))),
+        "click_js must NOT run when pointer glide detected a fingerprint mismatch"
+    );
+    assert_eq!(h_click.risk(&json!({ "ref": 2 })).risk, Risk::Deny);
+
+    // 3b. Glide succeeds, then DOM mutates before type_humanized_js runs -> caught post-glide and refs invalidated.
+    set_search_page(&mock);
+    assert!(!h_snap.call(json!({}), &ctx()).await.is_error);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.cdp_calls.clear();
+        st.glide_result = Some(json!({ "ok": true, "x": 100, "y": 50 }));
+        st.type_result = Some(json!({
+            "ok": false,
+            "staleRef": true,
+            "error": "Element ref changed since the last snapshot (field type or guarded status changed). Run browser__snapshot again before acting."
+        }));
+    }
+    let out = h_type.call(json!({ "ref": 1, "text": "cats", "submit": true }), &ctx()).await;
+    assert!(out.is_error && out.content.contains("field type or guarded status"), "{}", out.content);
+    let calls = mock.state.lock().unwrap().cdp_calls.clone();
+    assert!(
+        calls.iter().any(|(m, p)| m == "Runtime.evaluate"
+            && p.get("expression").and_then(Value::as_str).is_some_and(|e| e.contains("isContentEditable")
+                && e.contains(r#"cur.type !== "search""#)
+                && e.contains("cur.guarded !== false")
+                && e.contains(r#"cur.action !== "https://shop.example/go""#))),
+        "type_humanized_js must re-verify full fingerprint after pointer glide"
+    );
+    assert_eq!(h_type.risk(&json!({ "ref": 1, "text": "cats" })).risk, Risk::Deny);
 
     mock.stop().await;
 }
