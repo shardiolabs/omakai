@@ -326,11 +326,12 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// The prefixes of Omakai's own deferred tools (`browser__open`, `vault__exec`,
-/// `trigger__add`, `computer__screenshot`). A server's tools are named `<server>__<tool>`,
-/// so a server with one of these names could offer a tool under a built-in tool's name.
-pub const RESERVED_NAMES: [&str; 14] = [
+/// `trigger__add`, `computer__screenshot`, `session__recall`). A server's tools are named
+/// `<server>__<tool>`, so a server with one of these names could offer a tool under a
+/// built-in tool's name.
+pub const RESERVED_NAMES: [&str; 15] = [
     "omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe",
-    "capyctl", "computer",
+    "capyctl", "computer", "session",
 ];
 
 /// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.
@@ -562,11 +563,15 @@ mod tests {
             validate_name(reserved).unwrap();
         }
         assert!(RESERVED_NAMES.contains(&"computer"));
+        assert!(RESERVED_NAMES.contains(&"session"));
         assert!(validate_new_name("computer").is_err());
         assert!(validate_new_name("Computer").is_err());
+        assert!(validate_new_name("session").is_err());
+        assert!(validate_new_name("Session").is_err());
         assert!(validate_new_name("Vault").is_err());
         validate_new_name("vault-notes").unwrap();
         validate_new_name("computer-lab").unwrap();
+        validate_new_name("session-notes").unwrap();
     }
 
     #[test]
@@ -574,7 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.toml");
 
-        for reserved in ["computer", "Computer", "vault", "browser"] {
+        for reserved in ["computer", "Computer", "session", "Session", "vault", "browser"] {
             std::fs::write(&path, format!("[servers.{reserved}]\ncommand = \"npx\"\n")).unwrap();
             let err = format!("{:#}", McpFile::load(&path).unwrap_err());
             assert!(

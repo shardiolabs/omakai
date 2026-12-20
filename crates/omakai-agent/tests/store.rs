@@ -336,3 +336,39 @@ fn image_cut_seq_persists_monotonically_across_reopen_and_migrates_old_db() {
     let again = Store::open(&db).unwrap();
     assert_eq!(again.image_cut(&id).unwrap(), 11);
 }
+
+#[test]
+fn dropped_messages_returns_only_compacted_rows_for_that_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("omakai.db")).unwrap();
+
+    let a = store.create_session("S", &tools(), &Origin::Desktop).unwrap();
+    let b = store.create_session("S", &tools(), &Origin::Desktop).unwrap();
+
+    for text in ["a-one", "a-two", "a-three"] {
+        store.append(&a.id, &Message::user(text)).unwrap();
+        store.append(&a.id, &Message::assistant(format!("reply-{text}"), vec![])).unwrap();
+    }
+    for text in ["b-one", "b-two"] {
+        store.append(&b.id, &Message::user(text)).unwrap();
+        store.append(&b.id, &Message::assistant(format!("reply-{text}"), vec![])).unwrap();
+    }
+
+    // Before compaction, cut_seq == 0 yields nothing.
+    assert!(store.dropped_messages(&a.id).unwrap().is_empty());
+    assert!(store.dropped_messages("nonexistent").unwrap().is_empty());
+
+    // Compact session A at seq 5 (drops 1..=4) and session B at seq 3 (drops 1..=2).
+    store.set_cut(&a.id, 5).unwrap();
+    store.set_cut(&b.id, 3).unwrap();
+
+    let dropped_a = store.dropped_messages(&a.id).unwrap();
+    let seqs_a: Vec<i64> = dropped_a.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(seqs_a, [1, 2, 3, 4]);
+    assert!(dropped_a.iter().all(|(_, m)| !m.content.contains("b-") && !m.content.contains("a-three")));
+
+    let dropped_b = store.dropped_messages(&b.id).unwrap();
+    let seqs_b: Vec<i64> = dropped_b.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(seqs_b, [1, 2]);
+    assert!(dropped_b.iter().all(|(_, m)| !m.content.contains("a-") && !m.content.contains("b-two")));
+}

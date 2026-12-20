@@ -549,6 +549,29 @@ impl Store {
         Ok(out)
     }
 
+    /// Messages with `seq < sessions.cut_seq` for `session`, oldest first.
+    /// Returns an empty list when no turns have been compacted (`cut_seq == 0`)
+    /// or when `session` does not exist.
+    pub fn dropped_messages(&self, session: &str) -> Result<Vec<(i64, Message)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.seq, m.json
+             FROM messages m
+             INNER JOIN sessions s ON s.id = m.session
+             WHERE m.session = ?1 AND s.cut_seq > 0 AND m.seq < s.cut_seq
+             ORDER BY m.seq",
+        )?;
+        let rows = stmt.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, json) = row?;
+            let message =
+                serde_json::from_str(&json).with_context(|| format!("message {seq} of session {session} is unreadable"))?;
+            out.push((seq, message));
+        }
+        Ok(out)
+    }
+
     /// Remember that the tool result stored as message `seq` was an error or a refusal, so
     /// the transcript does not show it as done. The message itself is left as it was sent.
     pub fn mark_failed(&self, session: &str, seq: i64) -> Result<()> {

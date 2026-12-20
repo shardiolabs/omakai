@@ -141,9 +141,10 @@ impl SkillSource for FilteredSkills {
 }
 
 /// The sources of deferred tools, in the order they are searched: the MCP servers, then
-/// Omakai's own (`built_in`: the browser, the vault, the self tools; `spaces` when its
-/// tools are on). The MCP host goes through `Shadowed` with every built-in source, so no
-/// server's tool can take the name of a built-in one, whatever the order here.
+/// Omakai's own (`built_in`: the browser, desktop control, the vault, session recall, the
+/// self tools; `spaces` when its tools are on). The MCP host goes through `Shadowed` with
+/// every built-in source, so no server's tool can take the name of a built-in one, whatever
+/// the order here.
 fn deferred_tools(
     mcp: Arc<dyn omakai_core::ToolProvider>,
     built_in: Vec<Arc<dyn omakai_core::ToolProvider>>,
@@ -391,11 +392,12 @@ pub async fn build(config: Config) -> Result<Built> {
     );
     let computer = omakai_computer::ComputerHost::new(&config);
     hub.attach_computer(computer.clone());
+    let session_recall = Arc::new(omakai_agent::SessionRecallProvider::new(store.clone()));
     // With the Space tools off, the model is offered nothing about Spaces: the answers of
     // `find_tools` stay what they were.
     let deferred = deferred_tools(
         mcp.clone(),
-        vec![browser.clone(), computer.clone(), vault, Arc::new(self_tools.clone())],
+        vec![browser.clone(), computer.clone(), vault, session_recall, Arc::new(self_tools.clone())],
         config.spaces.tools.then_some(spaces_host as Arc<dyn omakai_core::ToolProvider>),
     );
     let spaces_for_ctx = spaces.clone();
