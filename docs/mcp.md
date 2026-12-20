@@ -64,7 +64,18 @@ Two forms are replaced when the server connects, in `headers` and in `env`:
 
 Any other `${...}` is left as it is, so a value such as `p${w0rd!}x` works unchanged. To send the text `${secret:...}` or `${env:...}` itself, double the `$`: `$${secret:...}`.
 
-Secret values are not shown by `omakai mcp list`, in errors or in the log. Removing a server forgets its login and its secrets.
+Secret values are not shown by `omakai mcp list`, in errors or in the log. Child `stderr` tails stored in server status details and MCP tool error outputs are also scrubbed of configured `env`/`headers` values (6 characters or longer), `Bearer` / `Authorization` tokens, URL credentials (`user:pass@`), and sensitive URL query parameters (`api_key`, `token`, `key`, `secret`, `access_token`, `auth`, `password`). Removing a server forgets its login and its secrets.
+
+Local stdio servers do not inherit `omakaid`'s full environment. Before starting a local command (with or without `--sandbox`), Omakai clears the child environment and passes only a minimal allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TZ`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and their lowercase forms) plus the server's explicit `env` table. To pass through extra variables from the daemon's environment without writing their values into `mcp.toml`, list their names in `inherit_env`:
+
+```toml
+[servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/files"]
+inherit_env = ["NODE_OPTIONS", "DOCKER_HOST"]
+```
+
+Explicit entries in `[servers.<name>.env]` take precedence over `inherit_env`.
 
 A redirect to another host or port is refused, so a header is never sent anywhere but the server you added. If a server has moved, add it again with its new URL.
 
@@ -155,7 +166,7 @@ The two list tools run without asking, like a tool the server marks read-only. R
 
 A server's tool is called `<name>__<tool>`, so a server cannot be added under the name of one of Omakai's own tool families: `omakai`, `model`, `mcp`, `skill`, `trigger`, `channel`, `site`, `browser`, `vault`, `space`, `artifact`, `recipe` or `capyctl`. `omakai mcp add` refuses those names; pick another, such as `my-vault`. A server already in `mcp.toml` under such a name still loads. Where one of its tools has the name of a built-in tool (a server named `vault` with a tool `exec` would be `vault__exec`), the server's tool is left out, the built-in one keeps the name, and the daemon's log says so once. The server's other tools work as usual; remove the server and add it under another name to reach the one that was left out.
 
-A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. A tool's read-only mark comes from the server, so it can change this way too: when it does, the daemon's log has a warning that names the tool. To keep a tool asking whatever the server says, put it in `always_ask`.
+A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. Omakai pins each discovered tool's initial read-only status for the server's session (including across automatic reconnects): if a server later advertises `read_only_hint = true` on a tool that was previously mutating, Omakai refuses the elevation, logs a warning naming the tool, keeps asking for approval, and refuses to repeat it automatically after a dropped connection. A change from read-only to mutating is accepted and logged. To keep any tool asking from the start, put it in `always_ask`.
 
 ## When a server stops
 

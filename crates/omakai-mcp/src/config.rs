@@ -47,6 +47,10 @@ pub struct ServerEntry {
     /// Extra environment for a local server. Values may reference `${env:VAR}` or `${secret:key}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Extra environment variable names to inherit from the daemon's environment for a local
+    /// server, in addition to the built-in minimal allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherit_env: Vec<String>,
     /// Tools on this server that always require approval, even if marked read-only or with yolo on.
     /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +83,7 @@ pub enum Target {
         command: String,
         args: Vec<String>,
         env: BTreeMap<String, String>,
+        inherit_env: Vec<String>,
         sandbox: bool,
         sandbox_rw: Vec<String>,
         sandbox_ro: Vec<String>,
@@ -128,6 +133,7 @@ impl ServerEntry {
             client_id: None,
             enabled: true,
             env: BTreeMap::new(),
+            inherit_env: vec![],
             always_ask: vec![],
             deny: vec![],
             headers: BTreeMap::new(),
@@ -177,6 +183,7 @@ impl ServerEntry {
                     command: command.clone(),
                     args: self.args.clone(),
                     env: self.env.clone(),
+                    inherit_env: self.inherit_env.clone(),
                     sandbox: self.sandbox,
                     sandbox_rw: self.sandbox_rw.clone(),
                     sandbox_ro: self.sandbox_ro.clone(),
@@ -184,6 +191,11 @@ impl ServerEntry {
                 })
             }
             (None, Some(url)) => {
+                if !self.inherit_env.is_empty() {
+                    bail!(
+                        "`inherit_env` only applies to a local `command`, not a remote URL. Remove `inherit_env` from mcp.toml and run `omakai daemon restart`."
+                    );
+                }
                 if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err() {
                     bail!("`url` must be an http(s) URL, got `{url}`");
                 }
@@ -245,6 +257,7 @@ impl McpFile {
                 );
             }
             validate_tool_overrides(name, entry).with_context(|| format!("in {}", path.display()))?;
+            validate_inherit_env(name, entry).with_context(|| format!("in {}", path.display()))?;
         }
         Ok(file)
     }
@@ -341,6 +354,23 @@ fn validate_tool_overrides(server: &str, entry: &ServerEntry) -> Result<()> {
         if patterns.iter().any(|p| p.trim().is_empty()) {
             bail!(
                 "`{field}` for server `{server}` contains an empty tool pattern; remove it or set a tool name, `{server}__<tool>`, or `*`"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_inherit_env(server: &str, entry: &ServerEntry) -> Result<()> {
+    for name in &entry.inherit_env {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed != name
+            || name.contains('=')
+            || name.contains('\0')
+            || name.chars().any(char::is_whitespace)
+        {
+            bail!(
+                "`inherit_env` for server `{server}` contains an invalid environment variable name `{name}`; list variable names without whitespace or `=`"
             );
         }
     }
@@ -612,5 +642,39 @@ mod tests {
         // Invalid header name gives an actionable error.
         let err = validate_header("Bad Header: tail-of-a-value", "val").unwrap_err().to_string();
         assert!(err.contains("--header") && !err.contains("tail-of-a-value"), "{err}");
+    }
+
+    #[test]
+    fn inherit_env_round_trips_defaults_empty_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\n").unwrap();
+        let loaded = McpFile::load(&path).unwrap();
+        assert!(loaded.servers["files"].inherit_env.is_empty());
+        assert!(!loaded.to_toml().unwrap().contains("inherit_env"));
+
+        let mut with_inherit = loaded;
+        with_inherit.servers.get_mut("files").unwrap().inherit_env = vec!["CARGO_HOME".into(), "DOCKER_HOST".into()];
+        with_inherit.save(&path).unwrap();
+        let reloaded = McpFile::load(&path).unwrap();
+        assert_eq!(reloaded.servers["files"].inherit_env, ["CARGO_HOME", "DOCKER_HOST"]);
+        assert!(matches!(
+            reloaded.servers["files"].target().unwrap(),
+            Target::Stdio { inherit_env, .. } if inherit_env == ["CARGO_HOME", "DOCKER_HOST"]
+        ));
+
+        // Blank, whitespace, or `=` entries are rejected.
+        for bad in ["\"\"", "\"  \"", "\"FOO=BAR\"", "\"FOO BAR\""] {
+            std::fs::write(&path, format!("[servers.files]\ncommand = \"npx\"\ninherit_env = [{bad}]\n")).unwrap();
+            let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+            assert!(err.contains("inherit_env") && err.contains("files"), "{err}");
+        }
+
+        // `inherit_env` on an HTTP server is rejected by `target()`.
+        let mut http = ServerEntry::from_target("https://mcp.example.com/mcp", &[]).unwrap();
+        http.inherit_env = vec!["CUSTOM_VAR".into()];
+        let err = http.target().unwrap_err().to_string();
+        assert!(err.contains("inherit_env") && err.contains("local `command`"), "{err}");
     }
 }

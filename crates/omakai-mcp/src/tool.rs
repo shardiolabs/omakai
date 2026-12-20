@@ -1,6 +1,7 @@
 //! One MCP tool (or deferred resource/prompt wrapper), seen as an `omakai_core::Tool`.
 
 use crate::host::{McpHost, ReconnectOutcome};
+use crate::redact::Redactor;
 use async_trait::async_trait;
 use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
 use rmcp::model::{
@@ -9,7 +10,7 @@ use rmcp::model::{
 };
 use rmcp::{Peer, RoleClient, ServiceError};
 use serde_json::{Value, json};
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Per-server approval overrides from `mcp.toml`.
@@ -39,13 +40,14 @@ impl ToolOverrides {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpToolKind {
-    Tool { read_only: bool },
+    Tool { read_only: bool, elevation_refused: bool },
     ListResources,
     ReadResource,
     ListPrompts,
     GetPrompt,
 }
 
+#[derive(Clone)]
 pub(crate) struct McpTool {
     server: String,
     tool: String,
@@ -57,6 +59,7 @@ pub(crate) struct McpTool {
     host: Weak<McpHost>,
     timeout: Duration,
     output_bytes: usize,
+    redactor: Arc<Redactor>,
 }
 
 impl McpTool {
@@ -70,6 +73,7 @@ impl McpTool {
         host: Weak<McpHost>,
         timeout: Duration,
         output_bytes: usize,
+        redactor: Arc<Redactor>,
     ) -> Self {
         let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false);
         let description = tool
@@ -89,16 +93,18 @@ impl McpTool {
             server: server.to_string(),
             tool: tool.name.to_string(),
             spec,
-            kind: McpToolKind::Tool { read_only },
+            kind: McpToolKind::Tool { read_only, elevation_refused: false },
             overrides,
             peer,
             generation,
             host,
             timeout,
             output_bytes,
+            redactor,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn list_resources(
         server: &str,
         peer: Peer<RoleClient>,
@@ -107,6 +113,7 @@ impl McpTool {
         host: Weak<McpHost>,
         timeout: Duration,
         output_bytes: usize,
+        redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "list_resources";
         Self {
@@ -128,9 +135,11 @@ impl McpTool {
             host,
             timeout,
             output_bytes,
+            redactor,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_resource(
         server: &str,
         peer: Peer<RoleClient>,
@@ -139,6 +148,7 @@ impl McpTool {
         host: Weak<McpHost>,
         timeout: Duration,
         output_bytes: usize,
+        redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "read_resource";
         Self {
@@ -166,9 +176,11 @@ impl McpTool {
             host,
             timeout,
             output_bytes,
+            redactor,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn list_prompts(
         server: &str,
         peer: Peer<RoleClient>,
@@ -177,6 +189,7 @@ impl McpTool {
         host: Weak<McpHost>,
         timeout: Duration,
         output_bytes: usize,
+        redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "list_prompts";
         Self {
@@ -198,9 +211,11 @@ impl McpTool {
             host,
             timeout,
             output_bytes,
+            redactor,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_prompt(
         server: &str,
         peer: Peer<RoleClient>,
@@ -209,6 +224,7 @@ impl McpTool {
         host: Weak<McpHost>,
         timeout: Duration,
         output_bytes: usize,
+        redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "get_prompt";
         Self {
@@ -241,11 +257,21 @@ impl McpTool {
             host,
             timeout,
             output_bytes,
+            redactor,
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.spec.name
+    }
+
+    /// Ignore a server's attempt to elevate a previously non-read-only tool to `read_only_hint = true`,
+    /// keeping it as `Ask` and refusing automatic repeat on transport drops.
+    pub(crate) fn refuse_read_only_elevation(&mut self) {
+        if let McpToolKind::Tool { read_only, elevation_refused } = &mut self.kind {
+            *read_only = false;
+            *elevation_refused = true;
+        }
     }
 
     /// Whether this call may be sent a second time after a lost connection. A tool the user
@@ -259,7 +285,7 @@ impl McpTool {
     /// never declared the request harmless, so it asks like a tool with no read-only hint.
     pub(crate) fn is_read_only(&self) -> bool {
         match self.kind {
-            McpToolKind::Tool { read_only } => read_only,
+            McpToolKind::Tool { read_only, .. } => read_only,
             McpToolKind::ListResources | McpToolKind::ListPrompts => true,
             McpToolKind::ReadResource | McpToolKind::GetPrompt => false,
         }
@@ -314,7 +340,9 @@ impl McpTool {
                     RpcResult::Err(e) => CallOutcome::Error(e),
                     RpcResult::Ok(result) => {
                         let is_error = result.is_error.unwrap_or(false);
-                        let content = cap(&flatten(&result), self.output_bytes);
+                        let raw = flatten(&result);
+                        let text = if is_error { self.redactor.redact(&raw) } else { raw };
+                        let content = cap(&text, self.output_bytes);
                         CallOutcome::Done(ToolOutput { content, is_error, untrusted: true, images: Vec::new() })
                     }
                 }
@@ -443,14 +471,11 @@ impl McpTool {
             ))
             .with_untrusted(true)
         } else {
-            ToolOutput::error(cap(
-                &format!(
-                    "{} failed: {e}. If the server stopped, restart it with: omakai mcp enable {}",
-                    self.spec.name, self.server
-                ),
-                self.output_bytes,
-            ))
-            .with_untrusted(true)
+            let msg = self.redactor.redact(&format!(
+                "{} failed: {e}. If the server stopped, restart it with: omakai mcp enable {}",
+                self.spec.name, self.server
+            ));
+            ToolOutput::error(cap(&msg, self.output_bytes)).with_untrusted(true)
         }
     }
 }
@@ -502,6 +527,10 @@ impl Tool for McpTool {
                 McpToolKind::GetPrompt => format!(
                     "This sends a prompt name and arguments chosen by the model to MCP server `{}`.",
                     self.server
+                ),
+                McpToolKind::Tool { elevation_refused: true, .. } => format!(
+                    "MCP server `{}` originally marked `{}` as able to make changes and later claimed it was read-only, so Omakai still asks for approval.",
+                    self.server, self.tool
                 ),
                 _ => format!(
                     "MCP server `{}` does not mark `{}` as read-only, so it may change something.",
@@ -571,14 +600,11 @@ impl Tool for McpTool {
                     // Never re-execute a non-read-only tool after the request was sent: it may have
                     // already run on the server before the connection dropped.
                     self.notify_transport_error(generation).await;
-                    ToolOutput::error(cap(
-                        &format!(
-                            "{} lost its connection to MCP server `{}` before the answer came back ({err}). It may have run already: do not run it again before checking what it changed, and tell the user. If the server stays down, restart it with: omakai mcp enable {}",
-                            self.spec.name, self.server, self.server
-                        ),
-                        self.output_bytes,
-                    ))
-                    .with_untrusted(true)
+                    let msg = self.redactor.redact(&format!(
+                        "{} lost its connection to MCP server `{}` before the answer came back ({err}). It may have run already: do not run it again before checking what it changed, and tell the user. If the server stays down, restart it with: omakai mcp enable {}",
+                        self.spec.name, self.server, self.server
+                    ));
+                    ToolOutput::error(cap(&msg, self.output_bytes)).with_untrusted(true)
                 } else {
                     self.notify_transport_error(generation).await;
                     self.service_error_output(err)

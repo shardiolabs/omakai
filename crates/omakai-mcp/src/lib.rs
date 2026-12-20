@@ -6,6 +6,7 @@ mod config;
 mod host;
 mod oauth;
 mod presets;
+mod redact;
 mod tokens;
 mod tool;
 
