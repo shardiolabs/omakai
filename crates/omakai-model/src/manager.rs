@@ -126,6 +126,9 @@ struct Active {
 struct State {
     active: Option<Active>,
     client: Option<Arc<dyn ModelClient>>,
+    /// Cancelled when the active model is stopped, switched, or reported down so an
+    /// in-flight `OpenAiClient` fails fast instead of retrying against a stopped server.
+    client_stop: Option<CancellationToken>,
     /// The user stopped the model: an endpoint is not picked up again until one is chosen.
     stopped: bool,
     /// When a model Omakai does not start itself was last asked whether it answers.
@@ -178,6 +181,9 @@ impl Manager {
         let mut state = self.state();
         state.active = active;
         state.client = None;
+        if let Some(stop) = state.client_stop.take() {
+            stop.cancel();
+        }
         model
     }
 
@@ -311,13 +317,15 @@ impl Manager {
         }
     }
 
-    fn build_client(serving: &Serving) -> Result<Arc<dyn ModelClient>> {
-        Ok(Arc::new(OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model)))
+    fn build_client(serving: &Serving, retry_stop: CancellationToken) -> Result<Arc<dyn ModelClient>> {
+        Ok(Arc::new(
+            OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model).with_retry_stop(retry_stop),
+        ))
     }
 
     /// One chat call with a single tool; the model must call it.
     async fn check(&self, serving: &Serving) -> Result<()> {
-        let client = Self::build_client(serving)?;
+        let client = Self::build_client(serving, CancellationToken::new())?;
         let request = ChatRequest {
             messages: vec![
                 Message::system("You are being tested. Call the tool you are given."),
@@ -428,8 +436,15 @@ impl ModelManager for Manager {
         let Some(serving) = self.state().active.as_ref().map(|a| a.serving.clone()) else {
             bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
         };
-        let client = Self::build_client(&serving)?;
-        self.state().client = Some(client.clone());
+        let stop = CancellationToken::new();
+        let client = Self::build_client(&serving, stop.clone())?;
+        let mut state = self.state();
+        if state.active.is_none() {
+            stop.cancel();
+            bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
+        }
+        state.client = Some(client.clone());
+        state.client_stop = Some(stop);
         Ok(client)
     }
 
@@ -456,6 +471,9 @@ impl ModelManager for Manager {
         let serving = if provider.holds_memory() {
             // One model fits at a time: stop every other one that holds memory, whichever
             // provider runs it, and only then load the new one.
+            if let Some(stop) = self.state().client_stop.as_ref() {
+                stop.cancel();
+            }
             self.stop_others(&others, "", &progress).await?;
             let serving = match provider.start(&wanted.name, &progress).await {
                 Ok(serving) => serving,
@@ -494,6 +512,9 @@ impl ModelManager for Manager {
 
     async fn stop(&self) -> Result<()> {
         let _one_at_a_time = self.switching.lock().await;
+        if let Some(stop) = self.state().client_stop.as_ref() {
+            stop.cancel();
+        }
         let catalog = self.catalog().await;
         let mut failures = vec![];
         for (index, provider) in self.providers.iter().enumerate() {

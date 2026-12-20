@@ -17,6 +17,51 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Bounded pre-stream retry policy for transient HTTP statuses (`408`, `429`, `502`,
+/// `503`, `504`) and pre-response transport drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of retries after the initial attempt (`0` disables retries).
+    pub max_retries: usize,
+    /// Backoff before the first retry; doubles on each subsequent retry up to `max_backoff`.
+    pub initial_backoff: Duration,
+    /// Upper bound on exponential backoff. An explicit numeric `Retry-After` header may
+    /// exceed this, capped instead to the remaining `total_budget`.
+    pub max_backoff: Duration,
+    /// Total elapsed window from the start of the call within which retries may be scheduled.
+    pub total_budget: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(4),
+            total_budget: Duration::from_secs(15),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Delay before retry `attempt` (`0` = first retry). Returns `None` once retries are
+    /// exhausted or `total_budget` has elapsed.
+    pub fn next_delay(&self, attempt: usize, elapsed: Duration, retry_after: Option<Duration>) -> Option<Duration> {
+        if attempt >= self.max_retries {
+            return None;
+        }
+        let remaining = self.total_budget.checked_sub(elapsed)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let shift = u32::try_from(attempt).unwrap_or(u32::MAX);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let exp = self.initial_backoff.saturating_mul(factor).min(self.max_backoff);
+        let desired = retry_after.unwrap_or(exp);
+        Some(desired.min(remaining))
+    }
+}
+
 pub struct OpenAiClient {
     url: String,
     api_key: Option<String>,
@@ -25,6 +70,10 @@ pub struct OpenAiClient {
     /// The thinking level this model takes in place of the one asked for, once it has
     /// refused that one: `(asked, used)`.
     effort: std::sync::Mutex<Option<(String, String)>>,
+    retry: RetryPolicy,
+    /// Cancelled by `ModelManager` when the model is stopped or switched away so an
+    /// in-flight client fails fast instead of retrying against a stopped server.
+    retry_stop: CancellationToken,
 }
 
 /// Thinking levels, least first. A model's chat template may accept only some of them.
@@ -59,7 +108,22 @@ impl OpenAiClient {
             model: model.to_string(),
             http,
             effort: std::sync::Mutex::new(None),
+            retry: RetryPolicy::default(),
+            retry_stop: CancellationToken::new(),
         }
+    }
+
+    /// Override the pre-stream retry policy (for example shorter delays in tests).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Stop pre-stream retries whenever `stop` is cancelled (for example when
+    /// `ModelManager` stops or replaces the active model).
+    pub fn with_retry_stop(mut self, stop: CancellationToken) -> Self {
+        self.retry_stop = stop;
+        self
     }
 
     /// The exact JSON sent for `request`. Same request, same bytes; appending messages
@@ -93,46 +157,114 @@ impl OpenAiClient {
         }
     }
 
-    async fn run(&self, request: &ChatRequest, events: mpsc::Sender<ModelEvent>) -> Result<ChatOutcome> {
-        let http = self.http.as_ref().map_err(|e| anyhow!("cannot set up the HTTP client: {e}"))?;
-        let started = Instant::now();
-        let mut call = http.post(&self.url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
-        if let Some(key) = &self.api_key {
-            call = call.bearer_auth(key);
-        }
-        let response = call.body(self.request_body(request)).send().await.map_err(|e| {
-            anyhow!(
-                "cannot reach the model endpoint at {} ({}). Is a model running? Check with `omakai status`, start one with `omakai model use <recipe>`.",
-                self.url,
-                root_cause(&e)
-            )
-        })?;
+    /// Send `body` and wait for a 2xx response, retrying transient HTTP statuses and
+    /// pre-response transport drops within `self.retry`. Once a 2xx response is returned,
+    /// streaming begins and no further retries happen.
+    async fn send_with_retry(
+        &self,
+        http: &reqwest::Client,
+        body: &str,
+        has_images: bool,
+        has_audio: bool,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response> {
+        let mut attempt = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                bail!("the model call was cancelled");
+            }
+            let mut call = http
+                .post(&self.url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream");
+            if let Some(key) = &self.api_key {
+                call = call.bearer_auth(key);
+            }
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("the model call was cancelled"),
+                res = call.body(body.to_owned()).send() => res,
+            };
 
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            let detail = server_message(&text);
-            let has_images = request.messages.iter().any(|m| !m.images.is_empty());
-            let has_audio = request.messages.iter().any(|m| !m.audio.is_empty());
-            if status.as_u16() == 400 {
-                if has_images && has_audio {
-                    bail!(
-                        "the model endpoint returned HTTP 400: {detail}. The active model may not support both image and native `input_audio` input; switch models with `omakai model list`."
-                    );
+            let (err, retryable, retry_after, reason) = match sent {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(response);
+                    }
+                    let retry_after = parse_retry_after(response.headers());
+                    let text = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("the model call was cancelled"),
+                        res = response.text() => res.unwrap_or_default(),
+                    };
+                    let detail = server_message(&text);
+                    let err = if status.as_u16() == 400 && has_images && has_audio {
+                        anyhow!(
+                            "the model endpoint returned HTTP 400: {detail}. The active model may not support both image and native `input_audio` input; switch models with `omakai model list`."
+                        )
+                    } else if status.as_u16() == 400 && has_images {
+                        anyhow!(
+                            "the model endpoint returned HTTP 400: {detail}. The active model may not support image input; switch to a vision-capable model with `omakai model list`."
+                        )
+                    } else if status.as_u16() == 400 && has_audio {
+                        anyhow!(
+                            "the model endpoint returned HTTP 400: {detail}. The active model may not support native `input_audio`; switch to an audio-capable model (such as Fish Audio Realtime1-Mini Thinker via `omakai model browse --match fish`)."
+                        )
+                    } else {
+                        anyhow!("the model endpoint returned HTTP {}: {detail}", status.as_u16())
+                    };
+                    let retryable = is_transient_status(status) && !is_context_length_error(&detail);
+                    (err, retryable, retry_after, format!("HTTP {}", status.as_u16()))
                 }
-                if has_images {
-                    bail!(
-                        "the model endpoint returned HTTP 400: {detail}. The active model may not support image input; switch to a vision-capable model with `omakai model list`."
+                Err(e) => {
+                    let retryable = is_transient_transport_error(&e);
+                    let cause = root_cause(&e);
+                    let err = anyhow!(
+                        "cannot reach the model endpoint at {} ({}). Is a model running? Check with `omakai status`, start one with `omakai model use <recipe>`.",
+                        self.url,
+                        cause
                     );
+                    (err, retryable, None, cause)
                 }
-                if has_audio {
-                    bail!(
-                        "the model endpoint returned HTTP 400: {detail}. The active model may not support native `input_audio`; switch to an audio-capable model (such as Fish Audio Realtime1-Mini Thinker via `omakai model browse --match fish`)."
-                    );
+            };
+
+            if !retryable || self.retry_stop.is_cancelled() {
+                return Err(err);
+            }
+            let Some(delay) = self.retry.next_delay(attempt, started.elapsed(), retry_after) else {
+                return Err(err);
+            };
+            attempt += 1;
+            tracing::warn!(
+                model = %self.model,
+                attempt,
+                max_retries = self.retry.max_retries,
+                delay_ms = delay.as_millis() as u64,
+                reason = %reason,
+                "transient model endpoint error before stream start; retrying"
+            );
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!("the model call was cancelled"),
+                    _ = self.retry_stop.cancelled() => return Err(err),
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
-            bail!("the model endpoint returned HTTP {}: {detail}", status.as_u16());
         }
+    }
+
+    async fn run(&self, request: &ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: &CancellationToken) -> Result<ChatOutcome> {
+        let http = self.http.as_ref().map_err(|e| anyhow!("cannot set up the HTTP client: {e}"))?;
+        let started = Instant::now();
+        // Serialize once so every pre-stream retry transmits byte-identical JSON, preserving
+        // the server's prompt cache.
+        let body = self.request_body(request);
+        let has_images = request.messages.iter().any(|m| !m.images.is_empty());
+        let has_audio = request.messages.iter().any(|m| !m.audio.is_empty());
+        let response = self.send_with_retry(http, &body, has_images, has_audio, started, cancel).await?;
 
         let mut acc = Accumulator::default();
         let mut buf: Vec<u8> = Vec::new();
@@ -172,7 +304,7 @@ impl ModelClient for OpenAiClient {
     async fn chat(&self, mut request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
         self.adapt(&mut request);
         let attempt = async {
-            let first = self.run(&request, events.clone()).await;
+            let first = self.run(&request, events.clone(), &cancel).await;
             // A model whose chat template does not know the thinking level refuses the call
             // before writing anything, and says which levels it takes: use the nearest one,
             // for this call and every later one, so the prompt it has read stays the same.
@@ -181,7 +313,7 @@ impl ModelClient for OpenAiClient {
             tracing::info!(model = %self.model, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
             *self.effort.lock().unwrap_or_else(|p| p.into_inner()) = Some((asked, level.clone()));
             request.reasoning_effort = Some(level);
-            self.run(&request, events).await
+            self.run(&request, events, &cancel).await
         };
         tokio::select! {
             biased;
@@ -473,4 +605,98 @@ fn root_cause(e: &dyn std::error::Error) -> String {
         cur = next;
     }
     cur.to_string()
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
+}
+
+fn is_context_length_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("context")
+        && ["exceed", "too long", "too large", "maximum context", "context length", "context size"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+fn is_transient_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() || err.is_decode() {
+        return false;
+    }
+    if err.is_timeout() {
+        return true;
+    }
+    let mut saw_io = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = cur {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted => return true,
+                std::io::ErrorKind::ConnectionRefused => return false,
+                std::io::ErrorKind::Other if source.source().is_some() => {}
+                _ => saw_io = true,
+            }
+        }
+        cur = source.source();
+    }
+    if saw_io {
+        return false;
+    }
+    // A peer closing the socket before writing an HTTP status line (e.g. hyper's
+    // `IncompleteMessage` / closed pooled connection) surfaces as a non-connect request error.
+    !err.is_connect() && err.is_request()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_policy_backoff_doubles_and_honors_budget_and_retry_after() {
+        let p = RetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(4),
+            total_budget: Duration::from_secs(15),
+        };
+        assert_eq!(p.next_delay(0, Duration::ZERO, None), Some(Duration::from_millis(500)));
+        assert_eq!(p.next_delay(1, Duration::from_millis(500), None), Some(Duration::from_secs(1)));
+        assert_eq!(p.next_delay(2, Duration::from_millis(1500), None), Some(Duration::from_secs(2)));
+        assert_eq!(p.next_delay(3, Duration::from_millis(3500), None), None, "retries exhausted");
+
+        // Retry-After overrides exponential backoff and is capped to the remaining budget.
+        assert_eq!(p.next_delay(0, Duration::from_secs(1), Some(Duration::from_secs(6))), Some(Duration::from_secs(6)));
+        assert_eq!(p.next_delay(0, Duration::from_secs(10), Some(Duration::from_secs(60))), Some(Duration::from_secs(5)));
+        assert_eq!(p.next_delay(0, Duration::from_secs(1), Some(Duration::ZERO)), Some(Duration::ZERO));
+        assert_eq!(p.next_delay(0, Duration::from_secs(15), Some(Duration::ZERO)), None, "budget elapsed");
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_numeric_seconds_only() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, " 12 ".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(12)));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, "-5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+    }
 }

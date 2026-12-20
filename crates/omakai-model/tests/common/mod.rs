@@ -18,16 +18,39 @@ pub enum Step {
 pub struct Resp {
     pub status: u16,
     pub content_type: &'static str,
+    pub headers: Vec<(String, String)>,
     pub steps: Vec<Step>,
+    /// Close the connection after reading the request without sending any HTTP status line.
+    pub drop_before_headers: bool,
 }
 
 impl Resp {
     /// A 200 SSE response, one write per chunk.
     pub fn sse(chunks: &[&str]) -> Self {
-        Self { status: 200, content_type: "text/event-stream", steps: chunks.iter().map(|c| Step::Send(c.to_string())).collect() }
+        Self {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: chunks.iter().map(|c| Step::Send(c.to_string())).collect(),
+            drop_before_headers: false,
+        }
     }
     pub fn json(status: u16, body: &str) -> Self {
-        Self { status, content_type: "application/json", steps: vec![Step::Send(body.to_string())] }
+        Self {
+            status,
+            content_type: "application/json",
+            headers: vec![],
+            steps: vec![Step::Send(body.to_string())],
+            drop_before_headers: false,
+        }
+    }
+    /// Close the socket immediately after reading the request, before writing HTTP headers.
+    pub fn drop_connection() -> Self {
+        Self { status: 0, content_type: "", headers: vec![], steps: vec![], drop_before_headers: true }
+    }
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -84,7 +107,15 @@ pub async fn serve(resps: Vec<Resp>) -> Fake {
                 heads.lock().unwrap().push(String::from_utf8_lossy(&buf[..head_end]).to_lowercase());
                 reqs.lock().unwrap().push(String::from_utf8_lossy(&buf[head_end..]).to_string());
                 let r = &resps[idx];
-                let head = format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nConnection: close\r\n\r\n", r.status, r.content_type);
+                if r.drop_before_headers {
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let mut head = format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nConnection: close\r\n", r.status, r.content_type);
+                for (name, value) in &r.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
                 if sock.write_all(head.as_bytes()).await.is_err() {
                     return;
                 }
