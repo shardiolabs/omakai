@@ -93,6 +93,22 @@ deny = ["delete_file"]
 
 `deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
 
+## Per-server tool description overrides
+
+Some MCP servers ship long descriptions that add noise to `find_tools` results. Add a `[servers.<name>.tool_usage]` table in `~/.config/omakai/mcp.toml` to replace a tool's description with a shorter summary while keeping its parameter schema intact for searching and calls. Keys match a raw tool name (`create_issue`) or a prefixed name (`github__create_issue`, which takes precedence if both are set):
+
+```toml
+[servers.github]
+command = "docker"
+args = ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server:v2.3.0"]
+
+[servers.github.tool_usage]
+create_issue = "Open a new GitHub issue"
+github__createPullRequest = "Open a pull request on a repository"
+```
+
+Keys and descriptions must be non-empty. After editing `mcp.toml`, run `omakai skill reload` to apply the updated descriptions.
+
 ## The catalog
 
 `omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it and what that will run or connect to:

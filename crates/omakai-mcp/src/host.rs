@@ -696,7 +696,7 @@ impl McpHost {
                 return;
             }
             let Some(client) = &slot.client else { return };
-            let overrides = ToolOverrides { always_ask: slot.entry.always_ask.clone(), deny: slot.entry.deny.clone() };
+            let overrides = ToolOverrides::from_entry(&slot.entry);
             (client.peer().clone(), slot.generation, overrides, slot.redactor.clone())
         };
         let host = self.self_weak.get().cloned().unwrap_or_default();
@@ -1455,7 +1455,7 @@ impl Connector {
                 return slot;
             }
         };
-        let overrides = ToolOverrides { always_ask: entry.always_ask.clone(), deny: entry.deny.clone() };
+        let overrides = ToolOverrides::from_entry(&entry);
         let mut tools = match collect_tools(
             name,
             client.peer(),

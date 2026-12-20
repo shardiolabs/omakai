@@ -1,5 +1,6 @@
 //! One MCP tool (or deferred resource/prompt wrapper), seen as an `omakai_core::Tool`.
 
+use crate::config::ServerEntry;
 use crate::host::{McpHost, ReconnectOutcome};
 use crate::redact::Redactor;
 use async_trait::async_trait;
@@ -10,17 +11,27 @@ use rmcp::model::{
 };
 use rmcp::{Peer, RoleClient, ServiceError};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-/// Per-server approval overrides from `mcp.toml`.
+/// Per-server approval and description overrides from `mcp.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ToolOverrides {
     pub(crate) always_ask: Vec<String>,
     pub(crate) deny: Vec<String>,
+    pub(crate) tool_usage: BTreeMap<String, String>,
 }
 
 impl ToolOverrides {
+    pub(crate) fn from_entry(entry: &ServerEntry) -> Self {
+        Self {
+            always_ask: entry.always_ask.clone(),
+            deny: entry.deny.clone(),
+            tool_usage: entry.tool_usage.clone(),
+        }
+    }
+
     fn matches(patterns: &[String], server: &str, tool: &str) -> bool {
         let full = format!("{server}__{tool}");
         patterns.iter().any(|p| {
@@ -35,6 +46,20 @@ impl ToolOverrides {
 
     pub(crate) fn is_always_ask(&self, server: &str, tool: &str) -> bool {
         Self::matches(&self.always_ask, server, tool)
+    }
+
+    /// Look up a `tool_usage` description override for `tool` on `server`.
+    /// Prefers `<server>__<tool>` over the raw `<tool>` name when both are present.
+    pub(crate) fn description_override(&self, server: &str, tool: &str) -> Option<&str> {
+        let full = format!("{server}__{tool}");
+        let lookup = |target: &str| {
+            self.tool_usage
+                .get(target)
+                .or_else(|| self.tool_usage.iter().find(|(k, _)| k.trim() == target).map(|(_, v)| v))
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        };
+        lookup(&full).or_else(|| lookup(tool))
     }
 }
 
@@ -76,14 +101,18 @@ impl McpTool {
         redactor: Arc<Redactor>,
     ) -> Self {
         let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false);
-        let description = tool
-            .description
-            .as_deref()
-            .or(tool.title.as_deref())
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .unwrap_or("(no description)")
-            .to_string();
+        let description = overrides
+            .description_override(server, &tool.name)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                tool.description
+                    .as_deref()
+                    .or(tool.title.as_deref())
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or("(no description)")
+                    .to_string()
+            });
         let spec = ToolSpec {
             name: format!("{server}__{}", tool.name),
             description,
@@ -116,12 +145,16 @@ impl McpTool {
         redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "list_resources";
+        let description = overrides
+            .description_override(server, tool)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("List resources available on MCP server `{server}`."));
         Self {
             server: server.to_string(),
             tool: tool.to_string(),
             spec: ToolSpec {
                 name: format!("{server}__{tool}"),
-                description: format!("List resources available on MCP server `{server}`."),
+                description,
                 parameters: json!({
                     "type": "object",
                     "properties": {},
@@ -151,12 +184,16 @@ impl McpTool {
         redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "read_resource";
+        let description = overrides
+            .description_override(server, tool)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Read a resource by URI from MCP server `{server}`."));
         Self {
             server: server.to_string(),
             tool: tool.to_string(),
             spec: ToolSpec {
                 name: format!("{server}__{tool}"),
-                description: format!("Read a resource by URI from MCP server `{server}`."),
+                description,
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -192,12 +229,16 @@ impl McpTool {
         redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "list_prompts";
+        let description = overrides
+            .description_override(server, tool)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("List prompt templates available on MCP server `{server}`."));
         Self {
             server: server.to_string(),
             tool: tool.to_string(),
             spec: ToolSpec {
                 name: format!("{server}__{tool}"),
-                description: format!("List prompt templates available on MCP server `{server}`."),
+                description,
                 parameters: json!({
                     "type": "object",
                     "properties": {},
@@ -227,12 +268,16 @@ impl McpTool {
         redactor: Arc<Redactor>,
     ) -> Self {
         let tool = "get_prompt";
+        let description = overrides
+            .description_override(server, tool)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Fetch a prompt template by name from MCP server `{server}`."));
         Self {
             server: server.to_string(),
             tool: tool.to_string(),
             spec: ToolSpec {
                 name: format!("{server}__{tool}"),
-                description: format!("Fetch a prompt template by name from MCP server `{server}`."),
+                description,
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -822,6 +867,12 @@ mod tests {
         let overrides = ToolOverrides {
             always_ask: vec!["echo".into(), "srv__read_file".into()],
             deny: vec!["delete".into(), "srv__drop".into()],
+            tool_usage: BTreeMap::from([
+                ("echo".into(), "Echo text concisely".into()),
+                ("srv__read_file".into(), "Read one file".into()),
+                ("both".into(), "Raw override".into()),
+                ("srv__both".into(), "Prefixed override".into()),
+            ]),
         };
         assert!(overrides.is_always_ask("srv", "echo"));
         assert!(overrides.is_always_ask("srv", "read_file"));
@@ -832,7 +883,13 @@ mod tests {
         assert!(!overrides.is_denied("other", "drop"));
         assert!(!overrides.is_denied("srv", "echo"));
 
-        let wild = ToolOverrides { always_ask: vec!["*".into()], deny: vec!["*".into()] };
+        assert_eq!(overrides.description_override("srv", "echo"), Some("Echo text concisely"));
+        assert_eq!(overrides.description_override("srv", "read_file"), Some("Read one file"));
+        assert_eq!(overrides.description_override("other", "read_file"), None);
+        assert_eq!(overrides.description_override("srv", "both"), Some("Prefixed override"));
+        assert_eq!(overrides.description_override("srv", "unknown"), None);
+
+        let wild = ToolOverrides { always_ask: vec!["*".into()], deny: vec!["*".into()], tool_usage: BTreeMap::new() };
         assert!(wild.is_always_ask("srv", "anything"));
         assert!(wild.is_denied("srv", "anything"));
     }
