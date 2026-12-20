@@ -4028,3 +4028,457 @@ async fn watermark_audio_compaction_strips_older_audio_across_turns() {
     // Turn 3 extends turn 2 prefix without mutating earlier messages.
     assert!(wires[2].as_bytes().starts_with(wires[1].as_bytes()));
 }
+
+#[tokio::test]
+async fn approval_ids_are_restart_safe_and_stale_id_cannot_resolve_resumed_session() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::Approver;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{Notify, oneshot};
+
+    #[derive(Default)]
+    struct HubApprover {
+        pending: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+        seen: Mutex<Vec<omakai_core::proto::Approval>>,
+        arrived: Notify,
+    }
+
+    impl HubApprover {
+        fn resolve(&self, id: &str, decision: Decision) -> bool {
+            let tx = self.pending.lock().unwrap().remove(id);
+            match tx {
+                Some(tx) => {
+                    let _ = tx.send(decision);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Approver for HubApprover {
+        async fn request(&self, approval: omakai_core::proto::Approval) -> Decision {
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(approval.id.clone(), tx);
+            self.seen.lock().unwrap().push(approval);
+            self.arrived.notify_one();
+            rx.await.unwrap_or(Decision::Deny)
+        }
+    }
+
+    // Run 1 (before daemon restart): create a session and trigger its first approval.
+    let h1 = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
+    h1.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("first done"),
+    ]);
+    let t1 = h1.turn(None, "set theme nord").await;
+    assert_eq!(t1.text, "first done");
+    let stale_id = h1.approver.seen()[0].id.clone();
+    assert_eq!(stale_id.len(), 32);
+    assert!(stale_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_ne!(stale_id, format!("{}-1", t1.session));
+    assert!("a:".len() + stale_id.len() <= 64, "approval callback_data must fit Telegram's 64-byte limit");
+
+    let dir = h1.dir.clone();
+    let session = t1.session.clone();
+    drop(h1);
+
+    // Run 2 (after daemon restart): fresh Agent + Store + HubApprover resuming the same session.
+    let store2 = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let approver2 = Arc::new(HubApprover::default());
+    let omarchy2 = FakeTool::new("omarchy", "Run an Omarchy command.", "theme is gruvbox");
+    let agent2 = Arc::new(Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            omarchy2.clone(),
+            FakeTool::new("hyprctl", "Run hyprctl.", "[]"),
+            FakeTool::new("shell", "Run a bash command.", "done"),
+            FakeTool::new("load_skill", "Load a skill by name.", "skill body"),
+        ],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver2.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    }));
+
+    model2.push(vec![
+        Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]),
+        Step::Say("second done"),
+    ]);
+    let runner = {
+        let agent2 = agent2.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::mpsc::channel(32);
+            agent2
+                .run_turn(
+                    omakai_core::proto::PromptParams {
+                        session: Some(session),
+                        text: "set theme gruvbox".into(),
+                        images: vec![],
+                        audio: vec![],
+                        audio_path: None,
+                        cwd: None,
+                        space: None,
+                        unattended: None,
+                        asking: None,
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        })
+    };
+
+    approver2.arrived.notified().await;
+    let new_id = approver2.seen.lock().unwrap()[0].id.clone();
+    assert_ne!(new_id, stale_id, "restarted daemon must never reuse a prior approval ID on the same session");
+    assert_eq!(new_id.len(), 32);
+
+    // Stale approval ID from before restart must NOT resolve the new pending approval.
+    assert!(!approver2.resolve(&stale_id, Decision::Allow), "stale approval ID must be rejected");
+    assert!(approver2.resolve(&new_id, Decision::Allow), "fresh approval ID must resolve once");
+    assert!(!approver2.resolve(&new_id, Decision::Allow), "resolved approval ID must stay one-shot");
+
+    let Reply::Turn { text, .. } = runner.await.unwrap() else { panic!("expected Reply::Turn") };
+    assert_eq!(text, "second done");
+    assert_eq!(omarchy2.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn image_cut_seq_survives_store_and_agent_reopen_for_turn_and_prime() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{ImagePart, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MultiShot(AtomicUsize);
+    #[async_trait]
+    impl Tool for MultiShot {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "take_shot".into(),
+                description: "Returns a fake screenshot.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("take_shot")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutput::ok(format!("Captured shot #{n}.")).with_images(vec![ImagePart {
+                mime: "image/jpeg".into(),
+                data_base64: format!("SHOT{n:04}"),
+            }])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+
+    // Agent 1 triggers watermark image compaction (3 screenshots cross 75% of 6000 tokens).
+    let session = {
+        let store1 = Arc::new(Store::open(&db).unwrap());
+        let model1 = Arc::new(Model::default());
+        let mut config = Config::default();
+        config.agent.max_steps = 8;
+        let agent1 = Agent::new(AgentDeps {
+            config,
+            store: store1.clone(),
+            models: Arc::new(Manager { model: Some(model1.clone()), context_tokens: 6000 }),
+            core_tools: vec![Arc::new(MultiShot(AtomicUsize::new(0)))],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+        model1.push(vec![
+            Step::Calls(vec![("c1", "take_shot", "{}")]),
+            Step::Calls(vec![("c2", "take_shot", "{}")]),
+            Step::Calls(vec![("c3", "take_shot", "{}")]),
+            Step::Say("All captured."),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let Reply::Turn { session, text, .. } = agent1
+            .run_turn(
+                omakai_core::proto::PromptParams {
+                    session: None,
+                    text: "capture three".into(),
+                    images: vec![],
+                    audio: vec![],
+                    audio_path: None,
+                    cwd: None,
+                    space: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("not a turn");
+        };
+        assert_eq!(text, "All captured.");
+        assert!(store1.image_cut(&session).unwrap() > 0, "image_cut_seq must be persisted in SQLite");
+        session
+    };
+
+    // Reopen Store and Agent 2 (simulating daemon restart).
+    let store2 = Arc::new(Store::open(&db).unwrap());
+    let persisted_cut = store2.image_cut(&session).unwrap();
+    assert!(persisted_cut > 0, "image_cut_seq must survive Store reopen");
+    let model2 = Arc::new(Model::default());
+    let mut config2 = Config::default();
+    config2.agent.warm_up = true;
+    let agent2 = Agent::new(AgentDeps {
+        config: config2,
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 6000 }),
+        core_tools: vec![Arc::new(MultiShot(AtomicUsize::new(3)))],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Both prime() and the next turn must respect persisted image_cut_seq and NOT re-inject shots #1/#2.
+    model2.push(vec![Step::Say(""), Step::Say("still compact")]);
+    agent2.prime(Some(&session), std::time::Duration::ZERO).await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let Reply::Turn { text, .. } = agent2
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(session.clone()),
+                text: "follow up".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not a turn");
+    };
+    assert_eq!(text, "still compact");
+
+    let reqs = model2.requests();
+    assert_eq!(reqs.len(), 2, "prime + resumed turn");
+    for (idx, label) in [(0, "prime"), (1, "resumed turn")] {
+        let imgs: Vec<&str> = reqs[idx].messages.iter().flat_map(|m| m.images.iter()).map(|i| i.data_base64.as_str()).collect();
+        assert_eq!(imgs, ["SHOT0003"], "{label} must keep shots #1 and #2 stripped after restart");
+        let placeholders = reqs[idx].messages.iter().filter(|m| m.content == "[Earlier tool screenshot omitted]").count();
+        assert_eq!(placeholders, 2, "{label} must keep fixed placeholders for shots #1 and #2");
+    }
+}
+
+#[tokio::test]
+async fn crash_interrupted_single_tool_call_is_reconciled_append_only_on_next_turn() {
+    use omakai_agent::Origin;
+    use omakai_core::{Message, Role, ToolCall};
+
+    let mut config = Config::default();
+    config.agent.warm_up = true;
+    let h = harness(Opts { config, ..Opts::default() });
+
+    // Simulate a session left mid-tool-call / mid-approval when omakaid was SIGKILLed.
+    let rec = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&rec.id, &Message::user("do something")).unwrap();
+    h.store
+        .append(
+            &rec.id,
+            &Message::assistant(
+                "",
+                vec![ToolCall { id: "c1".into(), name: "shell".into(), arguments: r#"{"command":"set x"}"#.into() }],
+            ),
+        )
+        .unwrap();
+    let before_stored: Vec<String> = h
+        .store
+        .messages(&rec.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+
+    // prime() must stay strictly read-only: never mutate SQLite or send an invalid prompt.
+    h.agent.prime(Some(&rec.id), std::time::Duration::ZERO).await.unwrap();
+    assert!(h.model.requests().is_empty(), "prime must skip a crash-interrupted session without calling the model");
+    assert_eq!(h.store.messages(&rec.id, 0).unwrap().len(), 2, "prime must never mutate stored history");
+
+    // Next user turn reconciles the dangling call append-only before appending the new user message.
+    h.model.push(vec![Step::Say("checked state")]);
+    let t = h.turn(Some(&rec.id), "what happened?").await;
+    assert_eq!(t.text, "checked state");
+
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 1);
+    let roles: Vec<Role> = reqs[0].messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Assistant, Role::User],
+        "reconciled history must satisfy strict chat templates"
+    );
+    assert_eq!(reqs[0].messages[3].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(
+        reqs[0].messages[3].content,
+        "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change."
+    );
+
+    // Prior stored messages remain byte-for-byte unchanged.
+    let after_stored: Vec<String> = h
+        .store
+        .messages(&rec.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+    assert_eq!(&after_stored[..2], &before_stored[..]);
+
+    // Transcript marks the synthetic interrupted tool result as failed.
+    let (_, entries) = h.store.transcript(&rec.id).unwrap();
+    let tool_entry = entries.iter().find(|e| e.role == "tool").expect("tool entry in transcript");
+    assert!(tool_entry.failed, "synthetic interrupted tool result must be marked failed");
+    assert!(tool_entry.text.contains("Interrupted: Omakai stopped before this tool call finished."));
+
+    // A follow-up turn extends the wire prefix cleanly without repeating reconciliation.
+    h.model.push(vec![Step::Say("all good")]);
+    h.turn(Some(&rec.id), "continue").await;
+    let wires = h.model.wires();
+    assert!(wires[1].as_bytes().starts_with(wires[0].as_bytes()), "prefix must stay byte-stable after recovery");
+}
+
+#[tokio::test]
+async fn crash_interrupted_multiple_tool_calls_repairs_only_unanswered_calls_in_order() {
+    use omakai_agent::Origin;
+    use omakai_core::{Message, Role, ToolCall};
+
+    let mut config = Config::default();
+    config.agent.warm_up = true;
+    let h = harness(Opts { config, ..Opts::default() });
+
+    // Case A: 3 tool calls where c1 finished and c2, c3 were interrupted mid-flight.
+    let partial = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&partial.id, &Message::user("three steps")).unwrap();
+    h.store
+        .append(
+            &partial.id,
+            &Message::assistant(
+                "",
+                vec![
+                    ToolCall { id: "c1".into(), name: "shell".into(), arguments: r#"{"command":"echo 1"}"#.into() },
+                    ToolCall { id: "c2".into(), name: "shell".into(), arguments: r#"{"command":"set 2"}"#.into() },
+                    ToolCall { id: "c3".into(), name: "shell".into(), arguments: r#"{"command":"set 3"}"#.into() },
+                ],
+            ),
+        )
+        .unwrap();
+    h.store.append(&partial.id, &Message::tool_result("c1", "step 1 ok")).unwrap();
+    let partial_before: Vec<String> = h
+        .store
+        .messages(&partial.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+
+    // prime() must not mutate or send requests while the turn is open.
+    h.agent.prime(Some(&partial.id), std::time::Duration::ZERO).await.unwrap();
+    assert!(h.model.requests().is_empty());
+    assert_eq!(h.store.messages(&partial.id, 0).unwrap().len(), 3);
+
+    h.model.push(vec![Step::Say("recovered partial")]);
+    let t = h.turn(Some(&partial.id), "status?").await;
+    assert_eq!(t.text, "recovered partial");
+
+    let req = &h.model.requests()[0];
+    let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::Tool, Role::Assistant, Role::User]
+    );
+    let tool_msgs: Vec<(&str, &str)> = req
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.content.as_str()))
+        .collect();
+    assert_eq!(tool_msgs[0], ("c1", "step 1 ok"));
+    assert_eq!(
+        tool_msgs[1],
+        ("c2", "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.")
+    );
+    assert_eq!(
+        tool_msgs[2],
+        ("c3", "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.")
+    );
+
+    let partial_after: Vec<String> = h
+        .store
+        .messages(&partial.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+    assert_eq!(&partial_after[..3], &partial_before[..], "existing stored messages must not be mutated");
+
+    let (_, entries) = h.store.transcript(&partial.id).unwrap();
+    let tool_flags: Vec<bool> = entries.iter().filter(|e| e.role == "tool").map(|e| e.failed).collect();
+    assert_eq!(tool_flags, [false, true, true], "only synthetic interrupted tool calls should be marked failed");
+
+    // Case B: 2 tool calls where NEITHER had a result before crash.
+    let all_missing = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&all_missing.id, &Message::user("two steps")).unwrap();
+    h.store
+        .append(
+            &all_missing.id,
+            &Message::assistant(
+                "",
+                vec![
+                    ToolCall { id: "m1".into(), name: "omarchy".into(), arguments: r#"{"command":"set a"}"#.into() },
+                    ToolCall { id: "m2".into(), name: "omarchy".into(), arguments: r#"{"command":"set b"}"#.into() },
+                ],
+            ),
+        )
+        .unwrap();
+
+    h.model.push(vec![Step::Say("recovered both")]);
+    let t2 = h.turn(Some(&all_missing.id), "resume").await;
+    assert_eq!(t2.text, "recovered both");
+    let req2 = &h.model.requests()[1];
+    let missing_ids: Vec<&str> = req2
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.tool_call_id.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(missing_ids, ["m1", "m2"]);
+    let (_, entries2) = h.store.transcript(&all_missing.id).unwrap();
+    let tool_flags2: Vec<bool> = entries2.iter().filter(|e| e.role == "tool").map(|e| e.failed).collect();
+    assert_eq!(tool_flags2, [true, true]);
+}

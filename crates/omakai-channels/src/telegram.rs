@@ -1292,4 +1292,26 @@ mod tests {
         assert_eq!(to_telegram_html("# *a* and *b*"), "<b><i>a</i> and <i>b</i></b>");
         assert_eq!(to_telegram_html("## **Summary**"), "<b>Summary</b>");
     }
+
+    #[test]
+    fn opaque_128_bit_hex_approval_callback_fits_telegram_limit_and_round_trips() {
+        use super::{Decision, parse_approval_callback};
+        let approval_id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(approval_id.len(), 32);
+        for (prefix, expected) in [
+            ("a:", Decision::Allow),
+            ("s:", Decision::AllowSession),
+            ("d:", Decision::Deny),
+        ] {
+            let data = format!("{prefix}{approval_id}");
+            assert!(
+                data.len() <= 64,
+                "Telegram callback_data `{data}` exceeds 64-byte limit"
+            );
+            assert_eq!(
+                parse_approval_callback(&data),
+                Some((approval_id.to_string(), expected))
+            );
+        }
+    }
 }

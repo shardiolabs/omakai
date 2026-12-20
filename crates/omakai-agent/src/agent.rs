@@ -39,6 +39,8 @@ says something needs root and must be run by the user, run it yourself with `she
 Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
+const INTERRUPTED_TOOL_NOTE: &str = "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.";
+const INTERRUPTED_TURN_NOTE: &str = "[No answer: Omakai stopped before this turn finished.]";
 /// Fixed short placeholder replacing older tool screenshot messages once watermark
 /// compaction advances past them, keeping text tool history intact.
 const COMPACTED_SCREENSHOT_TEXT: &str = "[Earlier tool screenshot omitted]";
@@ -111,17 +113,12 @@ pub struct Agent {
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Sessions where the person explicitly chose Always for interactive `computer__*` desktop control.
     computer_sessions: Mutex<HashSet<String>>,
-    /// Per session: watermark sequence number below which `[Tool screenshot attached]` images
-    /// are rendered as `COMPACTED_SCREENSHOT_TEXT`. Only advances when compaction triggers, so
-    /// the request prefix stays byte-stable between normal steps.
-    image_cuts: Mutex<HashMap<String, i64>>,
     /// Per session: monotonic watermark sequence number below which raw `input_audio` WAV
     /// blobs are replaced with `COMPACTED_AUDIO_TEXT` so multi-megabyte base64 audio clips
     /// are not re-sent on every subsequent step/turn.
     audio_cuts: Mutex<HashMap<String, i64>>,
     /// Per session with a running turn: the messages sent to steer that turn.
     steers: Mutex<HashMap<String, Inbox>>,
-    next_approval: AtomicU64,
     next_turn: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
@@ -233,10 +230,8 @@ impl Agent {
             specs,
             allowed: Mutex::default(),
             computer_sessions: Mutex::default(),
-            image_cuts: Mutex::default(),
             audio_cuts: Mutex::default(),
             steers: Mutex::default(),
-            next_approval: AtomicU64::new(1),
             next_turn: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
@@ -442,11 +437,13 @@ impl Agent {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
+        let mut history = store.messages(&session.id, session.cut_seq)?;
+        self.reconcile_interrupted_turn(&session.id, &mut history)?;
         let user = Message::user_with_media(prompt::user_message_with(&full_context, text, &commands), images, audio);
         let turn_start_seq = store.append(&session.id, &user)?;
-        let mut history = store.messages(&session.id, session.cut_seq)?;
+        history.push((turn_start_seq, user));
         let mut compacted = session.cut_seq > 0;
-        let mut image_cut_seq = self.image_cut_seq(&session.id);
+        let mut image_cut_seq = session.image_cut_seq;
         let mut audio_cut_seq = self.audio_cut_seq(&session.id);
         if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, false) {
             audio_cut_seq = next_audio_cut;
@@ -535,7 +532,7 @@ impl Agent {
                         .filter(|(seq, m)| *seq >= image_cut_seq && *seq < next_image_cut && is_tool_screenshot(m))
                         .count();
                     image_cut_seq = next_image_cut;
-                    self.set_image_cut_seq(&session.id, image_cut_seq);
+                    store.set_image_cut(&session.id, image_cut_seq)?;
                     stripped_media |= stripped > 0;
                     tracing::info!(
                         session = %session.id,
@@ -823,13 +820,15 @@ impl Agent {
                     return Ok(()); // nobody will ask it a next question
                 }
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
-                if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
-                    return Ok(()); // a turn is open; the next request is not a new question
+                if history.last().is_some_and(|(_, m)| {
+                    matches!(m.role, Role::User | Role::Tool)
+                        || (m.role == Role::Assistant && !m.tool_calls.is_empty())
+                }) {
+                    return Ok(()); // a turn is open or crash-interrupted; prime stays read-only
                 }
-                let image_cut_seq = self.image_cut_seq(&session.id);
                 let audio_cut_seq = self.audio_cut_seq(&session.id);
                 (
-                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, image_cut_seq, audio_cut_seq),
+                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, session.image_cut_seq, audio_cut_seq),
                     session.tools,
                     session.space,
                 )
@@ -898,6 +897,57 @@ impl Agent {
             );
         }
         self.deps.store.create_session(&system, &self.specs, origin)
+    }
+
+    /// Repair a session tail left open by a crash or forced stop before appending the
+    /// next user message. Append-only so the prompt-cache byte prefix is preserved.
+    fn reconcile_interrupted_turn(&self, session: &str, history: &mut Vec<(i64, Message)>) -> Result<()> {
+        if history.is_empty() {
+            return Ok(());
+        }
+        let mut answered: HashSet<String> = HashSet::new();
+        let mut idx = history.len();
+        while idx > 0 && history[idx - 1].1.role == Role::Tool {
+            if let Some(id) = &history[idx - 1].1.tool_call_id {
+                answered.insert(id.clone());
+            }
+            idx -= 1;
+        }
+        let missing_calls: Vec<String> = if idx > 0
+            && history[idx - 1].1.role == Role::Assistant
+            && !history[idx - 1].1.tool_calls.is_empty()
+        {
+            history[idx - 1]
+                .1
+                .tool_calls
+                .iter()
+                .filter(|c| !answered.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let repaired_calls = missing_calls.len();
+        for call_id in missing_calls {
+            let result = Message::tool_result(call_id, INTERRUPTED_TOOL_NOTE);
+            let seq = self.deps.store.append(session, &result)?;
+            self.deps.store.mark_failed(session, seq)?;
+            history.push((seq, result));
+        }
+        let closed_open = history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool));
+        if closed_open {
+            let note = Message::assistant(INTERRUPTED_TURN_NOTE, vec![]);
+            let seq = self.deps.store.append(session, &note)?;
+            history.push((seq, note));
+        }
+        if repaired_calls > 0 || closed_open {
+            tracing::warn!(
+                session,
+                repaired_tool_calls = repaired_calls,
+                "reconciled crash-interrupted turn before resuming session"
+            );
+        }
+        Ok(())
     }
 
     /// A turn that ends without an answer still gets an assistant message, so the next
@@ -1241,8 +1291,13 @@ impl Agent {
                         } else {
                             force_ask && decision.site.is_none()
                         };
+                        let Some(id) = new_approval_id() else {
+                            return done(ToolOutput::error(
+                                "Cannot request approval: the system random generator is unavailable.",
+                            ));
+                        };
                         let approval = Approval {
-                            id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
+                            id,
                             session: turn.approval_session().to_string(),
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
@@ -1394,24 +1449,6 @@ impl Agent {
             sessions.remove(&evict);
         }
         sessions.insert(session.to_string());
-    }
-
-    fn image_cut_seq(&self, session: &str) -> i64 {
-        self.image_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
-    }
-
-    fn set_image_cut_seq(&self, session: &str, seq: i64) {
-        let mut cuts = self.image_cuts.lock().unwrap_or_else(|p| p.into_inner());
-        if !cuts.contains_key(session)
-            && cuts.len() >= MAX_ALLOWED_SESSIONS
-            && let Some(evict) = cuts.keys().next().cloned()
-        {
-            cuts.remove(&evict);
-        }
-        let entry = cuts.entry(session.to_string()).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
-        }
     }
 
     fn audio_cut_seq(&self, session: &str) -> i64 {
@@ -1709,6 +1746,24 @@ fn scrub_computer_judge_args(tool: &str, args: &Value) -> String {
     }
 
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".into())
+}
+
+/// 128 bits of OS randomness encoded as 32 lowercase hex characters.
+/// Opaque and restart-safe so a stale approval response from before a daemon restart
+/// cannot collide with a new pending approval on the same session, while fitting
+/// comfortably inside Telegram's 64-byte `callback_data` budget (`"a:" + 32 = 34`).
+fn new_approval_id() -> Option<String> {
+    let mut buf = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut buf) {
+        tracing::warn!("cannot create approval id: the system gave no random bytes: {e}");
+        return None;
+    }
+    let mut id = String::with_capacity(32);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut id, "{b:02x}");
+    }
+    Some(id)
 }
 
 /// Strip untrusted screen/page text from `computer__*` summaries before passing them to
@@ -2522,5 +2577,22 @@ mod tests {
         assert!(summary_targets_terminal_or_omakai("computer key Return in kitty (zsh)"));
         assert!(summary_targets_terminal_or_omakai(r#"computer type "hi" in org.omakai.chat (omakai)"#));
         assert!(!summary_targets_terminal_or_omakai(r#"computer type "hello" in Firefox (Docs)"#));
+    }
+
+    #[test]
+    fn approval_ids_are_random_opaque_hex_and_fit_telegram_callback_budget() {
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let id = new_approval_id().expect("OS randomness available");
+            assert_eq!(id.len(), 32);
+            assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert!(seen.insert(id.clone()), "approval ids must not repeat");
+            for prefix in ["a:", "s:", "d:"] {
+                assert!(
+                    prefix.len() + id.len() <= 64,
+                    "Telegram callback_data must stay within 64 bytes"
+                );
+            }
+        }
     }
 }

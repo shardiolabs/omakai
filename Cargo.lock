@@ -1717,6 +1717,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "getrandom 0.3.4",
  "omakai-core",
  "omakai-proto",
  "rusqlite",

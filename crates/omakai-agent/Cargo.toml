@@ -16,5 +16,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true
 futures.workspace = true
+getrandom.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
