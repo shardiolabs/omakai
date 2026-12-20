@@ -8,6 +8,7 @@
 pub mod a11y;
 pub mod capture;
 pub mod keyboard;
+pub mod preflight;
 pub mod tools;
 pub mod wayland;
 
@@ -25,10 +26,14 @@ pub use capture::{
 };
 pub use keyboard::{KeyCombo, parse_key_combo, validate_type_text};
 pub use omakai_core::config::PointerSpeed;
+pub use preflight::{
+    MAX_OBSERVED_SESSIONS, MAX_WINDOW_DRIFT_PX, is_terminal_class, is_terminal_window,
+    terminal_text_deny_reason,
+};
 pub use tools::{
     APPROVAL_PENDING_ERROR_MSG, CAPTURE_HIDE_SETTLE_DELAY, ComputerBackend, ComputerHost,
     OWN_OVERLAY_ERROR_MSG, OWN_WINDOW_ERROR_MSG, OverlayMarkerSpec, OverlaySignal, OverlaySink,
-    WaylandBackend, contains_tui_control_command, is_omakai_window, is_terminal_window,
+    WaylandBackend, contains_tui_control_command, is_omakai_window,
 };
 pub use wayland::{
     AbsPoint, CursorSampler, INTERFERENCE_ERROR_MSG, INTERFERENCE_THRESHOLD_PX, InterferenceGuard,

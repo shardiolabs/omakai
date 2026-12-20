@@ -5239,3 +5239,196 @@ async fn repeat_failure_circuit_breaker_trips_respects_args_and_resets_on_succes
         .unwrap();
     assert_eq!(flaky2.calls.lock().unwrap().len(), 4);
 }
+
+#[tokio::test]
+async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_yolo_allow_always_or_auto() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{Approval, ApprovalMode};
+    use omakai_core::{
+        ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider,
+        ToolSpec,
+    };
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct TerminalTypeTool {
+        calls: Mutex<Vec<Value>>,
+    }
+    #[async_trait]
+    impl Tool for TerminalTypeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "computer__type".into(),
+                description: "Type into terminal.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            RiskDecision::ask_always(
+                format!("computer type {:?} in Alacritty (shell)", text),
+                "types keystrokes into a terminal window (always asks for explicit approval)",
+            )
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            ToolOutput::ok("typed")
+        }
+    }
+
+    struct Provider(Vec<Arc<dyn Tool>>);
+    #[async_trait]
+    impl ToolProvider for Provider {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.clone()
+        }
+    }
+
+    struct AllowAlwaysJudge {
+        seen: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ApprovalJudge for AllowAlwaysJudge {
+        async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
+            self.seen.lock().unwrap().push(req.tool.clone());
+            JudgeVerdict::Allow { probability: 0.99, note: "auto".into() }
+        }
+    }
+
+    struct RecordingApprover {
+        mode: ApprovalMode,
+        seen: Mutex<Vec<Approval>>,
+        answers: Mutex<VecDeque<Decision>>,
+    }
+    #[async_trait]
+    impl Approver for RecordingApprover {
+        async fn request(&self, approval: Approval) -> Decision {
+            self.seen.lock().unwrap().push(approval);
+            self.answers.lock().unwrap().pop_front().unwrap_or(Decision::Deny)
+        }
+        fn allows_everything(&self) -> bool {
+            self.mode == ApprovalMode::Yolo
+        }
+        fn approval_mode(&self) -> ApprovalMode {
+            self.mode
+        }
+    }
+
+    // 1. Under Yolo AND even after answering AllowSession, terminal computer__type MUST still ask every time!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
+        let model = Arc::new(Model::default());
+        let ty = Arc::new(TerminalTypeTool { calls: Mutex::new(Vec::new()) });
+        let approver = Arc::new(RecordingApprover {
+            mode: ApprovalMode::Yolo,
+            seen: Mutex::new(Vec::new()),
+            answers: Mutex::new(VecDeque::from([Decision::AllowSession, Decision::Deny])),
+        });
+        let agent = Agent::new(AgentDeps {
+            config: Config::default(),
+            store,
+            models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+            core_tools: vec![],
+            deferred: vec![Arc::new(Provider(vec![ty.clone()]))],
+            skills: Skills::new(&[]),
+            approver: approver.clone(),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+
+        model.push(vec![
+            Step::Calls(vec![("c1", "call_tool", r#"{"name":"computer__type","arguments":{"text":"ls"}}"#)]),
+            Step::Calls(vec![("c2", "call_tool", r#"{"name":"computer__type","arguments":{"text":"pwd"}}"#)]),
+            Step::Say("done"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        agent
+            .run_turn(
+                omakai_core::proto::PromptParams {
+                    session: None,
+                    text: "run commands".into(),
+                    images: vec![],
+                    audio: vec![],
+                    audio_path: None,
+                    cwd: None,
+                    space: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let asked = approver.seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "always_ask computer__type must ask every time even under yolo + AllowSession");
+        assert!(asked.iter().all(|a| a.always_ask));
+        assert!(
+            asked.iter().all(|a| !a.reason.contains("Always covers desktop control")),
+            "always_ask terminal prompt must not claim Always covers desktop control: {:?}",
+            asked[0].reason
+        );
+        assert_eq!(ty.calls.lock().unwrap().len(), 1);
+    }
+
+    // 2. Under Auto mode (even on an untainted session!), terminal computer__type skips the judge and asks the person.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
+        let model = Arc::new(Model::default());
+        let ty = Arc::new(TerminalTypeTool { calls: Mutex::new(Vec::new()) });
+        let judge = Arc::new(AllowAlwaysJudge { seen: Mutex::new(Vec::new()) });
+        let approver = Arc::new(RecordingApprover {
+            mode: ApprovalMode::Auto,
+            seen: Mutex::new(Vec::new()),
+            answers: Mutex::new(VecDeque::from([Decision::Deny])),
+        });
+        let agent = Agent::new(AgentDeps {
+            config: Config::default(),
+            store,
+            models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+            core_tools: vec![],
+            deferred: vec![Arc::new(Provider(vec![ty.clone()]))],
+            skills: Skills::new(&[]),
+            approver: approver.clone(),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        })
+        .with_judge(judge.clone());
+
+        model.push(vec![
+            Step::Calls(vec![("c1", "call_tool", r#"{"name":"computer__type","arguments":{"text":"ls"}}"#)]),
+            Step::Say("done"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        agent
+            .run_turn(
+                omakai_core::proto::PromptParams {
+                    session: None,
+                    text: "run ls".into(),
+                    images: vec![],
+                    audio: vec![],
+                    audio_path: None,
+                    cwd: None,
+                    space: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(judge.seen.lock().unwrap().is_empty(), "always_ask terminal computer__type must never be auto-judged");
+        assert_eq!(approver.seen.lock().unwrap().len(), 1);
+        assert!(approver.seen.lock().unwrap()[0].always_ask);
+        assert!(ty.calls.lock().unwrap().is_empty());
+    }
+}

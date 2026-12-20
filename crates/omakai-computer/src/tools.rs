@@ -11,6 +11,11 @@ use crate::capture::{
     render_crop_512, select_monitor, validate_window_address, window_monitor_bounds,
 };
 use crate::keyboard::{self, KeyCombo, parse_key_combo, validate_type_text};
+use crate::preflight::{
+    MAX_OBSERVED_SESSIONS, PendingPin, PreflightBaseline, SessionObservation, insert_bounded,
+    terminal_text_deny_reason, verify_focus_preflight, verify_keyboard_preflight,
+    verify_live_terminal_guard, verify_pointer_coords_preflight, verify_ref_preflight,
+};
 use crate::wayland::{
     self, AbsPoint, CursorSampler, INTERFERENCE_ERROR_MSG, InterferenceGuard, MouseButton,
     StopToken,
@@ -24,10 +29,11 @@ use omakai_core::{
     excerpt,
 };
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify};
 
 /// Refusal message returned when an agent-initiated pointer target lands on Omakai's own
 /// desktop overlay, capsule, bar widget, or approval surface.
@@ -66,68 +72,6 @@ pub fn is_omakai_window(win: &WindowInfo) -> bool {
         && (title_low.contains("/t/")
             || title_low.contains("/d/")
             || title_low.contains("/open/"))
-}
-
-/// Known Wayland/X11 terminal emulator window classes where arbitrary typing can execute shell
-/// commands or control Omakai directly.
-const TERMINAL_CLASSES: &[&str] = &[
-    "kitty",
-    "alacritty",
-    "foot",
-    "footclient",
-    "wezterm",
-    "wezterm-gui",
-    "org.wezfurlong.wezterm",
-    "ghostty",
-    "com.mitchellh.ghostty",
-    "konsole",
-    "org.kde.konsole",
-    "gnome-terminal",
-    "gnome-terminal-server",
-    "org.gnome.terminal",
-    "org.gnome.console",
-    "kgx",
-    "xterm",
-    "uxterm",
-    "rxvt",
-    "urxvt",
-    "urxvtc",
-    "st",
-    "st-256color",
-    "tilix",
-    "terminator",
-    "xfce4-terminal",
-    "lxterminal",
-    "mate-terminal",
-    "sakura",
-    "rio",
-    "contour",
-    "zutty",
-    "warp",
-    "warpterminal",
-    "dev.warp.warp",
-    "hyper",
-    "tabby",
-    "tmux",
-    "screen",
-    "blackbox",
-    "com.raggesilver.blackbox",
-    "ptyxis",
-    "org.gnome.ptyxis",
-    "org.omakai.chat",
-];
-
-/// True when `win` is a terminal emulator (or an Omakai window) where keyboard input can
-/// execute arbitrary commands or toggle Omakai approval modes.
-pub fn is_terminal_window(win: &WindowInfo) -> bool {
-    if is_omakai_window(win) {
-        return true;
-    }
-    let class_low = win.class.trim().to_ascii_lowercase();
-    if class_low.is_empty() {
-        return false;
-    }
-    TERMINAL_CLASSES.contains(&class_low.as_str()) || class_low.contains("terminal")
 }
 
 /// True when any line of `text` begins with an Omakai TUI/channel slash control command
@@ -432,8 +376,9 @@ impl ComputerBackend for WaylandBackend {
     }
 }
 
-/// Shared state for computer-use configuration, backend, emergency pause, AT-SPI2 snapshot cache,
-/// physical mouse interference tracking, overlay hook, and last-known window label.
+/// Shared state for computer-use configuration, backend, emergency pause, per-session
+/// desktop observations/snapshots, approval-time pending pins, mutating action mutex,
+/// physical mouse interference tracking, and overlay hook.
 struct ComputerInner {
     config: ComputerConfig,
     backend: Arc<dyn ComputerBackend>,
@@ -447,9 +392,12 @@ struct ComputerInner {
     paused: Arc<AtomicBool>,
     approval_pending: Arc<AtomicBool>,
     pause_notify: Arc<Notify>,
+    action_lock: AsyncMutex<()>,
+    observations: RwLock<HashMap<String, SessionObservation>>,
+    pending_pins: Mutex<HashMap<String, PendingPin>>,
     last_active_window: RwLock<Option<WindowInfo>>,
     last_monitors: RwLock<Vec<MonitorInfo>>,
-    last_snapshot: RwLock<Option<A11ySnapshot>>,
+    next_seq: AtomicU64,
 }
 
 /// Owns computer-use configuration, backend, emergency pause state, AT-SPI2 cache, and overlay sink.
@@ -481,9 +429,12 @@ impl ComputerHost {
                 paused: Arc::new(AtomicBool::new(false)),
                 approval_pending: Arc::new(AtomicBool::new(false)),
                 pause_notify: Arc::new(Notify::new()),
+                action_lock: AsyncMutex::new(()),
+                observations: RwLock::new(HashMap::new()),
+                pending_pins: Mutex::new(HashMap::new()),
                 last_active_window: RwLock::new(None),
                 last_monitors: RwLock::new(Vec::new()),
-                last_snapshot: RwLock::new(None),
+                next_seq: AtomicU64::new(1),
             }),
         })
     }
@@ -617,36 +568,6 @@ impl ComputerHost {
         None
     }
 
-    fn check_keyboard_toctou(
-        &self,
-        cached_win: Option<&WindowInfo>,
-        live_state: &DesktopState,
-    ) -> Option<ToolOutput> {
-        match (cached_win, live_state.active_window.as_ref()) {
-            (Some(_), None) => Some(ToolOutput::error(
-                "Blocked keyboard input: active window changed to none since approval. Re-check the desktop and retry.",
-            )),
-            (_, Some(live)) if is_terminal_window(live) => {
-                let already_authorized_terminal = match cached_win {
-                    None => true,
-                    Some(prev) => {
-                        is_terminal_window(prev) && prev.address.eq_ignore_ascii_case(&live.address)
-                    }
-                };
-                if !already_authorized_terminal {
-                    Some(ToolOutput::error(format!(
-                        "Blocked keyboard input: active window changed to terminal {} [{}] since approval. Retry so the user can confirm typing into this terminal.",
-                        live.label(),
-                        live.address
-                    )))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     fn check_own_pointer_targets(&self, points: &[(f64, f64)], state: &DesktopState) -> Option<ToolOutput> {
         if let Some(refused) = self.check_own_active_window(state) {
             return Some(refused);
@@ -778,6 +699,45 @@ impl ComputerHost {
         .with_interference(guard)
     }
 
+    fn next_seq(&self) -> u64 {
+        self.inner.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Acquire the async desktop action mutex so concurrent sessions never interleave
+    /// mutating desktop actions, while still aborting immediately on cancel or pause.
+    async fn acquire_action_lock(
+        &self,
+        ctx: &ToolCtx,
+    ) -> std::result::Result<AsyncMutexGuard<'_, ()>, ToolOutput> {
+        loop {
+            if let Some(blocked) = self.check_mutating_gate(ctx) {
+                self.clear_pending_pin(&ctx.session);
+                return Err(blocked);
+            }
+            let notified = self.inner.pause_notify.notified();
+            tokio::pin!(notified);
+            if let Some(blocked) = self.check_mutating_gate(ctx) {
+                self.clear_pending_pin(&ctx.session);
+                return Err(blocked);
+            }
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    self.clear_pending_pin(&ctx.session);
+                    return Err(ToolOutput::error("Cancelled."));
+                }
+                _ = &mut notified => continue,
+                guard = self.inner.action_lock.lock() => {
+                    if let Some(blocked) = self.check_mutating_gate(ctx) {
+                        self.clear_pending_pin(&ctx.session);
+                        return Err(blocked);
+                    }
+                    return Ok(guard);
+                }
+            }
+        }
+    }
+
     pub fn last_active_window(&self) -> Option<WindowInfo> {
         self.inner.last_active_window.read().ok().and_then(|g| g.clone())
     }
@@ -786,7 +746,15 @@ impl ComputerHost {
         self.last_active_window().map(|w| w.label())
     }
 
-    fn record_window(&self, state: &DesktopState) {
+    pub fn last_window_label_in_session(&self, session: &str) -> Option<String> {
+        self.inner
+            .observations
+            .read()
+            .ok()
+            .and_then(|map| map.get(session).and_then(|o| o.active_window.as_ref().map(|w| w.label.clone())))
+    }
+
+    fn record_fallback_window(&self, state: &DesktopState) {
         if let Ok(mut guard) = self.inner.last_active_window.write() {
             *guard = state.active_window.clone();
         }
@@ -797,15 +765,85 @@ impl ComputerHost {
         }
     }
 
-    fn store_snapshot(&self, snap: A11ySnapshot) {
-        if let Ok(mut guard) = self.inner.last_snapshot.write() {
-            *guard = Some(snap);
+    fn record_observation(&self, session: &str, state: &DesktopState) {
+        let seq = self.next_seq();
+        self.record_fallback_window(state);
+        if let Ok(mut map) = self.inner.observations.write() {
+            let existing_snap = map.get(session).and_then(|o| o.last_snapshot.clone());
+            let obs = SessionObservation::from_desktop_state(state, existing_snap, seq);
+            insert_bounded(&mut map, session.to_string(), obs, MAX_OBSERVED_SESSIONS, |o| o.touched);
         }
     }
 
-    fn cached_ref_label(&self, ref_id: u32) -> Option<String> {
-        let guard = self.inner.last_snapshot.read().ok()?;
-        let snap = guard.as_ref()?;
+    fn store_snapshot(&self, session: &str, state: Option<&DesktopState>, snap: A11ySnapshot) {
+        let seq = self.next_seq();
+        if let Some(st) = state {
+            self.record_fallback_window(st);
+        }
+        if let Ok(mut map) = self.inner.observations.write() {
+            if let Some(st) = state {
+                let obs = SessionObservation::from_desktop_state(st, Some(snap), seq);
+                insert_bounded(&mut map, session.to_string(), obs, MAX_OBSERVED_SESSIONS, |o| o.touched);
+            } else if let Some(obs) = map.get_mut(session) {
+                obs.last_snapshot = Some(snap);
+                obs.touched = seq;
+            } else {
+                let obs = SessionObservation {
+                    active_window: None,
+                    windows: Vec::new(),
+                    monitors: Vec::new(),
+                    monitor_layout: Vec::new(),
+                    last_snapshot: Some(snap),
+                    touched: seq,
+                };
+                insert_bounded(&mut map, session.to_string(), obs, MAX_OBSERVED_SESSIONS, |o| o.touched);
+            }
+        }
+    }
+
+    fn session_observation(&self, session: &str) -> Option<SessionObservation> {
+        self.inner
+            .observations
+            .read()
+            .ok()
+            .and_then(|map| map.get(session).cloned())
+    }
+
+    fn record_pending_pin(&self, session: &str, pin: PendingPin) {
+        let mut map = self.inner.pending_pins.lock().unwrap_or_else(|p| p.into_inner());
+        insert_bounded(&mut map, session.to_string(), pin, MAX_OBSERVED_SESSIONS, |p| p.asked);
+    }
+
+    fn clear_pending_pin(&self, session: &str) {
+        let mut map = self.inner.pending_pins.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(session);
+    }
+
+    fn take_pending_pin(&self, session: &str, tool: &'static str, args: &Value) -> Option<PendingPin> {
+        let mut map = self.inner.pending_pins.lock().unwrap_or_else(|p| p.into_inner());
+        let pin = map.remove(session)?;
+        (pin.tool == tool && pin.args == *args).then_some(pin)
+    }
+
+    fn preflight_baseline(
+        &self,
+        session: &str,
+        tool: &'static str,
+        args: &Value,
+    ) -> (PreflightBaseline, Option<PendingPin>) {
+        if let Some(pin) = self.take_pending_pin(session, tool, args) {
+            let baseline = PreflightBaseline::from_pin(&pin);
+            (baseline, Some(pin))
+        } else {
+            let obs = self.session_observation(session);
+            (PreflightBaseline::from_observation(obs.as_ref()), None)
+        }
+    }
+
+    fn cached_ref_label_in_session(&self, session: Option<&str>, ref_id: u32) -> Option<String> {
+        let session = session?;
+        let guard = self.inner.observations.read().ok()?;
+        let snap = guard.get(session)?.last_snapshot.as_ref()?;
         let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
         if el.label.is_empty() {
             Some(el.role.clone())
@@ -814,15 +852,21 @@ impl ComputerHost {
         }
     }
 
-    /// Look up normalized `0..=1000` center coordinates and monitor name of a cached snapshot ref
-    /// for UI overlays (matching [`Self::resolve_ref_normalized`]). Returns `None` if no snapshot
-    /// or monitor geometry is cached.
-    pub fn cached_ref_coords(&self, ref_id: u32) -> Option<(f64, f64, String)> {
-        let guard = self.inner.last_snapshot.read().ok()?;
-        let snap = guard.as_ref()?;
+    /// Look up normalized `0..=1000` center coordinates and monitor name of a session's cached
+    /// snapshot ref for UI overlays (matching [`Self::resolve_ref_normalized`]).
+    pub fn cached_ref_coords_in_session(&self, session: &str, ref_id: u32) -> Option<(f64, f64, String)> {
+        let guard = self.inner.observations.read().ok()?;
+        let obs = guard.get(session)?;
+        let snap = obs.last_snapshot.as_ref()?;
         let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
-        let monitors = self.inner.last_monitors.read().ok()?;
-        let (nx, ny, _, _, mon_name) = element_center_normalized(el, &monitors)?;
+        let fallback_monitors;
+        let monitors: &[MonitorInfo] = if !obs.monitors.is_empty() {
+            &obs.monitors
+        } else {
+            fallback_monitors = self.inner.last_monitors.read().ok()?;
+            &fallback_monitors
+        };
+        let (nx, ny, _, _, mon_name) = element_center_normalized(el, monitors)?;
         Some((nx, ny, mon_name))
     }
 
@@ -869,16 +913,42 @@ impl ComputerHost {
         Some((nx, ny))
     }
 
-    /// Resolve a cached AT-SPI2 element `ref` into virtual-desktop coordinates while enforcing
-    /// the wrong-window guard (active window address must still match the snapshot and the
-    /// element center must fall within `active_window`'s bounds).
-    fn resolve_ref(&self, ref_id: u32, state: &DesktopState) -> Result<(AbsPoint, A11yElement, String)> {
+    /// Look up normalized `0..=1000` center coordinates and monitor name of the most recently
+    /// updated cached snapshot ref for session-less overlay callers.
+    pub fn cached_ref_coords(&self, ref_id: u32) -> Option<(f64, f64, String)> {
+        let guard = self.inner.observations.read().ok()?;
+        let obs = guard
+            .values()
+            .filter(|o| o.last_snapshot.is_some())
+            .max_by_key(|o| o.touched)?;
+        let snap = obs.last_snapshot.as_ref()?;
+        let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
+        let fallback_monitors;
+        let monitors: &[MonitorInfo] = if !obs.monitors.is_empty() {
+            &obs.monitors
+        } else {
+            fallback_monitors = self.inner.last_monitors.read().ok()?;
+            &fallback_monitors
+        };
+        let (nx, ny, _, _, mon_name) = element_center_normalized(el, monitors)?;
+        Some((nx, ny, mon_name))
+    }
+
+    /// Resolve a session's cached AT-SPI2 element `ref` into virtual-desktop coordinates while
+    /// enforcing the wrong-window guard (active window address must still match the snapshot and
+    /// the element center must fall within `active_window`'s bounds).
+    fn resolve_ref(
+        &self,
+        session: &str,
+        ref_id: u32,
+        state: &DesktopState,
+    ) -> Result<(AbsPoint, A11yElement, String)> {
         let snap = self
             .inner
-            .last_snapshot
+            .observations
             .read()
             .ok()
-            .and_then(|g| g.clone())
+            .and_then(|map| map.get(session).and_then(|o| o.last_snapshot.clone()))
             .ok_or_else(|| {
                 anyhow::anyhow!("No cached accessibility snapshot. Call `computer__snapshot` first.")
             })?;
@@ -933,16 +1003,17 @@ impl ComputerHost {
         Ok((pt, elem, mon_name))
     }
 
-    /// Resolve a cached AT-SPI2 element `ref` into normalized `0..=1000` monitor coordinates
+    /// Resolve a session's cached AT-SPI2 element `ref` into normalized `0..=1000` monitor coordinates
     /// `(center_x, center_y, width, height, monitor_name, elem)` for Show-Me markers, enforcing
     /// the wrong-window guard and clamping bounding box extents to `10..=400` so markers cannot
     /// imitate dialogs.
     fn resolve_ref_normalized(
         &self,
+        session: &str,
         ref_id: u32,
         state: &DesktopState,
     ) -> Result<(f64, f64, f64, f64, String, A11yElement)> {
-        let (_, elem, _) = self.resolve_ref(ref_id, state)?;
+        let (_, elem, _) = self.resolve_ref(session, ref_id, state)?;
         let (norm_x, norm_y, norm_w, norm_h, mon_name) = element_center_normalized(&elem, &state.monitors)
             .ok_or_else(|| anyhow::anyhow!("No active monitors reported by Hyprland."))?;
         Ok((norm_x, norm_y, norm_w, norm_h, mon_name, elem))
@@ -1009,7 +1080,7 @@ impl ComputerHost {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
         }
         let state = self.inner.backend.desktop_state().await?;
-        self.record_window(&state);
+        self.record_fallback_window(&state);
         self.clear_virtual_cursor();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
@@ -1038,7 +1109,7 @@ impl ComputerHost {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
         }
         let state = self.inner.backend.desktop_state().await?;
-        self.record_window(&state);
+        self.record_fallback_window(&state);
         self.clear_virtual_cursor();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
@@ -1061,7 +1132,7 @@ impl ComputerHost {
         }
         validate_type_text(text)?;
         let state = self.inner.backend.desktop_state().await?;
-        self.record_window(&state);
+        self.record_fallback_window(&state);
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
@@ -1076,7 +1147,7 @@ impl ComputerHost {
         }
         let combo = parse_key_combo(raw_combo)?;
         let state = self.inner.backend.desktop_state().await?;
-        self.record_window(&state);
+        self.record_fallback_window(&state);
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
@@ -1087,8 +1158,31 @@ impl ComputerHost {
         self.inner.backend.as_ref()
     }
 
-    fn window_suffix(&self) -> String {
-        match self.last_window_label() {
+    fn window_suffix_from_obs(obs: Option<&SessionObservation>) -> String {
+        match obs.and_then(|o| o.active_window.as_ref()) {
+            Some(win) => format!(" in {}", win.label),
+            None => String::new(),
+        }
+    }
+
+    fn window_suffix_for_coords(
+        obs: Option<&SessionObservation>,
+        coords: &[(f64, f64)],
+        monitor: Option<&str>,
+    ) -> String {
+        let Some(o) = obs else {
+            return String::new();
+        };
+        for &(x, y) in coords {
+            if let Some((_, _, Some(win))) = o.resolve_normalized_target(x, y, monitor) {
+                return format!(" in {}", win.label);
+            }
+        }
+        Self::window_suffix_from_obs(obs)
+    }
+
+    fn window_suffix_in_session(&self, session: &str) -> String {
+        match self.last_window_label_in_session(session) {
             Some(label) => format!(" in {label}"),
             None => String::new(),
         }
@@ -1106,13 +1200,14 @@ impl ComputerHost {
         })
     }
 
-    /// Query live desktop state after a mutating action and build a compact structured delta
-    /// reporting the active window class, title, and whether focus changed.
-    async fn post_action_delta(&self, before: Option<&WindowInfo>) -> String {
+    /// Query live desktop state after a successful mutating action, refresh this session's
+    /// observation to the post-action state, and build a compact structured delta reporting
+    /// the active window class, title, and whether focus changed.
+    async fn post_action_delta(&self, session: &str, before: Option<&WindowInfo>) -> String {
         let Ok(after_state) = self.inner.backend.desktop_state().await else {
             return String::new();
         };
-        self.record_window(&after_state);
+        self.record_observation(session, &after_state);
 
         let before_addr = before.map(|w| w.address.as_str());
         let after_win = after_state.active_window.as_ref();
@@ -1341,9 +1436,6 @@ impl Tool for ScreenshotTool {
         let mon = monitor_arg(&args);
         let win_target = window_arg(&args);
         let state = self.0.backend().desktop_state().await.ok();
-        if let Some(ref st) = state {
-            self.0.record_window(st);
-        }
 
         if let Some(win_sel) = win_target {
             let Some(ref st) = state else {
@@ -1398,6 +1490,7 @@ impl Tool for ScreenshotTool {
                     ));
                 }
             };
+            self.0.record_observation(&ctx.session, st);
             let mode_note = if self.0.dry_run() { " [dry_run enabled]" } else { "" };
             let mapping_note = match window_monitor_bounds(target_win, &st.monitors) {
                 Ok((m, x0, y0, x1, y1)) => format!(
@@ -1423,6 +1516,9 @@ impl Tool for ScreenshotTool {
             Ok(i) => i,
             Err(e) => return ToolOutput::error(format!("Captured screenshot could not be encoded: {e:#}")),
         };
+        if let Some(ref st) = state {
+            self.0.record_observation(&ctx.session, st);
+        }
         let mon_label = shot.monitor.as_deref().unwrap_or("default");
         let active = state
             .as_ref()
@@ -1498,7 +1594,6 @@ impl Tool for CropTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
         };
-        self.0.record_window(&state);
         let monitor = match select_monitor(&state.monitors, mon_opt) {
             Ok(m) => m.clone(),
             Err(e) => return ToolOutput::error(e.to_string()),
@@ -1532,6 +1627,7 @@ impl Tool for CropTool {
             Ok(i) => i,
             Err(e) => return ToolOutput::error(format!("Cropped image could not be encoded: {e:#}")),
         };
+        self.0.record_observation(&ctx.session, &state);
 
         let summary = format!(
             "Captured magnified crop on {} ({} KB) covering monitor 0..1000 region x=[{x0:.0}..{x1:.0}], y=[{y0:.0}..{y1:.0}]. Outer-edge tick marks indicate 0..1000 monitor coordinates.",
@@ -1575,13 +1671,13 @@ impl Tool for SnapshotTool {
             return ToolOutput::error("Cancelled.");
         }
         let state = self.0.backend().desktop_state().await.ok();
-        if let Some(ref st) = state {
-            self.0.record_window(st);
-        }
         let active_window = state.as_ref().and_then(|s| s.active_window.as_ref());
         let raw_snap = match self.0.a11y_backend().snapshot(active_window).await {
             Ok(s) => s,
             Err(e) => {
+                if let Some(ref st) = state {
+                    self.0.record_observation(&ctx.session, st);
+                }
                 return ToolOutput::untrusted(format!(
                     "Accessibility snapshot unavailable ({e:#}); fall back to `computer__screenshot` and `computer__crop`."
                 ));
@@ -1589,7 +1685,7 @@ impl Tool for SnapshotTool {
         };
         let clean = sanitize_snapshot_for_window(raw_snap, active_window, None);
         let text = format_snapshot_for_model(&clean, active_window);
-        self.0.store_snapshot(clean);
+        self.0.store_snapshot(&ctx.session, state.as_ref(), clean);
         ToolOutput::untrusted(text)
     }
 }
@@ -1630,7 +1726,7 @@ impl Tool for WindowsTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not query desktop windows: {e:#}")),
         };
-        self.0.record_window(&state);
+        self.0.record_observation(&ctx.session, &state);
 
         let mut lines = Vec::new();
         lines.push("Monitors:".into());
@@ -1673,6 +1769,43 @@ impl Tool for WindowsTool {
 
 struct FocusTool(ComputerHost);
 
+impl FocusTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let raw = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        match validate_window_address(raw) {
+            Ok(addr) => {
+                let obs = session.and_then(|s| self.0.session_observation(s));
+                let target_win = obs.as_ref().and_then(|o| o.window_by_address(&addr)).cloned();
+                if let Some(s) = session {
+                    let pin = PendingPin::from_observation(
+                        "computer__focus",
+                        args.clone(),
+                        obs.as_ref(),
+                        target_win.clone(),
+                        false,
+                        self.0.next_seq(),
+                    );
+                    self.0.record_pending_pin(s, pin);
+                }
+                let suffix = target_win
+                    .as_ref()
+                    .map(|w| format!(" in {}", w.label))
+                    .unwrap_or_default();
+                RiskDecision::ask(
+                    format!("computer focus {addr}{suffix}"),
+                    "switches keyboard and pointer focus on the desktop",
+                )
+            }
+            Err(e) => {
+                if let Some(s) = session {
+                    self.0.clear_pending_pin(s);
+                }
+                RiskDecision::deny(format!("computer focus {raw}"), e.to_string())
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for FocusTool {
     fn spec(&self) -> ToolSpec {
@@ -1691,26 +1824,25 @@ impl Tool for FocusTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let raw = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
-        match validate_window_address(raw) {
-            Ok(addr) => RiskDecision::ask(
-                format!("computer focus {addr}"),
-                "switches keyboard and pointer focus on the desktop",
-            ),
-            Err(e) => RiskDecision::deny(format!("computer focus {raw}"), e.to_string()),
-        }
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (_, pin) = self.0.preflight_baseline(&ctx.session, "computer__focus", &args);
         let raw = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
         let addr = match validate_window_address(raw) {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e.to_string()),
         };
-        let state = match self.0.backend().desktop_state().await {
+        let before_state = match self.0.backend().desktop_state().await {
             Ok(s) => s,
             Err(e) => {
                 return ToolOutput::error(format!(
@@ -1718,22 +1850,31 @@ impl Tool for FocusTool {
                 ));
             }
         };
-        self.0.record_window(&state);
-        if let Some(refused) = self.0.check_own_focus_target(&addr, &state) {
+        if let Some(refused) = self.0.check_own_focus_target(&addr, &before_state) {
             return refused;
+        }
+        if let Some(ref p) = pin
+            && let Err(why) = verify_focus_preflight(p, &addr, &before_state)
+        {
+            return ToolOutput::error(why);
         }
         if self.0.dry_run() {
             return ToolOutput::ok(format!("[dry_run] Would focus window {addr}."));
         }
-        let before = state.active_window;
         // Clear any Show-Me markers and stale virtual-cursor baseline as the action begins.
         self.0.clear_virtual_cursor();
         self.0.overlay_sink().emit(OverlaySignal::Clear);
         if let Err(e) = self.0.backend().focus_window(&addr).await {
             return ToolOutput::error(format!("Could not focus window {addr}: {e:#}"));
         }
-        let delta = self.0.post_action_delta(before.as_ref()).await;
-        ToolOutput::ok(format!("Focused window {addr}{}.{delta}", self.0.window_suffix()))
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, before_state.active_window.as_ref())
+            .await;
+        ToolOutput::ok(format!(
+            "Focused window {addr}{}.{delta}",
+            self.0.window_suffix_in_session(&ctx.session)
+        ))
     }
 }
 
@@ -1742,6 +1883,60 @@ impl Tool for FocusTool {
 // ---------------------------------------------------------------------------
 
 struct ClickTool(ComputerHost);
+
+impl ClickTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(s) = session {
+                    self.0.clear_pending_pin(s);
+                }
+                return RiskDecision::deny("computer click", e);
+            }
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(s) = session {
+                    self.0.clear_pending_pin(s);
+                }
+                return RiskDecision::deny("computer click", e.to_string());
+            }
+        };
+        let dbl = if args.get("double").and_then(|v| v.as_bool()).unwrap_or(false) { "double-" } else { "" };
+        let obs = session.and_then(|s| self.0.session_observation(s));
+        let mon = monitor_arg(args);
+        let (target_desc, suffix) = match target {
+            PointerTargetArgs::Ref(id) => {
+                let desc = match self.0.cached_ref_label_in_session(session, id) {
+                    Some(lbl) => format!("ref#{id} ({lbl})"),
+                    None => format!("ref#{id}"),
+                };
+                (desc, ComputerHost::window_suffix_from_obs(obs.as_ref()))
+            }
+            PointerTargetArgs::Coords { x, y } => (
+                format!("({x:.0}, {y:.0})"),
+                ComputerHost::window_suffix_for_coords(obs.as_ref(), &[(x, y)], mon),
+            ),
+        };
+        if let Some(s) = session {
+            let pin = PendingPin::from_observation(
+                "computer__click",
+                args.clone(),
+                obs.as_ref(),
+                None,
+                false,
+                self.0.next_seq(),
+            );
+            self.0.record_pending_pin(s, pin);
+        }
+        RiskDecision::ask(
+            format!("computer {dbl}click {target_desc} [{btn}]{suffix}", btn = btn.as_str()),
+            "injects a real mouse click on the desktop",
+        )
+    }
+}
 
 #[async_trait]
 impl Tool for ClickTool {
@@ -1765,32 +1960,19 @@ impl Tool for ClickTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let target = match parse_pointer_target(args) {
-            Ok(t) => t,
-            Err(e) => return RiskDecision::deny("computer click", e),
-        };
-        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
-            Ok(b) => b,
-            Err(e) => return RiskDecision::deny("computer click", e.to_string()),
-        };
-        let dbl = if args.get("double").and_then(|v| v.as_bool()).unwrap_or(false) { "double-" } else { "" };
-        let target_desc = match target {
-            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
-                Some(lbl) => format!("ref#{id} ({lbl})"),
-                None => format!("ref#{id}"),
-            },
-            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
-        };
-        RiskDecision::ask(
-            format!("computer {dbl}click {target_desc} [{btn}]{}", self.0.window_suffix(), btn = btn.as_str()),
-            "injects a real mouse click on the desktop",
-        )
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__click", &args);
         let target = match parse_pointer_target(&args) {
             Ok(t) => t,
             Err(e) => return ToolOutput::error(e),
@@ -1806,41 +1988,61 @@ impl Tool for ClickTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
         };
-        self.0.record_window(&state);
         if let Some(blocked) = self.0.check_mutating_gate(ctx) {
             return blocked;
         }
+        if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, target_mon, desc, overlay_label) = match target {
-            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
-                Ok((pt, el, mon_name)) => {
-                    let lbl = if el.label.is_empty() {
-                        format!("ref#{ref_id} ({})", el.role)
-                    } else {
-                        format!("ref#{ref_id} ({} {:?})", el.role, el.label)
-                    };
-                    let ov = if el.label.is_empty() {
-                        format!("Click ref#{ref_id}")
-                    } else {
-                        format!("Click {:?}", el.label)
-                    };
-                    (pt, mon_name, lbl, ov)
+            PointerTargetArgs::Ref(ref_id) => {
+                if let Err(why) = verify_ref_preflight(&baseline, &state) {
+                    return ToolOutput::error(why);
                 }
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
-            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
-                Ok((pt, m)) => {
-                    let ov = if double {
-                        "Double-click".to_string()
-                    } else if btn == MouseButton::Right {
-                        "Right-click".to_string()
-                    } else {
-                        "Click".to_string()
-                    };
-                    (pt, m.name, format!("({x:.0}, {y:.0})"), ov)
+                match self.0.resolve_ref(&ctx.session, ref_id, &state) {
+                    Ok((pt, el, mon_name)) => {
+                        let lbl = if el.label.is_empty() {
+                            format!("ref#{ref_id} ({})", el.role)
+                        } else {
+                            format!("ref#{ref_id} ({} {:?})", el.role, el.label)
+                        };
+                        let ov = if el.label.is_empty() {
+                            format!("Click ref#{ref_id}")
+                        } else {
+                            format!("Click {:?}", el.label)
+                        };
+                        (pt, mon_name, lbl, ov)
+                    }
+                    Err(e) => return ToolOutput::error(e.to_string()),
                 }
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
+            }
+            PointerTargetArgs::Coords { x, y } => {
+                if let Ok((probe_pt, _)) = normalized_to_abs(x, y, &state.monitors, mon)
+                    && let Some(refused) = self.0.check_own_pointer_targets(
+                        &[(min_x + probe_pt.x as f64, min_y + probe_pt.y as f64)],
+                        &state,
+                    )
+                {
+                    return refused;
+                }
+                if let Err(why) = verify_pointer_coords_preflight(&baseline, &[(x, y)], mon, &state) {
+                    return ToolOutput::error(why);
+                }
+                match normalized_to_abs(x, y, &state.monitors, mon) {
+                    Ok((pt, m)) => {
+                        let ov = if double {
+                            "Double-click".to_string()
+                        } else if btn == MouseButton::Right {
+                            "Right-click".to_string()
+                        } else {
+                            "Click".to_string()
+                        };
+                        (pt, m.name, format!("({x:.0}, {y:.0})"), ov)
+                    }
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                }
+            }
         };
 
         let lx = min_x + pt.x as f64;
@@ -1881,7 +2083,10 @@ impl Tool for ClickTool {
         self.0.record_overlay_pos(lx, ly);
         drop(_acting);
 
-        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, state.active_window.as_ref())
+            .await;
         ToolOutput::ok(format!(
             "{} {} at {desc} -> ({}, {}) on {target_mon}.{delta}",
             if double { "Double-clicked" } else { "Clicked" },
@@ -1897,6 +2102,50 @@ impl Tool for ClickTool {
 // ---------------------------------------------------------------------------
 
 struct MoveTool(ComputerHost);
+
+impl MoveTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(s) = session {
+                    self.0.clear_pending_pin(s);
+                }
+                return RiskDecision::deny("computer move", e);
+            }
+        };
+        let obs = session.and_then(|s| self.0.session_observation(s));
+        let mon = monitor_arg(args);
+        let (target_desc, suffix) = match target {
+            PointerTargetArgs::Ref(id) => {
+                let desc = match self.0.cached_ref_label_in_session(session, id) {
+                    Some(lbl) => format!("ref#{id} ({lbl})"),
+                    None => format!("ref#{id}"),
+                };
+                (desc, ComputerHost::window_suffix_from_obs(obs.as_ref()))
+            }
+            PointerTargetArgs::Coords { x, y } => (
+                format!("({x:.0}, {y:.0})"),
+                ComputerHost::window_suffix_for_coords(obs.as_ref(), &[(x, y)], mon),
+            ),
+        };
+        if let Some(s) = session {
+            let pin = PendingPin::from_observation(
+                "computer__move",
+                args.clone(),
+                obs.as_ref(),
+                None,
+                false,
+                self.0.next_seq(),
+            );
+            self.0.record_pending_pin(s, pin);
+        }
+        RiskDecision::ask(
+            format!("computer move {target_desc}{suffix}"),
+            "moves the desktop pointer (which can also change focus-follows-mouse)",
+        )
+    }
+}
 
 #[async_trait]
 impl Tool for MoveTool {
@@ -1918,27 +2167,19 @@ impl Tool for MoveTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let target = match parse_pointer_target(args) {
-            Ok(t) => t,
-            Err(e) => return RiskDecision::deny("computer move", e),
-        };
-        let target_desc = match target {
-            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
-                Some(lbl) => format!("ref#{id} ({lbl})"),
-                None => format!("ref#{id}"),
-            },
-            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
-        };
-        RiskDecision::ask(
-            format!("computer move {target_desc}{}", self.0.window_suffix()),
-            "moves the desktop pointer (which can also change focus-follows-mouse)",
-        )
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__move", &args);
         let target = match parse_pointer_target(&args) {
             Ok(t) => t,
             Err(e) => return ToolOutput::error(e),
@@ -1948,20 +2189,40 @@ impl Tool for MoveTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
         };
-        self.0.record_window(&state);
         if let Some(blocked) = self.0.check_mutating_gate(ctx) {
             return blocked;
         }
+        if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, target_mon, desc) = match target {
-            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
-                Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
-            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
-                Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
+            PointerTargetArgs::Ref(ref_id) => {
+                if let Err(why) = verify_ref_preflight(&baseline, &state) {
+                    return ToolOutput::error(why);
+                }
+                match self.0.resolve_ref(&ctx.session, ref_id, &state) {
+                    Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                }
+            }
+            PointerTargetArgs::Coords { x, y } => {
+                if let Ok((probe_pt, _)) = normalized_to_abs(x, y, &state.monitors, mon)
+                    && let Some(refused) = self.0.check_own_pointer_targets(
+                        &[(min_x + probe_pt.x as f64, min_y + probe_pt.y as f64)],
+                        &state,
+                    )
+                {
+                    return refused;
+                }
+                if let Err(why) = verify_pointer_coords_preflight(&baseline, &[(x, y)], mon, &state) {
+                    return ToolOutput::error(why);
+                }
+                match normalized_to_abs(x, y, &state.monitors, mon) {
+                    Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                }
+            }
         };
         let lx = min_x + pt.x as f64;
         let ly = min_y + pt.y as f64;
@@ -1998,7 +2259,10 @@ impl Tool for MoveTool {
         self.0.record_overlay_pos(lx, ly);
         drop(_acting);
 
-        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, state.active_window.as_ref())
+            .await;
         ToolOutput::ok(format!("Moved pointer to {desc} -> ({}, {}) on {target_mon}.{delta}", pt.x, pt.y))
     }
 }
@@ -2008,6 +2272,72 @@ impl Tool for MoveTool {
 // ---------------------------------------------------------------------------
 
 struct DragTool(ComputerHost);
+
+impl DragTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let clear = || {
+            if let Some(s) = session {
+                self.0.clear_pending_pin(s);
+            }
+        };
+        let fx = match coord_arg(args, "from_x") {
+            Ok(v) => v,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer drag", e);
+            }
+        };
+        let fy = match coord_arg(args, "from_y") {
+            Ok(v) => v,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer drag", e);
+            }
+        };
+        let tx = match coord_arg(args, "to_x") {
+            Ok(v) => v,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer drag", e);
+            }
+        };
+        let ty = match coord_arg(args, "to_y") {
+            Ok(v) => v,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer drag", e);
+            }
+        };
+        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
+            Ok(b) => b,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer drag", e.to_string());
+            }
+        };
+        let obs = session.and_then(|s| self.0.session_observation(s));
+        let mon = monitor_arg(args);
+        let suffix = ComputerHost::window_suffix_for_coords(obs.as_ref(), &[(fx, fy), (tx, ty)], mon);
+        if let Some(s) = session {
+            let pin = PendingPin::from_observation(
+                "computer__drag",
+                args.clone(),
+                obs.as_ref(),
+                None,
+                false,
+                self.0.next_seq(),
+            );
+            self.0.record_pending_pin(s, pin);
+        }
+        RiskDecision::ask(
+            format!(
+                "computer drag ({fx:.0}, {fy:.0}) -> ({tx:.0}, {ty:.0}) [{}]{suffix}",
+                btn.as_str()
+            ),
+            "drags across the desktop with a held mouse button",
+        )
+    }
+}
 
 #[async_trait]
 impl Tool for DragTool {
@@ -2032,40 +2362,19 @@ impl Tool for DragTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let fx = match coord_arg(args, "from_x") {
-            Ok(v) => v,
-            Err(e) => return RiskDecision::deny("computer drag", e),
-        };
-        let fy = match coord_arg(args, "from_y") {
-            Ok(v) => v,
-            Err(e) => return RiskDecision::deny("computer drag", e),
-        };
-        let tx = match coord_arg(args, "to_x") {
-            Ok(v) => v,
-            Err(e) => return RiskDecision::deny("computer drag", e),
-        };
-        let ty = match coord_arg(args, "to_y") {
-            Ok(v) => v,
-            Err(e) => return RiskDecision::deny("computer drag", e),
-        };
-        let btn = match MouseButton::parse(args.get("button").and_then(|v| v.as_str()).unwrap_or("left")) {
-            Ok(b) => b,
-            Err(e) => return RiskDecision::deny("computer drag", e.to_string()),
-        };
-        RiskDecision::ask(
-            format!(
-                "computer drag ({fx:.0}, {fy:.0}) -> ({tx:.0}, {ty:.0}) [{}]{}",
-                btn.as_str(),
-                self.0.window_suffix()
-            ),
-            "drags across the desktop with a held mouse button",
-        )
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__drag", &args);
         let fx = match coord_arg(&args, "from_x") {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e),
@@ -2091,11 +2400,30 @@ impl Tool for DragTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
         };
-        self.0.record_window(&state);
         if let Some(blocked) = self.0.check_mutating_gate(ctx) {
             return blocked;
         }
+        if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
+        if let (Ok((fp, _)), Ok((tp, _))) = (
+            normalized_to_abs(fx, fy, &state.monitors, mon),
+            normalized_to_abs(tx, ty, &state.monitors, mon),
+        ) && let Some(refused) = self.0.check_own_pointer_targets(
+            &[
+                (min_x + fp.x as f64, min_y + fp.y as f64),
+                (min_x + tp.x as f64, min_y + tp.y as f64),
+            ],
+            &state,
+        ) {
+            return refused;
+        }
+        if let Err(why) =
+            verify_pointer_coords_preflight(&baseline, &[(fx, fy), (tx, ty)], mon, &state)
+        {
+            return ToolOutput::error(why);
+        }
         let (from_pt, target) = match normalized_to_abs(fx, fy, &state.monitors, mon) {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e.to_string()),
@@ -2145,7 +2473,10 @@ impl Tool for DragTool {
         self.0.record_overlay_pos(tlx, tly);
         drop(_acting);
 
-        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, state.active_window.as_ref())
+            .await;
         ToolOutput::ok(format!(
             "Dragged {} from ({fx:.0}, {fy:.0}) to ({tx:.0}, {ty:.0}) on {}.{delta}",
             btn.as_str(),
@@ -2159,6 +2490,59 @@ impl Tool for DragTool {
 // ---------------------------------------------------------------------------
 
 struct ScrollTool(ComputerHost);
+
+impl ScrollTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let clear = || {
+            if let Some(s) = session {
+                self.0.clear_pending_pin(s);
+            }
+        };
+        let target = match parse_pointer_target(args) {
+            Ok(t) => t,
+            Err(e) => {
+                clear();
+                return RiskDecision::deny("computer scroll", e);
+            }
+        };
+        let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if !dx.is_finite() || !dy.is_finite() {
+            clear();
+            return RiskDecision::deny("computer scroll", "Scroll deltas must be finite numbers.");
+        }
+        let obs = session.and_then(|s| self.0.session_observation(s));
+        let mon = monitor_arg(args);
+        let (target_desc, suffix) = match target {
+            PointerTargetArgs::Ref(id) => {
+                let desc = match self.0.cached_ref_label_in_session(session, id) {
+                    Some(lbl) => format!("ref#{id} ({lbl})"),
+                    None => format!("ref#{id}"),
+                };
+                (desc, ComputerHost::window_suffix_from_obs(obs.as_ref()))
+            }
+            PointerTargetArgs::Coords { x, y } => (
+                format!("({x:.0}, {y:.0})"),
+                ComputerHost::window_suffix_for_coords(obs.as_ref(), &[(x, y)], mon),
+            ),
+        };
+        if let Some(s) = session {
+            let pin = PendingPin::from_observation(
+                "computer__scroll",
+                args.clone(),
+                obs.as_ref(),
+                None,
+                false,
+                self.0.next_seq(),
+            );
+            self.0.record_pending_pin(s, pin);
+        }
+        RiskDecision::ask(
+            format!("computer scroll {target_desc} dx={dx:.0} dy={dy:.0}{suffix}"),
+            "injects mouse wheel scroll events on the desktop",
+        )
+    }
+}
 
 #[async_trait]
 impl Tool for ScrollTool {
@@ -2183,32 +2567,19 @@ impl Tool for ScrollTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let target = match parse_pointer_target(args) {
-            Ok(t) => t,
-            Err(e) => return RiskDecision::deny("computer scroll", e),
-        };
-        let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if !dx.is_finite() || !dy.is_finite() {
-            return RiskDecision::deny("computer scroll", "Scroll deltas must be finite numbers.");
-        }
-        let target_desc = match target {
-            PointerTargetArgs::Ref(id) => match self.0.cached_ref_label(id) {
-                Some(lbl) => format!("ref#{id} ({lbl})"),
-                None => format!("ref#{id}"),
-            },
-            PointerTargetArgs::Coords { x, y } => format!("({x:.0}, {y:.0})"),
-        };
-        RiskDecision::ask(
-            format!("computer scroll {target_desc} dx={dx:.0} dy={dy:.0}{}", self.0.window_suffix()),
-            "injects mouse wheel scroll events on the desktop",
-        )
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__scroll", &args);
         let target = match parse_pointer_target(&args) {
             Ok(t) => t,
             Err(e) => return ToolOutput::error(e),
@@ -2220,20 +2591,40 @@ impl Tool for ScrollTool {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(format!("Could not read desktop geometry: {e:#}")),
         };
-        self.0.record_window(&state);
         if let Some(blocked) = self.0.check_mutating_gate(ctx) {
             return blocked;
         }
+        if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, target_mon, desc) = match target {
-            PointerTargetArgs::Ref(ref_id) => match self.0.resolve_ref(ref_id, &state) {
-                Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
-            PointerTargetArgs::Coords { x, y } => match normalized_to_abs(x, y, &state.monitors, mon) {
-                Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
-                Err(e) => return ToolOutput::error(e.to_string()),
-            },
+            PointerTargetArgs::Ref(ref_id) => {
+                if let Err(why) = verify_ref_preflight(&baseline, &state) {
+                    return ToolOutput::error(why);
+                }
+                match self.0.resolve_ref(&ctx.session, ref_id, &state) {
+                    Ok((pt, el, mon_name)) => (pt, mon_name, format!("ref#{ref_id} ({})", el.role)),
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                }
+            }
+            PointerTargetArgs::Coords { x, y } => {
+                if let Ok((probe_pt, _)) = normalized_to_abs(x, y, &state.monitors, mon)
+                    && let Some(refused) = self.0.check_own_pointer_targets(
+                        &[(min_x + probe_pt.x as f64, min_y + probe_pt.y as f64)],
+                        &state,
+                    )
+                {
+                    return refused;
+                }
+                if let Err(why) = verify_pointer_coords_preflight(&baseline, &[(x, y)], mon, &state) {
+                    return ToolOutput::error(why);
+                }
+                match normalized_to_abs(x, y, &state.monitors, mon) {
+                    Ok((pt, m)) => (pt, m.name, format!("({x:.0}, {y:.0})")),
+                    Err(e) => return ToolOutput::error(e.to_string()),
+                }
+            }
         };
         let lx = min_x + pt.x as f64;
         let ly = min_y + pt.y as f64;
@@ -2269,7 +2660,10 @@ impl Tool for ScrollTool {
         self.0.record_overlay_pos(lx, ly);
         drop(_acting);
 
-        let delta = self.0.post_action_delta(state.active_window.as_ref()).await;
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, state.active_window.as_ref())
+            .await;
         ToolOutput::ok(format!("Scrolled dx={dx:.0} dy={dy:.0} at {desc} on {target_mon}.{delta}"))
     }
 }
@@ -2279,6 +2673,123 @@ impl Tool for ScrollTool {
 // ---------------------------------------------------------------------------
 
 struct TypeTool(ComputerHost);
+
+impl TypeTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let clear_pin = || {
+            if let Some(s) = session {
+                self.0.clear_pending_pin(s);
+            }
+        };
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if let Err(e) = validate_type_text(text) {
+            clear_pin();
+            return RiskDecision::deny("computer type", e.to_string());
+        }
+        let ref_id = match optional_ref_arg(args) {
+            Ok(r) => r,
+            Err(e) => {
+                clear_pin();
+                return RiskDecision::deny("computer type", e);
+            }
+        };
+        let clear = match args.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    clear_pin();
+                    return RiskDecision::deny("computer type", "`clear` must be a boolean.");
+                }
+            },
+        };
+        let trailing_key = match parse_type_key(args) {
+            Ok(k) => k,
+            Err(e) => {
+                clear_pin();
+                return RiskDecision::deny("computer type", e);
+            }
+        };
+        let obs = session.and_then(|s| self.0.session_observation(s));
+        let active = obs.as_ref().and_then(|o| o.active_window.as_ref());
+        let is_terminal = active.is_some_and(|w| w.is_terminal());
+
+        let preview = excerpt(text, 120);
+        let mut extras = Vec::new();
+        if let Some(id) = ref_id {
+            extras.push(format!("ref#{id}"));
+        }
+        if clear {
+            extras.push("clear".into());
+        }
+        if let Some(k) = trailing_key {
+            extras.push(format!("then {}", k.canonical));
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extras.join(", "))
+        };
+        let summary = format!(
+            "computer type {:?}{extra_str}{}",
+            preview,
+            ComputerHost::window_suffix_from_obs(obs.as_ref())
+        );
+
+        if is_terminal {
+            if let Some(why) = terminal_text_deny_reason(text) {
+                clear_pin();
+                return RiskDecision::deny(
+                    summary,
+                    format!("blocked when typing into a terminal window: {why}"),
+                );
+            }
+            if let Some(s) = session {
+                let pin = PendingPin::from_observation(
+                    "computer__type",
+                    args.clone(),
+                    obs.as_ref(),
+                    None,
+                    true,
+                    self.0.next_seq(),
+                );
+                self.0.record_pending_pin(s, pin);
+            }
+            return RiskDecision::ask_always(
+                summary,
+                "types keystrokes into a terminal window (always asks for explicit approval)",
+            );
+        }
+
+        if let Some(s) = session {
+            let pin = PendingPin::from_observation(
+                "computer__type",
+                args.clone(),
+                obs.as_ref(),
+                None,
+                false,
+                self.0.next_seq(),
+            );
+            self.0.record_pending_pin(s, pin);
+        }
+        if contains_tui_control_command(text) || omakai_core::names_omakai(text) {
+            return RiskDecision::ask_always(
+                summary,
+                "types an Omakai control command or self-reference into the focused window",
+            );
+        }
+        if active.is_none() {
+            return RiskDecision::ask_always(
+                summary,
+                "types keystrokes into an unverified desktop window (always asks for explicit approval)",
+            );
+        }
+        RiskDecision::ask(
+            summary,
+            "types keystrokes into the currently focused desktop window",
+        )
+    }
+}
 
 fn parse_type_key(args: &Value) -> std::result::Result<Option<KeyCombo>, String> {
     match args.get("key") {
@@ -2316,68 +2827,19 @@ impl Tool for TypeTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        if let Err(e) = validate_type_text(text) {
-            return RiskDecision::deny("computer type", e.to_string());
-        }
-        let ref_id = match optional_ref_arg(args) {
-            Ok(r) => r,
-            Err(e) => return RiskDecision::deny("computer type", e),
-        };
-        let clear = match args.get("clear") {
-            None | Some(Value::Null) => false,
-            Some(v) => match v.as_bool() {
-                Some(b) => b,
-                None => return RiskDecision::deny("computer type", "`clear` must be a boolean."),
-            },
-        };
-        let trailing_key = match parse_type_key(args) {
-            Ok(k) => k,
-            Err(e) => return RiskDecision::deny("computer type", e),
-        };
-        let preview = excerpt(text, 120);
-        let mut extras = Vec::new();
-        if let Some(id) = ref_id {
-            extras.push(format!("ref#{id}"));
-        }
-        if clear {
-            extras.push("clear".into());
-        }
-        if let Some(k) = trailing_key {
-            extras.push(format!("then {}", k.canonical));
-        }
-        let extra_str = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", extras.join(", "))
-        };
-        let summary = format!("computer type {:?}{extra_str}{}", preview, self.0.window_suffix());
-        if contains_tui_control_command(text) || omakai_core::names_omakai(text) {
-            return RiskDecision::ask_always(
-                summary,
-                "types an Omakai control command or self-reference into the focused window",
-            );
-        }
-        let targets_terminal_or_unknown = match self.0.last_active_window() {
-            Some(win) => is_terminal_window(&win),
-            None => true,
-        };
-        if targets_terminal_or_unknown {
-            return RiskDecision::ask_always(
-                summary,
-                "types keystrokes into a terminal emulator or unverified window",
-            );
-        }
-        RiskDecision::ask(
-            summary,
-            "types keystrokes into the currently focused desktop window",
-        )
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__type", &args);
         let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
         if let Err(e) = validate_type_text(text) {
             return ToolOutput::error(e.to_string());
@@ -2398,32 +2860,40 @@ impl Tool for TypeTool {
             Err(e) => return ToolOutput::error(e),
         };
 
-        let cached_win = self.0.last_active_window();
         let before_state = match self.0.backend().desktop_state().await {
             Ok(st) => st,
             Err(e) => {
                 return ToolOutput::error(format!(
-                    "Blocked keyboard input: could not verify active window identity ({e:#})."
+                    "Could not verify active window before typing: {e:#}"
                 ));
             }
         };
-        self.0.record_window(&before_state);
-        if let Some(refused) = self.0.check_own_active_window(&before_state) {
-            return refused;
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
         }
-        if let Some(refused) = self.0.check_keyboard_toctou(cached_win.as_ref(), &before_state) {
+        if let Some(refused) = self.0.check_own_active_window(&before_state) {
             return refused;
         }
 
         let resolved_ref = if let Some(id) = ref_id {
+            if let Err(why) = verify_ref_preflight(&baseline, &before_state) {
+                return ToolOutput::error(why);
+            }
             let (min_x, min_y, _, _) = desktop_bounds(&before_state.monitors);
-            match self.0.resolve_ref(id, &before_state) {
+            match self.0.resolve_ref(&ctx.session, id, &before_state) {
                 Ok((pt, el, _mon)) => Some((pt, (min_x, min_y), el)),
                 Err(e) => return ToolOutput::error(e.to_string()),
             }
         } else {
+            if let Err(why) = verify_keyboard_preflight(&baseline, &before_state) {
+                return ToolOutput::error(why);
+            }
             None
         };
+
+        if let Err(why) = verify_live_terminal_guard(&baseline, &before_state, Some(text)) {
+            return ToolOutput::error(why);
+        }
 
         if let Some((pt, origin, _)) = resolved_ref.as_ref() {
             let lx = origin.0 + pt.x as f64;
@@ -2451,7 +2921,7 @@ impl Tool for TypeTool {
             return ToolOutput::ok(format!(
                 "[dry_run] Would {}{}.",
                 steps.join(", "),
-                self.0.window_suffix()
+                self.0.window_suffix_in_session(&ctx.session)
             ));
         }
 
@@ -2520,8 +2990,10 @@ impl Tool for TypeTool {
             return ToolOutput::error(format!("Trailing key {} failed: {e:#}", combo.canonical));
         }
 
-        let before_win = before_state.active_window.as_ref();
-        let delta = self.0.post_action_delta(before_win).await;
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, before_state.active_window.as_ref())
+            .await;
         let key_note = trailing_key
             .as_ref()
             .map(|k| format!(" and pressed {}", k.canonical))
@@ -2529,7 +3001,7 @@ impl Tool for TypeTool {
         ToolOutput::ok(format!(
             "Typed {} character(s){key_note}{}.{delta}",
             text.chars().count(),
-            self.0.window_suffix()
+            self.0.window_suffix_in_session(&ctx.session)
         ))
     }
 }
@@ -2539,6 +3011,57 @@ impl Tool for TypeTool {
 // ---------------------------------------------------------------------------
 
 struct KeyTool(ComputerHost);
+
+impl KeyTool {
+    fn classify(&self, args: &Value, session: Option<&str>) -> RiskDecision {
+        let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
+        match parse_key_combo(raw) {
+            Ok(combo) => {
+                let obs = session.and_then(|s| self.0.session_observation(s));
+                let active = obs.as_ref().and_then(|o| o.active_window.as_ref());
+                let is_terminal = active.is_some_and(|w| w.is_terminal());
+                let summary = format!(
+                    "computer key {}{}",
+                    combo.canonical,
+                    ComputerHost::window_suffix_from_obs(obs.as_ref())
+                );
+                if let Some(s) = session {
+                    let pin = PendingPin::from_observation(
+                        "computer__key",
+                        args.clone(),
+                        obs.as_ref(),
+                        None,
+                        is_terminal,
+                        self.0.next_seq(),
+                    );
+                    self.0.record_pending_pin(s, pin);
+                }
+                if is_terminal {
+                    RiskDecision::ask_always(
+                        summary,
+                        "sends a key combination to a terminal window (always asks for explicit approval)",
+                    )
+                } else if active.is_none() {
+                    RiskDecision::ask_always(
+                        summary,
+                        "sends a key combination to an unverified desktop window (always asks for explicit approval)",
+                    )
+                } else {
+                    RiskDecision::ask(
+                        summary,
+                        "sends a key combination to the currently focused desktop window",
+                    )
+                }
+            }
+            Err(e) => {
+                if let Some(s) = session {
+                    self.0.clear_pending_pin(s);
+                }
+                RiskDecision::deny(format!("computer key {raw}"), e.to_string())
+            }
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for KeyTool {
@@ -2558,59 +3081,51 @@ impl Tool for KeyTool {
     }
 
     fn risk(&self, args: &Value) -> RiskDecision {
-        let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
-        match parse_key_combo(raw) {
-            Ok(combo) => {
-                let summary = format!("computer key {}{}", combo.canonical, self.0.window_suffix());
-                let targets_terminal_or_unknown = match self.0.last_active_window() {
-                    Some(win) => is_terminal_window(&win),
-                    None => true,
-                };
-                if targets_terminal_or_unknown {
-                    RiskDecision::ask_always(
-                        summary,
-                        "sends a key combination to a terminal emulator or unverified window",
-                    )
-                } else {
-                    RiskDecision::ask(
-                        summary,
-                        "sends a key combination to the currently focused desktop window",
-                    )
-                }
-            }
-            Err(e) => RiskDecision::deny(format!("computer key {raw}"), e.to_string()),
-        }
+        self.classify(args, None)
+    }
+
+    fn risk_in_session(&self, args: &Value, session: &str) -> RiskDecision {
+        self.classify(args, Some(session))
     }
 
     async fn call(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
-            return blocked;
-        }
+        let _action_guard = match self.0.acquire_action_lock(ctx).await {
+            Ok(g) => g,
+            Err(blocked) => return blocked,
+        };
+        let (baseline, _) = self.0.preflight_baseline(&ctx.session, "computer__key", &args);
         let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
         let combo = match parse_key_combo(raw) {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(e.to_string()),
         };
-        let cached_win = self.0.last_active_window();
-        let state = match self.0.backend().desktop_state().await {
+        let before_state = match self.0.backend().desktop_state().await {
             Ok(st) => st,
             Err(e) => {
                 return ToolOutput::error(format!(
-                    "Blocked keyboard input: could not verify active window identity ({e:#})."
+                    "Could not verify active window before sending key combo: {e:#}"
                 ));
             }
         };
-        self.0.record_window(&state);
-        if let Some(refused) = self.0.check_own_active_window(&state) {
+        if let Some(blocked) = self.0.check_mutating_gate(ctx) {
+            return blocked;
+        }
+        if let Some(refused) = self.0.check_own_active_window(&before_state) {
             return refused;
         }
-        if let Some(refused) = self.0.check_keyboard_toctou(cached_win.as_ref(), &state) {
-            return refused;
+        if let Err(why) = verify_keyboard_preflight(&baseline, &before_state) {
+            return ToolOutput::error(why);
+        }
+        if let Err(why) = verify_live_terminal_guard(&baseline, &before_state, None) {
+            return ToolOutput::error(why);
         }
         if self.0.dry_run() {
-            return ToolOutput::ok(format!("[dry_run] Would press {}{}.", combo.canonical, self.0.window_suffix()));
+            return ToolOutput::ok(format!(
+                "[dry_run] Would press {}{}.",
+                combo.canonical,
+                self.0.window_suffix_in_session(&ctx.session)
+            ));
         }
-        let before = state.active_window;
         // Clear any Show-Me markers the moment a keystroke action begins, and re-baseline
         // interference detection to the current live cursor so pre-action mouse movement never trips.
         self.0.overlay_sink().emit(OverlaySignal::Clear);
@@ -2620,8 +3135,15 @@ impl Tool for KeyTool {
             return ToolOutput::error(format!("Key press failed: {e:#}"));
         }
         drop(_interference);
-        let delta = self.0.post_action_delta(before.as_ref()).await;
-        ToolOutput::ok(format!("Pressed {}{}.{delta}", combo.canonical, self.0.window_suffix()))
+        let delta = self
+            .0
+            .post_action_delta(&ctx.session, before_state.active_window.as_ref())
+            .await;
+        ToolOutput::ok(format!(
+            "Pressed {}{}.{delta}",
+            combo.canonical,
+            self.0.window_suffix_in_session(&ctx.session)
+        ))
     }
 }
 
@@ -2889,7 +3411,6 @@ impl Tool for AnnotateTool {
                 if cached_state.is_none() {
                     match self.0.backend().desktop_state().await {
                         Ok(st) => {
-                            self.0.record_window(&st);
                             cached_state = Some(st);
                         }
                         Err(e) => {
@@ -2902,7 +3423,7 @@ impl Tool for AnnotateTool {
                 let Some(state) = cached_state.as_ref() else {
                     return ToolOutput::error("Could not read desktop geometry.");
                 };
-                match self.0.resolve_ref_normalized(id, state) {
+                match self.0.resolve_ref_normalized(&ctx.session, id, state) {
                     Ok((x, y, w, h, mon_name, _el)) => {
                         markers.push(OverlayMarkerSpec {
                             index: number,

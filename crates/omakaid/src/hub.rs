@@ -801,14 +801,18 @@ impl omakai_computer::OverlaySink for HubOverlaySink {
 /// approval popover right beside the target on the matching monitor.
 fn extract_approval_coords(
     summary: &str,
+    session: &str,
     computer: Option<&omakai_computer::ComputerHost>,
 ) -> Option<(f64, f64, Option<String>)> {
-    // 1. Check `ref#<id>` first against the cached AT-SPI2 snapshot (already normalized 0..=1000
-    //    center coordinates plus monitor/output name).
+    // 1. Check `ref#<id>` first against the session's cached AT-SPI2 snapshot (already normalized
+    //    0..=1000 center coordinates plus monitor/output name), falling back to the latest snapshot.
     if let Some(rest) = summary.split("ref#").nth(1) {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(ref_id) = digits.parse::<u32>()
-            && let Some((cx, cy, mon)) = computer.and_then(|c| c.cached_ref_coords(ref_id))
+            && let Some((cx, cy, mon)) = computer.and_then(|c| {
+                c.cached_ref_coords_in_session(session, ref_id)
+                    .or_else(|| c.cached_ref_coords(ref_id))
+            })
         {
             return Some((cx, cy, (!mon.is_empty()).then_some(mon)));
         }
@@ -882,7 +886,11 @@ fn compute_desktop_overlay(
                 && !inner.channel_sessions.contains_key(&p.approval.session)
         }) {
             let approval = &first.approval;
-            let (x, y, output) = match extract_approval_coords(&approval.summary, inner.computer.as_deref()) {
+            let (x, y, output) = match extract_approval_coords(
+                &approval.summary,
+                &approval.session,
+                inner.computer.as_deref(),
+            ) {
                 Some((cx, cy, out)) => (
                     Some(cx),
                     Some(cy),
@@ -903,7 +911,10 @@ fn compute_desktop_overlay(
                 from_x: None,
                 from_y: None,
                 label: Some(approval.summary.clone()),
-                app: inner.computer.as_ref().and_then(|c| c.last_window_label()),
+                app: inner.computer.as_ref().and_then(|c| {
+                    c.last_window_label_in_session(&approval.session)
+                        .or_else(|| c.last_window_label())
+                }),
                 approval_id: Some(approval.id.clone()),
                 output,
                 markers: Vec::new(),
@@ -1578,6 +1589,7 @@ mod tests {
                     width: 2560,
                     height: 1440,
                     focused: true,
+                    floating: false,
                 };
                 Ok(DesktopState {
                     monitors: vec![

@@ -969,6 +969,7 @@ mod tests {
             width: 960,
             height: 1054,
             focused: true,
+            floating: false,
         };
 
         // 1. Native Wayland with root_origin (0, 0): element at (40, 60) shifts to (1000, 86).
@@ -1052,6 +1053,7 @@ mod tests {
             width: 800,
             height: 600,
             focused: true,
+            floating: false,
         };
         let raw = A11ySnapshot {
             window_address: "0xabc".into(),

@@ -1807,6 +1807,7 @@ dependencies = [
  "async-trait",
  "image",
  "omakai-core",
+ "omakai-omarchy",
  "omakai-proto",
  "omakai-testkit",
  "serde",

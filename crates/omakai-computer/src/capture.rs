@@ -108,6 +108,8 @@ pub struct WindowInfo {
     pub width: i32,
     pub height: i32,
     pub focused: bool,
+    #[serde(default)]
+    pub floating: bool,
 }
 
 impl WindowInfo {
@@ -1116,7 +1118,8 @@ fn parse_window_value(v: &serde_json::Value, focused: bool) -> Option<WindowInfo
             )
         })
         .unwrap_or((0, 0));
-    Some(WindowInfo { address, class, title, workspace, x, y, width, height, focused })
+    let floating = v.get("floating").and_then(|b| b.as_bool()).unwrap_or(false);
+    Some(WindowInfo { address, class, title, workspace, x, y, width, height, focused, floating })
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1443,6 +1446,7 @@ mod tests {
             width: 500,
             height: 400,
             focused: true,
+            floating: true,
         };
         assert_eq!(
             clamp_window_capture_rect(&overhang_tl, &mons),
@@ -1496,6 +1500,7 @@ mod tests {
             width: 960,
             height: 540,
             focused: true,
+            floating: false,
         };
         let (m, x0, y0, x1, y1) = window_monitor_bounds(&win, &mons).unwrap();
         assert_eq!(m.name, "DP-1");

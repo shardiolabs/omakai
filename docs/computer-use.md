@@ -44,8 +44,8 @@ Discover them with `find_tools: computer` (only exposed while `[computer] enable
 | `computer__move` | Ask | Moves the pointer to a `[ref]` or normalized `0..1000` `(x, y)` coordinates. |
 | `computer__drag` | Ask | Drags from `(from_x, from_y)` to `(to_x, to_y)` and always releases the button on cancel or error. |
 | `computer__scroll` | Ask | Sends vertical/horizontal scroll wheel events at a `[ref]` or `(x, y)`. |
-| `computer__type` | Ask | Types validated plain text into the focused window via `wtype -` (stdin, never a shell), with optional `ref`, `clear`, and trailing `key`. |
-| `computer__key` | Ask | Sends an allowlisted key or modifier combo (e.g. `Return`, `Escape`, `ctrl+l`, `alt+Tab`) via `wtype`. |
+| `computer__type` | Ask (`Always ask` / `Deny` in terminals) | Types validated plain text into the focused window via `wtype -` (stdin, never a shell), with optional `ref`, `clear`, and trailing `key`. |
+| `computer__key` | Ask (`Always ask` in terminals) | Sends an allowlisted key or modifier combo (e.g. `Return`, `Escape`, `ctrl+l`, `alt+Tab`) via `wtype`. |
 
 ## Approvals and safety
 
@@ -55,7 +55,11 @@ Discover them with `find_tools: computer` (only exposed while `[computer] enable
   - **`yolo`:** allows mutating `computer__*` actions without prompting.
   - **`Allow always` (`AllowSession`):** answering Always (or `s` in chat) on a `computer__*` prompt allows desktop control for the rest of the current session.
   - **Hard boundaries:** unattended triggers and read-only channels always refuse `computer__*` mutations. Commands naming Omakai's own CLI or config/state/runtime files always ask and are never bypassed by `yolo`, `AllowSession`, or `auto`; `shell`, `sudo`, `vault__*`, and `Deny` rules keep their stricter protections.
-- **Wrong-window `ref` guard.** Before acting on or marking a `[ref]` from `computer__snapshot`, Omakai verifies the live active window address still matches the cached snapshot; if focus changed, it refuses and asks for a fresh snapshot.
+- **Observation-bound preflight and session isolation.** Each session keeps its own bounded desktop observation (active window, open windows, monitor layout, and latest AT-SPI2 snapshot) updated by `computer__screenshot`, `computer__crop`, `computer__snapshot`, `computer__windows`, `computer__focus`, and successful post-action deltas, and mutating actions are serialized behind a desktop input mutex so concurrent sessions never interleave input. Before dispatching any mutation, Omakai verifies the live desktop state against what the session observed and what the approval prompt showed — even under `yolo` or `Allow always`:
+  - `computer__type` and `computer__key` fail closed if focus drifted to another window, instructing the model to call `computer__focus` or `computer__screenshot`.
+  - Coordinate `computer__click`, `computer__move`, `computer__drag`, and `computer__scroll` fail closed if the monitor layout changed or if the targeted window disappeared, moved or resized significantly, or became occluded by a newly focused, newly opened, or floating window.
+  - `[ref]` actions verify the live active window still matches the session's cached `computer__snapshot`.
+- **Terminal-typing guard.** When the focused window is a terminal emulator (such as `ghostty`, `alacritty`, `kitty`, `foot`, `wezterm`, `konsole`, `gnome-terminal`, `xterm`, `urxvt`, `st`, `rio`, or `tmux`), `computer__type` screens the text against the same destructive shell deny rules used by the `shell` tool and blocks matches outright. Allowed `computer__type` and `computer__key` calls into a terminal always require explicit confirmation (`always_ask`) and are never bypassed by `yolo`, `Allow always`, or `auto`.
 - **Pointer interference detection.** During an active desktop action, Omakai checks the live cursor position over Hyprland's Unix socket. Moving the physical mouse by more than 18 logical pixels immediately pauses desktop control, releases held buttons, and waits for `omakai resume`.
 - **Emergency stop and resume.** Run `omakai stop` or press `SUPER + ALT + ESCAPE` from anywhere on the desktop to pause desktop control and cancel running turns. The stop is cooperative and takes under 20 ms: Omakai checks for it before every pointer step and during every pause, none longer than 10 ms, and releases any held mouse button. Desktop automation stays paused until you run `omakai resume` (or click Resume in the floating capsule or bar widget).
 - **Constrained "Show me" markers.** `computer__annotate` renders numbered rings only (never arbitrary text or oversized boxes), vanishes as soon as a desktop action starts, and is always hidden during screenshots, approvals, secret prompts, and pause or emergency stop.
