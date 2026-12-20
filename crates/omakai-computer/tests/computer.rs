@@ -1,10 +1,11 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use omakai_computer::{
-    A11yBackend, A11yElement, A11ySnapshot, AbsPoint, CaptureRect, CapturedScreen, ComputerBackend,
-    ComputerHost, DEFAULT_SCREENSHOT_QUALITY, DesktopState, INTERFERENCE_ERROR_MSG, KeyCombo,
-    MonitorInfo, MouseButton, OWN_OVERLAY_ERROR_MSG, OWN_WINDOW_ERROR_MSG, OverlayMarkerSpec,
-    OverlayRect, OverlaySignal, OverlaySink, StopToken, WindowInfo,
+    A11yBackend, A11yElement, A11ySnapshot, AbsPoint, CaptureRect, CapturedFrame, CapturedScreen,
+    ComputerBackend, ComputerHost, DEFAULT_SCREENSHOT_QUALITY, DesktopState,
+    INTERFERENCE_ERROR_MSG, KeyCombo, MAX_RETAINED_FRAMES, MonitorInfo, MouseButton,
+    OWN_OVERLAY_ERROR_MSG, OWN_WINDOW_ERROR_MSG, OverlayMarkerSpec, OverlayRect, OverlaySignal,
+    OverlaySink, StopToken, WindowInfo,
 };
 use omakai_core::config::ComputerConfig;
 use omakai_core::{CancellationToken, Risk, Tool, ToolCtx, ToolProvider};
@@ -47,6 +48,9 @@ struct FakeBackend {
     mid_key_hook: Mutex<Option<MidKeyHook>>,
     /// Optional full DesktopState override for multi-monitor / special workspace / None active_window tests.
     state_override: Mutex<Option<DesktopState>>,
+    /// Optional native-resolution JPEG bytes returned alongside the downscaled model screenshot
+    /// by `capture_native_and_downscaled` (lets tests verify crops slice the native frame).
+    native_capture_override: Mutex<Option<Vec<u8>>>,
 }
 
 impl Default for FakeBackend {
@@ -78,6 +82,7 @@ impl Default for FakeBackend {
             mid_glide_hook: Mutex::new(None),
             mid_key_hook: Mutex::new(None),
             state_override: Mutex::new(None),
+            native_capture_override: Mutex::new(None),
         }
     }
 }
@@ -184,6 +189,22 @@ impl ComputerBackend for FakeBackend {
             height: 800,
             monitor: Some(monitor.unwrap_or("Virtual-1").into()),
         })
+    }
+
+    async fn capture_native_and_downscaled(
+        &self,
+        monitor: Option<&str>,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedFrame> {
+        let screen = self.capture_jpeg(monitor, max_width, quality).await?;
+        let native_bytes = self
+            .native_capture_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| screen.bytes.clone());
+        Ok(CapturedFrame { screen, native_bytes: Arc::new(native_bytes) })
     }
 
     async fn capture_region_jpeg(
@@ -2082,4 +2103,369 @@ async fn concurrent_sessions_isolate_observations_and_serialize_via_action_mutex
         host.last_window_label_in_session(&format!("bulk-{}", omakai_computer::MAX_OBSERVED_SESSIONS + 4))
             .is_some()
     );
+}
+
+/// Build an 800x400 four-quadrant native JPEG (TL=red, TR=green, BL=blue, BR=yellow) so tests
+/// can assert that `computer__crop` slices accurate normalized coordinates from the native frame
+/// rather than the small gray downscaled screenshot.
+fn quadrant_native_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(800, 400, |x, y| match (x >= 400, y >= 200) {
+        (false, false) => image::Rgb([220, 20, 20]),
+        (true, false) => image::Rgb([20, 210, 20]),
+        (false, true) => image::Rgb([20, 20, 220]),
+        (true, true) => image::Rgb([220, 210, 20]),
+    });
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    enc.encode_image(&img).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn crop_reuses_retained_native_frame_with_zero_capture_and_zero_overlay_flicker() {
+    let backend = Arc::new(FakeBackend::default());
+    *backend.native_capture_override.lock().unwrap() = Some(quadrant_native_jpeg());
+    let overlay = Arc::new(RecordingOverlay::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_overlay_sink(overlay.clone());
+    let tools = host.clone().tools().await;
+    let shot = find(&tools, "computer__screenshot");
+    let crop = find(&tools, "computer__crop");
+
+    // 1. Full-monitor screenshot captures once with CaptureHide and retains the native frame.
+    let shot_out = shot.call(json!({}), &ctx()).await;
+    assert!(!shot_out.is_error, "{}", shot_out.content);
+    assert_eq!(host.retained_frame_count(), 1);
+    assert_eq!(*backend.actions.lock().unwrap(), vec!["capture:None"]);
+    assert_eq!(
+        *overlay.signals.lock().unwrap(),
+        vec![OverlaySignal::CaptureHide(true), OverlaySignal::CaptureHide(false)]
+    );
+
+    backend.actions.lock().unwrap().clear();
+    overlay.signals.lock().unwrap().clear();
+    // Configure a long settle delay AFTER the screenshot to prove local retained crops never
+    // enter the capture-hide settle sleep path (even on slow debug builds).
+    host.with_capture_hide_settle(Duration::from_secs(5));
+
+    // 2. Subsequent computer__crop reuses the retained native frame with ZERO backend capture,
+    //    ZERO CaptureHide overlay flicker, and ZERO settle sleep, while accurately cropping
+    //    the TR green quadrant (x=750, y=250, radius=150 -> x=[600..900], y=[100..400]).
+    let started = Instant::now();
+    let tr_out = crop.call(json!({"x": 750, "y": 250, "radius": 150}), &ctx()).await;
+    let elapsed = started.elapsed();
+    assert!(!tr_out.is_error, "{}", tr_out.content);
+    assert!(tr_out.untrusted, "local retained crop must remain untrusted");
+    assert!(tr_out.content.contains("retained screenshot"), "{}", tr_out.content);
+    assert!(tr_out.content.contains("x=[600..900]"), "{}", tr_out.content);
+    assert!(tr_out.content.contains("y=[100..400]"), "{}", tr_out.content);
+    assert!(
+        backend.actions.lock().unwrap().is_empty(),
+        "retained crop must perform zero backend captures: {:?}",
+        *backend.actions.lock().unwrap()
+    );
+    assert!(
+        overlay.signals.lock().unwrap().is_empty(),
+        "retained crop must emit zero CaptureHide overlay flicker: {:?}",
+        *overlay.signals.lock().unwrap()
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "retained crop must skip the capture-hide settle delay, elapsed={elapsed:?}"
+    );
+
+    // Decode attached 512x512 JPEG and verify native quadrant color + outer-edge ticks.
+    assert_eq!(tr_out.images.len(), 1);
+    let tr_bytes = omakai_core::image::decode_base64_bounded(&tr_out.images[0].data_base64, 2 * 1024 * 1024)
+        .unwrap();
+    let tr_rgb = image::load_from_memory(&tr_bytes).unwrap().to_rgb8();
+    assert_eq!(tr_rgb.dimensions(), (512, 512));
+    let tr_center = tr_rgb.get_pixel(256, 256);
+    assert!(
+        tr_center[1] > 170 && tr_center[0] < 60 && tr_center[2] < 60,
+        "expected green center from native TR quadrant (not gray downscaled screenshot), got {tr_center:?}"
+    );
+    let max_top_luma = (0..512)
+        .map(|x| {
+            let p = tr_rgb.get_pixel(x, 1);
+            u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(max_top_luma > 400, "expected bright outer-edge ticks on retained crop, max_luma={max_top_luma}");
+
+    // 3. Second local crop on BL blue quadrant also hits the same retained frame with zero capture.
+    let bl_out = crop.call(json!({"x": 250, "y": 750, "radius": 150}), &ctx()).await;
+    assert!(!bl_out.is_error, "{}", bl_out.content);
+    assert!(backend.actions.lock().unwrap().is_empty());
+    assert!(overlay.signals.lock().unwrap().is_empty());
+    let bl_bytes = omakai_core::image::decode_base64_bounded(&bl_out.images[0].data_base64, 2 * 1024 * 1024)
+        .unwrap();
+    let bl_rgb = image::load_from_memory(&bl_bytes).unwrap().to_rgb8();
+    let bl_center = bl_rgb.get_pixel(256, 256);
+    assert!(
+        bl_center[2] > 170 && bl_center[0] < 60 && bl_center[1] < 60,
+        "expected blue center from native BL quadrant, got {bl_center:?}"
+    );
+}
+
+#[tokio::test]
+async fn mutating_computer_actions_invalidate_retained_frame_and_force_live_crop() {
+    let backend = Arc::new(FakeBackend::default());
+    let overlay = Arc::new(RecordingOverlay::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_overlay_sink(overlay.clone());
+    let tools = host.clone().tools().await;
+    let shot = find(&tools, "computer__screenshot");
+    let crop = find(&tools, "computer__crop");
+
+    // Every mutating computer__* tool must invalidate the retained frame so the next crop
+    // performs a fresh live `capture_region` with CaptureHide.
+    let mutations: [(&str, serde_json::Value); 7] = [
+        ("computer__focus", json!({"address": "0xfeedface"})),
+        ("computer__click", json!({"x": 750, "y": 400})),
+        ("computer__move", json!({"x": 760, "y": 410})),
+        ("computer__drag", json!({"from_x": 700, "from_y": 300, "to_x": 800, "to_y": 400})),
+        ("computer__scroll", json!({"x": 750, "y": 400, "dy": 20})),
+        ("computer__type", json!({"text": "hello"})),
+        ("computer__key", json!({"combo": "Return"})),
+    ];
+
+    for (tool_name, args) in mutations {
+        assert!(!shot.call(json!({}), &ctx()).await.is_error);
+        assert_eq!(host.retained_frame_count(), 1, "before {tool_name}");
+
+        let res = find(&tools, tool_name).call(args, &ctx()).await;
+        assert!(!res.is_error, "{tool_name} failed: {}", res.content);
+        assert_eq!(host.retained_frame_count(), 0, "{tool_name} must invalidate retained frame");
+
+        backend.actions.lock().unwrap().clear();
+        overlay.signals.lock().unwrap().clear();
+        let live_crop = crop.call(json!({"x": 500, "y": 500}), &ctx()).await;
+        assert!(!live_crop.is_error, "crop after {tool_name}: {}", live_crop.content);
+        assert!(!live_crop.content.contains("retained screenshot"), "{}", live_crop.content);
+        assert!(
+            backend
+                .actions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.starts_with("capture_region:")),
+            "crop after {tool_name} must perform live capture_region: {:?}",
+            *backend.actions.lock().unwrap()
+        );
+        assert_eq!(
+            *overlay.signals.lock().unwrap(),
+            vec![OverlaySignal::CaptureHide(true), OverlaySignal::CaptureHide(false)],
+            "live crop after {tool_name} must emit CaptureHide"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_flag_monitor_mismatch_layout_change_expiry_pause_and_eviction_force_live_crop() {
+    let backend = Arc::new(FakeBackend::default());
+    let overlay = Arc::new(RecordingOverlay::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_overlay_sink(overlay.clone());
+    let tools = host.clone().tools().await;
+    let shot = find(&tools, "computer__screenshot");
+    let crop = find(&tools, "computer__crop");
+
+    // Non-boolean `fresh` fails cleanly.
+    assert!(crop.call(json!({"x": 500, "y": 500, "fresh": "yes"}), &ctx()).await.is_error);
+
+    // 1. `fresh: true` bypasses retained frame, performs live capture, and invalidates stale frame.
+    assert!(!shot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(host.retained_frame_count(), 1);
+    backend.actions.lock().unwrap().clear();
+    overlay.signals.lock().unwrap().clear();
+    let fresh_out = crop.call(json!({"x": 500, "y": 500, "fresh": true}), &ctx()).await;
+    assert!(!fresh_out.is_error, "{}", fresh_out.content);
+    assert!(!fresh_out.content.contains("retained screenshot"), "{}", fresh_out.content);
+    assert_eq!(host.retained_frame_count(), 0);
+    assert!(
+        backend
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.starts_with("capture_region:"))
+    );
+    assert_eq!(
+        *overlay.signals.lock().unwrap(),
+        vec![OverlaySignal::CaptureHide(true), OverlaySignal::CaptureHide(false)]
+    );
+
+    // 2. Monitor mismatch: two monitors, screenshot on DP-1 -> crop on DP-2 falls back to live capture,
+    //    while cropping DP-1 still uses the retained DP-1 frame.
+    *backend.monitors_override.lock().unwrap() = Some(vec![
+        MonitorInfo {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: String::new(),
+        },
+        MonitorInfo {
+            name: "DP-2".into(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: false,
+            active_workspace: "2".into(),
+            special_workspace: String::new(),
+        },
+    ]);
+    assert!(!shot.call(json!({"monitor": "DP-1"}), &ctx()).await.is_error);
+    backend.actions.lock().unwrap().clear();
+    overlay.signals.lock().unwrap().clear();
+
+    let dp2_crop = crop.call(json!({"x": 500, "y": 500, "monitor": "DP-2"}), &ctx()).await;
+    assert!(!dp2_crop.is_error, "{}", dp2_crop.content);
+    assert!(!dp2_crop.content.contains("retained screenshot"), "{}", dp2_crop.content);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // Cropping DP-1 still hits the retained DP-1 frame locally.
+    backend.actions.lock().unwrap().clear();
+    let dp1_crop = crop.call(json!({"x": 500, "y": 500, "monitor": "DP-1"}), &ctx()).await;
+    assert!(!dp1_crop.is_error, "{}", dp1_crop.content);
+    assert!(dp1_crop.content.contains("retained screenshot"), "{}", dp1_crop.content);
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // 3. Monitor geometry / scale change invalidates and forces live capture.
+    *backend.monitors_override.lock().unwrap() = Some(vec![
+        MonitorInfo {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.5, // changed scale
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: String::new(),
+        },
+        MonitorInfo {
+            name: "DP-2".into(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: false,
+            active_workspace: "2".into(),
+            special_workspace: String::new(),
+        },
+    ]);
+    backend.actions.lock().unwrap().clear();
+    let geom_crop = crop.call(json!({"x": 500, "y": 500, "monitor": "DP-1"}), &ctx()).await;
+    assert!(!geom_crop.is_error, "{}", geom_crop.content);
+    assert!(!geom_crop.content.contains("retained screenshot"), "{}", geom_crop.content);
+    assert_eq!(host.retained_frame_count(), 0);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // 4. Pause invalidates all retained frames (even after resume).
+    *backend.monitors_override.lock().unwrap() = None;
+    assert!(!shot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(host.retained_frame_count(), 1);
+    host.pause();
+    assert_eq!(host.retained_frame_count(), 0);
+    host.resume();
+    backend.actions.lock().unwrap().clear();
+    let after_pause = crop.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(!after_pause.is_error, "{}", after_pause.content);
+    assert!(!after_pause.content.contains("retained screenshot"), "{}", after_pause.content);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // 5. Expiry (TTL) forces live capture and evicts expired entry.
+    host.with_retained_frame_ttl(Duration::from_millis(25));
+    assert!(!shot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(host.retained_frame_count(), 1);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    backend.actions.lock().unwrap().clear();
+    let expired_crop = crop.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(!expired_crop.is_error, "{}", expired_crop.content);
+    assert!(!expired_crop.content.contains("retained screenshot"), "{}", expired_crop.content);
+    assert_eq!(host.retained_frame_count(), 0);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // 6. Explicit eviction (`invalidate_retained_frame`) forces live capture.
+    host.with_retained_frame_ttl(omakai_computer::RETAINED_FRAME_TTL);
+    assert!(!shot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(host.retained_frame_count(), 1);
+    host.invalidate_retained_frame("sess-1");
+    assert_eq!(host.retained_frame_count(), 0);
+    backend.actions.lock().unwrap().clear();
+    let evicted_crop = crop.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(!evicted_crop.is_error, "{}", evicted_crop.content);
+    assert!(!evicted_crop.content.contains("retained screenshot"), "{}", evicted_crop.content);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+}
+
+#[tokio::test]
+async fn retained_frame_cache_is_isolated_per_session_and_lru_bounded_globally() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+    let shot = find(&tools, "computer__screenshot");
+    let crop = find(&tools, "computer__crop");
+
+    // Fill cache to MAX_RETAINED_FRAMES (4) with sessions s0..s3.
+    for i in 0..MAX_RETAINED_FRAMES {
+        let sid = format!("s{i}");
+        assert!(!shot.call(json!({}), &ctx_for(&sid)).await.is_error);
+    }
+    assert_eq!(host.retained_frame_count(), MAX_RETAINED_FRAMES);
+
+    // An unrelated session without its own screenshot must NOT receive another session's frame.
+    backend.actions.lock().unwrap().clear();
+    let other_crop = crop.call(json!({"x": 500, "y": 500}), &ctx_for("stranger")).await;
+    assert!(!other_crop.is_error, "{}", other_crop.content);
+    assert!(!other_crop.content.contains("retained screenshot"), "{}", other_crop.content);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // Touch s0 with a local crop so s0 becomes MRU and s1 becomes LRU.
+    backend.actions.lock().unwrap().clear();
+    let s0_hit = crop.call(json!({"x": 500, "y": 500}), &ctx_for("s0")).await;
+    assert!(!s0_hit.is_error, "{}", s0_hit.content);
+    assert!(s0_hit.content.contains("retained screenshot"), "{}", s0_hit.content);
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // Inserting s4 must evict s1 (the least recently used entry) while keeping total == MAX_RETAINED_FRAMES.
+    assert!(!shot.call(json!({}), &ctx_for("s4")).await.is_error);
+    assert_eq!(host.retained_frame_count(), MAX_RETAINED_FRAMES);
+
+    // s1 was evicted -> falls back to live capture_region.
+    backend.actions.lock().unwrap().clear();
+    let s1_miss = crop.call(json!({"x": 500, "y": 500}), &ctx_for("s1")).await;
+    assert!(!s1_miss.is_error, "{}", s1_miss.content);
+    assert!(!s1_miss.content.contains("retained screenshot"), "{}", s1_miss.content);
+    assert!(backend.actions.lock().unwrap().iter().any(|a| a.starts_with("capture_region:")));
+
+    // s0, s2, s3, and s4 remain cached and hit locally with zero captures.
+    for sid in ["s0", "s2", "s3", "s4"] {
+        backend.actions.lock().unwrap().clear();
+        let hit = crop.call(json!({"x": 500, "y": 500}), &ctx_for(sid)).await;
+        assert!(!hit.is_error, "{sid}: {}", hit.content);
+        assert!(hit.content.contains("retained screenshot"), "{sid}: {}", hit.content);
+        assert!(
+            backend.actions.lock().unwrap().is_empty(),
+            "{sid} should still hit retained frame locally"
+        );
+    }
 }

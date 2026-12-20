@@ -5,16 +5,18 @@ use crate::a11y::{
     element_within_window, format_snapshot_for_model, sanitize_snapshot_for_window,
 };
 use crate::capture::{
-    self, CaptureRect, CapturedScreen, DEFAULT_CROP_QUALITY, DEFAULT_SCREENSHOT_QUALITY,
-    DesktopState, MonitorInfo, OverlayRect, WindowInfo, clamp_window_capture_rect,
-    crop_region_bounds, desktop_bounds, normalized_box_to_rect, normalized_to_abs,
-    render_crop_512, select_monitor, validate_window_address, window_monitor_bounds,
+    self, CaptureRect, CapturedFrame, CapturedScreen, DEFAULT_CROP_QUALITY,
+    DEFAULT_SCREENSHOT_QUALITY, DesktopState, MonitorInfo, OverlayRect, WindowInfo,
+    clamp_window_capture_rect, crop_region_bounds, desktop_bounds, normalized_box_to_rect,
+    normalized_to_abs, render_crop_512, select_monitor, validate_window_address,
+    window_monitor_bounds,
 };
 use crate::keyboard::{self, KeyCombo, parse_key_combo, validate_type_text};
 use crate::preflight::{
-    MAX_OBSERVED_SESSIONS, PendingPin, PreflightBaseline, SessionObservation, insert_bounded,
-    terminal_text_deny_reason, verify_focus_preflight, verify_keyboard_preflight,
-    verify_live_terminal_guard, verify_pointer_coords_preflight, verify_ref_preflight,
+    MAX_OBSERVED_SESSIONS, MonitorLayoutEntry, PendingPin, PreflightBaseline, SessionObservation,
+    insert_bounded, monitor_layout, terminal_text_deny_reason, verify_focus_preflight,
+    verify_keyboard_preflight, verify_live_terminal_guard, verify_pointer_coords_preflight,
+    verify_ref_preflight,
 };
 use crate::wayland::{
     self, AbsPoint, CursorSampler, INTERFERENCE_ERROR_MSG, InterferenceGuard, MouseButton,
@@ -32,7 +34,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify};
 
 /// Refusal message returned when an agent-initiated pointer target lands on Omakai's own
@@ -98,6 +100,74 @@ pub const APPROVAL_PENDING_ERROR_MSG: &str =
 /// Default settle delay after emitting `OverlaySignal::CaptureHide(true)` before invoking `grim`
 /// for model-facing screenshots/crops, giving Quickshell time to hide the layer surface.
 pub const CAPTURE_HIDE_SETTLE_DELAY: Duration = Duration::from_millis(65);
+
+/// Maximum number of retained native-resolution screenshot frames kept across all sessions
+/// (at most 1 frame per session, LRU-evicted beyond this global cap so memory stays bounded).
+pub const MAX_RETAINED_FRAMES: usize = 4;
+
+/// Default maximum age for a retained native-resolution screenshot frame before `computer__crop`
+/// falls back to a live `grim -g` region capture.
+pub const RETAINED_FRAME_TTL: Duration = Duration::from_secs(60);
+
+/// Retained native-resolution full-monitor screenshot frame for zero-flicker local `computer__crop`.
+#[derive(Debug, Clone)]
+struct RetainedFrame {
+    native_bytes: Arc<Vec<u8>>,
+    monitor_name: String,
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: u32,
+    monitor_height: u32,
+    monitor_transform: i32,
+    monitor_scale_millis: i64,
+    monitor_layout: Vec<MonitorLayoutEntry>,
+    captured_at: Instant,
+    touched: u64,
+}
+
+impl RetainedFrame {
+    fn from_capture(
+        native_bytes: Arc<Vec<u8>>,
+        monitor: &MonitorInfo,
+        monitors: &[MonitorInfo],
+        captured_at: Instant,
+        touched: u64,
+    ) -> Self {
+        let entry = MonitorLayoutEntry::from_monitor(monitor);
+        Self {
+            native_bytes,
+            monitor_name: entry.name,
+            monitor_x: entry.x,
+            monitor_y: entry.y,
+            monitor_width: entry.width,
+            monitor_height: entry.height,
+            monitor_transform: entry.transform,
+            monitor_scale_millis: entry.scale_millis,
+            monitor_layout: monitor_layout(monitors),
+            captured_at,
+            touched,
+        }
+    }
+
+    fn matches_layout(&self, live_monitors: &[MonitorInfo]) -> bool {
+        self.monitor_layout == monitor_layout(live_monitors)
+    }
+
+    fn matches_monitor(&self, monitor: &MonitorInfo) -> bool {
+        let entry = MonitorLayoutEntry::from_monitor(monitor);
+        self.monitor_name == entry.name
+            && self.monitor_x == entry.x
+            && self.monitor_y == entry.y
+            && self.monitor_width == entry.width
+            && self.monitor_height == entry.height
+            && self.monitor_transform == entry.transform
+            && self.monitor_scale_millis == entry.scale_millis
+    }
+
+    fn is_expired(&self, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(self.captured_at) >= ttl
+    }
+}
 
 /// One numbered marker spec emitted by `computer__annotate` in normalized `0..1000` coordinates.
 /// Strictly numeric/geometric: markers never carry text, HTML, or custom styling.
@@ -226,6 +296,16 @@ pub trait ComputerBackend: Send + Sync {
         Ok(Vec::new())
     }
     async fn capture_jpeg(&self, monitor: Option<&str>, max_width: u32, quality: u8) -> Result<CapturedScreen>;
+    async fn capture_native_and_downscaled(
+        &self,
+        monitor: Option<&str>,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedFrame> {
+        let screen = self.capture_jpeg(monitor, max_width, quality).await?;
+        let native_bytes = Arc::new(screen.bytes.clone());
+        Ok(CapturedFrame { screen, native_bytes })
+    }
     async fn capture_region_jpeg(
         &self,
         rect: CaptureRect,
@@ -313,6 +393,15 @@ impl ComputerBackend for WaylandBackend {
         capture::capture_jpeg(monitor, max_width, quality).await
     }
 
+    async fn capture_native_and_downscaled(
+        &self,
+        monitor: Option<&str>,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedFrame> {
+        capture::capture_native_and_downscaled(monitor, max_width, quality).await
+    }
+
     async fn capture_region_jpeg(
         &self,
         rect: CaptureRect,
@@ -395,6 +484,8 @@ struct ComputerInner {
     action_lock: AsyncMutex<()>,
     observations: RwLock<HashMap<String, SessionObservation>>,
     pending_pins: Mutex<HashMap<String, PendingPin>>,
+    retained_frames: Arc<Mutex<HashMap<String, RetainedFrame>>>,
+    retained_frame_ttl: RwLock<Duration>,
     last_active_window: RwLock<Option<WindowInfo>>,
     last_monitors: RwLock<Vec<MonitorInfo>>,
     next_seq: AtomicU64,
@@ -432,6 +523,8 @@ impl ComputerHost {
                 action_lock: AsyncMutex::new(()),
                 observations: RwLock::new(HashMap::new()),
                 pending_pins: Mutex::new(HashMap::new()),
+                retained_frames: Arc::new(Mutex::new(HashMap::new())),
+                retained_frame_ttl: RwLock::new(RETAINED_FRAME_TTL),
                 last_active_window: RwLock::new(None),
                 last_monitors: RwLock::new(Vec::new()),
                 next_seq: AtomicU64::new(1),
@@ -650,10 +743,109 @@ impl ComputerHost {
         &self.inner.config
     }
 
+    /// Override the maximum age for retained native-resolution screenshot frames before
+    /// `computer__crop` falls back to a live `grim -g` region capture.
+    pub fn with_retained_frame_ttl(&self, ttl: Duration) {
+        if let Ok(mut guard) = self.inner.retained_frame_ttl.write() {
+            *guard = ttl;
+        }
+    }
+
+    fn retained_frame_ttl(&self) -> Duration {
+        self.inner
+            .retained_frame_ttl
+            .read()
+            .map(|g| *g)
+            .unwrap_or(RETAINED_FRAME_TTL)
+    }
+
+    /// Evict the retained native-resolution screenshot frame for `session`, if any.
+    pub fn invalidate_retained_frame(&self, session: &str) {
+        let mut map = self
+            .inner
+            .retained_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.remove(session);
+    }
+
+    /// Evict all retained native-resolution screenshot frames across all sessions.
+    pub fn clear_retained_frames(&self) {
+        let mut map = self
+            .inner
+            .retained_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.clear();
+    }
+
+    /// Number of retained native-resolution screenshot frames currently cached.
+    pub fn retained_frame_count(&self) -> usize {
+        self.inner
+            .retained_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    fn store_retained_frame(
+        &self,
+        session: &str,
+        native_bytes: Arc<Vec<u8>>,
+        monitor: &MonitorInfo,
+        monitors: &[MonitorInfo],
+    ) {
+        if native_bytes.is_empty() {
+            self.invalidate_retained_frame(session);
+            return;
+        }
+        let now = Instant::now();
+        let ttl = self.retained_frame_ttl();
+        let seq = self.next_seq();
+        let frame = RetainedFrame::from_capture(native_bytes, monitor, monitors, now, seq);
+        let mut map = self
+            .inner
+            .retained_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, existing| !existing.is_expired(now, ttl));
+        insert_bounded(&mut map, session.to_string(), frame, MAX_RETAINED_FRAMES, |f| f.touched);
+    }
+
+    fn lookup_retained_frame(
+        &self,
+        session: &str,
+        monitor: &MonitorInfo,
+        live_monitors: &[MonitorInfo],
+    ) -> Option<Arc<Vec<u8>>> {
+        let now = Instant::now();
+        let ttl = self.retained_frame_ttl();
+        let mut map = self
+            .inner
+            .retained_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let expired_or_layout_changed = {
+            let frame = map.get(session)?;
+            frame.is_expired(now, ttl) || !frame.matches_layout(live_monitors)
+        };
+        if expired_or_layout_changed {
+            map.remove(session);
+            return None;
+        }
+        let frame = map.get_mut(session)?;
+        if !frame.matches_monitor(monitor) {
+            return None;
+        }
+        frame.touched = self.next_seq();
+        Some(Arc::clone(&frame.native_bytes))
+    }
+
     /// Emergency kill-switch / human takeover lock: blocks and cooperatively aborts all
     /// model-driven `computer__*` mutations within `< 20 ms`.
     pub fn pause(&self) {
         self.inner.paused.store(true, Ordering::SeqCst);
+        self.clear_retained_frames();
         self.inner.pause_notify.notify_waiters();
     }
 
@@ -682,12 +874,16 @@ impl ComputerHost {
     pub fn stop_token(&self, ctx: &ToolCtx) -> StopToken {
         let paused = self.inner.paused.clone();
         let notify = self.inner.pause_notify.clone();
+        let retained = self.inner.retained_frames.clone();
         let guard = InterferenceGuard::with_shared_state(
             self.cursor_sampler(),
             self.inner.last_virtual.clone(),
             self.inner.interference_triggered.clone(),
             Arc::new(move || {
                 paused.store(true, Ordering::SeqCst);
+                if let Ok(mut map) = retained.lock() {
+                    map.clear();
+                }
                 notify.notify_waiters();
             }),
         );
@@ -1038,18 +1234,21 @@ impl ComputerHost {
         }
     }
 
-    /// Capture a model-facing full-monitor JPEG: emits `CaptureHide(true)`, waits the
-    /// settle delay so Quickshell hides its layer before `grim` reads pixels, and always
-    /// restores `CaptureHide(false)` via drop guard.
+    /// Capture a model-facing full-monitor JPEG alongside its native-resolution capture bytes:
+    /// emits `CaptureHide(true)`, waits the settle delay so Quickshell hides its layer before
+    /// `grim` reads pixels, and always restores `CaptureHide(false)` via drop guard.
     async fn capture_for_model(
         &self,
         monitor: Option<&str>,
         quality: u8,
         cancel: &CancellationToken,
-    ) -> Result<CapturedScreen> {
+    ) -> Result<CapturedFrame> {
         let _hide = CaptureHideGuard::enter(self.overlay_sink());
         self.wait_capture_hide_settle(cancel).await?;
-        self.inner.backend.capture_jpeg(monitor, self.inner.config.max_width, quality).await
+        self.inner
+            .backend
+            .capture_native_and_downscaled(monitor, self.inner.config.max_width, quality)
+            .await
     }
 
     /// Capture a model-facing region JPEG (window-scoped screenshot or `computer__crop`) with
@@ -1082,6 +1281,7 @@ impl ComputerHost {
         let state = self.inner.backend.desktop_state().await?;
         self.record_fallback_window(&state);
         self.clear_virtual_cursor();
+        self.clear_retained_frames();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
         let lx = min_x + pt.x as f64;
@@ -1111,6 +1311,7 @@ impl ComputerHost {
         let state = self.inner.backend.desktop_state().await?;
         self.record_fallback_window(&state);
         self.clear_virtual_cursor();
+        self.clear_retained_frames();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
         let lx = min_x + pt.x as f64;
@@ -1133,6 +1334,7 @@ impl ComputerHost {
         validate_type_text(text)?;
         let state = self.inner.backend.desktop_state().await?;
         self.record_fallback_window(&state);
+        self.clear_retained_frames();
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
@@ -1148,6 +1350,7 @@ impl ComputerHost {
         let combo = parse_key_combo(raw_combo)?;
         let state = self.inner.backend.desktop_state().await?;
         self.record_fallback_window(&state);
+        self.clear_retained_frames();
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
@@ -1508,16 +1711,38 @@ impl Tool for ScreenshotTool {
             return ToolOutput::untrusted(summary).with_images(vec![img]);
         }
 
-        let shot = match self.0.capture_for_model(mon, DEFAULT_SCREENSHOT_QUALITY, &ctx.cancel).await {
-            Ok(s) => s,
-            Err(e) => return ToolOutput::error(format!("Screenshot failed: {e:#}")),
+        let frame = match self.0.capture_for_model(mon, DEFAULT_SCREENSHOT_QUALITY, &ctx.cancel).await {
+            Ok(f) => f,
+            Err(e) => {
+                self.0.invalidate_retained_frame(&ctx.session);
+                return ToolOutput::error(format!("Screenshot failed: {e:#}"));
+            }
         };
+        let shot = frame.screen;
         let img = match load_image_bytes(&shot.bytes) {
             Ok(i) => i,
-            Err(e) => return ToolOutput::error(format!("Captured screenshot could not be encoded: {e:#}")),
+            Err(e) => {
+                self.0.invalidate_retained_frame(&ctx.session);
+                return ToolOutput::error(format!("Captured screenshot could not be encoded: {e:#}"));
+            }
         };
         if let Some(ref st) = state {
             self.0.record_observation(&ctx.session, st);
+            // Only retain when the captured image corresponds unambiguously to a single known
+            // monitor (either named by the backend or the sole active monitor).
+            let captured_monitor = match shot.monitor.as_deref() {
+                Some(name) => select_monitor(&st.monitors, Some(name)).ok(),
+                None if st.monitors.len() == 1 => st.monitors.first(),
+                None => None,
+            };
+            if let Some(monitor) = captured_monitor {
+                self.0
+                    .store_retained_frame(&ctx.session, frame.native_bytes, monitor, &st.monitors);
+            } else {
+                self.0.invalidate_retained_frame(&ctx.session);
+            }
+        } else {
+            self.0.invalidate_retained_frame(&ctx.session);
         }
         let mon_label = shot.monitor.as_deref().unwrap_or("default");
         let active = state
@@ -1547,14 +1772,15 @@ impl Tool for CropTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer__crop".into(),
-            description: "Capture a 512x512 native-detail magnified view around normalized (x, y) with subtle outer-edge 0..1000 tick marks for pinpointing small UI targets.".into(),
+            description: "Render a 512x512 native-detail magnified view around normalized (x, y) with subtle outer-edge 0..1000 tick marks for pinpointing small UI targets. Reuses the retained native-resolution frame from the last full-monitor computer__screenshot when valid; set `fresh: true` to force a new live capture.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "number", "description": "Horizontal center in 0..1000." },
                     "y": { "type": "number", "description": "Vertical center in 0..1000." },
                     "radius": { "type": "number", "description": "Half-width in normalized 0..1000 units (100..300, default 160)." },
-                    "monitor": { "type": "string", "description": "Optional monitor name." }
+                    "monitor": { "type": "string", "description": "Optional monitor name." },
+                    "fresh": { "type": "boolean", "description": "If true, bypass the retained screenshot frame and capture a fresh live region (default: false)." }
                 },
                 "required": ["x", "y"],
                 "additionalProperties": false
@@ -1588,6 +1814,13 @@ impl Tool for CropTool {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
+        let fresh = match args.get("fresh") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return ToolOutput::error("`fresh` must be a boolean."),
+            },
+        };
         let mon_opt = monitor_arg(&args);
 
         let state = match self.0.backend().desktop_state().await {
@@ -1600,6 +1833,43 @@ impl Tool for CropTool {
         };
 
         let (x0, y0, x1, y1) = crop_region_bounds(x, y, radius);
+
+        if fresh {
+            self.0.invalidate_retained_frame(&ctx.session);
+        } else if let Some(native_bytes) =
+            self.0.lookup_retained_frame(&ctx.session, &monitor, &state.monitors)
+        {
+            // Fast path: slice directly from the retained native-resolution frame in-process
+            // with zero `grim` spawn, zero `CaptureHide` overlay flicker, and zero settle sleep.
+            let rendered_res = tokio::task::spawn_blocking(move || {
+                render_crop_512(&native_bytes, x0, y0, x1, y1, true, DEFAULT_CROP_QUALITY)
+            })
+            .await;
+            match rendered_res {
+                Ok(Ok(rendered)) => {
+                    let img = match load_image_bytes(&rendered) {
+                        Ok(i) => i,
+                        Err(e) => {
+                            return ToolOutput::error(format!(
+                                "Cropped image could not be encoded: {e:#}"
+                            ));
+                        }
+                    };
+                    self.0.record_observation(&ctx.session, &state);
+                    let summary = format!(
+                        "Cropped magnified view from retained screenshot on {} ({} KB) covering monitor 0..1000 region x=[{x0:.0}..{x1:.0}], y=[{y0:.0}..{y1:.0}]. Outer-edge tick marks indicate 0..1000 monitor coordinates.",
+                        monitor.name,
+                        rendered.len().div_ceil(1024),
+                    );
+                    return ToolOutput::untrusted(summary).with_images(vec![img]);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Evict unreadable retained bytes and fall back cleanly to live region capture.
+                    self.0.invalidate_retained_frame(&ctx.session);
+                }
+            }
+        }
+
         let rect = normalized_box_to_rect(x0, y0, x1, y1, &monitor);
 
         // Capture full native detail of the sub-rectangle (max_width = 0) before rendering 512x512 crop.
@@ -1861,8 +2131,10 @@ impl Tool for FocusTool {
         if self.0.dry_run() {
             return ToolOutput::ok(format!("[dry_run] Would focus window {addr}."));
         }
-        // Clear any Show-Me markers and stale virtual-cursor baseline as the action begins.
+        // Clear any Show-Me markers, retained screenshot frames, and stale virtual-cursor baseline
+        // as the action begins.
         self.0.clear_virtual_cursor();
+        self.0.clear_retained_frames();
         self.0.overlay_sink().emit(OverlaySignal::Clear);
         if let Err(e) = self.0.backend().focus_window(&addr).await {
             return ToolOutput::error(format!("Could not focus window {addr}: {e:#}"));
@@ -2074,6 +2346,7 @@ impl Tool for ClickTool {
             ComputerHost::active_app_name(&state),
         );
 
+        self.0.clear_retained_frames();
         let _interference = self.0.enter_pointer_interference_scope();
         let stop = self.0.stop_token(ctx);
         if let Err(e) = self.0.backend().pointer_click(pt, (min_x, min_y), btn, double, stop).await {
@@ -2250,6 +2523,7 @@ impl Tool for MoveTool {
             ComputerHost::active_app_name(&state),
         );
 
+        self.0.clear_retained_frames();
         let _interference = self.0.enter_pointer_interference_scope();
         let stop = self.0.stop_token(ctx);
         if let Err(e) = self.0.backend().pointer_move(pt, (min_x, min_y), stop).await {
@@ -2464,6 +2738,7 @@ impl Tool for DragTool {
             ComputerHost::active_app_name(&state),
         );
 
+        self.0.clear_retained_frames();
         let _interference = self.0.enter_pointer_interference_scope();
         let stop = self.0.stop_token(ctx);
         if let Err(e) = self.0.backend().pointer_drag(from_pt, to_pt, (min_x, min_y), btn, stop).await {
@@ -2651,6 +2926,7 @@ impl Tool for ScrollTool {
             ComputerHost::active_app_name(&state),
         );
 
+        self.0.clear_retained_frames();
         let _interference = self.0.enter_pointer_interference_scope();
         let stop = self.0.stop_token(ctx);
         if let Err(e) = self.0.backend().pointer_scroll(pt, (min_x, min_y), dx, dy, stop).await {
@@ -2925,6 +3201,7 @@ impl Tool for TypeTool {
             ));
         }
 
+        self.0.clear_retained_frames();
         let interference = self.0.enter_pointer_interference_scope();
         let stop = self.0.stop_token(ctx);
         if let Some((pt, origin, el)) = resolved_ref {
@@ -3128,6 +3405,7 @@ impl Tool for KeyTool {
         }
         // Clear any Show-Me markers the moment a keystroke action begins, and re-baseline
         // interference detection to the current live cursor so pre-action mouse movement never trips.
+        self.0.clear_retained_frames();
         self.0.overlay_sink().emit(OverlaySignal::Clear);
         let _interference = self.0.enter_keyboard_interference_scope().await;
         let stop = self.0.stop_token(ctx);
@@ -3203,6 +3481,7 @@ impl Tool for WaitTool {
         tokio::select! {
             _ = ctx.cancel.cancelled() => ToolOutput::error("Cancelled."),
             _ = tokio::time::sleep(std::time::Duration::from_secs_f64(secs)) => {
+                self.0.invalidate_retained_frame(&ctx.session);
                 ToolOutput::ok(format!("Waited {secs:.1}s."))
             }
         }

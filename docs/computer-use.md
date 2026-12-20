@@ -33,8 +33,8 @@ Discover them with `find_tools: computer` (only exposed while `[computer] enable
 
 | Tool | Risk | What it does |
 |---|---|---|
-| `computer__screenshot` | Read-only (untrusted) | Captures the focused or named monitor, or a single window (`window: "active"` or `"0x..."`), via `grim` and attaches a bounded JPEG (`max_width`, default `1024`) to the next model step. |
-| `computer__crop` | Read-only (untrusted) | Captures a `512x512` native-detail JPEG zoom around normalized `(x, y)` (`radius` `100..300`, default `160`) with outer-edge `0..1000` tick marks. |
+| `computer__screenshot` | Read-only (untrusted) | Captures the focused or named monitor, or a single window (`window: "active"` or `"0x..."`), via `grim` and attaches a bounded JPEG (`max_width`, default `1024`) to the next model step. Full-monitor captures also retain the native-resolution frame briefly in memory per session (bounded to 4 sessions globally, 60 s TTL, invalidated on desktop mutations, layout changes, or pause) for zero-flicker local `computer__crop`. |
+| `computer__crop` | Read-only (untrusted) | Renders a `512x512` native-detail JPEG zoom around normalized `(x, y)` (`radius` `100..300`, default `160`) with outer-edge `0..1000` tick marks. Slices locally from the session's retained native screenshot frame with zero overlay flicker when valid, or falls back to a live `grim -g` capture when missing, invalidated, or `fresh: true` is passed. |
 | `computer__snapshot` | Read-only (untrusted) | Reads a bounded, read-only AT-SPI2 accessibility tree of the focused window (max 120 interactive nodes, depth 12, 800 ms timeout) and returns clickable `[ref]` IDs. Never reads `Value`, `Text`, `EditableText`, or clipboard interfaces, and scrubs password/secret/PIN/token/card fields and their subtrees. |
 | `computer__windows` | Read-only (untrusted) | Lists monitors, active window, and open windows with Hyprland addresses and bounds. |
 | `computer__wait` | Read-only | Waits 0.1-30 seconds (default 2s) for a page or app to settle before the next observation. |
