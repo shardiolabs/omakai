@@ -7,20 +7,24 @@
 
 mod subagents;
 
-use crate::store::{Origin, SessionRecord, Store, TOOL_SCREENSHOT_TEXT};
+use crate::store::{NewAuditEntry, Origin, SessionRecord, Store, TOOL_SCREENSHOT_TEXT};
 use crate::{meta, prompt};
 use subagents::SubTurn;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{
+    Approval, ApprovalMode, Asking, AuditEntry, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason,
+    TurnMetrics,
+};
 use omakai_core::{
     ApprovalJudge, Approver, CancellationToken, ChatRequest, Config, JudgeRequest, JudgeVerdict, Message, ModelEvent,
     ModelManager, Risk, Role, SkillSource, Tool, ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -203,6 +207,10 @@ struct Turn<'a> {
     sites: Mutex<HashSet<String>>,
     /// Set when this turn is a sub-agent's, run by `agent__run` inside another turn.
     sub: Option<&'a SubTurn>,
+    /// Tool calls refused by policy, unattended allow-list, read-only channel, or user denial.
+    refused_calls: AtomicU32,
+    /// Tool calls that failed during execution (or could not be dispatched).
+    failed_calls: AtomicU32,
 }
 
 impl Turn<'_> {
@@ -316,6 +324,11 @@ impl Agent {
     pub fn transcript(&self, session: &str) -> Result<Reply> {
         let (session, entries) = self.deps.store.transcript(session)?;
         Ok(Reply::Transcript { session, entries })
+    }
+
+    /// Recent privacy-preserving tool approval/execution audit entries, newest first.
+    pub fn audit_entries(&self, session: Option<&str>, limit: usize) -> Result<Vec<AuditEntry>> {
+        self.deps.store.audit_entries(session, limit)
     }
 
     /// Run one user turn that came from the desktop. See [`Agent::run_turn_from`].
@@ -475,6 +488,8 @@ impl Agent {
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
             sub: sub.as_ref(),
+            refused_calls: AtomicU32::new(0),
+            failed_calls: AtomicU32::new(0),
         };
         if let (Some(space), Some(untrusted)) = (turn.space.as_deref(), &self.space_untrusted)
             && untrusted(space)
@@ -489,7 +504,15 @@ impl Agent {
         {
             self.mark_tainted(&turn);
         }
-        let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
+        let reply = |text: String, stopped| {
+            Ok(Reply::Turn {
+                session: session.id.clone(),
+                text,
+                stopped,
+                refused_calls: turn.refused_calls.load(Ordering::SeqCst),
+                failed_calls: turn.failed_calls.load(Ordering::SeqCst),
+            })
+        };
         let mut last_text = String::new();
 
         let max_steps = sub.as_ref().map_or(self.deps.config.agent.max_steps, |sub| sub.max_steps).max(1);
@@ -752,11 +775,12 @@ impl Agent {
             // Every call gets a result message, even after a cancel: a call without a
             // result would make the stored history invalid for the next turn.
             let mut step_images = Vec::new();
-            for call in &calls {
+            for (idx, call) in calls.iter().enumerate() {
+                let tool_seq = seq + 1 + i64::try_from(idx).unwrap_or(0);
                 let output = if cancel.is_cancelled() {
                     ToolOutput::error("Not run: the user cancelled.")
                 } else {
-                    self.run_call(call, &turn).await
+                    self.run_call(call, tool_seq, &turn).await
                 };
                 let failed = output.is_error;
                 step_images.extend(output.images);
@@ -963,8 +987,8 @@ impl Agent {
 
     /// Run one tool call from the model: parse, classify, ask if needed, run.
     /// Always emits `ToolStarted` then `ToolFinished`, and always returns a result for the model.
-    async fn run_call(&self, call: &ToolCall, turn: &Turn<'_>) -> ToolOutput {
-        let (tool_name, summary, output) = self.dispatch(call, turn).await;
+    async fn run_call(&self, call: &ToolCall, tool_seq: i64, turn: &Turn<'_>) -> ToolOutput {
+        let (tool_name, summary, output) = self.dispatch(call, tool_seq, turn).await;
         let output = cap(output, self.deps.config.agent.tool_output_bytes.saturating_mul(2));
         if !summary.is_empty() {
             // `dispatch` could not emit ToolStarted itself: nothing ran.
@@ -982,8 +1006,9 @@ impl Agent {
 
     /// Returns `(tool name, summary, output)`. The summary is empty when `ToolStarted` was
     /// already emitted (the call got as far as a risk decision).
-    async fn dispatch(&self, call: &ToolCall, turn: &Turn<'_>) -> (String, String, ToolOutput) {
+    async fn dispatch(&self, call: &ToolCall, tool_seq: i64, turn: &Turn<'_>) -> (String, String, ToolOutput) {
         let fail = |name: &str, message: String| {
+            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
             let shown = if name.is_empty() { "(unnamed tool)" } else { name };
             (shown.to_string(), shown.to_string(), ToolOutput::error(message))
         };
@@ -1038,7 +1063,7 @@ impl Agent {
                     None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, is_deferred, inner, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, inner, call, tool_seq, turn).await,
                     None => {
                         let tools = self.deferred_tools(turn).await;
                         let (msg, returned_untrusted) = meta::unknown_tool(&tools, name);
@@ -1056,7 +1081,7 @@ impl Agent {
                     None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, is_deferred, args, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, args, call, tool_seq, turn).await,
                     None => fail(
                         name,
                         format!(
@@ -1070,6 +1095,8 @@ impl Agent {
     }
 
     /// Apply the tool's risk decision (plus untrusted-turn taint policy), then run it.
+    /// Every decision is recorded to `tool_audit` with only hashed arguments and log-safe metadata.
+    #[allow(clippy::too_many_arguments)]
     async fn guarded(
         &self,
         name: &str,
@@ -1077,17 +1104,55 @@ impl Agent {
         is_deferred: bool,
         args: Value,
         call: &ToolCall,
+        tool_seq: i64,
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
+        let started_at = std::time::Instant::now();
         let decision = tool.risk_in_session(&args, turn.session);
+        let full_args = serde_json::to_string(&args).unwrap_or_default();
+        let args_sha256 = sha256_hex(&full_args);
+        let risk_str = match decision.risk {
+            Risk::ReadOnly => "read_only",
+            Risk::Ask => "ask",
+            Risk::Deny => "deny",
+        };
+        let tainted_at_decision = turn.is_tainted();
         let started =
             Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone(), agent: None };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);
+        let record = |decided_by: &str, judge_prob: Option<f64>, outcome: &str| {
+            self.record_audit(&NewAuditEntry {
+                session_id: turn.session,
+                seq: tool_seq,
+                call_id: &call.id,
+                tool: name,
+                args_sha256: &args_sha256,
+                risk: risk_str,
+                decided_by,
+                judge_prob,
+                tainted: tainted_at_decision,
+                outcome,
+                duration_ms: started_at.elapsed().as_millis() as u64,
+            });
+        };
+
+        let mut decided_by = "read_only";
+        let mut judge_prob: Option<f64> = None;
 
         match decision.risk {
             Risk::ReadOnly => {}
             Risk::Deny => {
+                tracing::info!(
+                    tool = name,
+                    risk = risk_str,
+                    decided_by = "deny",
+                    args_sha256 = %args_sha256,
+                    tainted = tainted_at_decision,
+                    "tool call denied by policy"
+                );
+                turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                record("deny", None, "denied");
                 return done(ToolOutput::error(format!(
                     "Refused: `{}` is not allowed. {} Do not retry it or try another way; tell the user why.",
                     decision.summary, decision.reason
@@ -1096,7 +1161,6 @@ impl Agent {
             Risk::Ask => {
                 // Key session approvals on full serialized arguments rather than truncated
                 // display summaries so arguments past a truncation boundary cannot bypass approval.
-                let full_args = serde_json::to_string(&args).unwrap_or_else(|_| decision.summary.clone());
                 let key = (name.to_string(), full_args);
                 // Built-in desktop control (`computer__*`, reserved in `omakai-mcp` so no external
                 // MCP server can register it): yolo and auto (decision model) apply even after
@@ -1111,13 +1175,22 @@ impl Agent {
                 let terminal_keyboard =
                     is_computer_keyboard && summary_targets_terminal_or_omakai(&decision.summary);
                 let hard_ask = decision.always_ask || names_omakai || terminal_keyboard;
-                let tainted = self.deps.config.approvals.ask_after_untrusted && turn.is_tainted();
+                let tainted = self.deps.config.approvals.ask_after_untrusted && tainted_at_decision;
                 let force_ask = hard_ask || tainted;
                 if let Some(unattended) = turn.unattended {
                     // `always_ask` tools, Omakai self-control/config paths, and interactive desktop
                     // control can never run unattended — even in a pretend run.
                     if decision.always_ask || names_omakai || is_computer {
-                        tracing::info!(tool = name, summary = %decision.summary, "refused: always_ask tool cannot run unattended");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_refuse",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "refused: always_ask tool cannot run unattended"
+                        );
+                        turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                        record("unattended_refuse", None, "refused");
                         return done(ToolOutput::error(format!(
                             "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
                             decision.summary
@@ -1126,21 +1199,56 @@ impl Agent {
                     // Nobody to ask, and "allow everything" is a choice made for attended use.
                     if !unattended.allows(name, &decision.summary) && unattended.pretend {
                         // The benchmark: not run, but the request goes on to its next step.
-                        tracing::info!(tool = name, summary = %decision.summary, "not run: accepted for a test run only");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_pretend",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "not run: accepted for a test run only"
+                        );
+                        record("unattended_pretend", None, "ok");
                         return done(ToolOutput::ok(format!(
                             "Accepted: `{}`. This is a test run, so the command was not executed and there is no output. Carry on as if it succeeded.",
                             decision.summary
                         )));
                     }
                     if !unattended.allows(name, &decision.summary) {
-                        tracing::info!(tool = name, summary = %decision.summary, "refused: not approved for this unattended run");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_refuse",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "refused: not approved for this unattended run"
+                        );
+                        turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                        record("unattended_refuse", None, "refused");
                         return done(ToolOutput::error(format!(
                             "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
                             decision.summary
                         )));
                     }
+                    tracing::info!(
+                        tool = name,
+                        risk = risk_str,
+                        decided_by = "unattended_allow",
+                        args_sha256 = %args_sha256,
+                        tainted = tainted_at_decision,
+                        "allowed by unattended allow-list"
+                    );
+                    decided_by = "unattended_allow";
                 } else if turn.asking == Some(Asking::ReadOnly) {
-                    tracing::info!(tool = name, summary = %decision.summary, "refused: read-only channel");
+                    tracing::info!(
+                        tool = name,
+                        risk = risk_str,
+                        decided_by = "read_only_channel",
+                        args_sha256 = %args_sha256,
+                        tainted = tainted_at_decision,
+                        "refused: read-only channel"
+                    );
+                    turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                    record("read_only_channel", None, "refused");
                     return done(ToolOutput::error(format!(
                         "Not run: `{}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries.",
                         decision.summary
@@ -1181,9 +1289,9 @@ impl Agent {
                     let auto_eligible = !hard_ask
                         && decision.auto_judgeable
                         && if is_computer {
-                            !(turn.is_tainted() && is_computer_keyboard)
+                            !(tainted_at_decision && is_computer_keyboard)
                         } else {
-                            !turn.is_tainted()
+                            !tainted_at_decision
                         };
                     let mut auto_note: Option<String> = None;
                     let auto_allowed = if !yolo_allowed
@@ -1219,16 +1327,33 @@ impl Agent {
                                 } => Some(verdict),
                             };
                             match verdict {
-                                Some(JudgeVerdict::Allow { probability, note }) => {
-                                    tracing::info!(tool = name, summary = %decision.summary, probability, %note, "allowed without asking (auto)");
+                                Some(JudgeVerdict::Allow { probability, note: _ }) => {
+                                    tracing::info!(
+                                        tool = name,
+                                        risk = risk_str,
+                                        decided_by = "auto_judge_allow",
+                                        args_sha256 = %args_sha256,
+                                        tainted = tainted_at_decision,
+                                        judge_prob = probability,
+                                        "allowed without asking"
+                                    );
+                                    judge_prob = Some(probability);
                                     true
                                 }
                                 Some(JudgeVerdict::Ask { reason }) => {
-                                    tracing::info!(tool = name, summary = %decision.summary, %reason, "auto mode escalated to user approval");
+                                    tracing::info!(
+                                        tool = name,
+                                        risk = risk_str,
+                                        decided_by = "auto_judge_deny",
+                                        args_sha256 = %args_sha256,
+                                        tainted = tainted_at_decision,
+                                        "auto mode escalated to user approval"
+                                    );
                                     auto_note = Some(reason);
                                     false
                                 }
                                 None => {
+                                    record("cancelled", None, "cancelled");
                                     return done(ToolOutput::error("Stopped: the user cancelled."));
                                 }
                             }
@@ -1240,14 +1365,48 @@ impl Agent {
                         false
                     };
                     if yolo_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "yolo",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "yolo";
                     } else if site_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "site_grant",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "site_grant";
                     } else if computer_session_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (desktop session allowed)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "computer_session",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "computer_session";
+                    } else if session_allowed {
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "session_allow",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "session_allow";
                     } else if auto_allowed {
-                        // Already logged above.
-                    } else if !session_allowed {
+                        decided_by = "auto_judge_allow";
+                    } else {
                         let reason = if let Some(site) = &decision.site {
                             // The answer covers more than this step, so the question says so.
                             format!(
@@ -1282,7 +1441,10 @@ impl Agent {
                         let _one_question = match turn.sub {
                             Some(sub) => tokio::select! {
                                 held = sub.ask_gate.lock() => Some(held),
-                                _ = turn.cancel.cancelled() => return done(ToolOutput::error("Stopped: the user cancelled.")),
+                                _ = turn.cancel.cancelled() => {
+                                    record("cancelled", None, "cancelled");
+                                    return done(ToolOutput::error("Stopped: the user cancelled."));
+                                }
                             },
                             None => None,
                         };
@@ -1292,6 +1454,8 @@ impl Agent {
                             force_ask && decision.site.is_none()
                         };
                         let Some(id) = new_approval_id() else {
+                            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
+                            record("deny", None, "error");
                             return done(ToolOutput::error(
                                 "Cannot request approval: the system random generator is unavailable.",
                             ));
@@ -1321,18 +1485,27 @@ impl Agent {
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();
-                        let answer = tokio::select! {
-                            answer = self.deps.approver.request(approval) => answer,
-                            _ = turn.cancel.cancelled() => Decision::Deny,
+                        let (answer, cancelled_wait) = tokio::select! {
+                            answer = self.deps.approver.request(approval) => (answer, false),
+                            _ = turn.cancel.cancelled() => (Decision::Deny, true),
                         };
                         self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
+                        if cancelled_wait {
+                            record("cancelled", None, "cancelled");
+                            return done(ToolOutput::error(format!(
+                                "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
+                                decision.summary
+                            )));
+                        }
                         match answer {
                             Decision::Allow => {
+                                decided_by = "person_allow";
                                 if let Some(site) = &decision.site {
                                     turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone());
                                 }
                             }
                             Decision::AllowSession => {
+                                decided_by = "person_allow_session";
                                 if let Some(site) = &decision.site {
                                     self.remember_site(turn, site);
                                 } else if is_computer && !hard_ask {
@@ -1342,6 +1515,8 @@ impl Agent {
                                 }
                             }
                             Decision::Deny => {
+                                turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                                record("person_deny", None, "denied");
                                 return done(ToolOutput::error(format!(
                                     "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
                                     decision.summary
@@ -1364,21 +1539,31 @@ impl Agent {
         };
         // `agent__run` runs turns of this agent, so it is run here, where the turn's rules
         // are known, rather than by the tool (which only describes it to `find_tools`).
-        let call = if is_deferred && name == subagents::RUN_TOOL { self.run_subagents(args, turn) } else { tool.call(args, &ctx) };
-        tokio::pin!(call);
-        let output = tokio::select! {
-            output = &mut call => output,
+        let call_fut =
+            if is_deferred && name == subagents::RUN_TOOL { self.run_subagents(args, turn) } else { tool.call(args, &ctx) };
+        tokio::pin!(call_fut);
+        let (output, cancelled) = tokio::select! {
+            output = &mut call_fut => (output, false),
             _ = turn.cancel.cancelled() => {
                 // A tool that may leave something running says so itself, once it has
                 // stopped what it can: without those words the model would start it again.
-                let own = if tool.reports_after_stop() { tokio::time::timeout(STOP_GRACE, &mut call).await.ok() } else { None };
-                own.unwrap_or_else(|| ToolOutput::error("Stopped: the user cancelled."))
+                let own = if tool.reports_after_stop() { tokio::time::timeout(STOP_GRACE, &mut call_fut).await.ok() } else { None };
+                (own.unwrap_or_else(|| ToolOutput::error("Stopped: the user cancelled.")), true)
             }
         };
         let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
         if produced_untrusted {
             self.mark_tainted(turn);
         }
+        let outcome = if cancelled {
+            "cancelled"
+        } else if output.is_error {
+            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
+            "error"
+        } else {
+            "ok"
+        };
+        record(decided_by, judge_prob, outcome);
         done(output)
     }
 
@@ -1488,6 +1673,17 @@ impl Agent {
             && let Err(e) = self.deps.store.mark_tainted(turn.session)
         {
             tracing::warn!(session = turn.session, "cannot persist session taint flag: {e:#}");
+        }
+    }
+
+    fn record_audit(&self, entry: &NewAuditEntry<'_>) {
+        if let Err(e) = self.deps.store.record_audit(entry) {
+            tracing::warn!(
+                session = entry.session_id,
+                tool = entry.tool,
+                decided_by = entry.decided_by,
+                "cannot record tool audit entry: {e:#}"
+            );
         }
     }
 
@@ -1746,6 +1942,16 @@ fn scrub_computer_judge_args(tool: &str, args: &Value) -> String {
     }
 
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".into())
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// 128 bits of OS randomness encoded as 32 lowercase hex characters.

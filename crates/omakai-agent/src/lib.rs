@@ -15,4 +15,7 @@ mod store;
 
 pub use agent::{Agent, AgentDeps, SpaceUntrustedFn, Steer};
 pub use prompt::{INSTRUCTIONS, system_prompt};
-pub use store::{Origin, SUBAGENT_ORIGIN_PREFIX, SessionRecord, Store};
+pub use store::{
+    DEFAULT_AUDIT_LIMIT, DEFAULT_AUDIT_RETENTION, MAX_AUDIT_LIMIT, NewAuditEntry, Origin, SUBAGENT_ORIGIN_PREFIX,
+    SessionRecord, Store,
+};

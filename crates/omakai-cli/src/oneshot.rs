@@ -11,6 +11,8 @@ use crate::render::{self, DIM, RESET};
 
 /// The most a note about a running step takes of a line.
 const NOTE_COLUMNS: usize = 200;
+/// Exit code when an unattended run finishes with one or more refused tool calls.
+pub const EXIT_UNATTENDED_REFUSED: i32 = 3;
 
 pub struct Turn {
     pub text: String,
@@ -27,6 +29,7 @@ pub struct Turn {
 /// Run the turn and return the process exit code.
 pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+    let unattended_refusal_fails = turn.unattended.as_ref().is_some_and(|u| !u.pretend);
     let id = client
         .send(Call::Prompt(PromptParams {
             session: turn.session,
@@ -150,11 +153,31 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
                 if turn.json {
                     out.json_line(&result);
                 }
-                let Reply::Turn { stopped, text, .. } = result else { return Err(unexpected(&result)) };
+                let Reply::Turn { stopped, text, refused_calls, .. } = result else {
+                    return Err(unexpected(&result));
+                };
                 if turn.json {
-                    return Ok(if stopped == StopReason::Done { 0 } else { 1 });
+                    if stopped != StopReason::Done {
+                        return Ok(1);
+                    }
+                    if unattended_refusal_fails && refused_calls > 0 {
+                        let word = if refused_calls == 1 { "call was" } else { "calls were" };
+                        eprintln!(
+                            "Unattended run failed: {refused_calls} tool {word} refused. Inspect decisions with: omakai audit"
+                        );
+                        return Ok(EXIT_UNATTENDED_REFUSED);
+                    }
+                    return Ok(0);
                 }
-                return Ok(out.finish(&text, stopped));
+                let code = out.finish(&text, stopped);
+                if code == 0 && unattended_refusal_fails && refused_calls > 0 {
+                    let word = if refused_calls == 1 { "call was" } else { "calls were" };
+                    out.note(&format!(
+                        "Unattended run failed: {refused_calls} tool {word} refused. Inspect decisions with: omakai audit"
+                    ));
+                    return Ok(EXIT_UNATTENDED_REFUSED);
+                }
+                return Ok(code);
             }
             Some(Frame::Error { id: got, error }) if got == id => {
                 out.end_line();

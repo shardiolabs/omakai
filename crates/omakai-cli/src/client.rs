@@ -147,6 +147,7 @@ fn reply_name(reply: &Reply) -> &'static str {
         Reply::Sessions { .. } => "sessions",
         Reply::Sites { .. } => "sites",
         Reply::Transcript { .. } => "transcript",
+        Reply::Audit { .. } => "audit",
         Reply::Models { .. } => "models",
         Reply::Model { .. } => "model",
         Reply::McpServers { .. } => "mcp_servers",

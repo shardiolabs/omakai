@@ -1,7 +1,8 @@
 //! `omakai`: the command line and chat client of the Omakai assistant.
 //!
 //! A thin client: every command sends protocol calls to `omakaid` and renders the frames
-//! that come back. Exit codes: 0 success, 1 daemon or turn error, 2 usage error.
+//! that come back. Exit codes: 0 success, 1 daemon or turn error, 2 usage error,
+//! 3 unattended run had refused tool calls.
 
 mod client;
 mod commands;
@@ -100,6 +101,17 @@ enum Cmd {
         /// Also list the sessions channels and triggers started, and where each came from
         #[arg(long)]
         all: bool,
+    },
+    /// Show recent tool approval decisions (privacy-preserving: argument hashes only)
+    Audit {
+        /// Filter to one session id (from `omakai sessions --all`)
+        session: Option<String>,
+        /// Maximum number of entries to show
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// One JSON AuditEntry per line
+        #[arg(long)]
+        json: bool,
     },
     /// Answer a pending approval (allow unless --deny)
     Approve {
@@ -838,6 +850,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Mcp { action } => commands::mcp(action).await?,
         Cmd::Skill { action } => commands::skill(action).await?,
         Cmd::Sessions { json, limit, all } => commands::sessions(json, limit, all).await?,
+        Cmd::Audit { session, limit, json } => commands::audit(session, limit, json).await?,
         Cmd::Approve { id, deny, session } => {
             let decision = match (deny, session) {
                 (true, _) => Decision::Deny,
@@ -1092,5 +1105,13 @@ mod tests {
             }
             _ => panic!("expected Speak"),
         }
+    }
+
+    #[test]
+    fn audit_subcommand_parses_defaults_and_filters() {
+        let def = Cli::try_parse_from(["omakai", "audit"]).unwrap();
+        assert!(matches!(def.command, Some(Cmd::Audit { session: None, limit: 50, json: false })));
+        let filtered = Cli::try_parse_from(["omakai", "audit", "s123", "--limit", "15", "--json"]).unwrap();
+        assert!(matches!(filtered.command, Some(Cmd::Audit { session: Some(ref s), limit: 15, json: true }) if s == "s123"));
     }
 }

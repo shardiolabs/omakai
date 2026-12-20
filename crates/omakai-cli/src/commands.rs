@@ -1203,6 +1203,18 @@ pub async fn sessions(json: bool, limit: u32, all: bool) -> Result<()> {
     Ok(())
 }
 
+pub async fn audit(session: Option<String>, limit: usize, json: bool) -> Result<()> {
+    let reply = Client::connect().await?.call(Call::Audit { session: session.clone(), limit: Some(limit) }).await?;
+    let Reply::Audit { entries } = reply else { return Err(unexpected(&reply)) };
+    let now = now();
+    let empty = match session {
+        Some(ref s) => format!("No audit entries for session {s}."),
+        None => "No audit entries yet.".to_string(),
+    };
+    say_rows(&entries, json, |rows| render::audit_rows(rows, now), &empty);
+    Ok(())
+}
+
 /// The web sites allowed with "always" in an approval, and taking one back.
 pub async fn site(action: Option<SiteCmd>) -> Result<()> {
     let mut client = Client::connect().await?;
@@ -2236,7 +2248,8 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
             _ => {}
         })
         .await?;
-    let Reply::Turn { text, stopped, .. } = reply else { return Err(unexpected(&reply)) };
+    let Reply::Turn { text, stopped, refused_calls, .. } = reply else { return Err(unexpected(&reply)) };
+    refused |= refused_calls > 0;
     log.push_str(text.trim());
     let finished = stopped == omakai_proto::StopReason::Done;
     if !refused && finished && conditional && triggers::is_no_notify(&text) {

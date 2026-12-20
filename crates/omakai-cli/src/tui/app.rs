@@ -55,6 +55,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|yolo|read-only", Runs::Cli),
     ("voice", "/voice <audio-file>: transcribe an audio file and send it", Runs::Native),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
+    ("audit", "/audit [session] [--limit N]: recent tool approval decisions", Runs::Cli),
     ("schedule", "see active schedules, reminders and file watches; pause, run or cancel them", Runs::Native),
     ("schedules", "the same as /schedule", Runs::Native),
     ("doctor", "check the setup", Runs::Cli),
@@ -1785,7 +1786,7 @@ impl App {
     fn on_reply(&mut self, id: u64, reply: Reply) -> Vec<Request> {
         match reply {
             Reply::Status { status } => self.on_status(status),
-            Reply::Turn { session, text, stopped } => {
+            Reply::Turn { session, text, stopped, .. } => {
                 if self.turn != Some(id) {
                     return vec![];
                 }
@@ -1907,7 +1908,7 @@ impl App {
                     }
                 }
             }
-            Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } => {}
+            Reply::McpSecrets { .. } | Reply::McpSecretCleared { .. } | Reply::Audit { .. } => {}
             Reply::Ok => {
                 self.steer_reqs.remove(&id);
                 if self.skills_reload == Some(id) {
@@ -2333,7 +2334,7 @@ mod tests {
         event(&mut app, id, Event::ToolFinished { call_id: "c2".into(), ok: false, preview: "No such file\nexit 1".into(), agent: None });
         event(&mut app, id, Event::TextDelta { text: "The theme ".into() });
         event(&mut app, id, Event::TextDelta { text: "is nord.".into() });
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done } });
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
 
         assert_eq!(
             texts(&app, 60),
@@ -2349,7 +2350,7 @@ mod tests {
     #[test]
     fn the_next_prompt_continues_the_session() {
         let (mut app, id) = running();
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
         // Nothing was streamed, so the reply's text is shown.
         assert_eq!(app.entries.last(), Some(&Entry::Assistant("ok".into())));
         let sent = type_text(&mut app, "again");
@@ -2376,7 +2377,7 @@ mod tests {
         assert!(retry.is_empty(), "waits for the active turn result");
         let after = app.on_frame(Frame::Result {
             id,
-            result: Reply::Turn { session: "s1".into(), text: "first done".into(), stopped: StopReason::Done },
+            result: Reply::Turn { session: "s1".into(), text: "first done".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 },
         });
         assert_eq!(after.len(), 1);
         let Call::Prompt(p) = &after[0].call else { panic!("expected fallback Prompt, got {:?}", after[0].call) };
@@ -2414,7 +2415,7 @@ mod tests {
         event(&mut app, id, Event::ApprovalResolved { approval_id: "a1".into(), decision: Decision::Allow });
         assert_eq!(app.approvals.front().unwrap().id, "a2");
         // The end of the turn drops whatever is left.
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Cancelled } });
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Cancelled, refused_calls: 0, failed_calls: 0 } });
         assert_eq!(app.approval_prompt(), None);
         assert_eq!(app.entries.last(), Some(&Entry::Notice("Stopped.".into())));
     }
@@ -2447,7 +2448,7 @@ mod tests {
     #[test]
     fn step_limit_says_how_to_go_on() {
         let (mut app, id) = running();
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::StepLimit } });
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::StepLimit, refused_calls: 0, failed_calls: 0 } });
         let Some(Entry::Notice(text)) = app.entries.last() else { panic!() };
         assert!(text.contains("step limit"));
     }
@@ -2533,7 +2534,7 @@ mod tests {
         assert_eq!(app.session.as_deref(), Some("s1"));
         assert!(type_text(&mut app, "fresh question").is_empty());
 
-        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
         assert_eq!(app.session, None, "/new ran after the turn finished");
         assert_eq!(after.len(), 1);
         let Call::Prompt(p) = &after[0].call else { panic!("expected Prompt after /new, got {:?}", after[0].call) };
@@ -3523,7 +3524,7 @@ mod tests {
         assert!(matches!(cancel_reqs[0].call, Call::Cancel { ref session } if session == "resumed-s1"));
         assert!(app.on_frame(Frame::Result {
             id: turn_id,
-            result: Reply::Turn { session: "resumed-s1".into(), text: String::new(), stopped: StopReason::Cancelled },
+            result: Reply::Turn { session: "resumed-s1".into(), text: String::new(), stopped: StopReason::Cancelled, refused_calls: 0, failed_calls: 0 },
         }).is_empty());
 
         // Queued CLI command (`/yolo off`) waits for on_command_output before starting a prompt queued behind it.
@@ -3533,7 +3534,7 @@ mod tests {
         assert!(type_text(&mut app, "after yolo").is_empty());
         let after_turn = app.on_frame(Frame::Result {
             id: turn2_id,
-            result: Reply::Turn { session: "resumed-s1".into(), text: "ok".into(), stopped: StopReason::Done },
+            result: Reply::Turn { session: "resumed-s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 },
         });
         assert!(after_turn.is_empty(), "must wait for queued CLI command before starting prompt");
         assert_eq!(app.to_run.pop(), Some(vec!["yolo".into(), "off".into()]));
@@ -3552,7 +3553,7 @@ mod tests {
         // A command and a message behind it are queued, so the next turn starts by itself.
         assert!(type_text(&mut app, "/yolo off").is_empty());
         assert!(type_text(&mut app, "after the command").is_empty());
-        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
         let next = app.on_command_output("Yolo is off.".into());
         let Call::Prompt(p) = &next[0].call else { panic!("{:?}", next[0].call) };
         assert_eq!(p.text, "after the command");
@@ -3566,7 +3567,7 @@ mod tests {
         assert!(refused.is_empty());
         let after = app.on_frame(Frame::Result {
             id: next[0].id,
-            result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done },
+            result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 },
         });
         let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
         assert_eq!((p.text.as_str(), p.session.as_deref()), ("one more thing", Some("s1")));
@@ -3582,7 +3583,7 @@ mod tests {
         });
         assert!(refused.is_empty());
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Error(_))), "it will run, so it is not an error");
-        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
         assert!(matches!(&after[0].call, Call::Prompt(p) if p.text == "one more thing"));
     }
 
@@ -3590,7 +3591,7 @@ mod tests {
     fn a_message_the_turn_hands_back_runs_next_and_a_failed_turn_says_what_was_lost() {
         let (mut app, id) = running();
         app.on_frame(Frame::Event { id, event: Event::SteerReturned { text: "too late".into() } });
-        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done } });
+        let after = app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
         let Call::Prompt(p) = &after[0].call else { panic!("{:?}", after[0].call) };
         assert_eq!(p.text, "too late");
 

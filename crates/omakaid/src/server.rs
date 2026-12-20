@@ -579,6 +579,10 @@ impl Daemon {
 
             Call::SessionsList { limit, all } => Ok(Reply::Sessions { sessions: p.agent.sessions(limit, all)? }),
             Call::SessionGet { session } => Ok(p.agent.transcript(&session)?),
+            Call::Audit { session, limit } => {
+                let limit = limit.unwrap_or(omakai_agent::DEFAULT_AUDIT_LIMIT).min(omakai_agent::MAX_AUDIT_LIMIT);
+                Ok(Reply::Audit { entries: p.agent.audit_entries(session.as_deref(), limit)? })
+            }
 
             Call::ModelList => Ok(Reply::Models { models: p.models.list().await? }),
             Call::ModelUse { name, download_ok, engine_ok } => {

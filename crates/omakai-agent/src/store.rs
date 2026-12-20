@@ -7,7 +7,7 @@
 
 use crate::prompt;
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::proto::{SessionInfo, SiteInfo, TranscriptEntry};
+use omakai_core::proto::{AuditEntry, SessionInfo, SiteInfo, TranscriptEntry};
 use omakai_core::{Message, Role, ToolSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -46,7 +46,46 @@ CREATE TABLE IF NOT EXISTS allowed_sites(
     site       TEXT PRIMARY KEY,
     granted_at INTEGER NOT NULL        -- unix milliseconds
 );
+CREATE TABLE IF NOT EXISTS tool_audit(
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id),
+    seq         INTEGER NOT NULL DEFAULT 0,
+    call_id     TEXT NOT NULL,
+    tool        TEXT NOT NULL,
+    args_sha256 TEXT NOT NULL,
+    risk        TEXT NOT NULL,
+    decided_by  TEXT NOT NULL,
+    judge_prob  REAL,
+    tainted     INTEGER NOT NULL DEFAULT 0,
+    outcome     TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL       -- unix milliseconds
+);
+CREATE INDEX IF NOT EXISTS tool_audit_session_id ON tool_audit(session_id, id DESC);
+CREATE INDEX IF NOT EXISTS tool_audit_created_at ON tool_audit(created_at DESC, id DESC);
 ";
+
+/// Maximum rows retained in `tool_audit` by default so the local database stays bounded.
+pub const DEFAULT_AUDIT_RETENTION: usize = 10_000;
+/// Default page size for `omakai audit` when no `--limit` is passed.
+pub const DEFAULT_AUDIT_LIMIT: usize = 50;
+/// Maximum rows returned by a single `Call::Audit` request.
+pub const MAX_AUDIT_LIMIT: usize = 500;
+
+/// Input for recording one privacy-preserving tool decision in `tool_audit`.
+pub struct NewAuditEntry<'a> {
+    pub session_id: &'a str,
+    pub seq: i64,
+    pub call_id: &'a str,
+    pub tool: &'a str,
+    pub args_sha256: &'a str,
+    pub risk: &'a str,
+    pub decided_by: &'a str,
+    pub judge_prob: Option<f64>,
+    pub tainted: bool,
+    pub outcome: &'a str,
+    pub duration_ms: u64,
+}
 
 const TITLE_CHARS: usize = 60;
 const TRANSCRIPT_TOOL_CHARS: usize = 2000;
@@ -366,6 +405,95 @@ impl Store {
     pub fn revoke_site(&self, site: &str) -> Result<bool> {
         let changed = self.conn().execute("DELETE FROM allowed_sites WHERE site = ?1", params![site])?;
         Ok(changed > 0)
+    }
+
+    /// Record one privacy-preserving tool decision in `tool_audit` and keep total rows bounded.
+    pub fn record_audit(&self, entry: &NewAuditEntry<'_>) -> Result<i64> {
+        self.record_audit_with_retention(entry, DEFAULT_AUDIT_RETENTION)
+    }
+
+    /// Record one audit entry and prune oldest rows beyond `max_rows`.
+    pub fn record_audit_with_retention(&self, entry: &NewAuditEntry<'_>, max_rows: usize) -> Result<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let duration_ms = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO tool_audit(session_id, seq, call_id, tool, args_sha256, risk, decided_by, judge_prob, tainted, outcome, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                entry.session_id,
+                entry.seq,
+                entry.call_id,
+                entry.tool,
+                entry.args_sha256,
+                entry.risk,
+                entry.decided_by,
+                entry.judge_prob,
+                i64::from(entry.tainted),
+                entry.outcome,
+                duration_ms,
+                now,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        if max_rows == 0 {
+            tx.execute("DELETE FROM tool_audit", [])?;
+        } else {
+            let offset = i64::try_from(max_rows - 1).unwrap_or(i64::MAX);
+            tx.execute(
+                "DELETE FROM tool_audit WHERE id < (SELECT id FROM tool_audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                params![offset],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Privacy-preserving tool decision records, newest first.
+    pub fn audit_entries(&self, session: Option<&str>, limit: usize) -> Result<Vec<AuditEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AuditEntry> {
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                seq: r.get(2)?,
+                call_id: r.get(3)?,
+                tool: r.get(4)?,
+                args_sha256: r.get(5)?,
+                risk: r.get(6)?,
+                decided_by: r.get(7)?,
+                judge_prob: r.get(8)?,
+                tainted: r.get::<_, i64>(9)? != 0,
+                outcome: r.get(10)?,
+                duration_ms: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+                created_at: r.get::<_, i64>(12)? / 1000,
+            })
+        };
+        if let Some(session) = session {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, seq, call_id, tool, args_sha256, risk, decided_by, judge_prob, tainted, outcome, duration_ms, created_at
+                 FROM tool_audit
+                 WHERE session_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![session, limit], map_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, seq, call_id, tool, args_sha256, risk, decided_by, judge_prob, tainted, outcome, duration_ms, created_at
+                 FROM tool_audit
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        }
     }
 
     /// Append one message and return its sequence number (1 for the first).

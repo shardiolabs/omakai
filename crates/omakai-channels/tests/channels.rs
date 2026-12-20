@@ -134,7 +134,7 @@ impl Host for Daemon {
         if params.text == "computer" {
             let _ = events.send(Event::ToolStarted { call_id: "c1".into(), tool: "computer__screenshot".into(), summary: "screenshot".into(), agent: None }).await;
             let _ = events.send(Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "ok".into(), agent: None }).await;
-            return Ok(Reply::Turn { session, text: "took screenshot".into(), stopped: StopReason::Done });
+            return Ok(Reply::Turn { session, text: "took screenshot".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
         }
         // "browse": the agent opens a page, reads it, clicks at once, then a click fails.
         if params.text.starts_with("browse") {
@@ -182,7 +182,7 @@ impl Host for Daemon {
         if params.text.ends_with("wait") {
             cancel.cancelled().await;
             *self.cancelled.lock().unwrap() = true;
-            return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled });
+            return Ok(Reply::Turn { session, text: "Stopped.".into(), stopped: StopReason::Cancelled, refused_calls: 0, failed_calls: 0 });
         }
         if params.text == "secret link" {
             let req = SecretRequest {
@@ -197,12 +197,12 @@ impl Host for Daemon {
             };
             let _ = events.send(Event::SecretRequested { request: req }).await;
             let _ = events.send(Event::SecretResolved { request_id: "sec-1".into(), submitted: true, saved: true }).await;
-            return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done });
+            return Ok(Reply::Turn { session, text: "Signed in.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
         }
         // The model had finished an answer when a message steered the turn, so it went on.
         if params.text == "two answers" {
             let _ = events.send(Event::Steered { text: "and tomorrow?".into(), answer: "It is nord.".into() }).await;
-            return Ok(Reply::Turn { session, text: "Tomorrow it is still nord.".into(), stopped: StopReason::Done });
+            return Ok(Reply::Turn { session, text: "Tomorrow it is still nord.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
         }
         // The turn accepted a message and handed it back unread, then ended well or failed.
         if params.text.starts_with("hand back") {
@@ -217,7 +217,7 @@ impl Host for Daemon {
             let request = SecretRequest { id: "s2".into(), session: session.clone(), name: "shop".into(), kind: "login".into(), origin: None, username: None, env_var: None, prompt: "Sign in to shop.example".into() };
             let _ = events.send(Event::SecretRequested { request }).await;
             let _ = events.send(Event::SecretResolved { request_id: "s2".into(), submitted: false, saved: false }).await;
-            return Ok(Reply::Turn { session, text: "No credential.".into(), stopped: StopReason::Done });
+            return Ok(Reply::Turn { session, text: "No credential.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
         }
         let mut text = format!("echo: {}", params.text);
         // "secret": a tool asks for one and waits for it, then the work takes a while.
@@ -240,7 +240,7 @@ impl Host for Daemon {
             }
             text = if decision == Decision::Deny { "Not done.".into() } else { "Changed.".into() };
         }
-        Ok(Reply::Turn { session, text, stopped: StopReason::Done })
+        Ok(Reply::Turn { session, text, stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 })
     }
 
     fn answer(&self, approval_id: &str, decision: Decision) -> bool {

@@ -175,7 +175,7 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
             Frame::Error { error, .. } => panic!("turn failed: {error:?}"),
         }
     };
-    let Reply::Turn { session, text: final_text, stopped } = reply else { panic!("expected a turn reply") };
+    let Reply::Turn { session, text: final_text, stopped, .. } = reply else { panic!("expected a turn reply") };
     assert_eq!(stopped, StopReason::Done);
     assert_eq!(final_text, "All done.");
     assert_eq!(text, "All done.");
@@ -198,6 +198,25 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     assert_eq!(sessions[0].id, session);
     let Reply::Status { status } = client.call(5, Call::Status).await else { panic!() };
     assert_eq!(status.state, State::Idle);
+
+    // Call::Audit returns the privacy-preserving decision record for the tool call above.
+    let Reply::Audit { entries } = client.call(9, Call::Audit { session: Some(session.clone()), limit: Some(10) }).await else {
+        panic!("expected Reply::Audit")
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].session_id, session);
+    assert_eq!(entries[0].tool, "shell");
+    assert_eq!(entries[0].risk, "ask");
+    assert_eq!(entries[0].decided_by, "person_allow");
+    assert_eq!(entries[0].outcome, "ok");
+    assert_eq!(entries[0].args_sha256.len(), 64);
+    let audit_json = serde_json::to_string(&entries).unwrap();
+    assert!(!audit_json.contains("omakai-e2e"), "raw command must not appear in Call::Audit output");
+    // Unfiltered Call::Audit with default limit returns the same entry.
+    let Reply::Audit { entries: all_entries } = client.call(10, Call::Audit { session: None, limit: None }).await else {
+        panic!("expected Reply::Audit")
+    };
+    assert_eq!(all_entries, entries);
 
     // No site was allowed, and taking back one that is not there says so and what to run.
     assert_eq!(client.call(6, Call::SitesList).await, Reply::Sites { sites: vec![] });

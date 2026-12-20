@@ -743,7 +743,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
         )
         .await
         .unwrap();
-    assert_eq!(reply, Reply::Turn { session: match &reply { Reply::Turn { session, .. } => session.clone(), _ => unreachable!() }, text: "done".into(), stopped: StopReason::Done });
+    assert_eq!(reply, Reply::Turn { session: match &reply { Reply::Turn { session, .. } => session.clone(), _ => unreachable!() }, text: "done".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
     assert_eq!(approver.seen().len(), 2, "c2 reuses c1's AllowSession, but c3 with different args must ask again");
 }
 
@@ -2103,7 +2103,7 @@ async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
         events.push(ev);
     }
 
-    let Reply::Turn { session, text, stopped } = handle.await.unwrap() else { panic!("not a turn") };
+    let Reply::Turn { session, text, stopped, .. } = handle.await.unwrap() else { panic!("not a turn") };
     assert_eq!(stopped, StopReason::Done);
     assert_eq!(text, "Switched focus to nord.");
     // Once finished, steer returns false so callers know to start a new turn.
@@ -4481,4 +4481,331 @@ async fn crash_interrupted_multiple_tool_calls_repairs_only_unanswered_calls_in_
     let (_, entries2) = h.store.transcript(&all_missing.id).unwrap();
     let tool_flags2: Vec<bool> = entries2.iter().filter(|e| e.role == "tool").map(|e| e.failed).collect();
     assert_eq!(tool_flags2, [true, true]);
+}
+
+#[tokio::test]
+async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, NewAuditEntry, Store};
+    use omakai_core::proto::{Approval, ApprovalMode, Asking, PromptParams, Unattended};
+    use omakai_core::{ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    struct FixedJudge {
+        verdict: Mutex<VecDeque<JudgeVerdict>>,
+    }
+    #[async_trait]
+    impl ApprovalJudge for FixedJudge {
+        async fn judge(&self, _req: &JudgeRequest) -> JudgeVerdict {
+            self.verdict.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    struct AutoApprover;
+    #[async_trait]
+    impl Approver for AutoApprover {
+        async fn request(&self, _approval: Approval) -> Decision {
+            Decision::Deny
+        }
+        fn approval_mode(&self) -> ApprovalMode {
+            ApprovalMode::Auto
+        }
+    }
+
+    struct FailingTool;
+    #[async_trait]
+    impl Tool for FailingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fail_tool".into(),
+                description: "Always fails".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            }
+        }
+        fn risk(&self, _args: &serde_json::Value) -> RiskDecision {
+            RiskDecision::read_only("fail_tool")
+        }
+        async fn call(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::error("boom")
+        }
+    }
+
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let h = harness(Opts::default());
+    const SECRET_ASK_JSON: &str = r#"{"command":"set token=SUPER_SECRET_TOKEN_98765 https://api.example.invalid/v1"}"#;
+    const SECRET_DENY_JSON: &str = r#"{"command":"rm /tmp/SUPER_SECRET_TOKEN_98765"}"#;
+    let secret_note = "judge saw SUPER_SECRET_JUDGE_NOTE_43210";
+
+    // 1. read_only + deny + person_allow + person_deny in one session.
+    h.model.push(vec![
+        Step::Calls(vec![("c_ro", "shell", r#"{"command":"echo READ_SECRET_111"}"#)]),
+        Step::Say("ro done"),
+    ]);
+    let t1 = h.turn(None, "read").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t1.refused_calls, t1.failed_calls), (0, 0));
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_deny", "shell", SECRET_DENY_JSON)]),
+        Step::Say("denied"),
+    ]);
+    let t2 = h.turn(Some(&t1.session), "deny").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t2.refused_calls, t2.failed_calls), (1, 0));
+
+    h.approver.decisions.lock().unwrap().push_back(Decision::Allow);
+    h.approver.decisions.lock().unwrap().push_back(Decision::Deny);
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c_allow", "shell", SECRET_ASK_JSON),
+            ("c_pdeny", "shell", SECRET_ASK_JSON),
+        ]),
+        Step::Say("mixed"),
+    ]);
+    let t3 = h.turn(Some(&t1.session), "ask").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t3.refused_calls, t3.failed_calls), (1, 0));
+
+    // 2. yolo in same session.
+    *h.approver.everything.lock().unwrap() = true;
+    h.model.push(vec![
+        Step::Calls(vec![("c_yolo", "shell", SECRET_ASK_JSON)]),
+        Step::Say("yolo done"),
+    ]);
+    let t4 = h.turn(Some(&t1.session), "yolo").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t4.refused_calls, t4.failed_calls), (0, 0));
+    *h.approver.everything.lock().unwrap() = false;
+
+    // 3. unattended refuse, unattended allow, unattended pretend, and read_only_channel.
+    h.model.push(vec![
+        Step::Calls(vec![("c_uref", "shell", SECRET_ASK_JSON)]),
+        Step::Say("refused"),
+    ]);
+    let t5 = h
+        .turn_params(
+            PromptParams {
+                session: None,
+                text: "unattended".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec![], pretend: false }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t5.refused_calls, 1);
+    assert_eq!(t5.failed_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_uallow", "shell", SECRET_ASK_JSON)]),
+        Step::Say("allowed"),
+    ]);
+    let t5b = h
+        .turn_params(
+            PromptParams {
+                session: Some(t5.session.clone()),
+                text: "unattended allow".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec!["shell set *".into()], pretend: false }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t5b.refused_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_upret", "shell", SECRET_ASK_JSON)]),
+        Step::Say("pretended"),
+    ]);
+    let t6 = h
+        .turn_params(
+            PromptParams {
+                session: Some(t5.session.clone()),
+                text: "pretend".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec![], pretend: true }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t6.refused_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_rochan", "shell", SECRET_ASK_JSON)]),
+        Step::Say("ro channel"),
+    ]);
+    let t7 = h
+        .turn_asking(Some(&t5.session), "ro", CancellationToken::new(), Some(Asking::ReadOnly))
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t7.refused_calls, 1);
+
+    // 4. auto_judge_allow with probability and sensitive note + failing tool execution.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(Store::open(&dir2.path().join("auto.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let shell2 = FakeTool::new("shell", "Run shell", "ok");
+    let judge = Arc::new(FixedJudge {
+        verdict: Mutex::new(VecDeque::from([JudgeVerdict::Allow {
+            probability: 0.93,
+            note: secret_note.into(),
+        }])),
+    });
+    let agent2 = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store2.clone(),
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell2, Arc::new(FailingTool)],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(AutoApprover),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    })
+    .with_judge(judge);
+    model2.push(vec![
+        Step::Calls(vec![
+            ("c_auto", "shell", SECRET_ASK_JSON),
+            ("c_err", "fail_tool", r#"{"command":"false"}"#),
+        ]),
+        Step::Say("auto ok"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let reply = agent2
+        .run_turn(
+            PromptParams { session: None, text: "auto".into(), ..PromptParams::default() },
+            tx,
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Turn { refused_calls: 0, failed_calls: 1, .. }));
+
+    // Verify tool_audit entries for session 1 (newest first).
+    let s1_entries = h.store.audit_entries(Some(&t1.session), 20).unwrap();
+    let s1_summary: Vec<(&str, &str, &str, &str)> = s1_entries
+        .iter()
+        .map(|e| (e.call_id.as_str(), e.risk.as_str(), e.decided_by.as_str(), e.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        s1_summary,
+        vec![
+            ("c_yolo", "ask", "yolo", "ok"),
+            ("c_pdeny", "ask", "person_deny", "denied"),
+            ("c_allow", "ask", "person_allow", "ok"),
+            ("c_deny", "deny", "deny", "denied"),
+            ("c_ro", "read_only", "read_only", "ok"),
+        ]
+    );
+    // Verify session 2 (unattended + read-only channel).
+    let s2_entries = h.store.audit_entries(Some(&t5.session), 20).unwrap();
+    let s2_summary: Vec<(&str, &str, &str)> = s2_entries
+        .iter()
+        .map(|e| (e.call_id.as_str(), e.decided_by.as_str(), e.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        s2_summary,
+        vec![
+            ("c_rochan", "read_only_channel", "refused"),
+            ("c_upret", "unattended_pretend", "ok"),
+            ("c_uallow", "unattended_allow", "ok"),
+            ("c_uref", "unattended_refuse", "refused"),
+        ]
+    );
+    // Verify auto judge entry with probability + failing tool error entry.
+    let auto_entries = store2.audit_entries(None, 10).unwrap();
+    assert_eq!(auto_entries.len(), 2);
+    assert_eq!(auto_entries[0].call_id, "c_err");
+    assert_eq!(auto_entries[0].outcome, "error");
+    assert_eq!(auto_entries[1].call_id, "c_auto");
+    assert_eq!(auto_entries[1].decided_by, "auto_judge_allow");
+    assert_eq!(auto_entries[1].outcome, "ok");
+    assert_eq!(auto_entries[1].judge_prob, Some(0.93));
+    assert_eq!(auto_entries[1].args_sha256.len(), 64);
+    assert!(auto_entries[1].args_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // Regression: raw commands, secrets, and judge notes must NEVER appear in tool_audit or tracing logs.
+    let all_audit_json = serde_json::to_string(&h.store.audit_entries(None, 100).unwrap()).unwrap()
+        + &serde_json::to_string(&auto_entries).unwrap();
+    for needle in ["SUPER_SECRET_TOKEN_98765", "SUPER_SECRET_JUDGE_NOTE_43210", "READ_SECRET_111", "api.example.invalid"] {
+        assert!(!all_audit_json.contains(needle), "secret leaked into tool_audit: {needle}");
+    }
+    let captured_logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for needle in ["SUPER_SECRET_TOKEN_98765", "SUPER_SECRET_JUDGE_NOTE_43210", "READ_SECRET_111", "api.example.invalid"] {
+        assert!(!captured_logs.contains(needle), "secret leaked into tracing logs: {needle}\nlogs:\n{captured_logs}");
+    }
+    assert!(captured_logs.contains("args_sha256="), "expected log-safe hash field in tracing logs:\n{captured_logs}");
+
+    // Verify bounded retention prunes oldest rows beyond max_rows.
+    for i in 0..5 {
+        h.store
+            .record_audit_with_retention(
+                &NewAuditEntry {
+                    session_id: &t1.session,
+                    seq: 100 + i,
+                    call_id: &format!("cap-{i}"),
+                    tool: "shell",
+                    args_sha256: &"a".repeat(64),
+                    risk: "read_only",
+                    decided_by: "read_only",
+                    judge_prob: None,
+                    tainted: false,
+                    outcome: "ok",
+                    duration_ms: 1,
+                },
+                3,
+            )
+            .unwrap();
+    }
+    let retained = h.store.audit_entries(None, 100).unwrap();
+    let retained_ids: Vec<&str> = retained.iter().map(|e| e.call_id.as_str()).collect();
+    assert_eq!(retained_ids, vec!["cap-4", "cap-3", "cap-2"]);
 }
