@@ -622,7 +622,14 @@ impl Tool for VaultExecTool {
         // Capture extra bytes before redaction so a secret is scrubbed before final capping.
         let capture_cap = output_cap.saturating_mul(4).clamp(16_384, 262_144);
 
-        let finished = omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await;
+        let finished = if self.sandbox.write_guard && !self.sandbox.shell {
+            let scope = omakai_omarchy::landlock::WriteScope::Scoped {
+                rw_paths: self.sandbox.rw_paths.clone(),
+            };
+            omakai_omarchy::run::run_with_write_guard(cmd, timeout, capture_cap, &ctx.cancel, &scope).await
+        } else {
+            omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await
+        };
         let (text, is_error) = finished.into_text();
         let mut scrubbed = text;
         for secret in &resolved.redact {

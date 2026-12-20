@@ -109,3 +109,60 @@ async fn shell_tool_ignores_bash_env_and_login_profiles_and_keeps_usable_path() 
     assert_eq!(boxed_out.content, "poison=no;bashenv=unset");
     assert!(!marker.exists(), "a profile or BASH_ENV script ran inside sandbox: {:?}", std::fs::read_to_string(&marker));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shell_write_guard_keeps_home_and_sensitive_dirs_read_only_even_when_cwd_is_home() {
+    let Some(abi) = omakai_omarchy::landlock::landlock_abi() else {
+        return;
+    };
+    if abi < omakai_omarchy::landlock::MIN_ABI {
+        return;
+    }
+
+    let _lock = ENV_LOCK.lock().await;
+    // Place fake HOME outside `/tmp` so `/tmp` allow-rule does not cover it.
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let root = tempfile::tempdir_in(&exe_dir).unwrap();
+    let fake_home = root.path().join("home");
+    for rel in [".ssh", ".config/omakai", ".local/state/omakai", ".config/hypr"] {
+        std::fs::create_dir_all(fake_home.join(rel)).unwrap();
+    }
+    std::fs::write(fake_home.join(".bashrc"), "# original\n").unwrap();
+
+    let _guard = EnvGuard::set(&[("HOME", Some(fake_home.as_os_str()))]);
+
+    let options = Options {
+        catalog: Some(Catalog::from_json(FIXTURE).unwrap()),
+        bin_dirs: None,
+        runtime_dir: Some(root.path().join("run")),
+        launch_grace: None,
+    };
+    let mut cfg = Config::default();
+    cfg.sandbox.write_guard = true;
+    let shell = core_tools_with(&cfg, options).await.remove(2);
+
+    // cwd == $HOME: Landlock must NOT add $HOME as writable.
+    let ctx = ToolCtx::new("s-home-ll", fake_home.clone(), CancellationToken::new());
+
+    // Reading ~/.bashrc still works.
+    let read_out = shell.call(json!({ "command": "cat .bashrc" }), &ctx).await;
+    assert!(!read_out.is_error && read_out.content.contains("# original"), "{}", read_out.content);
+
+    // Writing to $HOME and sensitive subpaths must all fail with EACCES/EPERM.
+    for target in [
+        fake_home.join("evil.txt"),
+        fake_home.join(".bashrc"),
+        fake_home.join(".ssh/authorized_keys"),
+        fake_home.join(".config/omakai/config.toml"),
+        fake_home.join(".local/state/omakai/state.db"),
+        fake_home.join(".config/hypr/hyprland.conf"),
+    ] {
+        let out = shell
+            .call(json!({ "command": format!("echo pwn >> '{}'", target.display()) }), &ctx)
+            .await;
+        assert!(out.is_error, "expected write to {} to fail: {}", target.display(), out.content);
+    }
+    assert_eq!(std::fs::read_to_string(fake_home.join(".bashrc")).unwrap(), "# original\n");
+    assert!(!fake_home.join("evil.txt").exists());
+}

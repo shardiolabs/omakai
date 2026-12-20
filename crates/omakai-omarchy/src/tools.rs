@@ -743,7 +743,19 @@ impl Tool for ShellTool {
             Ok(cmd) => cmd,
             Err(why) => return ToolOutput::error(why),
         };
-        let mut out = finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await);
+        // Enforce the Landlock write guard for non-root shell commands when configured and
+        // `bwrap` (`sandbox.shell = true`) is not already providing mount-namespace isolation.
+        let finished = if self.sandbox.write_guard && !self.sandbox.shell {
+            let scope = if verdict.risk == Risk::ReadOnly || ctx.read_only {
+                crate::landlock::WriteScope::ReadOnly
+            } else {
+                crate::landlock::WriteScope::Scoped { rw_paths: self.sandbox.rw_paths.clone() }
+            };
+            run::run_with_write_guard(cmd, self.timeout, self.cap, &ctx.cancel, &scope).await
+        } else {
+            run::run(cmd, self.timeout, self.cap, &ctx.cancel).await
+        };
+        let mut out = finish(finished);
         if names_root && out.is_error && out.content.contains("no new privileges") {
             out.content.push_str("\nsudo works here only where it is the command itself. Write `sudo` in front of the command it should run, not inside another program's arguments.");
         }

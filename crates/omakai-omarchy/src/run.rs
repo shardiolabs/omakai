@@ -515,7 +515,7 @@ pub fn bash_command(
     Ok(cmd)
 }
 
-fn should_bind_cwd_rw(dir: &Path, masks: &[PathBuf]) -> bool {
+pub(crate) fn should_bind_cwd_rw(dir: &Path, masks: &[PathBuf]) -> bool {
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if dir == Path::new("/") || canon_dir == Path::new("/") {
         return false;
@@ -548,7 +548,7 @@ fn push_mask_if_dir(masks: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-fn sensitive_sandbox_masks() -> Vec<PathBuf> {
+pub(crate) fn sensitive_sandbox_masks() -> Vec<PathBuf> {
     let mut masks = Vec::new();
     let run_user = PathBuf::from("/run/user");
     push_mask_if_dir(&mut masks, run_user.clone());
@@ -569,22 +569,37 @@ fn sensitive_sandbox_masks() -> Vec<PathBuf> {
 
 /// Run `cmd` to the end, to `timeout`, or until `cancel`, whichever comes first. The
 /// child gets its own process group so stopping it also stops what it started.
-/// On Linux, sets `PR_SET_NO_NEW_PRIVS` so background tool calls cannot escalate via setuid.
+/// On Linux, sets `PR_SET_NO_NEW_PRIVS` so background tool calls cannot escalate via setuid,
+/// and supervises non-`bwrap` commands under a dedicated `PR_SET_CHILD_SUBREAPER` child so
+/// detached `setsid()`/`setpgid()` grandchildren are reaped on timeout or cancellation.
 pub async fn run(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
-    run_inner(cmd, timeout, cap, cancel, true, false).await
+    run_inner(cmd, timeout, cap, cancel, true, false, None).await
+}
+
+/// Like [`run`], additionally enforcing a Linux Landlock ABI 3+ filesystem write guard on
+/// the child process. Fails closed with [`Outcome::NotStarted`] on non-Linux or kernels
+/// below Landlock ABI 3.
+pub async fn run_with_write_guard(
+    cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    cancel: &CancellationToken,
+    scope: &crate::landlock::WriteScope,
+) -> Finished {
+    run_inner(cmd, timeout, cap, cancel, true, false, Some(scope)).await
 }
 
 /// Like [`run`], for `sudo` and nothing else: the child may gain privileges, which every
 /// other command started here is barred from. A root process cannot be killed from here,
 /// so after a timeout or a stop this returns without waiting for it to end.
 pub async fn run_sudo(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
-    run_inner(cmd, timeout, cap, cancel, true, true).await
+    run_inner(cmd, timeout, cap, cancel, true, true, None).await
 }
 
 /// Like [`run`], but captures only stdout on success (stderr is kept only when the
 /// process fails) so stderr warnings cannot corrupt machine-parsed JSON output.
 pub async fn run_stdout(cmd: Command, timeout: Duration, cap: usize, cancel: &CancellationToken) -> Finished {
-    run_inner(cmd, timeout, cap, cancel, false, false).await
+    run_inner(cmd, timeout, cap, cancel, false, false, None).await
 }
 
 async fn run_inner(
@@ -594,20 +609,45 @@ async fn run_inner(
     cancel: &CancellationToken,
     merge_stderr: bool,
     may_gain_privileges: bool,
+    write_scope: Option<&crate::landlock::WriteScope>,
 ) -> Finished {
+    let ruleset = match write_scope {
+        Some(scope) => {
+            let cwd = cmd.as_std().get_current_dir();
+            match crate::landlock::PreparedRuleset::build(scope, cwd) {
+                Ok(ruleset) => Some(ruleset),
+                Err(why) => return Finished { outcome: Outcome::NotStarted(why), output: String::new() },
+            }
+        }
+        None => None,
+    };
+
+    #[cfg(target_os = "linux")]
+    if !may_gain_privileges && !is_bwrap_unshared_pid(&cmd) {
+        return linux_subreaper::run_supervised(cmd, timeout, cap, cancel, merge_stderr, ruleset).await;
+    }
+
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
     #[cfg(target_os = "linux")]
     if !may_gain_privileges {
-        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and takes no pointers.
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, ...)` and `landlock_restrict_self` are raw
+        // async-signal-safe syscalls; `ruleset` stays alive until `cmd` is dropped.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(ref rs) = ruleset
+                    && let Err(errno) = crate::landlock::restrict_self_raw(rs.raw_fd())
+                {
+                    return Err(std::io::Error::from_raw_os_error(errno));
                 }
                 Ok(())
             });
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ruleset;
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -660,6 +700,906 @@ async fn run_inner(
         }
     }
     Finished { outcome, output }
+}
+
+/// Returns true when `cmd` is already wrapped by `wrap_bwrap` with PID-namespace isolation
+/// (`--unshare-pid` and `--die-with-parent`), which reaps descendants in the kernel without
+/// needing a separate subreaper supervisor.
+#[cfg(target_os = "linux")]
+fn is_bwrap_unshared_pid(cmd: &Command) -> bool {
+    let mut unshare_pid = false;
+    let mut die_with_parent = false;
+    let mut ro_bind = false;
+    for arg in cmd.as_std().get_args() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--unshare-pid" {
+            unshare_pid = true;
+        } else if arg == "--die-with-parent" {
+            die_with_parent = true;
+        } else if arg == "--ro-bind" {
+            ro_bind = true;
+        }
+    }
+    unshare_pid && die_with_parent && ro_bind
+}
+
+/// Lightweight Linux `PR_SET_CHILD_SUBREAPER` supervisor for non-root, non-`bwrap` commands.
+///
+/// A dedicated forked supervisor child enables `PR_SET_CHILD_SUBREAPER` on *itself* (never on
+/// `omakaid` or the test runner) and spawns the actual worker command. On timeout, cancellation,
+/// dropped future, or parent crash, closing the control pipe signals the supervisor to SIGKILL
+/// and reap the worker and every surviving descendant — including `setsid()` / `setpgid()`
+/// grandchildren and double-forked orphans — using only async-signal-safe syscalls.
+#[cfg(target_os = "linux")]
+mod linux_subreaper {
+    use super::{Capture, Finished, Outcome, Pumps, is_executable, pump};
+    use crate::landlock::PreparedRuleset;
+    use std::collections::BTreeMap;
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::unix::pipe::Receiver;
+    use tokio::process::Command;
+    use tokio_util::sync::CancellationToken;
+
+    struct SupervisorGuard {
+        supervisor_pid: Option<libc::pid_t>,
+        ctrl_write: Option<OwnedFd>,
+    }
+
+    impl SupervisorGuard {
+        fn disarm(&mut self) -> Option<libc::pid_t> {
+            let _ = self.ctrl_write.take();
+            self.supervisor_pid.take()
+        }
+
+        fn signal_teardown(&mut self) {
+            if let Some(fd) = self.ctrl_write.take() {
+                // Write a wake byte before closing so the supervisor's `poll()` gets `POLLIN`
+                // immediately even if another concurrent fork hasn't closed inherited fds yet.
+                // SAFETY: non-blocking 1-byte write to an owned pipe fd.
+                let _ = unsafe { libc::write(fd.as_raw_fd(), b"K".as_ptr() as *const libc::c_void, 1) };
+            }
+        }
+
+        fn take_pid(&mut self) -> Option<libc::pid_t> {
+            self.supervisor_pid.take()
+        }
+    }
+
+    impl Drop for SupervisorGuard {
+        fn drop(&mut self) {
+            self.signal_teardown();
+            if let Some(pid) = self.supervisor_pid.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || reap_pid(pid));
+                } else {
+                    reap_pid(pid);
+                }
+            }
+        }
+    }
+
+    fn reap_pid(pid: libc::pid_t) {
+        loop {
+            let mut st: libc::c_int = 0;
+            // SAFETY: plain waitpid on a child pid we forked.
+            let rc = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if rc < 0 && last_errno() == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+    }
+
+    #[inline]
+    fn last_errno() -> i32 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    fn ensure_fd_ge_3(fd: OwnedFd) -> std::io::Result<OwnedFd> {
+        if fd.as_raw_fd() >= 3 {
+            return Ok(fd);
+        }
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open fd to the lowest available slot >= 3.
+        let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `dup >= 3` is a fresh fd owned here; `fd` drops and closes the old slot.
+        Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+    }
+
+    fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `pipe2` initializes both elements of `fds` on success.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors are freshly created and uniquely owned here.
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((ensure_fd_ge_3(r)?, ensure_fd_ge_3(w)?))
+    }
+
+    fn open_devnull_ro() -> std::io::Result<OwnedFd> {
+        // SAFETY: static NUL-terminated path for `/dev/null`.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd >= 0` is a freshly opened descriptor owned here.
+        ensure_fd_ge_3(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+        // SAFETY: `F_GETFL` / `F_SETFL` on a valid open fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn build_env_map(cmd: &std::process::Command) -> BTreeMap<OsString, OsString> {
+        let mut map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(val) => {
+                    map.insert(k.to_os_string(), val.to_os_string());
+                }
+                None => {
+                    map.remove(k);
+                }
+            }
+        }
+        map
+    }
+
+    fn resolve_program(program: &OsStr, env_map: &BTreeMap<OsString, OsString>) -> Result<CString, String> {
+        let lossy = program.to_string_lossy();
+        if program.as_bytes().contains(&b'/') {
+            return CString::new(program.as_bytes())
+                .map_err(|_| format!("could not start {lossy}: program path contains NUL byte"));
+        }
+        let default_path = OsString::from("/usr/bin:/bin");
+        let path_var = env_map.get(OsStr::new("PATH")).unwrap_or(&default_path);
+        for dir in std::env::split_paths(path_var) {
+            let candidate = if dir.as_os_str().is_empty() {
+                PathBuf::from(program)
+            } else {
+                dir.join(program)
+            };
+            if is_executable(&candidate) {
+                return CString::new(candidate.as_os_str().as_bytes())
+                    .map_err(|_| format!("could not start {lossy}: resolved path contains NUL byte"));
+            }
+        }
+        Err(format!(
+            "could not start {lossy}: {}",
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        ))
+    }
+
+    fn cstring_from_os(s: &OsStr, label: &str) -> Result<CString, String> {
+        CString::new(s.as_bytes()).map_err(|_| format!("could not start command: {label} contains NUL byte"))
+    }
+
+    struct SpawnedSupervisor {
+        guard: SupervisorGuard,
+        exec_r: OwnedFd,
+        status_r: OwnedFd,
+        out_r: OwnedFd,
+        err_r: OwnedFd,
+    }
+
+    /// Build exec arguments/env and `fork()` the supervisor synchronously so no raw
+    /// `*const c_char` pointers ever live across an `.await` point.
+    fn spawn_supervised_sync(
+        cmd: &Command,
+        ruleset: Option<PreparedRuleset>,
+    ) -> Result<SpawnedSupervisor, String> {
+        let std_cmd = cmd.as_std();
+        let program_os = std_cmd.get_program();
+        let program_lossy = program_os.to_string_lossy().into_owned();
+
+        let env_map = build_env_map(std_cmd);
+        let prog_cstr = resolve_program(program_os, &env_map)?;
+
+        let mut argv_cstrs = Vec::new();
+        argv_cstrs.push(cstring_from_os(program_os, "program")?);
+        for arg in std_cmd.get_args() {
+            argv_cstrs.push(cstring_from_os(arg, "argument")?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_cstrs.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut envp_cstrs = Vec::with_capacity(env_map.len());
+        for (k, v) in &env_map {
+            let mut bytes = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(b'=');
+            bytes.extend_from_slice(v.as_bytes());
+            if let Ok(c) = CString::new(bytes) {
+                envp_cstrs.push(c);
+            }
+        }
+        let mut envp_ptrs: Vec<*const libc::c_char> = envp_cstrs.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        let cwd_cstr = match std_cmd.get_current_dir() {
+            Some(dir) => Some(cstring_from_os(dir.as_os_str(), "working directory")?),
+            None => None,
+        };
+        let cwd_ptr = cwd_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+
+        let setup_pipes = || -> std::io::Result<_> {
+            let (out_r, out_w) = pipe_cloexec()?;
+            let (err_r, err_w) = pipe_cloexec()?;
+            let (ctrl_r, ctrl_w) = pipe_cloexec()?;
+            let (exec_r, exec_w) = pipe_cloexec()?;
+            let (status_r, status_w) = pipe_cloexec()?;
+            let devnull = open_devnull_ro()?;
+            Ok((out_r, out_w, err_r, err_w, ctrl_r, ctrl_w, exec_r, exec_w, status_r, status_w, devnull))
+        };
+        let (out_r, out_w, err_r, err_w, ctrl_r, ctrl_w, exec_r, exec_w, status_r, status_w, devnull) =
+            setup_pipes().map_err(|e| format!("could not start {program_lossy}: {e}"))?;
+        set_nonblocking(ctrl_w.as_raw_fd())
+            .map_err(|e| format!("could not start {program_lossy}: {e}"))?;
+
+        let ruleset_fd: RawFd = ruleset.as_ref().map_or(-1, PreparedRuleset::raw_fd);
+        // SAFETY: `getpgrp` has no preconditions and cannot fail.
+        let parent_pgid = unsafe { libc::getpgrp() };
+
+        // SAFETY: after `fork()`, the child (`supervisor_main`) invokes only raw async-signal-safe
+        // syscalls and never touches Rust allocators, locks, or Tokio state before `execve`/`_exit`.
+        let supervisor_pid = unsafe { libc::fork() };
+        if supervisor_pid < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("could not start {program_lossy}: {e}"));
+        }
+        if supervisor_pid == 0 {
+            // Child process: close all unrelated inherited fds so this long-lived supervisor
+            // never pins parent sockets, files, or sibling supervisors' control pipes open.
+            unsafe {
+                close_unneeded_fds(&[
+                    devnull.as_raw_fd(),
+                    out_w.as_raw_fd(),
+                    err_w.as_raw_fd(),
+                    ctrl_r.as_raw_fd(),
+                    exec_w.as_raw_fd(),
+                    status_w.as_raw_fd(),
+                    ruleset_fd,
+                ]);
+                supervisor_main(
+                    parent_pgid,
+                    devnull.as_raw_fd(),
+                    out_w.as_raw_fd(),
+                    err_w.as_raw_fd(),
+                    ctrl_r.as_raw_fd(),
+                    exec_w.as_raw_fd(),
+                    status_w.as_raw_fd(),
+                    ruleset_fd,
+                    prog_cstr.as_ptr(),
+                    argv_ptrs.as_ptr(),
+                    envp_ptrs.as_ptr(),
+                    cwd_ptr,
+                );
+            }
+        }
+
+        // Parent process: close child-only fds immediately and arm guard before returning.
+        drop(out_w);
+        drop(err_w);
+        drop(ctrl_r);
+        drop(exec_w);
+        drop(status_w);
+        drop(devnull);
+        drop(ruleset);
+
+        Ok(SpawnedSupervisor {
+            guard: SupervisorGuard {
+                supervisor_pid: Some(supervisor_pid),
+                ctrl_write: Some(ctrl_w),
+            },
+            exec_r,
+            status_r,
+            out_r,
+            err_r,
+        })
+    }
+
+    pub(super) async fn run_supervised(
+        cmd: Command,
+        timeout: Duration,
+        cap: usize,
+        cancel: &CancellationToken,
+        merge_stderr: bool,
+        ruleset: Option<PreparedRuleset>,
+    ) -> Finished {
+        let program_lossy = cmd.as_std().get_program().to_string_lossy().into_owned();
+        let SpawnedSupervisor {
+            mut guard,
+            exec_r,
+            status_r,
+            out_r,
+            err_r,
+        } = match spawn_supervised_sync(&cmd, ruleset) {
+            Ok(s) => s,
+            Err(why) => return Finished { outcome: Outcome::NotStarted(why), output: String::new() },
+        };
+
+        let into_rx = |fd: OwnedFd| -> std::io::Result<Receiver> {
+            set_nonblocking(fd.as_raw_fd())?;
+            Receiver::from_owned_fd(fd)
+        };
+        let (mut exec_rx, mut status_rx, out_rx, err_rx) = match (
+            into_rx(exec_r),
+            into_rx(status_r),
+            into_rx(out_r),
+            into_rx(err_r),
+        ) {
+            (Ok(er), Ok(sr), Ok(or), Ok(err)) => (er, sr, or, err),
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                guard.signal_teardown();
+                return Finished {
+                    outcome: Outcome::NotStarted(format!("could not start {program_lossy}: {e}")),
+                    output: String::new(),
+                };
+            }
+        };
+
+        // Check whether the worker's `chdir` / `prctl` / `landlock` / `execve` succeeded.
+        let mut exec_buf = [0u8; 4];
+        let mut exec_n = 0usize;
+        while exec_n < exec_buf.len() {
+            match exec_rx.read(&mut exec_buf[exec_n..]).await {
+                Ok(0) => break,
+                Ok(n) => exec_n += n,
+                Err(_) => break,
+            }
+        }
+        if exec_n == 4 {
+            let errno = i32::from_ne_bytes(exec_buf);
+            guard.signal_teardown();
+            if let Some(pid) = guard.take_pid() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || reap_pid(pid))).await;
+            }
+            let err = std::io::Error::from_raw_os_error(errno);
+            return Finished {
+                outcome: Outcome::NotStarted(format!("could not start {program_lossy}: {err}")),
+                output: String::new(),
+            };
+        }
+
+        let stdout_cap = Arc::new(Mutex::new(Capture::new(cap)));
+        let stderr_cap = if merge_stderr { stdout_cap.clone() } else { Arc::new(Mutex::new(Capture::new(cap))) };
+        let mut pumps = Pumps {
+            tasks: vec![
+                tokio::spawn(pump(out_rx, stdout_cap.clone())),
+                tokio::spawn(pump(err_rx, stderr_cap.clone())),
+            ],
+            outlive_the_call: false,
+        };
+
+        let read_status = async {
+            let mut buf = [0u8; 4];
+            let mut got = 0usize;
+            while got < buf.len() {
+                match status_rx.read(&mut buf[got..]).await {
+                    Ok(0) => return None,
+                    Ok(n) => got += n,
+                    Err(_) => return None,
+                }
+            }
+            Some(i32::from_ne_bytes(buf))
+        };
+
+        let outcome = tokio::select! {
+            status = read_status => {
+                if let Some(pid) = guard.disarm() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::task::spawn_blocking(move || reap_pid(pid)),
+                    ).await;
+                }
+                match status {
+                    Some(wstatus) if libc::WIFEXITED(wstatus) => Outcome::Exited(libc::WEXITSTATUS(wstatus)),
+                    Some(_) => Outcome::Signaled,
+                    None => Outcome::Signaled,
+                }
+            }
+            _ = tokio::time::sleep(timeout) => Outcome::TimedOut(timeout),
+            _ = cancel.cancelled() => Outcome::Cancelled,
+        };
+
+        if matches!(outcome, Outcome::TimedOut(_) | Outcome::Cancelled) {
+            guard.signal_teardown();
+            if let Some(pid) = guard.take_pid() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || reap_pid(pid)),
+                )
+                .await;
+            }
+        }
+
+        let _ = tokio::time::timeout(Duration::from_millis(300), pumps.finish()).await;
+        drop(pumps);
+
+        let mut output = stdout_cap.lock().map(|c| c.render()).unwrap_or_default();
+        if !merge_stderr && !matches!(outcome, Outcome::Exited(0)) {
+            let err = stderr_cap.lock().map(|c| c.render()).unwrap_or_default();
+            if !err.is_empty() {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&err);
+            }
+        }
+        Finished { outcome, output }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn supervisor_main(
+        parent_pgid: libc::pid_t,
+        devnull_fd: RawFd,
+        out_w: RawFd,
+        err_w: RawFd,
+        ctrl_r: RawFd,
+        exec_w: RawFd,
+        status_w: RawFd,
+        ruleset_fd: RawFd,
+        prog_ptr: *const libc::c_char,
+        argv_ptr: *const *const libc::c_char,
+        envp_ptr: *const *const libc::c_char,
+        cwd_ptr: *const libc::c_char,
+    ) -> ! {
+        unsafe {
+            let _ = libc::setpgid(0, 0);
+            let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+
+            let worker_pid = libc::fork();
+            if worker_pid < 0 {
+                write_i32_raw(exec_w, last_errno());
+                libc::_exit(127);
+            }
+
+            if worker_pid == 0 {
+                // Worker process: wire stdio, apply NO_NEW_PRIVS + optional Landlock, then execve.
+                libc::close(ctrl_r);
+                libc::close(status_w);
+                let _ = libc::setpgid(0, 0);
+                // Restore default SIGPIPE (Rust's runtime ignores it in the parent).
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+
+                if libc::dup2(devnull_fd, 0) < 0 || libc::dup2(out_w, 1) < 0 || libc::dup2(err_w, 2) < 0 {
+                    write_i32_raw(exec_w, last_errno());
+                    libc::_exit(127);
+                }
+                libc::close(devnull_fd);
+                libc::close(out_w);
+                libc::close(err_w);
+
+                if !cwd_ptr.is_null() && libc::chdir(cwd_ptr) != 0 {
+                    write_i32_raw(exec_w, last_errno());
+                    libc::_exit(127);
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    write_i32_raw(exec_w, last_errno());
+                    libc::_exit(127);
+                }
+                if ruleset_fd >= 0
+                    && let Err(errno) = crate::landlock::restrict_self_raw(ruleset_fd)
+                {
+                    write_i32_raw(exec_w, errno);
+                    libc::_exit(127);
+                }
+                libc::execve(prog_ptr, argv_ptr, envp_ptr);
+                write_i32_raw(exec_w, last_errno());
+                libc::_exit(127);
+            }
+
+            // Supervisor process: release worker-only write fds so EOF propagates on worker exit.
+            libc::close(devnull_fd);
+            libc::close(out_w);
+            libc::close(err_w);
+            libc::close(exec_w);
+            if ruleset_fd >= 0 {
+                libc::close(ruleset_fd);
+            }
+
+            let self_pid = libc::getpid();
+            let pidfd = libc::syscall(libc::SYS_pidfd_open, worker_pid, 0u32) as libc::c_int;
+
+            loop {
+                // Reap any already-exited child; deliver worker exit status immediately.
+                loop {
+                    let mut st: libc::c_int = 0;
+                    let reaped = libc::waitpid(-1, &mut st, libc::WNOHANG);
+                    if reaped == worker_pid {
+                        if pidfd >= 0 {
+                            libc::close(pidfd);
+                        }
+                        write_i32_raw(status_w, st);
+                        libc::close(status_w);
+                        while libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {}
+                        libc::_exit(0);
+                    } else if reaped <= 0 {
+                        break;
+                    }
+                }
+
+                let mut fds = [
+                    libc::pollfd { fd: ctrl_r, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 },
+                ];
+                let (nfds, timeout_ms) = if pidfd >= 0 { (2, -1) } else { (1, 15) };
+                let rc = libc::poll(fds.as_mut_ptr(), nfds, timeout_ms);
+                if rc < 0 && last_errno() == libc::EINTR {
+                    continue;
+                }
+
+                if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    if pidfd >= 0 {
+                        libc::close(pidfd);
+                    }
+                    kill_and_reap_descendants(self_pid, parent_pgid, worker_pid);
+                    libc::close(status_w);
+                    libc::_exit(0);
+                }
+            }
+        }
+    }
+
+    /// Close every inherited fd >= 3 not listed in `keep`, using only async-signal-safe
+    /// syscalls and fixed stack buffers. Runs in batches after closing the directory fd so
+    /// closing fds never perturbs an in-progress `/proc/self/fd` scan.
+    unsafe fn close_unneeded_fds(keep: &[RawFd]) {
+        let is_kept = |fd: RawFd| keep.contains(&fd);
+
+        for _pass in 0..32 {
+            let dir_fd = unsafe {
+                libc::open(
+                    c"/proc/self/fd".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if dir_fd < 0 {
+                for fd in 3..1024 {
+                    if !is_kept(fd) {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+                return;
+            }
+            let mut to_close = [0 as RawFd; 256];
+            let mut count = 0usize;
+            let mut overflow = false;
+            let mut dirent_buf = [0u8; 4096];
+            'read: loop {
+                let nread = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        dir_fd,
+                        dirent_buf.as_mut_ptr(),
+                        dirent_buf.len(),
+                    )
+                };
+                if nread <= 0 {
+                    break;
+                }
+                let nread = nread as usize;
+                let mut offset = 0usize;
+                while offset + 20 <= nread {
+                    let reclen =
+                        u16::from_ne_bytes([dirent_buf[offset + 16], dirent_buf[offset + 17]]) as usize;
+                    if reclen < 20 || offset + reclen > nread {
+                        break;
+                    }
+                    let name_start = offset + 19;
+                    let name_slice = &dirent_buf[name_start..offset + reclen];
+                    let name_len = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                    if let Some(fd) = parse_ascii_pid(&name_slice[..name_len])
+                        && fd >= 3
+                        && fd != dir_fd
+                        && !is_kept(fd)
+                    {
+                        if count < to_close.len() {
+                            to_close[count] = fd;
+                            count += 1;
+                        } else {
+                            overflow = true;
+                            break 'read;
+                        }
+                    }
+                    offset += reclen;
+                }
+            }
+            unsafe { libc::close(dir_fd) };
+            for &fd in &to_close[..count] {
+                unsafe { libc::close(fd) };
+            }
+            if !overflow || count == 0 {
+                return;
+            }
+        }
+    }
+
+    unsafe fn write_i32_raw(fd: RawFd, value: i32) {
+        let bytes = value.to_ne_bytes();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    bytes.as_ptr().add(written) as *const libc::c_void,
+                    bytes.len() - written,
+                )
+            };
+            if n <= 0 {
+                if n < 0 && last_errno() == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            written += n as usize;
+        }
+    }
+
+    unsafe fn kill_pid_and_group(pid: libc::pid_t, self_pid: libc::pid_t, parent_pgid: libc::pid_t) {
+        if pid <= 1 || pid == self_pid {
+            return;
+        }
+        unsafe {
+            let pgid = libc::getpgid(pid);
+            if pgid > 1 && pgid != self_pid && pgid != parent_pgid {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    unsafe fn reap_until_idle() -> bool {
+        loop {
+            let mut st: libc::c_int = 0;
+            let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+            if r > 0 {
+                continue;
+            }
+            return r == -1 && last_errno() == libc::ECHILD;
+        }
+    }
+
+    unsafe fn kill_and_reap_descendants(
+        self_pid: libc::pid_t,
+        parent_pgid: libc::pid_t,
+        worker_pid: libc::pid_t,
+    ) {
+        unsafe {
+            kill_pid_and_group(worker_pid, self_pid, parent_pgid);
+
+            // As a subreaper, every orphaned descendant (including `setsid()` / `setpgid()`
+            // grandchildren and double-forked processes) is reparented to `self_pid` as its
+            // parent exits. Killing direct children of `self_pid` and reaping in a loop walks
+            // the entire subtree with O(1) stack memory until `waitpid` reports `ECHILD`.
+            for _round in 0..100 {
+                if reap_until_idle() {
+                    return;
+                }
+                let found_fast = kill_children_from_proc_children(self_pid, parent_pgid);
+                if !found_fast {
+                    kill_direct_children_from_proc_scan(self_pid, parent_pgid);
+                }
+                if reap_until_idle() {
+                    return;
+                }
+                libc::poll(std::ptr::null_mut(), 0, 5);
+            }
+        }
+    }
+
+    fn write_u32_ascii(buf: &mut [u8], mut n: u32) -> usize {
+        let mut tmp = [0u8; 10];
+        let mut len = 0usize;
+        if n == 0 {
+            if !buf.is_empty() {
+                buf[0] = b'0';
+                return 1;
+            }
+            return 0;
+        }
+        while n > 0 && len < tmp.len() {
+            tmp[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        let out = len.min(buf.len());
+        for i in 0..out {
+            buf[i] = tmp[len - 1 - i];
+        }
+        out
+    }
+
+    /// Fast path: read `/proc/<self_pid>/task/<self_pid>/children` (available when
+    /// `CONFIG_PROC_CHILDREN=y`) and SIGKILL every direct child listed.
+    unsafe fn kill_children_from_proc_children(self_pid: libc::pid_t, parent_pgid: libc::pid_t) -> bool {
+        if self_pid <= 0 {
+            return false;
+        }
+        let mut path = [0u8; 64];
+        let prefix = b"/proc/";
+        path[..prefix.len()].copy_from_slice(prefix);
+        let mut pos = prefix.len();
+        pos += write_u32_ascii(&mut path[pos..], self_pid as u32);
+        let mid = b"/task/";
+        path[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        pos += write_u32_ascii(&mut path[pos..], self_pid as u32);
+        let tail = b"/children\0";
+        if pos + tail.len() > path.len() {
+            return false;
+        }
+        path[pos..pos + tail.len()].copy_from_slice(tail);
+
+        let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        let mut killed_any = false;
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let slice = &buf[..n as usize];
+            let mut cur: i32 = 0;
+            let mut in_num = false;
+            for &b in slice {
+                if b.is_ascii_digit() {
+                    cur = cur.saturating_mul(10).saturating_add((b - b'0') as i32);
+                    in_num = true;
+                } else if in_num {
+                    unsafe { kill_pid_and_group(cur, self_pid, parent_pgid) };
+                    killed_any = true;
+                    cur = 0;
+                    in_num = false;
+                }
+            }
+            if in_num {
+                unsafe { kill_pid_and_group(cur, self_pid, parent_pgid) };
+                killed_any = true;
+            }
+        }
+        unsafe { libc::close(fd) };
+        killed_any
+    }
+
+    /// Fallback path: stream `/proc` via `getdents64` with fixed stack buffers and SIGKILL
+    /// every process whose `/proc/<pid>/stat` reports `ppid == self_pid`.
+    unsafe fn kill_direct_children_from_proc_scan(self_pid: libc::pid_t, parent_pgid: libc::pid_t) {
+        let dir_fd = unsafe {
+            libc::open(
+                c"/proc".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return;
+        }
+        let mut dirent_buf = [0u8; 4096];
+        loop {
+            let nread = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd,
+                    dirent_buf.as_mut_ptr(),
+                    dirent_buf.len(),
+                )
+            };
+            if nread <= 0 {
+                break;
+            }
+            let nread = nread as usize;
+            let mut offset = 0usize;
+            while offset + 20 <= nread {
+                let reclen = u16::from_ne_bytes([dirent_buf[offset + 16], dirent_buf[offset + 17]]) as usize;
+                if reclen < 20 || offset + reclen > nread {
+                    break;
+                }
+                let name_start = offset + 19;
+                let name_slice = &dirent_buf[name_start..offset + reclen];
+                let name_len = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                let name = &name_slice[..name_len];
+                if let Some(pid) = parse_ascii_pid(name)
+                    && pid != self_pid
+                    && unsafe { read_proc_ppid(name) } == Some(self_pid)
+                {
+                    unsafe { kill_pid_and_group(pid, self_pid, parent_pgid) };
+                }
+                offset += reclen;
+            }
+        }
+        unsafe { libc::close(dir_fd) };
+    }
+
+    fn parse_ascii_pid(bytes: &[u8]) -> Option<libc::pid_t> {
+        if bytes.is_empty() || bytes.len() > 10 {
+            return None;
+        }
+        let mut val: i32 = 0;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+        }
+        (val > 0).then_some(val)
+    }
+
+    unsafe fn read_proc_ppid(pid_digits: &[u8]) -> Option<libc::pid_t> {
+        let mut path = [0u8; 64];
+        let prefix = b"/proc/";
+        let suffix = b"/stat\0";
+        if prefix.len() + pid_digits.len() + suffix.len() > path.len() {
+            return None;
+        }
+        path[..prefix.len()].copy_from_slice(prefix);
+        path[prefix.len()..prefix.len() + pid_digits.len()].copy_from_slice(pid_digits);
+        let tail_start = prefix.len() + pid_digits.len();
+        path[tail_start..tail_start + suffix.len()].copy_from_slice(suffix);
+
+        let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let mut stat_buf = [0u8; 512];
+        let n = unsafe { libc::read(fd, stat_buf.as_mut_ptr() as *mut libc::c_void, stat_buf.len()) };
+        unsafe { libc::close(fd) };
+        if n <= 0 {
+            return None;
+        }
+        parse_stat_ppid(&stat_buf[..n as usize])
+    }
+
+    /// Parse the `ppid` field (field 4) from Linux `/proc/<pid>/stat` contents.
+    /// Searches backwards for the last `)` so command names containing spaces or nested
+    /// parentheses are parsed accurately.
+    pub(super) fn parse_stat_ppid(stat: &[u8]) -> Option<libc::pid_t> {
+        let rparen = stat.iter().rposition(|&b| b == b')')?;
+        let rest = &stat[rparen + 1..];
+        let mut i = 0usize;
+        // Skip whitespace after `)`.
+        while i < rest.len() && rest[i] == b' ' {
+            i += 1;
+        }
+        // Skip single-token state field (e.g. 'S', 'R', 'Z').
+        if i >= rest.len() {
+            return None;
+        }
+        while i < rest.len() && rest[i] != b' ' {
+            i += 1;
+        }
+        // Skip whitespace before ppid.
+        while i < rest.len() && rest[i] == b' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < rest.len() && rest[i].is_ascii_digit() {
+            i += 1;
+        }
+        parse_ascii_pid(&rest[start..i])
+    }
 }
 
 /// Start `cmd` and leave it running: for programs that open a window and only return
@@ -938,5 +1878,100 @@ mod tests {
         let cmd_no_net = bash_command(&env, &sandbox, "echo offline", Some(dir.path())).unwrap();
         let args_no_net: Vec<String> = cmd_no_net.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args_no_net.iter().any(|a| a == "--unshare-net"), "{args_no_net:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_stat_ppid_handles_spaces_and_nested_parentheses() {
+        assert_eq!(linux_subreaper::parse_stat_ppid(b"1234 (sleep) S 42 1234 1234"), Some(42));
+        assert_eq!(
+            linux_subreaper::parse_stat_ppid(b"5678 (foo (bar) baz) Z 9001 5678 5678"),
+            Some(9001)
+        );
+        assert_eq!(linux_subreaper::parse_stat_ppid(b"malformed"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn subreaper_kills_setsid_grandchild_on_timeout_and_does_not_mark_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached.pid");
+        // Double-fork inside `setsid` so the grandchild has its own session, its own process
+        // group, and an already-exited intermediate parent (forcing reparenting to our
+        // supervisor subreaper rather than PID 1).
+        let script = format!(
+            "(setsid sh -c 'echo $$ > \"{}\"; exec sleep 30' </dev/null >/dev/null 2>&1 &); sleep 30",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("bash");
+        cmd.args(["--noprofile", "--norc", "-c", &script]);
+
+        let cancel = CancellationToken::new();
+        let limit = Duration::from_millis(500);
+        let finished = run(cmd, limit, 4096, &cancel).await;
+        assert_eq!(finished.outcome, Outcome::TimedOut(limit));
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("detached grandchild pid written");
+        let pid: libc::pid_t = pid_text.trim().parse().expect("valid pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+            if unsafe { libc::kill(pid, 0) } != 0 || is_zombie(pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "setsid grandchild pid {pid} survived timeout");
+
+        // Ensure `PR_SET_CHILD_SUBREAPER` was NOT set on the test runner / daemon process itself.
+        let mut is_subreaper: libc::c_int = -1;
+        // SAFETY: `PR_GET_CHILD_SUBREAPER` writes a c_int into the provided pointer.
+        let rc = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut is_subreaper as *mut libc::c_int, 0, 0, 0) };
+        assert_eq!(rc, 0);
+        assert_eq!(is_subreaper, 0, "parent process must never be marked as a subreaper");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn subreaper_kills_setsid_grandchild_on_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("cancel-detached.pid");
+        let script = format!(
+            "(setsid sh -c 'echo $$ > \"{}\"; exec sleep 30' </dev/null >/dev/null 2>&1 &); sleep 30",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("bash");
+        cmd.args(["--noprofile", "--norc", "-c", &script]);
+
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let pid_file_wait = pid_file.clone();
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if std::fs::read_to_string(&pid_file_wait).ok().is_some_and(|s| !s.trim().is_empty()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            trigger.cancel();
+        });
+
+        let finished = run(cmd, Duration::from_secs(30), 4096, &cancel).await;
+        assert_eq!(finished.outcome, Outcome::Cancelled);
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("detached grandchild pid written");
+        let pid: libc::pid_t = pid_text.trim().parse().expect("valid pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+            if unsafe { libc::kill(pid, 0) } != 0 || is_zombie(pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "setsid grandchild pid {pid} survived cancellation");
     }
 }

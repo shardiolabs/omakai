@@ -95,8 +95,10 @@ timeout_secs = 900             # one agent__run call stops every sub-agent still
 [sandbox]
 shell = false                  # Linux-only (needs bubblewrap): run `shell` and `vault__exec` commands inside `bwrap`
                                # (does not apply to `hyprctl` or `omarchy`)
+write_guard = false            # Linux-only (needs kernel 6.2+ / Landlock ABI 3+): kernel-enforced filesystem write guard
+                               # for non-root `shell` and `vault__exec` commands when `shell = false` (fails closed if unsupported)
 # bwrap_binary = "/usr/bin/bwrap"  # unset by default (searches PATH); set an explicit path if needed
-rw_paths = []                  # extra existing absolute paths mounted read-write in the shell sandbox (`/` is refused)
+rw_paths = []                  # extra existing absolute paths mounted read-write in the shell sandbox or allowed by `write_guard` (`/` is refused)
 ro_paths = []                  # extra existing absolute paths mounted read-only in the shell sandbox
 unshare_net = false            # drop network access inside the shell sandbox (network stays on by default)
 
@@ -147,7 +149,9 @@ reply_on_voice = true          # send an OGG/Opus voice reply when a channel mes
 timeout_secs = 60
 ```
 
-On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them.
+On Linux, `shell`, `hyprctl`, background `omarchy` commands, and local stdio MCP servers always run with `PR_SET_NO_NEW_PRIVS` enabled, so setuid or file-capability helpers (such as rootless `podman run`) cannot elevate privileges inside them. Non-root tool runs that are not wrapped in `bwrap --unshare-pid` also run under a lightweight per-command `PR_SET_CHILD_SUBREAPER` supervisor so detached `setsid()` or `setpgid()` grandchildren are cleaned up on timeout or cancellation (desktop window launches stay detached).
+
+When `[sandbox] write_guard = true` is set on Linux (and `[sandbox] shell = false`), non-root `shell` and `vault__exec` commands are confined with a pure-syscall Linux Landlock ABI 3+ write guard (no root, containers, or `bwrap` required). Read-only shell runs may write only to `/dev/null` and `/dev/shm`; other runs may write only to `/dev/null`, `/dev/shm`, `/tmp`, `/var/tmp`, the session working directory (unless it is `/`, `$HOME`, or a sensitive directory such as `~/.ssh`, `~/.config/omakai`, `~/.local/state/omakai`, or `~/.config/hypr`), and any explicit `rw_paths`. Files everywhere else remain readable but kernel read-only (blocking writes, creations, removals, cross-directory renames, and truncations). `[sudo]` commands are never restricted by Landlock. On non-Linux or kernels below Landlock ABI 3, `write_guard = true` fails closed instead of running unguarded.
 
 When `[sandbox] shell = true` is set on Linux, `shell` and `vault__exec` commands run inside `bwrap` with `--die-with-parent`, `--unshare-pid`, read-only `/`, a private `/tmp`, and `--tmpfs` masks applied last over `/run/user` (`XDG_RUNTIME_DIR`), `~/.ssh`, `~/.gnupg`, `~/.aws`, and Omakai's config and state directories (`omakai` config/state overrides included). For `vault__exec`, the injected secret is passed via the child process environment (never in `bwrap` command-line arguments). The session working directory is mounted read-write unless it is `/`, `$HOME`, or a parent of a masked path (for bar widget and channel chats, the working directory is `$HOME`, so `--chdir` is used without making `$HOME` writable). Other files under `/` and `$HOME` remain readable, network access stays enabled unless `unshare_net = true` (keep `unshare_net = false` if `vault__exec` commands need to call external APIs), system sockets outside `/run/user` (such as `/run/dbus/system_bus_socket` or `/run/docker.sock`) remain reachable, and commands that need user session sockets (`wl-copy`, `notify-send`, `wpctl`, `systemctl --user`, `hyprctl`, `omakai`) will fail while `/run/user` is masked. Non-root `shell` and `vault__exec` runs always use `bash --noprofile --norc -c` with `BASH_ENV` cleared so login and startup profiles are not sourced.
 
