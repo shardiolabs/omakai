@@ -387,14 +387,14 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
-    /// Run `shell` tool commands inside Linux `bwrap` (bubblewrap): read-only `/`, private
-    /// `/tmp`, and writable `cwd` plus `rw_paths`. Off by default.
+    /// Run `shell` and `vault__exec` tool commands inside Linux `bwrap` (bubblewrap): read-only
+    /// `/`, private `/tmp`, and writable `cwd` plus `rw_paths`. Off by default.
     pub shell: bool,
-    /// Extra directories mounted read-write inside the `shell` sandbox.
+    /// Extra directories mounted read-write inside the shell sandbox.
     pub rw_paths: Vec<PathBuf>,
-    /// Extra directories mounted read-only inside the `shell` sandbox.
+    /// Extra directories mounted read-only inside the shell sandbox.
     pub ro_paths: Vec<PathBuf>,
-    /// Drop network access (`--unshare-net`) inside the `shell` sandbox.
+    /// Drop network access (`--unshare-net`) inside the shell sandbox.
     pub unshare_net: bool,
     /// Override path to the `bwrap` binary (defaults to searching `PATH`).
     pub bwrap_binary: Option<PathBuf>,

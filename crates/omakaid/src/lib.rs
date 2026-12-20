@@ -260,7 +260,12 @@ pub async fn build(config: Config) -> Result<Built> {
     if store.origin_was_added() {
         adopt_channel_sessions(&store);
     }
-    let vault = omakai_vault::VaultHost::with_vault_and_requester(&config, vault_store.clone(), Some(hub.clone()));
+    let vault = omakai_vault::VaultHost::with_vault_requester_and_sandbox(
+        &config,
+        vault_store.clone(),
+        Some(hub.clone()),
+        config.sandbox.clone(),
+    );
     if config.vault.enabled {
         let hub_for_secret = hub.clone();
         let vault_for_secret = vault_store.clone();

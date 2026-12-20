@@ -797,6 +797,8 @@ exit 2
     assert!(logged.contains("--ro-bind / /"), "{logged}");
     assert!(logged.contains("--tmpfs /tmp"), "{logged}");
     assert!(logged.contains("--unshare-net"), "{logged}");
+    assert!(logged.contains("--noprofile --norc -c echo sandboxed-ok"), "{logged}");
+    assert!(!logged.contains(" -lc "), "must not invoke login shell: {logged}");
     let bind_flag = format!("--bind {} {}", machine.dir.path().display(), machine.dir.path().display());
     assert!(logged.contains(&bind_flag), "{logged}");
     if std::path::Path::new("/run/user").is_dir() {

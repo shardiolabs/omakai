@@ -15,6 +15,11 @@ use tokio_util::sync::CancellationToken;
 /// starts with a short `PATH`).
 const OMARCHY_BIN_FALLBACKS: &[&str] = &["/usr/share/omarchy/bin", "~/.local/share/omarchy/bin"];
 
+/// Standard directories appended to `PATH` when missing so non-login shells
+/// (`bash --noprofile --norc -c`) still find user-local and system binaries without
+/// sourcing `~/.bash_profile` or `~/.profile`.
+const SHELL_PATH_FALLBACKS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
 /// The machine as the tools see it. Tests replace the directories; nothing here reads
 /// the graphical environment from the process, because the daemon is a systemd service.
 #[derive(Debug, Clone, Default)]
@@ -137,6 +142,18 @@ impl Env {
         let inherited: Vec<PathBuf> =
             std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         for dir in inherited {
+            if !path.contains(&dir) {
+                path.push(dir);
+            }
+        }
+        if let Some(home) = Self::home() {
+            let local_bin = home.join(".local/bin");
+            if local_bin.is_dir() && !path.contains(&local_bin) {
+                path.push(local_bin);
+            }
+        }
+        for fallback in SHELL_PATH_FALLBACKS {
+            let dir = PathBuf::from(fallback);
             if !path.contains(&dir) {
                 path.push(dir);
             }
@@ -469,6 +486,32 @@ pub fn wrap_bwrap(
         cmd.arg("--tmpfs").arg(mask);
     }
     cmd.arg("--").arg(program).args(args);
+    Ok(cmd)
+}
+
+/// Build a non-login, non-interactive `bash --noprofile --norc -c <command>` invocation,
+/// clearing `BASH_ENV` so profile and startup scripts never run implicitly, keeping an
+/// explicit usable `PATH`, and wrapping with `bwrap` when `sandbox.shell` is enabled.
+pub fn bash_command(
+    env: &Env,
+    sandbox: &omakai_core::config::SandboxConfig,
+    command: &str,
+    cwd: Option<&Path>,
+) -> Result<Command, String> {
+    let bash = env.find("bash").unwrap_or_else(|| PathBuf::from("/bin/bash"));
+    let cwd = cwd.filter(|d| d.is_dir());
+    let mut cmd = if sandbox.shell {
+        wrap_bwrap(env, sandbox, &bash, &["--noprofile", "--norc", "-c", command], cwd)?
+    } else {
+        let mut cmd = env.command(&bash);
+        cmd.args(["--noprofile", "--norc", "-c", command]);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd
+    };
+    // Non-interactive `bash -c` sources `$BASH_ENV` even with `--noprofile --norc`.
+    cmd.env_remove("BASH_ENV");
     Ok(cmd)
 }
 
@@ -836,5 +879,64 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(dead, "grandchild pid {pid} survived dropping run()");
+    }
+
+    #[test]
+    fn bash_command_uses_nonlogin_flags_removes_bash_env_and_keeps_usable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::default();
+        let sandbox = omakai_core::config::SandboxConfig::default();
+        let cmd = bash_command(&env, &sandbox, "echo hi", Some(dir.path())).unwrap();
+        let std_cmd = cmd.as_std();
+        let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--noprofile", "--norc", "-c", "echo hi"]);
+        assert!(!args.iter().any(|a| a == "-lc"), "must not use login shell: {args:?}");
+
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        assert!(envs.iter().any(|(k, v)| k == "BASH_ENV" && v.is_none()), "BASH_ENV must be removed: {envs:?}");
+        let path = envs
+            .iter()
+            .find_map(|(k, v)| (k == "PATH").then_some(v.as_deref()).flatten())
+            .expect("PATH must be explicitly set");
+        let parts: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert!(parts.contains(&PathBuf::from("/usr/bin")), "PATH missing /usr/bin: {path}");
+        assert!(parts.contains(&PathBuf::from("/bin")), "PATH missing /bin: {path}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_command_with_sandbox_wraps_nonlogin_bash_in_bwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("fake-bwrap");
+        omakai_testkit::write_executable(&fake_bwrap, "#!/bin/sh\nexit 0\n");
+
+        let env = Env::default();
+        let mut sandbox = omakai_core::config::SandboxConfig {
+            shell: true,
+            bwrap_binary: Some(fake_bwrap.clone()),
+            ..Default::default()
+        };
+
+        let cmd = bash_command(&env, &sandbox, "echo boxed", Some(dir.path())).unwrap();
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), fake_bwrap.as_os_str());
+        let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--die-with-parent"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--unshare-pid"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--unshare-net"), "network stays on by default: {args:?}");
+        let sep = args.iter().position(|a| a == "--").expect("bwrap separator `--`");
+        assert_eq!(&args[sep + 2..], ["--noprofile", "--norc", "-c", "echo boxed"]);
+        assert!(
+            std_cmd.get_envs().any(|(k, v)| k == "BASH_ENV" && v.is_none()),
+            "BASH_ENV must be removed even when sandboxed"
+        );
+
+        sandbox.unshare_net = true;
+        let cmd_no_net = bash_command(&env, &sandbox, "echo offline", Some(dir.path())).unwrap();
+        let args_no_net: Vec<String> = cmd_no_net.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args_no_net.iter().any(|a| a == "--unshare-net"), "{args_no_net:?}");
     }
 }

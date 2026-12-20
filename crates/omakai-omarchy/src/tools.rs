@@ -739,19 +739,9 @@ impl Tool for ShellTool {
         {
             return self.run_as_root(&action, ctx).await;
         }
-        let bash = self.env.find("bash").unwrap_or_else(|| "/bin/bash".into());
-        let cmd = if self.sandbox.shell {
-            match run::wrap_bwrap(&self.env, &self.sandbox, &bash, &["-lc", command], cwd_of(ctx)) {
-                Ok(cmd) => cmd,
-                Err(why) => return ToolOutput::error(why),
-            }
-        } else {
-            let mut cmd = self.env.command(&bash);
-            cmd.arg("-lc").arg(command);
-            if let Some(cwd) = cwd_of(ctx) {
-                cmd.current_dir(cwd);
-            }
-            cmd
+        let cmd = match run::bash_command(&self.env, &self.sandbox, command, cwd_of(ctx)) {
+            Ok(cmd) => cmd,
+            Err(why) => return ToolOutput::error(why),
         };
         let mut out = finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await);
         if names_root && out.is_error && out.content.contains("no new privileges") {
