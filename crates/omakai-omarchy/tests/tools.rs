@@ -563,6 +563,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "this Omarchy command can change the desktop or system".into(),
         always_ask: false,
+        once_only: false,
         site: None,
     }
 }
@@ -602,6 +603,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
         ),
         reason: "it runs a command with a secret injected from your vault".into(),
         always_ask: true,
+        once_only: true,
         site: None,
     };
     for (label, want) in [("Allow", None), ("Allow for session", None), ("Deny", Some(Decision::Deny))] {
@@ -626,7 +628,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
     let machine = Machine::new();
     machine.stub("omarchy-notification-send", NOTIFY_STUB);
     std::fs::write(machine.bin().join("click"), "Allow").unwrap();
-    let browser = Approval { tool: "browser__click".into(), always_ask: true, ..approval() };
+    let browser = Approval { tool: "browser__click".into(), always_ask: true, once_only: true, ..approval() };
     assert_eq!(omakai_omarchy::notify_approval_with(&browser, &machine.options(), Duration::from_millis(600)).await, None);
     let log = std::fs::read_to_string(machine.bin().join("notify.log")).unwrap();
     assert_eq!(log.lines().filter(|line| *line == "--action").count(), 1, "{log}");

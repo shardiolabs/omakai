@@ -634,7 +634,7 @@ impl omakai_browser::ApprovalProvider for DaemonApprovalProvider {
             .pending_approvals_for_channel(owner)
             .into_iter()
             .map(|a| {
-                let allow_always = !a.always_ask || a.site.is_some();
+                let allow_always = a.allows_always();
                 omakai_browser::LiveApproval {
                     id: a.id,
                     tool: a.tool,

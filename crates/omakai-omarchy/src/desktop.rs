@@ -161,8 +161,8 @@ pub(crate) async fn notify_approval_in(
     // toast, and is allowed where the whole command is shown.
     let announce_only = approval.always_ask;
     // Only claim "This one always asks." when `always_ask` is set and Always is not offered
-    // (site-scoped and computer__* approvals still offer Always in the chat/bar popup).
-    let offers_always = approval.site.is_some() || approval.tool.starts_with("computer__");
+    // (site-scoped, computer__*, and non-once_only approvals still offer Always in the chat/bar popup).
+    let offers_always = approval.allows_always() || approval.site.is_some() || approval.tool.starts_with("computer__");
     let (headline, body) = if announce_only {
         let body = if offers_always {
             "Answer it in the chat or the bar popup, where the whole command is shown.".to_string()

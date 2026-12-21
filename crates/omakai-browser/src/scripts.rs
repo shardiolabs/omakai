@@ -301,17 +301,6 @@ pub(crate) fn glide_pointer_js(
   const tx = clamp(rect.left + rect.width * 0.5 + aimX, 6, vw - 6);
   const ty = clamp(rect.top + rect.height * 0.5 + aimY, 6, vh - 6);
 
-  const prev = window.__omakaiPtr;
-  let sx;
-  let sy;
-  if (prev && Number.isFinite(prev.x) && Number.isFinite(prev.y)) {{
-    sx = clamp(prev.x, 6, vw - 6);
-    sy = clamp(prev.y, 6, vh - 6);
-  }} else {{
-    sx = tx > vw * 0.45 ? vw * 0.18 : vw * 0.82;
-    sy = ty > vh * 0.45 ? vh * 0.22 : vh * 0.78;
-  }}
-
   const SVG_NS = "http://www.w3.org/2000/svg";
   const HOST_ID = "__omakai_virtual_pointer";
   let host = document.getElementById(HOST_ID);
@@ -337,16 +326,27 @@ pub(crate) fn glide_pointer_js(
     host.appendChild(svg);
     document.documentElement.appendChild(host);
   }}
-  if (window.__omakaiPtrFade) {{
-    clearTimeout(window.__omakaiPtrFade);
-    window.__omakaiPtrFade = 0;
+  const prevX = host.dataset.x !== undefined ? Number(host.dataset.x) : NaN;
+  const prevY = host.dataset.y !== undefined ? Number(host.dataset.y) : NaN;
+  let sx;
+  let sy;
+  if (Number.isFinite(prevX) && Number.isFinite(prevY)) {{
+    sx = clamp(prevX, 6, vw - 6);
+    sy = clamp(prevY, 6, vh - 6);
+  }} else {{
+    sx = tx > vw * 0.45 ? vw * 0.18 : vw * 0.82;
+    sy = ty > vh * 0.45 ? vh * 0.22 : vh * 0.78;
   }}
+  const myGen = String((Number(host.dataset.fadeGen) || 0) + 1);
+  host.dataset.fadeGen = myGen;
   host.style.opacity = "1";
 
   const dx = tx - sx;
   const dy = ty - sy;
   const dist = Math.hypot(dx, dy);
   const setPos = (x, y, scale) => {{
+    host.dataset.x = String(x);
+    host.dataset.y = String(y);
     host.style.transform = "translate3d(" + (x - 2).toFixed(2) + "px," + (y - 1).toFixed(2) + "px,0) scale(" + scale + ")";
   }};
   setPos(sx, sy, 1);
@@ -387,7 +387,6 @@ pub(crate) fn glide_pointer_js(
   }}
 
   setPos(tx, ty, 1);
-  window.__omakaiPtr = {{ x: tx, y: ty }};
 
   // Human landing settle pause before pressing.
   await sleep(75);
@@ -411,8 +410,10 @@ pub(crate) fn glide_pointer_js(
     setTimeout(() => {{ try {{ ring.remove(); }} catch (_) {{}} }}, 260);
   }}
 
-  window.__omakaiPtrFade = setTimeout(() => {{
-    try {{ host.style.opacity = "0"; }} catch (_) {{}}
+  setTimeout(() => {{
+    try {{
+      if (host.dataset.fadeGen === myGen) host.style.opacity = "0";
+    }} catch (_) {{}}
   }}, 950);
 
   return {{ ok: true, x: tx, y: ty }};
@@ -500,10 +501,6 @@ pub(crate) fn humanized_search_js(selector: &str, query: &str) -> String {
   const tx = clamp(rect.left + Math.min(rect.width * 0.35, 110), 8, vw - 8);
   const ty = clamp(rect.top + rect.height * 0.5, 8, vh - 8);
 
-  const prev = window.__omakaiPtr;
-  const sx = (prev && Number.isFinite(prev.x)) ? clamp(prev.x, 8, vw - 8) : vw * 0.22;
-  const sy = (prev && Number.isFinite(prev.y)) ? clamp(prev.y, 8, vh - 8) : vh * 0.72;
-
   const SVG_NS = "http://www.w3.org/2000/svg";
   const HOST_ID = "__omakai_virtual_pointer";
   let host = document.getElementById(HOST_ID);
@@ -529,13 +526,17 @@ pub(crate) fn humanized_search_js(selector: &str, query: &str) -> String {
     host.appendChild(svg);
     document.documentElement.appendChild(host);
   }}
-  if (window.__omakaiPtrFade) {{
-    clearTimeout(window.__omakaiPtrFade);
-    window.__omakaiPtrFade = 0;
-  }}
+  const prevX = host.dataset.x !== undefined ? Number(host.dataset.x) : NaN;
+  const prevY = host.dataset.y !== undefined ? Number(host.dataset.y) : NaN;
+  const sx = Number.isFinite(prevX) ? clamp(prevX, 8, vw - 8) : vw * 0.22;
+  const sy = Number.isFinite(prevY) ? clamp(prevY, 8, vh - 8) : vh * 0.72;
+  const myGen = String((Number(host.dataset.fadeGen) || 0) + 1);
+  host.dataset.fadeGen = myGen;
   host.style.opacity = "1";
 
   const setPos = (x, y, scale) => {{
+    host.dataset.x = String(x);
+    host.dataset.y = String(y);
     host.style.transform = "translate3d(" + (x - 2).toFixed(2) + "px," + (y - 1).toFixed(2) + "px,0) scale(" + scale + ")";
   }};
   setPos(sx, sy, 1);
@@ -567,7 +568,6 @@ pub(crate) fn humanized_search_js(selector: &str, query: &str) -> String {
     }}
   }}
   setPos(tx, ty, 1);
-  window.__omakaiPtr = {{ x: tx, y: ty }};
   await sleep(65);
 
   // Click into the search box with press scale + ripple.
@@ -1604,5 +1604,19 @@ if (typeof URL === "undefined") {
         assert_eq!(res["noForm"]["out"]["ok"], true, "{:?}", res["noForm"]);
         assert_eq!(res["noForm"]["out"]["submitted"], false, "Enter outside a form is not a submit");
         assert_eq!(res["noForm"]["out"]["enterSent"], true);
+    }
+
+    #[test]
+    fn humanized_pointer_persists_coords_and_fade_gen_on_dom_dataset_not_window() {
+        let glide = glide_pointer_js(Some(1), None, None, true);
+        let search = humanized_search_js("input[name=\"q\"]", "omarchy");
+        for (label, js) in [("glide", &glide), ("search", &search)] {
+            assert!(!js.contains("window.__omakaiPtr"), "{label} must not store state on isolated-world window");
+            assert!(!js.contains("__omakaiPtrFade"), "{label} must not store fade timer on isolated-world window");
+            assert!(js.contains("host.dataset.x"), "{label} must persist x coordinate in DOM dataset");
+            assert!(js.contains("host.dataset.y"), "{label} must persist y coordinate in DOM dataset");
+            assert!(js.contains("host.dataset.fadeGen"), "{label} must use monotonic fadeGen in DOM dataset");
+        }
+        assert!(glide.contains("host.dataset.fadeGen === myGen"), "fade timer must check generation before hiding");
     }
 }

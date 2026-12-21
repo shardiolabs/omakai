@@ -263,7 +263,7 @@ fn read_hidden_line(prompt: &str) -> String {
 }
 
 fn allows_always(approval: &Approval) -> bool {
-    !approval.always_ask || approval.site.is_some()
+    approval.allows_always()
 }
 
 fn parse_answer(line: &str, once_only: bool) -> Option<Decision> {

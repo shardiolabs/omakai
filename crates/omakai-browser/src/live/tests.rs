@@ -224,9 +224,20 @@ async fn control_is_asked_for_held_by_one_chat_and_given_back() {
 
     // Looking is not controlling.
     assert_eq!(live.post(&format!("{phone}/input"), click.clone()).await, 409);
-    // A body that does not say what is wanted changes nothing.
+    // A body that does not say what is wanted changes nothing; non-JSON media type is 415.
     assert_eq!(live.post(&format!("{phone}/control"), json!({})).await, 400);
-    assert_eq!(live.http.post(format!("{phone}/control")).body("active=true").send().await.unwrap().status(), 400);
+    assert_eq!(live.http.post(format!("{phone}/control")).body("active=true").send().await.unwrap().status(), 415);
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/control"))
+            .header("Content-Type", "application/json")
+            .body("active=true")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert!(!live.cdp.is_taken_over());
 
     assert_eq!(live.post(&format!("{phone}/control"), json!({ "active": true })).await, 200);
@@ -1470,5 +1481,39 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
     assert_eq!(ended_api.status(), 403);
     assert_eq!(ended_api.headers().get("content-type").unwrap().to_str().unwrap(), "text/plain");
 
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_viewer_posts_require_json_content_type() {
+    let live = start();
+    let (cancel, url) = live.turn("phone", true);
+    for route in ["mode", "approve", "control", "input", "stop"] {
+        let endpoint = format!("{url}/{route}");
+        // Missing Content-Type -> 415
+        let res = live.http.post(&endpoint).body("{}").send().await.unwrap();
+        assert_eq!(res.status(), 415, "missing Content-Type on /{route}");
+        // Form Content-Type -> 415
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("mode=yolo")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "form Content-Type on /{route}");
+        // text/plain Content-Type -> 415
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "text/plain Content-Type on /{route}");
+    }
+    assert!(!cancel.is_cancelled(), "rejected /stop without JSON Content-Type must not cancel turn");
     live.server.shutdown().await;
 }

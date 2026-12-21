@@ -1063,6 +1063,17 @@ where
         let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
         return;
     }
+    if post && matches!(sub, "mode" | "approve" | "control" | "input" | "stop") && !is_json(&request) {
+        let _ = write_response(
+            &mut stream,
+            "415 Unsupported Media Type",
+            "text/plain",
+            &[],
+            b"expected application/json",
+        )
+        .await;
+        return;
+    }
     shared.touch(&access.owner);
 
     match (post, sub) {
@@ -1461,8 +1472,18 @@ async fn handle_mode_post<S: AsyncWrite + Unpin>(
         return;
     };
     match provider.set_approval_mode(owner, true, wanted) {
-        Ok(mode) => respond_json(stream, "200 OK", json!({ "ok": true, "mode": mode })).await,
-        Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
+        Ok(mode) => {
+            shared.broadcast_meta();
+            respond_json(stream, "200 OK", json!({ "ok": true, "mode": mode })).await;
+        }
+        Err(e) => {
+            let status = if e.to_ascii_lowercase().contains("read-only") {
+                "403 Forbidden"
+            } else {
+                "400 Bad Request"
+            };
+            respond_json(stream, status, json!({ "error": e })).await;
+        }
     }
 }
 

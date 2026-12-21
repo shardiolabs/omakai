@@ -1001,8 +1001,9 @@ impl Agent {
                 let tainted = self.deps.config.approvals.ask_after_untrusted && turn.is_tainted();
                 let force_ask = hard_ask || tainted;
                 if let Some(unattended) = turn.unattended {
-                    // `always_ask` tools and interactive desktop control can never run unattended — even in a pretend run.
-                    if decision.always_ask || is_computer {
+                    // `always_ask` tools, Omakai self-control/config paths, and interactive desktop
+                    // control can never run unattended — even in a pretend run.
+                    if decision.always_ask || names_omakai || is_computer {
                         tracing::info!(tool = name, summary = %decision.summary, "refused: always_ask tool cannot run unattended");
                         return done(ToolOutput::error(format!(
                             "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
@@ -1172,6 +1173,11 @@ impl Agent {
                             },
                             None => None,
                         };
+                        let once_only = if is_computer {
+                            hard_ask
+                        } else {
+                            force_ask && decision.site.is_none()
+                        };
                         let approval = Approval {
                             id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
                             session: turn.approval_session().to_string(),
@@ -1191,6 +1197,7 @@ impl Agent {
                                     || decision.site.is_some()
                                     || matches!(turn.asking, Some(Asking::Ask | Asking::Auto))
                             },
+                            once_only,
                             site: decision.site.clone(),
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;

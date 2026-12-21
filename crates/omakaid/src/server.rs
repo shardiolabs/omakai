@@ -279,7 +279,7 @@ impl Daemon {
         self.shutdown_token.clone()
     }
 
-    pub(crate) fn channels(&self) -> Option<Arc<omakai_channels::Manager>> {
+    pub fn channels(&self) -> Option<Arc<omakai_channels::Manager>> {
         self.channels.get().cloned()
     }
 
@@ -663,33 +663,35 @@ impl Daemon {
         }
     }
 
-    /// Effective approval mode for a channel web view (`/s/<token>`), checking the channel's
-    /// configured mode when present and falling back to the daemon's runtime mode.
-    fn effective_web_mode(&self, channel: Option<&str>) -> omakai_proto::ApprovalMode {
-        if let Some(ch) = channel {
-            let ch_path = omakai_proto::paths::config_dir().join("channels").join(format!("{ch}.toml"));
-            if let Ok(file) = omakai_channels::store::load(&ch_path) {
-                if file.yolo() {
-                    return omakai_proto::ApprovalMode::Yolo;
-                }
-                if file.auto() {
-                    return omakai_proto::ApprovalMode::Auto;
-                }
-            }
-        }
-        self.parts.hub.approval_mode()
-    }
-
     /// Current effective approval mode string for `/s/<token>`.
+    /// For a channel, reports that channel's own disk/live mode (returning `"read-only"` if
+    /// locked down) without conflating it with the global desktop `Hub` mode.
     pub fn web_approval_mode(&self, channel: &str, may_control: bool) -> String {
         if !may_control {
             return "read-only".into();
         }
-        self.effective_web_mode(Some(channel)).as_str().into()
+        if let Some(mgr) = self.channels.get()
+            && let Some(mode) = mgr.channel_approvals(channel)
+        {
+            return mode;
+        }
+        let ch_path = omakai_channels::store::dir().join(format!("{channel}.toml"));
+        if let Ok(file) = omakai_channels::store::load(&ch_path) {
+            if file.read_only() {
+                return "read-only".into();
+            }
+            return file.approvals;
+        }
+        self.parts.hub.approval_mode().as_str().into()
     }
 
     /// Switch approval mode (`ask`, `auto`, or `yolo`) from `/s/<token>` without editing
-    /// `config.toml`. Read-only channels stay read-only.
+    /// `config.toml`.
+    /// - When `channel` is `Some(ch)`: validates `channels/<ch>.toml` first (rejecting if
+    ///   `read_only`), updates ONLY that channel's file and live runner in-place (never
+    ///   mutating the global desktop `Hub` mode, never restarting the channel runner, never
+    ///   aborting active turns or killing `/s/<token>`).
+    /// - When `channel` is `None` (desktop): updates global `Hub` approval mode.
     pub fn set_web_approval_mode(
         &self,
         channel: Option<&str>,
@@ -705,24 +707,34 @@ impl Daemon {
         let Some(next) = omakai_proto::ApprovalMode::parse(raw) else {
             return Err(format!("Unknown mode `{raw}`. Use ask, auto, or yolo."));
         };
-        if let Err(e) = self.parts.hub.set_mode(next) {
-            return Err(format!("Could not save approval mode: {e}"));
-        }
-        if let Some(ch) = channel {
-            let ch_dir = omakai_proto::paths::config_dir().join("channels");
-            let ch_path = ch_dir.join(format!("{ch}.toml"));
-            if let Ok(mut file) = omakai_channels::store::load(&ch_path)
-                && !file.read_only()
-            {
-                file.approvals = next.as_str().into();
-                if omakai_channels::store::save(&ch_dir, ch, &file).is_ok()
-                    && let Some(mgr) = self.channels.get()
-                {
-                    mgr.reload();
+        match channel {
+            Some(ch) => {
+                if let Some(mgr) = self.channels.get() {
+                    mgr.set_channel_approvals(ch, next)
+                } else {
+                    let ch_dir = omakai_channels::store::dir();
+                    let ch_path = ch_dir.join(format!("{ch}.toml"));
+                    let mut file = omakai_channels::store::load(&ch_path)
+                        .map_err(|e| format!("Could not load channel `{ch}`: {e:#}"))?;
+                    if file.read_only() {
+                        return Err(format!(
+                            "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                        ));
+                    }
+                    file.approvals = next.as_str().into();
+                    omakai_channels::store::save(&ch_dir, ch, &file)
+                        .map_err(|e| format!("Could not save channel `{ch}`: {e:#}"))?;
+                    Ok(next)
                 }
             }
+            None => {
+                self.parts
+                    .hub
+                    .set_mode(next)
+                    .map_err(|e| format!("Could not save approval mode: {e}"))?;
+                Ok(next)
+            }
         }
-        Ok(next)
     }
 
     /// Run a turn. `origin` is where it came from, as the caller inside the daemon knows

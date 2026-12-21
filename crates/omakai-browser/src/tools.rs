@@ -1990,22 +1990,27 @@ fn extract_humanized_search(raw: &str) -> Option<HumanizedSearch> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
+    if url.fragment().is_some() {
+        return None;
+    }
     let host = url.host_str()?.to_ascii_lowercase();
     let path = url.path();
     let mut query: Option<String> = None;
-    let mut has_specialized_tab = false;
     for (k, v) in url.query_pairs() {
         if k == "q" {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() && trimmed.chars().count() <= 200 {
-                query = Some(trimmed.to_string());
+            if query.is_some() {
+                return None;
             }
-        } else if matches!(k.as_ref(), "tbm" | "udm" | "iax" | "iaxm") {
-            has_specialized_tab = true;
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                return None;
+            }
+            query = Some(trimmed.to_string());
+        } else {
+            // Skip humanized homepage typing whenever extra query params exist (e.g. `tbs=qdr:d`,
+            // `hl`, `lr`, `safe`, `tbm`, `udm`) so search filters are never silently dropped.
+            return None;
         }
-    }
-    if has_specialized_tab {
-        return None;
     }
     let query = query?;
     match (host.as_str(), path) {
@@ -2054,6 +2059,12 @@ mod humanized_search_tests {
         assert_eq!(ddg.query, "omarchy record");
 
         assert!(extract_humanized_search("https://www.google.com/search?q=cats&tbm=isch").is_none());
+        assert!(extract_humanized_search("https://www.google.com/search?q=rust&tbs=qdr:d").is_none());
+        assert!(extract_humanized_search("https://www.google.com/search?q=rust&hl=pt-BR").is_none());
+        assert!(extract_humanized_search("https://www.google.com/search?q=rust&lr=lang_en").is_none());
+        assert!(extract_humanized_search("https://www.google.com/search?q=rust&safe=active").is_none());
+        assert!(extract_humanized_search("https://duckduckgo.com/?q=rust&df=w").is_none());
+        assert!(extract_humanized_search("https://www.google.com/search?q=rust#top").is_none());
         assert!(extract_humanized_search("https://x.com/dhh/status/123").is_none());
         assert!(extract_humanized_search("https://www.google.com/").is_none());
     }

@@ -2023,11 +2023,13 @@ impl App {
             n => format!("  (+{n} more)"),
         };
         // A question about a web site can be answered for good; any other question that
-        // always asks is for this once.
-        let choices = match (&approval.site, approval.always_ask) {
-            (Some(_), _) => "[y]es  [s] always  [n]o",
-            (None, true) => "[y]es (once)  [n]o",
-            (None, false) => "[y]es  [s]ession  [n]o",
+        // is once-only is for this once.
+        let choices = if approval.site.is_some() {
+            "[y]es  [s] always  [n]o"
+        } else if !approval.allows_always() {
+            "[y]es (once)  [n]o"
+        } else {
+            "[y]es  [s]ession  [n]o"
         };
         let keys = if self.input.is_empty() {
             format!("{choices}{more}")
@@ -2072,7 +2074,7 @@ fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
 
 /// Whether an inline approval supports "Allow always" (`Decision::AllowSession`).
 fn approval_allows_always(approval: &Approval) -> bool {
-    !approval.always_ask || approval.site.is_some()
+    approval.allows_always()
 }
 
 fn from_transcript(entry: TranscriptEntry) -> Entry {
@@ -2130,7 +2132,7 @@ mod tests {
     }
 
     fn approval(id: &str) -> Approval {
-        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, site: None }
+        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, once_only: false, site: None }
     }
 
     /// An app with a turn in flight; returns the turn's request id.
@@ -2792,7 +2794,7 @@ mod tests {
     fn a_letter_typed_ahead_never_answers_an_approval() {
         let mut app = App::new(false, None);
         app.input = "ye".into();
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, site: None };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
@@ -2999,6 +3001,7 @@ mod tests {
             summary: "vault exec [github -> $GITHUB_TOKEN] curl ...".into(),
             reason: "injects secret".into(),
             always_ask: true,
+            once_only: true,
             site: None,
         };
         event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });

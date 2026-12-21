@@ -263,7 +263,7 @@ impl Hub {
     }
 
     /// Answer a pending approval only if it belongs to `channel`. Refuses `AllowSession` when
-    /// the approval is once-only (`always_ask && site.is_none()`).
+    /// the approval is once-only (`!approval.allows_always()`).
     pub fn resolve_for_channel(&self, channel: &str, approval_id: &str, decision: Decision) -> Result<(), String> {
         let pending = {
             let mut inner = self.lock();
@@ -274,7 +274,7 @@ impl Hub {
             if !owner_matches {
                 return Err("approval does not belong to this channel".into());
             }
-            if decision == Decision::AllowSession && existing.approval.always_ask && existing.approval.site.is_none() {
+            if decision == Decision::AllowSession && !existing.approval.allows_always() {
                 return Err("this action always asks and cannot be allowed always".into());
             }
             let p = inner.pending.remove(approval_id);
@@ -544,6 +544,7 @@ mod tests {
             summary: "echo hi".into(),
             reason: "runs a command".into(),
             always_ask: true,
+            once_only: false,
             site: None,
         }
     }
@@ -659,22 +660,34 @@ mod tests {
 
         let mut tg_ap = approval("ap-tg", "tg-s");
         tg_ap.always_ask = true;
+        tg_ap.once_only = false;
         tg_ap.site = Some("example.com".into());
 
+        // Ordinary non-site channel approval: `always_ask = true` (guards desktop yolo/toast)
+        // while `once_only = false` so "Always" (`AllowSession`) is offered and accepted.
+        let mut tg_shell_ap = approval("ap-tg-shell", "tg-s");
+        tg_shell_ap.always_ask = true;
+        tg_shell_ap.once_only = false;
+        tg_shell_ap.site = None;
+
+        // Genuine `force_ask` channel approval: `once_only = true`, refuses `AllowSession`.
         let mut wa_ap = approval("ap-wa", "wa-s");
         wa_ap.always_ask = true;
+        wa_ap.once_only = true;
 
         let desk_ap = approval("ap-desk", "desk-s");
 
         let h1 = hub.clone();
         let tg_wait = tokio::spawn(async move { h1.request(tg_ap).await });
+        let h1b = hub.clone();
+        let tg_shell_wait = tokio::spawn(async move { h1b.request(tg_shell_ap).await });
         let h2 = hub.clone();
         let wa_wait = tokio::spawn(async move { h2.request(wa_ap).await });
         let h3 = hub.clone();
         let desk_wait = tokio::spawn(async move { h3.request(desk_ap).await });
 
         for _ in 0..50 {
-            if hub.pending_approvals_for_channel("telegram").len() == 1
+            if hub.pending_approvals_for_channel("telegram").len() == 2
                 && hub.pending_approvals_for_channel("whatsapp").len() == 1
             {
                 break;
@@ -683,8 +696,7 @@ mod tests {
         }
 
         // Each channel sees only its own pending approvals.
-        assert_eq!(hub.pending_approvals_for_channel("telegram").len(), 1);
-        assert_eq!(hub.pending_approvals_for_channel("telegram")[0].id, "ap-tg");
+        assert_eq!(hub.pending_approvals_for_channel("telegram").len(), 2);
         assert_eq!(hub.pending_approvals_for_channel("whatsapp").len(), 1);
         assert_eq!(hub.pending_approvals_for_channel("whatsapp")[0].id, "ap-wa");
 
@@ -692,8 +704,12 @@ mod tests {
         assert!(hub.resolve_for_channel("telegram", "ap-wa", Decision::Allow).is_err());
         assert!(hub.resolve_for_channel("telegram", "ap-desk", Decision::Allow).is_err());
 
-        // Once-only approval refuses AllowSession.
+        // Genuine force_ask (`once_only = true`) channel approval refuses AllowSession.
         assert!(hub.resolve_for_channel("whatsapp", "ap-wa", Decision::AllowSession).is_err());
+
+        // Ordinary non-site channel approval (`always_ask = true, once_only = false`) accepts AllowSession!
+        assert!(hub.resolve_for_channel("telegram", "ap-tg-shell", Decision::AllowSession).is_ok());
+        assert_eq!(tg_shell_wait.await.unwrap(), Decision::AllowSession);
 
         // Site approval accepts AllowSession; once-only accepts Deny.
         assert!(hub.resolve_for_channel("telegram", "ap-tg", Decision::AllowSession).is_ok());

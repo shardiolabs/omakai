@@ -7,7 +7,7 @@ use omakai_core::CancellationToken;
 use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
@@ -19,6 +19,9 @@ pub struct Live {
     pub detail: Option<String>,
     pub messages: u64,
 }
+
+/// Callback that persists a channel's updated approval mode (`ask`, `auto`, or `yolo`).
+pub type OnModeFn = Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>;
 
 pub struct Runner {
     pub name: String,
@@ -37,9 +40,12 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
+    /// Shared live approval mode handle owned by `Manager`, so `/mode` in chat and `/s/<token>`
+    /// web mode switches stay in sync in-place without restarting the runner.
+    pub live_mode: Option<Arc<RwLock<ApprovalMode>>>,
     /// Writes the updated approval mode (`ask`, `auto`, or `yolo`) to the channel's file when
     /// `/mode <mode>` is sent in a writable chat. Read-only channels are never changed here.
-    pub on_mode: Option<Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>>,
+    pub on_mode: Option<OnModeFn>,
 }
 
 /// One queued message (text and optional attached images) waiting for the current turn to end.
@@ -270,10 +276,13 @@ impl Runner {
         Ok(())
     }
 
-    /// How this channel asks now: as set by `/mode` in chat, or as its file says.
-    /// Every turn start reads it here, so one started from the queue asks the same way.
+    /// How this channel asks now: from the live shared handle (when managed), `/mode` in
+    /// chat, or as its file said at start. Every turn start reads it here, so one started
+    /// from the queue or after a `/s/<token>` switch asks the same way.
     fn mode(&self, conv: &Conversation) -> ApprovalMode {
-        if let Some(m) = conv.mode_override {
+        if let Some(live) = &self.live_mode {
+            *live.read().unwrap_or_else(|p| p.into_inner())
+        } else if let Some(m) = conv.mode_override {
             m
         } else if self.yolo {
             ApprovalMode::Yolo
@@ -325,7 +334,11 @@ impl Runner {
                 next.as_str()
             );
         }
-        conv.mode_override = Some(next);
+        if let Some(live) = &self.live_mode {
+            *live.write().unwrap_or_else(|p| p.into_inner()) = next;
+        } else {
+            conv.mode_override = Some(next);
+        }
         // A fresh conversation, as `/new` makes one: nothing allowed under the previous
         // mode carries over.
         self.host.revoke_artifact_links(&self.name);
@@ -368,6 +381,15 @@ impl Runner {
                 && let Some(approval) = &running.asking
                 && approval.id == cb_id
             {
+                if decision == Decision::AllowSession && !approval.allows_always() {
+                    let _ = self
+                        .say(&format!(
+                            "Waiting for your answer about `{}`. This action always asks; reply yes or no.",
+                            approval.summary
+                        ))
+                        .await;
+                    return;
+                }
                 if !self.host.answer(&approval.id, decision) {
                     let _ = self.say("That question was already answered or timed out.").await;
                 }
@@ -399,7 +421,7 @@ impl Runner {
             if let Some(approval) = &running.asking {
                 let decision = match word {
                     "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
-                    "always" => Some(Decision::AllowSession),
+                    "always" if approval.allows_always() => Some(Decision::AllowSession),
                     "no" | "n" | "deny" => Some(Decision::Deny),
                     _ => None,
                 };
@@ -420,8 +442,7 @@ impl Runner {
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
-                        let once_only = approval.always_ask && approval.site.is_none();
-                        let hint = if once_only { "Reply yes or no." } else { "Reply yes, always, or no." };
+                        let hint = if approval.allows_always() { "Reply yes, always, or no." } else { "Reply yes or no." };
                         let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
@@ -793,7 +814,7 @@ impl Runner {
                         "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
                         approval.summary
                     ),
-                    None if approval.always_ask => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None if !approval.allows_always() => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
                     None => format!(
                         "Allow this?\n`{}`\n{}\nReply yes, always (for this chat), or no.",
                         approval.summary, approval.reason

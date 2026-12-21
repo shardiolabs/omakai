@@ -481,7 +481,9 @@ function showApproval(item) {
   currentApprovalId = item.id;
   const summary = item.summary || item.tool || "Action awaiting approval";
   apSummary.textContent = item.reason ? (summary + "\n" + item.reason) : summary;
-  const canAlways = item.allow_always === true || !item.always_ask || Boolean(item.site);
+  const canAlways = typeof item.allow_always === "boolean"
+    ? item.allow_always
+    : (typeof item.once_only === "boolean" ? !item.once_only : (!item.always_ask || Boolean(item.site)));
   if (changed) closeApprovalMenu();
   apMore.hidden = !canAlways;
   apSplit.classList.toggle("has-more", canAlways);

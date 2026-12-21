@@ -542,6 +542,7 @@ BarWidget {
   function approvalAllowsAlways(item) {
     if (!item) return false
     if (item.site) return true
+    if (typeof item.once_only === "boolean") return !item.once_only
     return !item.always_ask
   }
 
