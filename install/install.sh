@@ -822,23 +822,47 @@ hypr_block_lines() {
   ' "$1"
 }
 
+# What the emergency stop binding runs: omakai by its full path, as the unit's
+# ExecStart names omakaid. Hyprland runs a binding with the PATH it was started
+# with, which often has no ~/.local/bin, and the stop must work all the same.
+# A path that would need quoting inside the binding is not written there: the
+# plain name is used, as before.
+stop_command() {
+  local bin=""
+  if [[ $SOURCE != "aur" && -x $BIN_DIR/omakai ]]; then
+    bin="$BIN_DIR/omakai"
+  elif [[ -x /usr/bin/omakai ]]; then
+    bin="/usr/bin/omakai"
+  elif [[ -x $BIN_DIR/omakai ]]; then
+    bin="$BIN_DIR/omakai"
+  fi
+  if [[ $bin =~ ^/[A-Za-z0-9_./+@-]+$ ]]; then
+    printf '%s stop\n' "$bin"
+  else
+    printf 'omakai stop\n'
+  fi
+}
+
 # One binding line in the format matching target ("--" for bindings.lua, "#" for bindings.conf).
 hypr_binding_line() {
-  local comment="$1" kind="$2"
+  local comment="$1" kind="$2" line stop
+  stop=$(stop_command)
   if [[ $comment == "--" ]]; then
     case "$kind" in
     chat)
       if [[ -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
-        grep -F -- '@KEYS@' "$ASSETS/install/hypr-bindings.lua" | sed "s/@KEYS@/$KEYS/"
+        # The quote keeps this to the binding: the file's own comment names @KEYS@ too.
+        grep -F -- '"@KEYS@"' "$ASSETS/install/hypr-bindings.lua" | sed "s/@KEYS@/$KEYS/"
       else
         printf 'pcall(function() o.bind("%s", "Omakai", "omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai") end)\n' "$KEYS"
       fi
       ;;
     stop)
       if [[ -n $ASSETS && -f $ASSETS/install/hypr-bindings.lua ]]; then
-        grep -F -- '"omakai stop"' "$ASSETS/install/hypr-bindings.lua"
+        line=$(grep -F -- '"@OMAKAI@ stop"' "$ASSETS/install/hypr-bindings.lua")
+        printf '%s\n' "${line//@OMAKAI@ stop/$stop}"
       else
-        printf 'pcall(function() o.bind("%s", "Omakai emergency stop", "omakai stop") end)\n' "$STOP_KEYS"
+        printf 'pcall(function() o.bind("%s", "Omakai emergency stop", "%s") end)\n' "$STOP_KEYS" "$stop"
       fi
       ;;
     capsule)
@@ -852,7 +876,7 @@ hypr_binding_line() {
   else
     case "$kind" in
     chat) hypr_conf_bind "$KEYS" "Omakai" "omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai" ;;
-    stop) hypr_conf_bind "$STOP_KEYS" "Omakai emergency stop" "omakai stop" ;;
+    stop) hypr_conf_bind "$STOP_KEYS" "Omakai emergency stop" "$stop" ;;
     capsule) hypr_conf_bind "$CAPSULE_KEYS" "Omakai capsule" "omarchy-shell omakai capsule" ;;
     esac
   fi
@@ -861,7 +885,8 @@ hypr_binding_line() {
 step_keybinding() {
   say "Window rule and keybinding"
 
-  local target="" comment="" next
+  local target="" comment="" next stop_cmd
+  stop_cmd=$(stop_command)
   if [[ -f $HYPR_LUA ]]; then
     target="$HYPR_LUA"
     comment="--"
@@ -880,9 +905,10 @@ step_keybinding() {
   if has_block "$target"; then
     # Bring Omakai's own window rules and default emergency-stop / capsule bindings up
     # to date inside the marker block, while keeping the user's chat binding and any
-    # custom stop or capsule keys untouched.
+    # custom stop or capsule keys untouched. A stop binding that runs plain "omakai"
+    # (what earlier installers wrote) keeps its keys and gets the full path.
     local block have_rules="" want_rules="" update_rules=0
-    local has_old_stop=0 has_stop=0 stop_action="keep" stop_line=""
+    local has_old_stop=0 has_stop=0 has_plain_stop=0 stop_action="keep" stop_line=""
     local has_old_capsule=0 has_capsule=0 capsule_action="keep" capsule_line=""
     block=$(hypr_block_lines "$target")
 
@@ -894,16 +920,20 @@ step_keybinding() {
       fi
     fi
 
+    # Read from a here-string, not a pipe: with pipefail a grep -q that stops
+    # reading early could fail the pipe and a binding that is there would be missed.
     if [[ $comment == "--" ]]; then
-      printf '%s\n' "$block" | grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*ESCAPE".*"omakai stop"' && has_old_stop=1
-      printf '%s\n' "$block" | grep -qF -- '"omakai stop"' && has_stop=1
-      printf '%s\n' "$block" | grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*SHIFT[[:space:]]*\+[[:space:]]*SPACE".*"omarchy-shell omakai capsule"' && has_old_capsule=1
-      printf '%s\n' "$block" | grep -qF -- '"omarchy-shell omakai capsule"' && has_capsule=1
+      grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*ESCAPE".*["/]omakai stop"' <<<"$block" && has_old_stop=1
+      grep -Eq '["/]omakai stop"' <<<"$block" && has_stop=1
+      grep -qF -- '"omakai stop"' <<<"$block" && has_plain_stop=1
+      grep -Eq 'o\.bind\("SUPER[[:space:]]*\+[[:space:]]*SHIFT[[:space:]]*\+[[:space:]]*SPACE".*"omarchy-shell omakai capsule"' <<<"$block" && has_old_capsule=1
+      grep -qF -- '"omarchy-shell omakai capsule"' <<<"$block" && has_capsule=1
     else
-      printf '%s\n' "$block" | grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]*,[[:space:]]*ESCAPE[[:space:]]*,.*omakai stop' && has_old_stop=1
-      printf '%s\n' "$block" | grep -Eq 'omakai stop([[:space:]]|$)' && has_stop=1
-      printf '%s\n' "$block" | grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]+SHIFT[[:space:]]*,[[:space:]]*SPACE[[:space:]]*,.*omarchy-shell omakai capsule' && has_old_capsule=1
-      printf '%s\n' "$block" | grep -Eq 'omarchy-shell omakai capsule([[:space:]]|$)' && has_capsule=1
+      grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]*,[[:space:]]*ESCAPE[[:space:]]*,.*omakai stop' <<<"$block" && has_old_stop=1
+      grep -Eq 'omakai stop([[:space:]]|$)' <<<"$block" && has_stop=1
+      grep -Eq 'exec,[[:space:]]*omakai stop[[:space:]]*$' <<<"$block" && has_plain_stop=1
+      grep -Eq '^[[:space:]]*bindd?[[:space:]]*=[[:space:]]*SUPER[[:space:]]+SHIFT[[:space:]]*,[[:space:]]*SPACE[[:space:]]*,.*omarchy-shell omakai capsule' <<<"$block" && has_old_capsule=1
+      grep -Eq 'omarchy-shell omakai capsule([[:space:]]|$)' <<<"$block" && has_capsule=1
     fi
 
     if ((has_old_stop)); then
@@ -912,17 +942,19 @@ step_keybinding() {
       else
         stop_action="remove"
         if ! checking && [[ $BIND == "yes" ]]; then
-          warn "$STOP_KEYS is already bound, so the old colliding SUPER + ESCAPE stop binding was removed from $target. Bind a key yourself to: omakai stop"
+          warn "$STOP_KEYS is already bound, so the old colliding SUPER + ESCAPE stop binding was removed from $target. Bind a key yourself to: $stop_cmd"
         fi
       fi
     elif ((!has_stop)) && [[ $BIND == "yes" ]]; then
       if keys_taken "$STOP_KEYS"; then
         if ! checking; then
-          warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added to $target. Bind a key yourself to: omakai stop"
+          warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added to $target. Bind a key yourself to: $stop_cmd"
         fi
       else
         stop_action="append"
       fi
+    elif ((has_plain_stop)) && [[ $stop_cmd != "omakai stop" ]]; then
+      stop_action="repath"
     fi
 
     if ((has_old_capsule)); then
@@ -953,6 +985,9 @@ step_keybinding() {
       if ((update_rules)); then
         missing "the Omakai window rules in $target are out of date"
       fi
+      if [[ $stop_action == "repath" ]]; then
+        missing "the emergency stop keybinding in $target runs omakai without its path, which Hyprland may not find"
+      fi
       if ((has_old_stop || has_old_capsule)); then
         missing "the Omakai keybindings in $target use colliding defaults and need updating"
       elif [[ $stop_action == "append" || $capsule_action == "append" ]]; then
@@ -977,6 +1012,7 @@ step_keybinding() {
       WANT_RULES="$want_rules" \
       STOP_ACTION="$stop_action" \
       STOP_LINE="$stop_line" \
+      STOP_CMD="$stop_cmd" \
       CAPSULE_ACTION="$capsule_action" \
       CAPSULE_LINE="$capsule_line" \
       awk '
@@ -988,6 +1024,7 @@ step_keybinding() {
           want_rules = ENVIRON["WANT_RULES"]
           stop_action = ENVIRON["STOP_ACTION"]
           stop_line = ENVIRON["STOP_LINE"]
+          stop_cmd = ENVIRON["STOP_CMD"]
           capsule_action = ENVIRON["CAPSULE_ACTION"]
           capsule_line = ENVIRON["CAPSULE_LINE"]
           inside = 0
@@ -1007,11 +1044,16 @@ step_keybinding() {
             next
           }
           if (stop_action == "replace" || stop_action == "remove") {
-            if ((comment == "--" && $0 ~ /o\.bind\("SUPER[ \t]*\+[ \t]*ESCAPE".*"omakai stop"/) ||
+            if ((comment == "--" && $0 ~ /o\.bind\("SUPER[ \t]*\+[ \t]*ESCAPE".*["\/]omakai stop"/) ||
                 (comment == "#" && $0 ~ /^[ \t]*bindd?[ \t]*=[ \t]*SUPER[ \t]*,[ \t]*ESCAPE[ \t]*,.*omakai stop/)) {
               if (stop_action == "replace" && stop_line != "") print stop_line
               next
             }
+          }
+          if (stop_action == "repath") {
+            # stop_cmd holds no "&" or "\\" (stop_command allows neither), so it is safe as a replacement.
+            if (comment == "--") sub(/"omakai stop"/, "\"" stop_cmd "\"")
+            else sub(/exec,[ \t]*omakai stop[ \t]*$/, "exec, " stop_cmd)
           }
           if (capsule_action == "replace" || capsule_action == "remove") {
             if ((comment == "--" && $0 ~ /o\.bind\("SUPER[ \t]*\+[ \t]*SHIFT[ \t]*\+[ \t]*SPACE".*"omarchy-shell omakai capsule"/) ||
@@ -1040,10 +1082,10 @@ step_keybinding() {
   fi
   if [[ $with_stop == "yes" ]]; then
     if [[ $with_chat == "yes" ]] && keys_equal "$KEYS" "$STOP_KEYS"; then
-      warn "$STOP_KEYS matches your --bind chat keybinding, so the emergency stop keybinding was not added. Bind another key yourself in $target to: omakai stop"
+      warn "$STOP_KEYS matches your --bind chat keybinding, so the emergency stop keybinding was not added. Bind another key yourself in $target to: $stop_cmd"
       with_stop="no"
     elif keys_taken "$STOP_KEYS"; then
-      warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added. Bind a key yourself in $target to: omakai stop"
+      warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added. Bind a key yourself in $target to: $stop_cmd"
       with_stop="no"
     fi
   fi

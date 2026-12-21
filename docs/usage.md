@@ -135,7 +135,7 @@ omakai stop     # pause desktop control and cancel every running turn
 omakai resume   # clear the pause or emergency stop and resume desktop control
 ```
 
-`SUPER + ALT + ESCAPE` runs `omakai stop` from anywhere on the desktop (installed into `~/.config/hypr/bindings.lua`). While emergency-stopped or paused after physical mouse movement, desktop automation stays paused until you run `omakai resume` (or click Resume in the capsule or bar widget). `omakai status` shows when desktop control is paused.
+`SUPER + ALT + ESCAPE` runs `omakai stop` from anywhere on the desktop (installed into `~/.config/hypr/bindings.lua` with the full path of `omakai`, so it does not depend on Hyprland's `PATH`). While emergency-stopped or paused after physical mouse movement, desktop automation stays paused until you run `omakai resume` (or click Resume in the capsule or bar widget). `omakai status` shows when desktop control is paused.
 
 ### Local push-to-talk voice
 
@@ -148,6 +148,24 @@ omakai voice --json           # print {"transcript":"..."} as one JSON line
 `omakai voice` records mono 16 kHz audio via PipeWire (`pw-record`, falling back to `parecord` or `arecord`) and transcribes it locally with `superwhisper` (or the binary in `OMAKAI_VOICE_STT`). Sending `SIGTERM` stops recording early and transcribes immediately; the floating capsule's Mic button uses `omakai voice --json` this way.
 
 `omakai voice` only records audio, transcribes it, and prints the transcript. It never connects to `omakaid`, never changes `/mode`, never answers approvals, and never calls `omakai resume`.
+
+#### The transcriber
+
+Any program can take the place of `superwhisper`. Set `OMAKAI_VOICE_STT` to its name on your `PATH` or to its path. Omakai runs it once per clip:
+
+```
+<transcriber> transcribe <file>.wav
+```
+
+- **Arguments:** the word `transcribe`, then the path of the recording: a WAV file, mono, 16 kHz, signed 16-bit. Omakai deletes the file afterwards.
+- **Standard input:** closed. Nothing is piped in.
+- **Standard output:** the transcript as plain text, or one JSON object with it in `text` or `transcript`. A JSON object with a non-empty `error` counts as a failure.
+- **Exit code:** `0` when it worked. Anything else is a failure, and what the program wrote to standard error is shown.
+- **Time:** 30 seconds in all, after which Omakai stops waiting.
+
+A transcriber that works in the background may answer `transcribe` with `{"ok": true, "session_id": <number>}` instead. Omakai then runs `<transcriber> read` about every 150 ms until it prints a JSON object with the same `session_id` and the transcript in `text`, `raw` or `transcript`.
+
+An empty transcript is reported as `No speech detected.`
 
 ## Sessions
 

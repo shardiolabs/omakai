@@ -1,4 +1,4 @@
-# Maintainer: Alvaro Inckot (https://github.com/alvaroinckot)
+# Maintainer: Shardio Labs <https://github.com/shardiolabs/omakai>
 #
 # Binary package for Omakai. It repackages the release tarball that
 # install/make-release.sh builds and the release workflow attaches to the
@@ -22,7 +22,7 @@
 # a SKIP checksum.
 
 # The GitHub repository, owner/name. The only place to change it in this file.
-_repo="alvaroinckot/omakai"
+_repo="shardiolabs/omakai"
 
 pkgname=omakai-bin
 pkgver=0.1.0
@@ -38,8 +38,10 @@ license=('MIT')
 # bash             install.sh and uninstall.sh, and the daemon's shell tool
 # jq               install.sh and uninstall.sh edit the shell and menu JSON with it
 depends=('glibc' 'gcc-libs' 'systemd' 'bash' 'jq')
+# Shardio Keystone, which runs the local model recipes, is not listed: Arch's
+# extra/keystone is an unrelated assembler framework. 'omakai model setup'
+# installs Shardio Keystone for the user.
 optdepends=(
-  'keystone: provisions and switches the local model recipes'
   'hyprland: the desktop the assistant drives (window rule, keybinding, hyprctl)'
   'libsecret: keeps MCP OAuth tokens in the keyring (secret-tool)'
   'git: fetches community model recipes'

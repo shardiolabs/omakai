@@ -6,17 +6,30 @@
 
 Omakai puts a model you own in charge of everyday desktop work — switching themes, managing Hyprland windows, browsing the web, building versioned Spaces & Artifacts, and running scheduled chores — without handing your machine to the cloud. Reach it from your status bar, terminal, or phone over Telegram and WhatsApp. Every system change asks for your approval first.
 
-![Omakai changing the theme from the bar and scheduling a chore from the chat, then the same from a chat on a phone](docs/demo.gif)
+![Omakai planning a trip to the Daytona 24 with a local model: the terminal chat, live browser control, Wayland computer use with an approval at the pointer, and a versioned Space artifact](docs/demo.gif)
 
 ---
 
 ## Why Omakai
 
 - **Runs on your hardware.** Drive a local model through [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's built-in models, or any OpenAI-compatible endpoint — or ask Omakai to find, add, write, or switch to a local model. Nothing leaves your computer unless you point it at a remote model or connect a chat channel.
-- **Operates your desktop and browser.** Native `omarchy`, `hyprctl`, and sandboxed `shell` tools cover system tasks, while optional CDP browser navigation handles web pages, snapshots, and form filling.
-- **Control from your phone — live.** Chat over Telegram or WhatsApp, steer active turns mid-flight, browse Spaces, or watch Omakai's browser live over Tailscale HTTPS with inline approvals and one-tap human takeover.
+- **Operates your desktop and browser.** Native `omarchy`, `hyprctl`, and sandboxed `shell` tools cover system tasks. Optional CDP browser navigation handles web pages, snapshots, and form filling, and optional zero-root Wayland computer use (`computer__*`, with AT-SPI2 accessibility grounding) drives native apps at a pointer speed you choose (`instant`, `fast`, or `human`).
+- **Shows what it is doing.** With `[computer] enabled = true`, a click-through overlay marks pointer targets, puts each approval next to the thing it is about, and draws numbered "Show me" rings without touching your mouse or keyboard. `SUPER + SHIFT + ALT + O` toggles a floating capsule for text or local push-to-talk voice (`omakai voice`), and `SUPER + ALT + ESCAPE` stops desktop control at once (`omakai stop`).
+- **Control from your phone — live.** Chat over Telegram or WhatsApp, steer active turns mid-flight, browse Spaces, watch Omakai's browser live over Tailscale HTTPS with inline approvals and one-tap human takeover, or send `/screen` to watch and guide the desktop itself, by voice if you like.
 - **Spaces & versioned Artifacts.** Organize ongoing work into persistent project Spaces with versioned HTML, Markdown, CSV, JSON, and SVG artifacts viewed in a sandboxed live preview panel.
 - **Approval-first, never reckless.** Every mutating action is classified as `ReadOnly`, `Ask`, or `Deny`. Keep full manual control (`ask`), let a separate decision model approve routine steps (`auto`), or go hands-off (`yolo`). Credentials live in an origin-bound local vault outside the model context.
+
+---
+
+## Requirements
+
+- **An Omarchy desktop** (Hyprland on Wayland). Omakai's tools, bar widget and menu entries are built for it.
+- **A model.** Any one of:
+  - **A local model, set up by `omakai model setup`.** An NVIDIA GPU with 8 GB of memory or more, 20 GB of RAM (16 GB with a 12 GB GPU) and about 25 GB of disk. The setup builds llama.cpp with CUDA and downloads the model, which needs the CUDA toolkit, `cmake`, `git`, a C++ compiler, `make` and `uv`: `sudo pacman -S cuda cmake git gcc make uv`. It names what is missing and installs no system package itself.
+  - **Omarchy's local models** (`omarchy models`), on any machine that runs them.
+  - **Any OpenAI-compatible endpoint**, local or remote, on any machine.
+
+Building Omakai from source instead of installing a release also needs Rust 1.90 or later, `git`, a C toolchain and `cmake`.
 
 ---
 
@@ -25,16 +38,16 @@ Omakai puts a model you own in charge of everyday desktop work — switching the
 On an Omarchy desktop, as your user:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
+curl -fsSL https://labs.shardio.ai/omakai/install.sh | bash
 ```
 
-The installer downloads the latest release (or builds from source with `git` and Rust), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget and menu entries, and binds `SUPER + ALT + O` to the chat window. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
+The installer downloads the latest release and checks it against its checksum (or builds from source when there is no release for your machine), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget, desktop overlay and menu entries, and adds Hyprland bindings that are skipped when the keys are already taken: `SUPER + ALT + O` for the chat, `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for the emergency stop. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
 
 ```bash
 omakai model setup
 ```
 
-To build from source or inspect every file the installer touches, see [docs/install.md](docs/install.md). Remove everything cleanly anytime with `~/.local/share/omakai/share/install/uninstall.sh`.
+To build from source or inspect every file the installer touches, see [docs/install.md](docs/install.md). Remove it anytime with `~/.local/share/omakai/share/install/uninstall.sh`. To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -43,10 +56,11 @@ To build from source or inspect every file the installer touches, see [docs/inst
 | Surface | How to open |
 |---|---|
 | **Bar widget** | Click the samurai in your Omarchy bar to ask, approve, or switch Spaces; right-click for models and settings; middle-click for chat |
+| **Floating capsule & voice** | Press `SUPER + SHIFT + ALT + O` (or Capsule in the bar widget) to type, speak with the push-to-talk Mic, or answer approvals; press `SUPER + ALT + ESCAPE` for the emergency stop |
 | **Terminal chat** | Press `SUPER + ALT + O`, or run `omakai` (`omakai -c` continues your last session) |
 | **One-shot command** | `omakai "switch to a dark theme"` |
 | **Spaces & Artifacts** | `/spaces`, `/artifacts`, `Ctrl+O` in chat, or `omakai space` |
-| **Phone (Telegram / WhatsApp)** | `omakai channel add telegram --chat-id <ID>` or `omakai channel add whatsapp` |
+| **Phone (Telegram / WhatsApp)** | `omakai channel add telegram --chat-id <ID>` or `omakai channel add whatsapp`, then send `/screen` for the live desktop and voice |
 
 ```text
 omakai status                     check daemon, model, and approval mode
@@ -56,6 +70,8 @@ omakai model browse               browse downloadable model recipes
 omakai model keep always|smart    keep the model loaded or sleep while idle
 omakai yolo on|off                stop or resume asking for approval
 omakai mode ask|auto|yolo         choose manual approvals, decision model, or yolo
+omakai stop / omakai resume       emergency-stop or resume desktop control
+omakai voice [--max-secs N]       record a local push-to-talk clip and print its transcript
 omakai skill list                 list built-in and custom skills
 omakai space list                 manage persistent Spaces and versioned Artifacts
 omakai trigger list               schedule recurring chores
@@ -66,22 +82,59 @@ omakai doctor                     verify your installation
 
 ---
 
+## Enabling optional features
+
+A new install has the chat and the `omarchy`, `hyprctl` and `shell` tools. The browser, desktop control and Space artifacts in the recording above, and the credential vault, are off until you turn them on. Add what you want to `~/.config/omakai/config.toml`:
+
+```toml
+[browser]
+enabled = true       # browser__* tools: read and act on web pages
+auto_launch = true   # start a separate Chromium with a profile of its own
+
+[computer]
+enabled = true       # computer__* tools, the desktop overlay and "Show me" rings
+
+[spaces]
+tools = true         # let the model read and write the artifacts of a Space
+
+[vault]
+enabled = true       # vault__* tools: credentials the model never sees
+```
+
+Then restart the daemon:
+
+```bash
+omakai daemon restart
+```
+
+| Setting | Also needs | Guide |
+|---|---|---|
+| `[browser]` | A Chromium-family browser: Chromium, Chrome, Brave or Vivaldi | [Browser navigation](docs/browser.md) |
+| `[computer]` | `grim` and `wtype`, which Omarchy includes, and a model that reads images | [Computer use](docs/computer-use.md) |
+| `[spaces] tools` | Nothing more. Spaces themselves work without it; this lets the model write artifacts | [Spaces and Artifacts](docs/spaces.md) |
+| `[vault]` | Entries you add with `omakai vault add` | [Credential vault](docs/vault.md) |
+
+**Images.** Screenshots for desktop control, `--image` and photos from a channel need a model that reads images. A local llama.cpp recipe does that only once you have downloaded its `mmproj` projector file and named it in the recipe; the steps are in [Models](docs/models.md#the-recommended-model). An endpoint that accepts OpenAI `image_url` parts needs nothing more.
+
+---
+
 ## Documentation
 
 | Guide | Covers |
 |---|---|
-| [Install and remove](docs/install.md) | Release install, building from source, uninstalling |
-| [Using Omakai](docs/usage.md) | Chat TUI, approvals, auto mode, yolo, sessions |
+| [Install and remove](docs/install.md) | Release install, building from source, keybindings, uninstalling |
+| [Using Omakai](docs/usage.md) | Chat TUI, floating capsule, local voice, approvals, auto mode, yolo, sessions |
 | [Models](docs/models.md) | Keystone (formerly CapyCTL), Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
 | [Browser navigation](docs/browser.md) | Headless/managed Chrome, snapshots, site permissions, live takeover |
-| [Computer use](docs/computer-use.md) | Inspect and drive native Wayland/Hyprland applications |
-| [Channels](docs/channels.md) | Telegram bots, WhatsApp Agents, steering, `/mode`, `/spaces`, live browser view |
+| [Computer use](docs/computer-use.md) | Inspect and drive native Wayland/Hyprland applications, "Show me" rings, emergency stop, `/screen` live desktop |
+| [Channels](docs/channels.md) | Telegram bots, WhatsApp Agents, steering, `/mode`, `/spaces`, `/screen`, live browser view |
 | [Spaces and Artifacts](docs/spaces.md) | Persistent workspaces, versioned artifacts, live preview panel |
 | [Skills](docs/skills.md) | Built-in skills and authoring your own |
 | [Triggers](docs/triggers.md) | Unattended scheduled chores with strict allowlists |
 | [MCP servers](docs/mcp.md) | Stdio and HTTP MCP servers, OAuth |
 | [Credential vault](docs/vault.md) | Origin-bound secrets outside the model context |
 | [Sub-agents](docs/sub-agents.md) | Hand big reads to fresh conversations and keep only their results, when you turn it on |
+| [Voice and Fish Audio](docs/voice.md) | Native audio prompts for audio-capable models and streaming spoken replies |
 | [Commands as root](docs/sudo.md) | Opt-in root helper for package installs, updates, and service restarts |
 | [Configuration](docs/configuration.md) | Every `config.toml` option and path |
 | [Benchmark](docs/benchmark.md) | Graded task pass rates and speed across local models |
@@ -90,4 +143,4 @@ omakai doctor                     verify your installation
 
 ## License
 
-MIT. Alpha software. Omakai is an independent project and is not affiliated with or endorsed by Omarchy.
+MIT. Alpha software. Omakai is an independent project and is not affiliated with or endorsed by Omarchy. Security reports: [SECURITY.md](SECURITY.md).
