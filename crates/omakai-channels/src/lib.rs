@@ -10,6 +10,7 @@ mod multipart;
 pub mod runner;
 pub mod store;
 pub mod telegram;
+pub mod voice;
 pub mod whatsapp;
 
 pub use manager::{
@@ -30,6 +31,9 @@ pub struct Inbound {
     pub text: String,
     /// Optional images attached to this message (validated PNG/JPEG/WebP/GIF as base64).
     pub images: Vec<ImageInput>,
+    /// True when this message came from untrusted transcribed audio (e.g. a channel voice note),
+    /// so the session is tainted and spoken words can never grant session-wide approval.
+    pub tainted: bool,
     /// Set when an inline approval button (e.g. Telegram callback) was tapped, binding the
     /// decision strictly to the `approval_id` on that button.
     pub approval_reply: Option<(String, Decision)>,
@@ -40,11 +44,15 @@ pub struct Inbound {
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), approval_reply: None, menu_command: None }
+        Self { text: text.into(), images: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
+    }
+
+    pub fn voice(text: impl Into<String>) -> Self {
+        Self { text: text.into(), images: Vec::new(), tainted: true, approval_reply: None, menu_command: None }
     }
 
     pub fn with_images(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
-        Self { text: text.into(), images, approval_reply: None, menu_command: None }
+        Self { text: text.into(), images, tainted: false, approval_reply: None, menu_command: None }
     }
 }
 

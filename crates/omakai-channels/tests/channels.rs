@@ -1205,7 +1205,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
         msgs,
         [
             Inbound::text("check disk"),
-            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
         ]
     );
     assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
@@ -1250,7 +1250,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Orphan button tap when no turn is running must NOT start a turn.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     // Start a real turn that asks for approval `a1`.
     write.send(Ok(Inbound::text("please change it"))).unwrap();
@@ -1259,14 +1259,14 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
 
     // Tap with matching `a1` answers `a1` cleanly.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
@@ -2480,7 +2480,7 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     let msgs = tg.receive().await.unwrap();
     assert_eq!(
         msgs,
-        [Inbound { text: String::new(), images: vec![], approval_reply: None, menu_command: Some("/spaces research".into()) }]
+        [Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: None, menu_command: Some("/spaces research".into()) }]
     );
     server.abort();
 
@@ -2574,9 +2574,9 @@ async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions
     assert_eq!(
         got,
         vec![
-            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
-            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
-            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
             Inbound::text("[Reacted 👍]"),
         ]
     );
@@ -3081,4 +3081,178 @@ async fn screen_command_and_computer_tools_send_and_revoke_live_desktop_link() {
     assert_eq!(s.next().await, "Started a new conversation.");
     assert!(s.daemon.revoked_desktop_links.lock().unwrap().len() >= 2);
     s.stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_voice_notes_download_transcribe_and_drop_unauthorized_senders() {
+    use omakai_channels::telegram::Telegram;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll_c = polls.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.ends_with("/getUpdates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Initial backlog probe.
+                (200, r#"{"ok":true,"result":[]}"#.into())
+            } else {
+                (
+                    200,
+                    r#"{"ok":true,"result":[
+                        {"update_id":10,"message":{"chat":{"id":9999},"from":{"id":9999},"voice":{"file_id":"unauth-1","mime_type":"audio/ogg"}}},
+                        {"update_id":11,"message":{"chat":{"id":4242},"from":{"id":4242},"voice":{"file_id":"voice-1","mime_type":"audio/ogg","file_size":12},"caption":"please check"}}
+                    ]}"#
+                        .into(),
+                )
+            }
+        } else if path.ends_with("/getFile") {
+            (200, r#"{"ok":true,"result":{"file_path":"voice/clip.oga"}}"#.into())
+        } else if path.ends_with("/file/bot123:abc/voice/clip.oga") {
+            (200, "OggS-fake-audio".into())
+        } else {
+            (200, r#"{"ok":true,"result":{}}"#.into())
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("superwhisper");
+    omakai_testkit::write_executable(
+        &stub,
+        "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ] && [ -f \"$2\" ]; then echo 'check disk usage'; exit 0; fi\nexit 1\n",
+    );
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor")).with_transcriber(stub);
+    let got = chat.receive().await.unwrap();
+    assert_eq!(got, vec![Inbound::voice("[Voice note] check disk usage\nplease check")]);
+    assert!(got[0].tainted);
+
+    // Unauthorized chat's voice note never triggered getFile.
+    let seen = seen.lock().unwrap();
+    let get_file_calls: Vec<_> = seen.iter().filter(|(h, _)| h.contains("/getFile")).collect();
+    assert_eq!(get_file_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn whatsapp_audio_messages_download_transcribe_and_reject_untrusted_media_hosts() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll_c = polls.clone();
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = base_holder.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.starts_with("/updates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    r#"{"next_offset":1,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.A1","timestamp":"1","type":"audio","audio":{"id":"media-ok","mime_type":"audio/ogg; codecs=opus"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"next_offset":2,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.A2","timestamp":"2","type":"audio","audio":{"id":"media-evil","mime_type":"audio/ogg"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            }
+        } else if path == "/media-ok" {
+            let b = base_ref.lock().unwrap().clone();
+            (200, format!(r#"{{"url":"{b}/dl/voice.ogg","mime_type":"audio/ogg"}}"#))
+        } else if path == "/dl/voice.ogg" {
+            (200, "OggS-wa-audio".into())
+        } else if path == "/media-evil" {
+            (200, r#"{"url":"https://evil.example/steal-token","mime_type":"audio/ogg"}"#.into())
+        } else {
+            (200, r#"{"messages":[{"id":"wamid.OUT"}]}"#.into())
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("superwhisper");
+    omakai_testkit::write_executable(
+        &stub,
+        "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ] && [ -f \"$2\" ]; then echo '{\"text\":\"switch theme to nord\"}'; exit 0; fi\nexit 1\n",
+    );
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor")).with_transcriber(stub);
+
+    let got = chat.receive().await.unwrap();
+    assert_eq!(got, vec![Inbound::voice("[Voice note] switch theme to nord")]);
+    assert!(got[0].tainted);
+
+    // An untrusted download host is refused before sending the Bearer key and reports cleanly in chat.
+    let got2 = chat.receive().await.unwrap();
+    assert!(got2.is_empty());
+    let seen = seen.lock().unwrap();
+    let last_post = seen
+        .iter()
+        .rev()
+        .find(|(h, _)| h.starts_with("POST /messages "))
+        .expect("refusal message posted");
+    assert!(contains(&last_post.1, b"unexpected host"), "{}", String::from_utf8_lossy(&last_post.1));
+}
+
+#[tokio::test]
+async fn a_spoken_voice_note_answers_a_pending_approval_but_never_grants_always() {
+    let mut s = start(false);
+    s.write.send(Ok(Inbound::voice("[Voice note] change session"))).unwrap();
+    let question = s.next().await;
+    assert!(question.contains("rm x"), "{question}");
+    // Spoken "always" must NEVER grant Decision::AllowSession, even when session-allow is permitted.
+    s.write.send(Ok(Inbound::voice("[Voice note] Always."))).unwrap();
+    let warning = s.next().await;
+    assert!(warning.contains("Spoken \"always\" cannot grant session approval"), "{warning}");
+    assert!(s.daemon.answers.lock().unwrap().is_empty());
+
+    // Spoken "yes" still allows once (`Decision::Allow`).
+    s.write.send(Ok(Inbound::voice("[Voice note] Yes."))).unwrap();
+    assert_eq!(s.next().await, "Changed.");
+    assert_eq!(s.daemon.answers.lock().unwrap().as_slice(), [("a1".to_string(), Decision::Allow)]);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn whatsapp_rejects_dot_and_dotdot_media_ids_and_sanitizes_network_errors() {
+    use omakai_channels::whatsapp::WhatsApp;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll_c = polls.clone();
+    let (base, seen) = fake_service_with(move |path, _body| {
+        if path.starts_with("/updates") {
+            let n = poll_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    r#"{"next_offset":1,"entry":[{"changes":[{"value":{"messages":[
+                        {"from":"user:1","id":"wamid.D1","timestamp":"1","type":"audio","audio":{"id":"..","mime_type":"audio/ogg"}},
+                        {"from":"user:1","id":"wamid.D2","timestamp":"2","type":"audio","audio":{"id":".","mime_type":"audio/ogg"}}
+                    ]}}]}]}"#
+                        .into(),
+                )
+            } else {
+                (204, String::new())
+            }
+        } else {
+            (200, r#"{"messages":[{"id":"wamid.OUT"}]}"#.into())
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chat = WhatsApp::new("the-key".into(), &base, dir.path().join("w.cursor"));
+    let got = chat.receive().await.unwrap();
+    assert!(got.is_empty());
+    let seen = seen.lock().unwrap();
+    let posts: Vec<_> = seen
+        .iter()
+        .filter(|(h, _)| h.starts_with("POST /messages "))
+        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert!(posts.iter().all(|p| p.contains("invalid media id")), "{posts:?}");
+    // Neither "." nor ".." triggered a GET media lookup.
+    assert!(!seen.iter().any(|(h, _)| h.starts_with("GET /.. ") || h.starts_with("GET /. ")), "{seen:?}");
 }

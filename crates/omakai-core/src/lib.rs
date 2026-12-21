@@ -7,6 +7,7 @@ pub mod message;
 pub mod model;
 pub mod skill;
 pub mod tool;
+pub mod voice;
 
 pub use config::Config;
 pub use message::{ImagePart, Message, Role, ToolCall, ToolSpec};

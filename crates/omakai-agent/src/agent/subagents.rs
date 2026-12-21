@@ -346,6 +346,7 @@ impl Agent {
             images: Vec::new(),
             cwd: Some(parent.cwd.to_string_lossy().into_owned()),
             space: parent.space.clone(),
+            audio_path: None,
             unattended: parent.unattended.cloned(),
             asking: parent.asking,
         };

@@ -414,19 +414,43 @@ impl Runner {
             }
             return;
         }
-        let text = message.text.trim();
+        let raw_text = message.text.trim();
         let images = message.images;
-        if text.is_empty() && images.is_empty() {
+        if raw_text.is_empty() && images.is_empty() {
             return;
         }
-        let word = text.to_lowercase();
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+        let is_voice = message.tainted || omakai_core::voice::strip_voice_prefix(raw_text).is_some();
+        let owned_text;
+        let text = if message.tainted && !raw_text.contains(omakai_core::voice::VOICE_PREFIX) {
+            owned_text = omakai_core::voice::format_voice_inbound(raw_text, None);
+            owned_text.as_str()
+        } else {
+            raw_text
+        };
+        let control_text = omakai_core::voice::strip_voice_prefix(text).unwrap_or(text);
+        let word_buf = if is_voice {
+            omakai_core::voice::parse_voice_control(control_text)
+                .map(str::to_string)
+                .unwrap_or_else(|| control_text.to_lowercase())
+        } else {
+            control_text.to_lowercase()
+        };
+        let word = word_buf.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
 
         if let Some(running) = turn {
             if let Some(approval) = &running.asking {
+                if is_voice && word == "always" {
+                    let _ = self
+                        .say(&format!(
+                            "Spoken \"always\" cannot grant session approval for `{}`. Type always, or say yes once or no.",
+                            approval.summary
+                        ))
+                        .await;
+                    return;
+                }
                 let decision = match word {
                     "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
-                    "always" if approval.allows_always() => Some(Decision::AllowSession),
+                    "always" if approval.allows_always() && !is_voice => Some(Decision::AllowSession),
                     "no" | "n" | "deny" => Some(Decision::Deny),
                     _ => None,
                 };
@@ -617,7 +641,11 @@ impl Runner {
                 if !combined.is_empty() {
                     combined.push('\n');
                 }
-                combined.push_str(next_text);
+                if next.tainted && !next_text.contains(omakai_core::voice::VOICE_PREFIX) {
+                    combined.push_str(&omakai_core::voice::format_voice_inbound(next_text, None));
+                } else {
+                    combined.push_str(next_text);
+                }
             }
             combined_images.extend(next.images);
         }
@@ -662,6 +690,7 @@ impl Runner {
             images,
             cwd: std::env::var("HOME").ok(),
             space: None,
+            audio_path: None,
             unattended: None,
             asking: Some(if self.read_only {
                 Asking::ReadOnly

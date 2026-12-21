@@ -6,7 +6,7 @@
 use crate::multipart::Form;
 use crate::{
     Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown,
-    read_bounded, store,
+    read_bounded, store, voice,
 };
 use async_trait::async_trait;
 use omakai_proto::{Decision, ImageInput, SecretRequest};
@@ -33,6 +33,8 @@ pub struct Telegram {
     primed: AtomicBool,
     /// Message id of the active browser preview card for the current turn, edited in place.
     preview_msg_id: Mutex<Option<i64>>,
+    /// Optional speech-to-text executable override (for tests; defaults to `superwhisper`).
+    transcriber: Option<PathBuf>,
 }
 
 /// Where reading stopped, kept in the channel's `.cursor` file as JSON with the same
@@ -74,7 +76,67 @@ impl Telegram {
             offset: Mutex::new(offset),
             primed: AtomicBool::new(primed),
             preview_msg_id: Mutex::new(None),
+            transcriber: None,
         }
+    }
+
+    /// Override the speech-to-text binary used for incoming voice/audio messages (for tests).
+    pub fn with_transcriber(mut self, bin: PathBuf) -> Self {
+        self.transcriber = Some(bin);
+        self
+    }
+
+    /// Fetch an incoming Telegram voice note or audio clip via `getFile` + `/file/bot<token>/<path>`.
+    async fn fetch_voice(&self, audio: &TgAudio) -> Result<(Vec<u8>, &'static str), String> {
+        if let Some(sz) = audio.file_size
+            && sz as usize > voice::MAX_AUDIO_BYTES
+        {
+            return Err(format!("Voice note is larger than {} MiB.", voice::MAX_AUDIO_BYTES / (1024 * 1024)));
+        }
+        let resp = self
+            .http
+            .post(self.url("getFile"))
+            .json(&json!({ "file_id": audio.file_id }))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!("could not reach Telegram getFile for voice note: {}", sanitize_err(&e, &self.token));
+                "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+            })?;
+        if !resp.status().is_success() {
+            tracing::warn!(status = %resp.status(), "Telegram refused voice note lookup");
+            return Err("Could not download that voice note from Telegram. Try again or send text instead.".into());
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            tracing::warn!("could not read Telegram file info for voice note: {}", sanitize_err(&e, &self.token));
+            "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+        })?;
+        let Some(file_path) = body
+            .pointer("/result/file_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_safe_telegram_file_path(s))
+        else {
+            return Err("Telegram returned an invalid file path for the voice note.".into());
+        };
+        let download_url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
+        let dl = self.media_http.get(download_url).send().await.map_err(|e| {
+            tracing::warn!("could not download Telegram voice note: {}", sanitize_err(&e, &self.token));
+            "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+        })?;
+        if !dl.status().is_success() {
+            tracing::warn!(status = %dl.status(), "Telegram refused voice note download");
+            return Err("Could not download that voice note from Telegram. Try again or send text instead.".into());
+        }
+        let bytes = voice::read_bounded_bytes(dl).await.map_err(|why| {
+            tracing::warn!("could not read Telegram voice note body: {why}");
+            if why.contains("larger than") || why.contains("empty") {
+                why
+            } else {
+                "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+            }
+        })?;
+        let ext = voice::ext_from_mime_or_path(audio.mime_type.as_deref(), Some(file_path));
+        Ok((bytes, ext))
     }
 
     fn url(&self, method: &str) -> String {
@@ -335,6 +397,19 @@ struct TgMessage {
     photo: Option<Vec<TgPhotoSize>>,
     #[serde(default)]
     document: Option<TgDocument>,
+    #[serde(default)]
+    voice: Option<TgAudio>,
+    #[serde(default)]
+    audio: Option<TgAudio>,
+}
+
+#[derive(Deserialize)]
+struct TgAudio {
+    file_id: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -426,6 +501,18 @@ impl Channel for Telegram {
                                 .await;
                         }
                     }
+                } else if let Some(audio) = msg.voice.or(msg.audio) {
+                    match self.fetch_voice(&audio).await {
+                        Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
+                            Ok(transcript) => inbound.push(Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
+                            Err(why) => {
+                                let _ = self.send(&why).await;
+                            }
+                        },
+                        Err(why) => {
+                            let _ = self.send(&why).await;
+                        }
+                    }
                 }
             } else if let Some(cb) = upd.callback_query {
                 let chat_id = cb.message.as_ref().map(|m| m.chat.id).unwrap_or(cb.from.id);
@@ -441,6 +528,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        tainted: false,
                         approval_reply: Some(parsed),
                         menu_command: None,
                     });
@@ -448,6 +536,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        tainted: false,
                         approval_reply: None,
                         menu_command: Some(cmd),
                     });

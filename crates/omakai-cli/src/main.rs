@@ -54,6 +54,9 @@ struct Cli {
     /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
     #[arg(short = 'i', long = "image", value_name = "FILE")]
     image: Vec<String>,
+    /// Transcribe an audio file (ogg, opus, mp3, m4a, wav, webm, aac, flac) and send it as the prompt
+    #[arg(long, value_name = "AUDIO_FILE")]
+    voice: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
     /// Ask once and print the answer; without it the chat opens
@@ -188,6 +191,9 @@ enum Cmd {
         /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
         #[arg(short = 'i', long = "image", value_name = "FILE")]
         image: Vec<String>,
+        /// Transcribe an audio file and send it as the prompt
+        #[arg(long, value_name = "AUDIO_FILE")]
+        voice: Option<String>,
         /// Run with nobody to approve: what would ask is refused unless --allow covers it
         #[arg(long, hide = true)]
         unattended: bool,
@@ -199,6 +205,11 @@ enum Cmd {
         pretend: bool,
         #[arg(value_name = "TEXT")]
         text: Vec<String>,
+    },
+    /// Transcribe a local audio file via the daemon and print the text
+    Transcribe {
+        #[arg(value_name = "AUDIO_FILE")]
+        file: String,
     },
     /// Start, stop or inspect the omakai user service
     Daemon {
@@ -805,7 +816,7 @@ fn main() {
 
 async fn run(cli: Cli) -> Result<i32> {
     let Some(command) = cli.command else {
-        return chat_or_ask(cli.prompt, cli.image, cli.continue_last, cli.resume, cli.space, false).await;
+        return chat_or_ask(cli.prompt, cli.image, cli.voice, cli.continue_last, cli.resume, cli.space, false).await;
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
@@ -836,9 +847,12 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Resume => commands::resume().await?,
         Cmd::Voice { max_secs, json } => commands::voice(max_secs, json).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, space, image, unattended, allow, pretend, text } => {
-            if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() {
-                return Err(Usage("Give a prompt or attach an image with --image <FILE>.".into()).into());
+        Cmd::Ask { json, session, continue_last, space, image, voice, unattended, allow, pretend, text } => {
+            if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() && voice.is_none() {
+                return Err(Usage(
+                    "Give a prompt, attach an image with --image <FILE>, or pass --voice <AUDIO_FILE>.".into(),
+                )
+                .into());
             }
             if unattended {
                 let mut client = Client::connect().await?;
@@ -846,12 +860,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 let unattended = Some(omakai_proto::Unattended { allow, pretend });
                 return oneshot::run(
                     &mut client,
-                    oneshot::Turn { text: text.join(" "), images, session, space, json, unattended },
+                    oneshot::Turn { text: text.join(" "), images, audio_path: voice, session, space, json, unattended },
                 )
                 .await;
             }
-            return chat_or_ask(text, image, continue_last, session, space, json).await;
+            return chat_or_ask(text, image, voice, continue_last, session, space, json).await;
         }
+        Cmd::Transcribe { file } => commands::transcribe(file).await?,
         Cmd::Daemon { action } => return commands::daemon(action),
         Cmd::Doctor => return commands::doctor().await,
     }
@@ -888,17 +903,18 @@ fn resolve_cli_images(raw: &[String]) -> Result<Vec<omakai_proto::ImageInput>> {
     Ok(out)
 }
 
-/// No prompt opens the chat; a prompt or `--image` runs one turn.
+/// No prompt opens the chat; a prompt, `--image`, or `--voice` runs one turn.
 async fn chat_or_ask(
     prompt: Vec<String>,
     image: Vec<String>,
+    audio_path: Option<String>,
     continue_last: bool,
     session: Option<String>,
     space: Option<String>,
     json: bool,
 ) -> Result<i32> {
     let text = prompt.join(" ");
-    if text.trim().is_empty() && image.is_empty() {
+    if text.trim().is_empty() && image.is_empty() && audio_path.is_none() {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
         }
@@ -915,7 +931,7 @@ async fn chat_or_ask(
     // A plain one-shot is followed by another one, in a new session: say so, so the model
     // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
     let fresh_next = session.is_none() && !json;
-    let code = oneshot::run(&mut client, oneshot::Turn { text, images, session, space, json, unattended: None }).await?;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, images, audio_path, session, space, json, unattended: None }).await?;
     if fresh_next {
         let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
     }

@@ -136,6 +136,9 @@ pub enum Call {
     SitesList,
     /// Stop allowing a web site. -> `Reply::Sites`, the ones still allowed
     SiteRemove { site: String },
+    /// Transcribe an audio file or base64 audio payload into text using the local transcriber.
+    /// -> `Reply::Transcribed`
+    Transcribe(TranscribeParams),
     /// Re-read config, skills and MCP servers from disk. -> `Reply::Ok`
     Reload,
     /// -> `Reply::Ok`
@@ -169,6 +172,9 @@ pub struct PromptParams {
     /// Optional Space name to attach to this turn/session (injects space instructions & artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Optional local audio file path to transcribe before running the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
     /// Nobody is there to approve (a trigger): only these commands may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<Unattended>,
@@ -291,6 +297,20 @@ fn glob(pattern: &str, text: &str) -> bool {
         dp = next;
     }
     dp[n]
+}
+
+/// Input for `Call::Transcribe`: either a local audio file `path` or raw `audio_base64` bytes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TranscribeParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 /// An endpoint to add. The key is never sent: only where the daemon finds it.
@@ -449,6 +469,7 @@ pub enum Reply {
     Skill { skill: SkillDetail },
     Channels { channels: Vec<ChannelInfo> },
     Sites { sites: Vec<SiteInfo> },
+    Transcribed { text: String },
 }
 
 /// A web site the person allowed with "always": the agent works inside it without asking.
@@ -853,7 +874,7 @@ mod tests {
 
     #[test]
     fn request_wire_shape() {
-        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }) };
+        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), images: vec![], cwd: None, space: None, audio_path: None, unattended: None, asking: None }) };
         let v: serde_json::Value = serde_json::from_str(&encode(&r)).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "prompt");
@@ -1281,5 +1302,27 @@ mod tests {
         let chan_wire = serde_json::to_value(&chan_ap).unwrap();
         assert_eq!(chan_wire["channel"], "telegram");
         assert_eq!(serde_json::from_value::<Approval>(chan_wire).unwrap(), chan_ap);
+    }
+
+    #[test]
+    fn transcribe_and_audio_path_work_across_versions() {
+        let req = Request {
+            id: 11,
+            call: Call::Transcribe(TranscribeParams { path: Some("/tmp/note.ogg".into()), ..Default::default() }),
+        };
+        let v: serde_json::Value = serde_json::from_str(&encode(&req)).unwrap();
+        assert_eq!(v["method"], "transcribe");
+        assert_eq!(v["params"], serde_json::json!({"path": "/tmp/note.ogg"}));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), req);
+
+        let reply = Frame::Result { id: 11, result: Reply::Transcribed { text: "hello".into() } };
+        assert_eq!(serde_json::from_str::<Frame>(&encode(&reply)).unwrap(), reply);
+
+        // Older clients omit `audio_path`; newer clients omit it when `None`.
+        let old_prompt: Request = serde_json::from_str(r#"{"id":1,"method":"prompt","params":{"session":null,"text":"hi","cwd":null}}"#).unwrap();
+        let Call::Prompt(p) = old_prompt.call else { panic!("expected prompt") };
+        assert_eq!(p.audio_path, None);
+        let serialized = serde_json::to_value(&p).unwrap();
+        assert!(serialized.get("audio_path").is_none());
     }
 }

@@ -449,9 +449,11 @@ impl Agent {
         {
             self.mark_tainted(&turn);
         }
-        // Images arriving from an external chat channel may contain visual prompt-injection
-        // text, so mark the session tainted before the model reads them.
-        if has_images && matches!(origin, Origin::Channel(_)) {
+        // Images or transcribed voice notes arriving from an external chat channel may contain
+        // untrusted prompt-injection content, so mark the session tainted before the model reads them.
+        if matches!(origin, Origin::Channel(_))
+            && (has_images || text.contains(omakai_core::voice::VOICE_PREFIX))
+        {
             self.mark_tainted(&turn);
         }
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
@@ -682,6 +684,9 @@ impl Agent {
                     }
                 };
                 if let Some(text) = steered {
+                    if matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX) {
+                        self.mark_tainted(&turn);
+                    }
                     let msg = Message::user(text.clone());
                     let seq = store.append(&session.id, &msg)?;
                     history.push((seq, msg));
@@ -724,6 +729,9 @@ impl Agent {
                 && !cancel.is_cancelled()
                 && let Some(text) = self.waiting_steers(&session.id, turn_id)
             {
+                if matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX) {
+                    self.mark_tainted(&turn);
+                }
                 let msg = Message::user(text.clone());
                 let seq = store.append(&session.id, &msg)?;
                 history.push((seq, msg));

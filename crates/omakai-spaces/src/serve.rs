@@ -46,11 +46,14 @@ const MAX_REQ_BYTES: usize = 16 * 1024;
 const MAX_ASK_REQ_BYTES: usize = 15 * 1024 * 1024;
 
 /// Async callback wired by `omakaid` so `POST /t/<token>/api/ask` runs a normal desktop turn
-/// (including optional image attachments) and returns `(session_id, reply_text)`.
+/// (including optional session continuity and image attachments) and returns `(session_id, reply_text)`.
 pub type WebAskFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(String, String), String>> + Send>>;
-pub type WebAskHandler =
-    Arc<dyn Fn(Option<String>, String, Vec<omakai_proto::ImageInput>) -> WebAskFuture + Send + Sync>;
+pub type WebAskHandler = Arc<
+    dyn Fn(Option<String>, Option<String>, String, Vec<omakai_proto::ImageInput>) -> WebAskFuture
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 struct LaunchTicket {
@@ -164,6 +167,7 @@ enum ServerRoot {
         panel: Arc<Mutex<PanelState>>,
         tickets: TicketStore,
         ask_handler: Arc<Mutex<Option<WebAskHandler>>>,
+        transcriber: Option<PathBuf>,
     },
     Sandbox {
         root: PathBuf,
@@ -207,6 +211,11 @@ impl ArtifactServer {
     /// sandbox listener for cross-origin HTML/SVG iframe previews.
     /// Creates `spaces_root` if it does not exist yet so `omakaid` can start it unconditionally.
     pub async fn start_spaces(spaces_root: PathBuf, port: u16) -> Result<Self> {
+        Self::start_spaces_with_transcriber(spaces_root, port, None).await
+    }
+
+    /// Like [`Self::start_spaces`], allowing tests to supply a custom transcriber executable.
+    pub async fn start_spaces_with_transcriber(spaces_root: PathBuf, port: u16, transcriber: Option<PathBuf>) -> Result<Self> {
         std::fs::create_dir_all(&spaces_root)
             .with_context(|| format!("cannot create spaces directory {}", spaces_root.display()))?;
         let root = std::fs::canonicalize(&spaces_root)
@@ -235,6 +244,7 @@ impl ArtifactServer {
             panel: Arc::new(Mutex::new(PanelState::default())),
             tickets: tickets.clone(),
             ask_handler: ask_handler.clone(),
+            transcriber,
         };
         let sandbox_mode = ServerRoot::Sandbox {
             root,
@@ -274,7 +284,7 @@ impl ArtifactServer {
     }
 
     /// Attach a handler for `POST /t/<token>/api/ask` (used by `omakaid` so the Preview Panel
-    /// can send prompts and image uploads directly to the local daemon).
+    /// can send prompts, voice transcripts, and image uploads directly to the local daemon).
     pub fn set_ask_handler(&self, handler: WebAskHandler) {
         *self.ask_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
@@ -427,6 +437,20 @@ fn is_allowed_host(raw_req: &str, port: u16) -> bool {
     found
 }
 
+fn header_value(raw_req: &str, name: &str) -> Option<String> {
+    for line in raw_req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
 fn is_allowed_post_origin(raw_req: &str, port: u16, expected_token: &str) -> bool {
     let headers = raw_req.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(raw_req);
     let expected_ip = format!("http://127.0.0.1:{port}");
@@ -568,79 +592,123 @@ pub async fn request_launch_ticket(base_url: &str, space: &str, file: &str) -> R
     Ok(resp.url)
 }
 
-enum ReadOutcome {
-    Ok(Vec<u8>),
+enum HeaderReadOutcome {
+    Empty,
+    Ok { head: String, initial_body: Vec<u8> },
     TooLarge,
+    Malformed,
+    Timeout,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 8192];
-    let mut deadline = Instant::now() + Duration::from_secs(3);
-    let mut max_bytes = MAX_REQ_BYTES;
-    let mut expected_total: Option<usize> = None;
+enum BodyReadOutcome {
+    Ok(Vec<u8>),
+    Incomplete,
+    Timeout,
+}
 
-    while buf.len() < max_bytes {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut chunk)).await else { break };
-        if n == 0 {
-            break;
+/// Read only the HTTP request line and headers (bounded strictly to `MAX_REQ_BYTES`)
+/// so Host, token, and Origin checks run BEFORE buffering any request body.
+async fn read_http_headers(stream: &mut TcpStream) -> HeaderReadOutcome {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(3);
+
+    loop {
+        if let Some(hdr_end) = find_header_end(&buf) {
+            let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+            let initial_body = buf.split_off(hdr_end);
+            return HeaderReadOutcome::Ok { head, initial_body };
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if expected_total.is_none()
-            && let Some(hdr_end) = find_header_end(&buf)
-        {
-            let head = String::from_utf8_lossy(&buf[..hdr_end]);
-            let first = head.lines().next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-            if method == "POST" && target.ends_with("/api/ask") {
-                max_bytes = MAX_ASK_REQ_BYTES;
-                deadline = Instant::now() + Duration::from_secs(15);
+        if buf.len() >= MAX_REQ_BYTES {
+            return HeaderReadOutcome::TooLarge;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Timeout };
+        };
+        let to_read = (MAX_REQ_BYTES - buf.len()).min(chunk.len());
+        match tokio::time::timeout(rem, stream.read(&mut chunk[..to_read])).await {
+            Ok(Ok(0)) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Malformed };
             }
-            if let Some(content_len) = parse_content_length(&buf[..hdr_end]) {
-                if hdr_end.saturating_add(content_len) > max_bytes {
-                    return ReadOutcome::TooLarge;
-                }
-                expected_total = Some(hdr_end + content_len);
-            } else if !has_transfer_encoding(&buf[..hdr_end]) {
-                expected_total = Some(hdr_end);
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Malformed };
             }
-        }
-        if let Some(total) = expected_total
-            && buf.len() >= total
-        {
-            break;
-        }
-        if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
-            return ReadOutcome::TooLarge;
+            Err(_) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Timeout };
+            }
         }
     }
-    if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
-        return ReadOutcome::TooLarge;
+}
+
+/// Read the exact `content_len` bytes of an already-authenticated POST body.
+/// Rejects premature client EOF (`Incomplete`) and stalled uploads (`Timeout`) — never
+/// returns `Ok` with truncated bytes.
+async fn read_http_body(
+    stream: &mut TcpStream,
+    mut body: Vec<u8>,
+    content_len: usize,
+    timeout: Duration,
+) -> BodyReadOutcome {
+    if content_len == 0 {
+        body.clear();
+        return BodyReadOutcome::Ok(body);
     }
-    ReadOutcome::Ok(buf)
+    if body.len() >= content_len {
+        body.truncate(content_len);
+        return BodyReadOutcome::Ok(body);
+    }
+    body.reserve(content_len - body.len());
+    let deadline = Instant::now() + timeout;
+    let mut chunk = [0u8; 16 * 1024];
+    while body.len() < content_len {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return BodyReadOutcome::Timeout;
+        };
+        let need = (content_len - body.len()).min(chunk.len());
+        match tokio::time::timeout(rem, stream.read(&mut chunk[..need])).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return BodyReadOutcome::Incomplete,
+            Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => return BodyReadOutcome::Timeout,
+        }
+    }
+    BodyReadOutcome::Ok(body)
+}
+
+/// Wait until the HTTP peer closes the connection (e.g. browser tab closed mid-`/api/ask`).
+async fn wait_client_disconnect(stream: &mut TcpStream) {
+    let mut probe = [0u8; 64];
+    loop {
+        match stream.read(&mut probe).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_content_length(headers: &[u8]) -> Option<usize> {
+/// Parse `Content-Length` strictly: rejects non-numeric values or conflicting duplicate headers.
+fn parse_content_length(headers: &[u8]) -> std::result::Result<usize, ()> {
     let text = String::from_utf8_lossy(headers);
+    let mut found: Option<usize> = None;
     for line in text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
         {
             let trimmed = v.trim();
-            if trimmed.is_empty() {
-                continue;
+            let parsed = trimmed.parse::<usize>().map_err(|_| ())?;
+            if let Some(prev) = found
+                && prev != parsed
+            {
+                return Err(());
             }
-            return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
+            found = Some(parsed);
         }
     }
-    None
+    Ok(found.unwrap_or(0))
 }
 
 fn has_transfer_encoding(headers: &[u8]) -> bool {
@@ -649,6 +717,18 @@ fn has_transfer_encoding(headers: &[u8]) -> bool {
         line.split_once(':')
             .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && !v.trim().is_empty())
     })
+}
+
+fn post_body_limit(rel: &str) -> Option<(usize, Duration)> {
+    match rel {
+        "api/transcribe" => Some((omakai_core::voice::MAX_AUDIO_BYTES, Duration::from_secs(15))),
+        "api/ask" => Some((MAX_ASK_REQ_BYTES, Duration::from_secs(15))),
+        "api/ticket" | "api/panel/toggle" | "api/panel/close" | "api/panel/closed" => {
+            Some((MAX_REQ_BYTES, Duration::from_secs(3)))
+        }
+        _ if rel.starts_with("api/edit/") => Some((MAX_REQ_BYTES, Duration::from_secs(3))),
+        _ => None,
+    }
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -663,9 +743,9 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 }
 
 async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<()> {
-    let buf = match read_http_request(&mut stream).await {
-        ReadOutcome::Ok(buf) => buf,
-        ReadOutcome::TooLarge => {
+    let (req, initial_body) = match read_http_headers(&mut stream).await {
+        HeaderReadOutcome::Empty => return Ok(()),
+        HeaderReadOutcome::TooLarge => {
             write_response(
                 &mut stream,
                 "413 Payload Too Large",
@@ -676,11 +756,30 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             .await?;
             return Ok(());
         }
+        HeaderReadOutcome::Malformed => {
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"malformed HTTP request"}"#,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        HeaderReadOutcome::Timeout => {
+            write_response(
+                &mut stream,
+                "408 Request Timeout",
+                "application/json; charset=utf-8",
+                br#"{"error":"request timed out"}"#,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        HeaderReadOutcome::Ok { head, initial_body } => (head, initial_body),
     };
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf);
     let Some(first_line) = req.lines().next() else {
         write_response(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad request", false).await?;
         return Ok(());
@@ -741,7 +840,7 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             let csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
             serve_from_artifacts_dir(&mut stream, root, inner, None, Some(token), Some(csp), head_only).await
         }
-        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel, tickets, ask_handler } => {
+        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel, tickets, ask_handler, transcriber } => {
             if let Some(ticket) = rel.strip_prefix("open/") {
                 return handle_open_ticket(&mut stream, method, tickets, ticket).await;
             }
@@ -750,7 +849,6 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
                 return Ok(());
             };
             if method == "POST" {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                 return handle_post(
                     &mut stream,
                     root,
@@ -760,10 +858,11 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
                     panel,
                     tickets,
                     ask_handler,
+                    transcriber.as_deref(),
                     inner,
                     query,
                     &req,
-                    body,
+                    initial_body,
                 )
                 .await;
             }
@@ -848,13 +947,16 @@ struct WebAskBody {
     #[serde(default)]
     text: String,
     #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
     space: Option<String>,
     #[serde(default)]
     images: Vec<omakai_proto::ImageInput>,
 }
 
 /// Loopback-only POST endpoints (already authenticated via `/t/<token>/...`):
-/// - `POST /t/<token>/api/ask`: ask Omakai from the Preview Panel (text and/or base64 images).
+/// - `POST /t/<token>/api/transcribe`: transcribe uploaded/recorded audio via `superwhisper`.
+/// - `POST /t/<token>/api/ask`: ask Omakai from the Preview Panel (text, voice transcript, and/or base64 images).
 /// - `POST /t/<token>/api/ticket`: issue a single-use `/open/<ticket>` launch URL for one target.
 /// - `POST /t/<token>/api/edit/<space>/<file>`: open an artifact in an external editor.
 /// - `POST /t/<token>/api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
@@ -870,15 +972,99 @@ async fn handle_post(
     panel: &Arc<Mutex<PanelState>>,
     tickets: &TicketStore,
     ask_handler: &Arc<Mutex<Option<WebAskHandler>>>,
+    transcriber: Option<&Path>,
     rel: &str,
     query: &str,
     raw_req: &str,
-    body: &str,
+    initial_body: Vec<u8>,
 ) -> Result<()> {
-    // Reject cross-origin POSTs and unauthenticated Origin-less POSTs.
+    // Reject cross-origin POSTs and unauthenticated Origin-less POSTs BEFORE reading any body.
     if !is_allowed_post_origin(raw_req, port, token) {
         return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
     }
+
+    let Some((max_body_bytes, body_timeout)) = post_body_limit(rel) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+    };
+
+    if has_transfer_encoding(raw_req.as_bytes()) {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"chunked transfer encoding is not supported"}"#,
+            false,
+        )
+        .await;
+    }
+
+    let Ok(content_len) = parse_content_length(raw_req.as_bytes()) else {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"invalid Content-Length header"}"#,
+            false,
+        )
+        .await;
+    };
+
+    if content_len > max_body_bytes || initial_body.len() > max_body_bytes {
+        return write_response(
+            stream,
+            "413 Payload Too Large",
+            "application/json; charset=utf-8",
+            br#"{"error":"payload too large"}"#,
+            false,
+        )
+        .await;
+    }
+
+    let body_bytes = match read_http_body(stream, initial_body, content_len, body_timeout).await {
+        BodyReadOutcome::Ok(bytes) => bytes,
+        BodyReadOutcome::Incomplete => {
+            return write_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"incomplete request body"}"#,
+                false,
+            )
+            .await;
+        }
+        BodyReadOutcome::Timeout => {
+            return write_response(
+                stream,
+                "408 Request Timeout",
+                "application/json; charset=utf-8",
+                br#"{"error":"request body timed out"}"#,
+                false,
+            )
+            .await;
+        }
+    };
+
+    if rel == "api/transcribe" {
+        if body_bytes.is_empty() {
+            let err = serde_json::to_vec(&serde_json::json!({ "error": "voice note was empty" }))?;
+            return write_response(stream, "400 Bad Request", "application/json; charset=utf-8", &err, false).await;
+        }
+        let mime = header_value(raw_req, "content-type");
+        let filename = query_param(query, "filename");
+        let ext = omakai_core::voice::ext_from_mime_or_path(mime.as_deref(), filename.as_deref());
+        return match omakai_core::voice::transcribe_bytes(transcriber, &body_bytes, ext).await {
+            Ok(text) => {
+                let resp = serde_json::to_vec(&serde_json::json!({ "text": text }))?;
+                write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await
+            }
+            Err(error) => {
+                let resp = serde_json::to_vec(&serde_json::json!({ "error": error }))?;
+                write_response(stream, "422 Unprocessable Entity", "application/json; charset=utf-8", &resp, false).await
+            }
+        };
+    }
+
+    let body = String::from_utf8_lossy(&body_bytes);
 
     if rel == "api/ask" {
         let req_body: WebAskBody = match serde_json::from_str(body.trim()) {
@@ -928,7 +1114,18 @@ async fn handle_post(
             )
             .await;
         };
-        match handler(space, req_body.text, req_body.images).await {
+        // Watch the HTTP socket for peer disconnect while the daemon turn runs; dropping
+        // `ask_fut` triggers `ActiveTurnGuard`/`TurnCleanup` so a closed browser tab cancels
+        // the turn immediately instead of leaking it in the background.
+        let ask_fut = handler(space, req_body.session, req_body.text, req_body.images);
+        let outcome = tokio::select! {
+            res = ask_fut => Some(res),
+            _ = wait_client_disconnect(stream) => None,
+        };
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        match outcome {
             Ok((session, text)) => {
                 let resp = serde_json::to_vec(&serde_json::json!({ "session": session, "text": text }))?;
                 return write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await;
@@ -1506,6 +1703,27 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
   table.csv tr:nth-child(even) td {{ background: rgba(49,50,68,0.25); }}
   .jk {{ color: #89b4fa; }} .js {{ color: #a6e3a1; }} .jn {{ color: #fab387; }} .jb {{ color: #cba6f7; }}
   .d-add {{ color: #a6e3a1; display: block; }} .d-del {{ color: #f38ba8; display: block; }} .d-hdr {{ color: #7f849c; display: block; }}
+  .voice-bar {{
+    display: none; flex-direction: column; gap: 8px;
+    padding: 10px 14px; background: #141622; border-bottom: 1px solid #313244;
+  }}
+  .voice-bar.open {{ display: flex; }}
+  .voice-row {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .voice-status {{ font-size: 12px; color: #9399b2; }}
+  .voice-status.ok {{ color: #a6e3a1; }}
+  .voice-status.err {{ color: #f38ba8; }}
+  .voice-input {{
+    flex: 1; min-width: 240px; padding: 6px 10px; border-radius: 7px;
+    background: #1e1e2e; border: 1px solid #313244; color: #cdd6f4;
+    font-family: inherit; font-size: 13px;
+  }}
+  .voice-reply {{
+    display: none; padding: 8px 12px; border-radius: 7px;
+    background: #1e1e2e; border: 1px solid #313244; color: #cdd6f4;
+    font-size: 13px; line-height: 1.5; white-space: pre-wrap;
+  }}
+  .voice-reply.show {{ display: block; }}
+  .edit-btn.active {{ border-color: #89b4fa; color: #89b4fa; }}
 </style>
 </head>
 <body>
@@ -1523,6 +1741,7 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
         <button data-mode="diff">Diff</button>
       </div>
       <button class="edit-btn" id="img-toggle-btn" title="Upload, drop, or paste an image to ask Omakai">Image</button>
+      <button class="edit-btn" id="voice-btn" title="Transcribe a voice note or audio file">Voice</button>
       <button class="edit-btn" id="edit-btn" title="Open in external editor">Edit ↗</button>
       <span class="dot" title="Live synced with Omakai"></span>
       <button class="close-btn" id="collapse-btn" title="Collapse panel (Esc / Ctrl+W · Ctrl+O in chat)">×</button>
@@ -1539,6 +1758,17 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
       <button class="edit-btn" id="img-clear-btn" style="display:none">Clear</button>
     </div>
     <div class="img-reply" id="img-reply"></div>
+  </div>
+  <div class="voice-bar" id="voice-bar">
+    <div class="voice-row">
+      <input type="file" id="voice-file" accept="audio/*" style="display:none">
+      <button class="edit-btn" id="voice-upload-btn">Upload audio</button>
+      <button class="edit-btn" id="voice-rec-btn">Record</button>
+      <input type="text" class="voice-input" id="voice-text" placeholder="Drop an audio file here, upload one, or record a voice note...">
+      <button class="edit-btn" id="voice-send-btn">Ask Omakai</button>
+      <span class="voice-status" id="voice-status"></span>
+    </div>
+    <div class="voice-reply" id="voice-reply"></div>
   </div>
   <div class="stage">
     <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
@@ -1885,6 +2115,123 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
       if (activeFile) selectFile(activeFile, false);
     }} catch (_) {{}}
   }}
+  const voiceBtn = document.getElementById('voice-btn');
+  const voiceBar = document.getElementById('voice-bar');
+  const voiceFile = document.getElementById('voice-file');
+  const voiceUploadBtn = document.getElementById('voice-upload-btn');
+  const voiceRecBtn = document.getElementById('voice-rec-btn');
+  const voiceText = document.getElementById('voice-text');
+  const voiceSendBtn = document.getElementById('voice-send-btn');
+  const voiceStatus = document.getElementById('voice-status');
+  const voiceReply = document.getElementById('voice-reply');
+  let voiceSession = null;
+  let mediaRec = null;
+  let recChunks = [];
+
+  function setVoiceStatus(msg, cls) {{
+    voiceStatus.textContent = msg;
+    voiceStatus.className = 'voice-status' + (cls ? ' ' + cls : '');
+  }}
+
+  async function transcribeBlob(blob, filename) {{
+    setVoiceStatus('Transcribing voice note...', '');
+    voiceReply.classList.remove('show');
+    try {{
+      const qs = filename ? `?filename=${{encodeURIComponent(filename)}}` : '';
+      const res = await fetch(`${{API_BASE}}/api/transcribe${{qs}}`, {{
+        method: 'POST',
+        headers: {{
+          'X-Omakai-Token': API_TOKEN,
+          'Content-Type': blob.type || 'application/octet-stream',
+        }},
+        body: blob,
+      }});
+      const data = await res.json();
+      if (!res.ok) {{
+        setVoiceStatus(data.error || 'Transcription failed', 'err');
+        return;
+      }}
+      voiceText.value = `[Voice note] ${{data.text}}`;
+      setVoiceStatus('Transcribed', 'ok');
+    }} catch (e) {{
+      setVoiceStatus('Could not reach Omakai transcriber', 'err');
+    }}
+  }}
+
+  async function askFromVoice() {{
+    const text = voiceText.value.trim();
+    if (!text) return;
+    setVoiceStatus('Asking Omakai...', '');
+    try {{
+      const res = await fetch(`${{API_BASE}}/api/ask`, {{
+        method: 'POST',
+        headers: {{
+          'X-Omakai-Token': API_TOKEN,
+          'Content-Type': 'application/json',
+        }},
+        body: JSON.stringify({{ text, session: voiceSession, space: SPACE || null }}),
+      }});
+      const data = await res.json();
+      if (!res.ok) {{
+        setVoiceStatus(data.error || 'Request failed', 'err');
+        return;
+      }}
+      if (data.session) voiceSession = data.session;
+      voiceReply.textContent = data.text || '(no reply)';
+      voiceReply.classList.add('show');
+      setVoiceStatus('Answered', 'ok');
+    }} catch (e) {{
+      setVoiceStatus('Could not reach Omakai', 'err');
+    }}
+  }}
+
+  voiceBtn.onclick = () => {{
+    const open = voiceBar.classList.toggle('open');
+    voiceBtn.classList.toggle('active', open);
+    if (open) voiceText.focus();
+  }};
+  voiceUploadBtn.onclick = () => voiceFile.click();
+  voiceFile.onchange = () => {{
+    const f = voiceFile.files && voiceFile.files[0];
+    if (f) transcribeBlob(f, f.name);
+    voiceFile.value = '';
+  }};
+  voiceSendBtn.onclick = () => askFromVoice();
+  voiceText.addEventListener('keydown', e => {{ if (e.key === 'Enter') askFromVoice(); }});
+  voiceBar.addEventListener('dragover', e => {{ e.preventDefault(); }});
+  voiceBar.addEventListener('drop', e => {{
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) transcribeBlob(f, f.name);
+  }});
+  voiceRecBtn.onclick = async () => {{
+    if (mediaRec && mediaRec.state === 'recording') {{
+      mediaRec.stop();
+      voiceRecBtn.textContent = 'Record';
+      return;
+    }}
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+      setVoiceStatus('Microphone recording unavailable here; upload an audio file instead.', 'err');
+      return;
+    }}
+    try {{
+      const stream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+      recChunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = e => {{ if (e.data.size > 0) recChunks.push(e.data); }};
+      mediaRec.onstop = () => {{
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(recChunks, {{ type: mediaRec.mimeType || 'audio/webm' }});
+        transcribeBlob(blob, 'recording.webm');
+      }};
+      mediaRec.start();
+      voiceRecBtn.textContent = 'Stop';
+      setVoiceStatus('Recording...', '');
+    }} catch (e) {{
+      setVoiceStatus('Microphone permission denied; upload an audio file instead.', 'err');
+    }}
+  }};
+
   syncPanel();
   poll();
   setInterval(syncPanel, 450);

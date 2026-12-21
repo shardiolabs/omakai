@@ -155,6 +155,7 @@ fn reply_name(reply: &Reply) -> &'static str {
         Reply::Skills { .. } => "skills",
         Reply::Skill { .. } => "skill",
         Reply::Channels { .. } => "channels",
+        Reply::Transcribed { .. } => "transcribed",
     }
 }
 

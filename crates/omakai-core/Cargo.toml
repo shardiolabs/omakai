@@ -15,4 +15,5 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+omakai-testkit.workspace = true
 tempfile.workspace = true

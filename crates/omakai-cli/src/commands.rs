@@ -1267,6 +1267,20 @@ pub async fn mode(mode: Option<String>) -> Result<()> {
 }
 
 /// Silent on purpose: nothing is lost when the daemon is not there to hear it.
+pub async fn transcribe(file: String) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let reply = client
+        .call(Call::Transcribe(omakai_proto::TranscribeParams { path: Some(file), ..Default::default() }))
+        .await?;
+    match reply {
+        Reply::Transcribed { text } => {
+            say(&text);
+            Ok(())
+        }
+        other => Err(unexpected(&other)),
+    }
+}
+
 pub async fn prime(session: Option<String>) -> Result<()> {
     if let Ok(mut client) = Client::connect().await {
         let _ = client.call(Call::Prime { session }).await;
@@ -2203,6 +2217,7 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
         images: Vec::new(),
         cwd: std::env::var("HOME").ok(),
         space: space.map(str::to_string),
+        audio_path: None,
         unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
         asking: None,
     };

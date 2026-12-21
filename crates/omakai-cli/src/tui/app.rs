@@ -53,6 +53,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
     ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|yolo|read-only", Runs::Cli),
+    ("voice", "/voice <audio-file>: transcribe an audio file and send it", Runs::Native),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("schedule", "see active schedules, reminders and file watches; pause, run or cancel them", Runs::Native),
     ("schedules", "the same as /schedule", Runs::Native),
@@ -307,6 +308,8 @@ pub struct App {
     skills_req: Option<u64>,
     /// Request id of a `Reload` issued from the `/skills` modal.
     skills_reload: Option<u64>,
+    /// In-flight `Call::Transcribe` requests, storing any optional caption typed alongside `/voice`.
+    transcribe_reqs: std::collections::HashMap<u64, Option<String>>,
     /// The turn streamed text, so the final reply's text is not shown again.
     streamed: bool,
     /// `-c`: the first session list loads its newest session instead of opening the list.
@@ -889,6 +892,7 @@ impl App {
         self.steer_reqs.clear();
         self.fallback_prompts.clear();
         self.queued_commands.clear();
+        self.transcribe_reqs.clear();
         self.waiting_cli = false;
         match (&self.turn, &self.session) {
             (Some(_), Some(session)) => {
@@ -923,6 +927,7 @@ impl App {
             images,
             cwd: self.cwd.clone(),
             space: self.space.clone(),
+            audio_path: None,
             unattended: None,
             asking: None,
         }));
@@ -1009,7 +1014,7 @@ impl App {
             if known {
                 self.input.clear();
                 let has_args = command.trim().contains(char::is_whitespace);
-                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "stop" | "resume" | "help" | "status" | "doctor" | "artifacts")
+                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "stop" | "resume" | "help" | "status" | "doctor" | "artifacts" | "voice")
                     || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
                 if (self.busy() || self.waiting_cli) && !immediate {
                     let note = format!("Queued {text} for when this turn finishes.");
@@ -1034,6 +1039,33 @@ impl App {
             self.input.clear();
             return self.send_image_turn(dropped_path, String::new());
         }
+        if let Some(audio) = omakai_core::voice::detect_audio_path_in(&text, base_dir) {
+            self.input.clear();
+            return self.start_transcribe(audio.display().to_string(), None);
+        }
+        self.dispatch_user_text(text)
+    }
+
+    fn start_transcribe(&mut self, path: String, caption: Option<String>) -> Vec<Request> {
+        let resolved = match omakai_core::voice::normalize_audio_path(&path) {
+            Some(mut p) => {
+                if p.is_relative()
+                    && let Some(base) = self.cwd.as_deref().filter(|c| !c.is_empty())
+                {
+                    p = std::path::Path::new(base).join(p);
+                }
+                p.display().to_string()
+            }
+            None => path,
+        };
+        self.scroll = 0;
+        self.notice("Transcribing voice note...");
+        let req = self.request(Call::Transcribe(omakai_proto::TranscribeParams { path: Some(resolved), ..Default::default() }));
+        self.transcribe_reqs.insert(req.id, caption);
+        vec![req]
+    }
+
+    fn dispatch_user_text(&mut self, text: String) -> Vec<Request> {
         if self.waiting_cli {
             self.queue(text, "Queued message for after the pending command.".into());
             return vec![];
@@ -1288,6 +1320,15 @@ impl App {
                 vec![req]
             }
             "sessions" => vec![self.request(Call::SessionsList { limit: 20, all: args.iter().any(|a| a == "--all") })],
+            "voice" => {
+                let raw_arg = command.strip_prefix("voice").unwrap_or_default().trim();
+                if raw_arg.is_empty() {
+                    self.notice("Usage: /voice <audio-file> (or paste/drop an audio file path).");
+                    vec![]
+                } else {
+                    self.start_transcribe(raw_arg.to_string(), None)
+                }
+            }
             "space" | "spaces" => {
                 if let Some(arg) = args.first().map(String::as_str) {
                     match arg {
@@ -1440,6 +1481,10 @@ impl App {
             Frame::Event { event, .. } => return self.on_event(event),
             Frame::Result { id, result } => return self.on_reply(id, result),
             Frame::Error { id, error } => {
+                if self.transcribe_reqs.remove(&id).is_some() {
+                    self.entries.push(Entry::Error(error.message));
+                    return vec![];
+                }
                 if let Some(pending) = self.steer_reqs.remove(&id) {
                     // No running turn, a full one, or a daemon from before steering.
                     if matches!(error.code.as_str(), "not_found" | "busy" | "bad_request") {
@@ -1503,6 +1548,7 @@ impl App {
         self.steer_reqs.clear();
         self.fallback_prompts.clear();
         self.queued_commands.clear();
+        self.transcribe_reqs.clear();
         self.waiting_cli = false;
         self.state = None;
         if self.mcp_req.take().is_some()
@@ -1768,6 +1814,12 @@ impl App {
             // The chat shows channels through `/channel` and allowed sites through `/site`,
             // which print the CLI's own lists.
             Reply::Channels { .. } | Reply::Sites { .. } => {}
+            Reply::Transcribed { text } => {
+                if let Some(caption) = self.transcribe_reqs.remove(&id) {
+                    let prompt = omakai_core::voice::format_voice_inbound(&text, caption.as_deref());
+                    return self.dispatch_user_text(prompt);
+                }
+            }
             Reply::McpServers { servers } => {
                 self.mcp = Some((servers.iter().filter(|s| s.state == "connected").count(), servers.len()));
                 let open_or_update = self.mcp_req == Some(id) || matches!(self.overlay, Overlay::Mcp(_));
@@ -2174,7 +2226,7 @@ mod tests {
         let mut app = App::new(false, Some("/home/me".into()));
         let sent = type_text(&mut app, "  hello  ");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), images: vec![], cwd: Some("/home/me".into()), space: None, unattended: None, asking: None }));
+        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), images: vec![], cwd: Some("/home/me".into()), space: None, audio_path: None, unattended: None, asking: None }));
         assert!(app.busy());
         assert_eq!(app.input, "");
         assert_eq!(app.entries, [Entry::User("hello".into())]);
@@ -3527,5 +3579,36 @@ mod tests {
         assert_eq!(p3.text, "");
         assert_eq!(p3.images.len(), 1);
         assert_eq!(p3.images[0].path.as_deref(), Some(dir.path().join("./shot.png").to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn voice_slash_command_and_dropped_audio_paths_transcribe_then_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let ogg = dir.path().join("memo.ogg");
+        std::fs::write(&ogg, b"OggS").unwrap();
+
+        let mut app = App::new(false, Some("/tmp".into()));
+        // 1. Explicit `/voice <file>` sends Call::Transcribe and forwards the transcript as a prompt.
+        let reqs = type_text(&mut app, &format!("/voice {}", ogg.display()));
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(&reqs[0].call, Call::Transcribe(p) if p.path.as_deref() == Some(ogg.to_str().unwrap())));
+        let next = app.on_frame(Frame::Result {
+            id: reqs[0].id,
+            result: Reply::Transcribed { text: "check disk usage".into() },
+        });
+        assert_eq!(next.len(), 1);
+        assert!(matches!(&next[0].call, Call::Prompt(p) if p.text == "[Voice note] check disk usage"));
+
+        // 2. Dropping/pasting a local audio file path while busy transcribes and steers live.
+        let (mut app, _turn_id) = running();
+        let reqs = type_text(&mut app, &format!("'{}'", ogg.display()));
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(&reqs[0].call, Call::Transcribe(_)));
+        let steer = app.on_frame(Frame::Result {
+            id: reqs[0].id,
+            result: Reply::Transcribed { text: "make it shorter".into() },
+        });
+        assert_eq!(steer.len(), 1);
+        assert!(matches!(&steer[0].call, Call::Steer { session, text } if session == "s1" && text == "[Voice note] make it shorter"));
     }
 }

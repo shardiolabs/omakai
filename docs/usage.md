@@ -29,13 +29,14 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|auto\|yolo\|read-only`) |
+| `/voice <file>` | transcribe an audio file with `superwhisper` and send it (dropping or pasting an audio file path works too) |
 | `/doctor` | check the setup |
 | `/stop` | emergency stop: pause desktop control and cancel running turns |
 | `/resume` | resume desktop control after a pause or emergency stop |
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
 
-**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--image <file>` (repeatable, up to four PNG, JPEG, WebP or GIF files under 10 MiB each) to ask a vision-capable model about images, or pass `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
+**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--image <file>` (repeatable, up to four PNG, JPEG, WebP or GIF files under 10 MiB each) to ask a vision-capable model about images, `--voice <audio-file>` (or run `omakai transcribe <audio-file>`) to transcribe a local voice note (`ogg`, `opus`, `mp3`, `m4a`, `wav`, `webm`, `aac`, `flac`) via `superwhisper` and send it, or `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 
