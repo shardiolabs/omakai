@@ -835,7 +835,7 @@ impl Runner {
                     }
                 }
             }
-            Note::Event(Event::ToolStarted { call_id, tool, summary }) => {
+            Note::Event(Event::ToolStarted { call_id, tool, summary, .. }) => {
                 if self.previews
                     && tool.starts_with("browser__")
                     && let Some(turn) = turn

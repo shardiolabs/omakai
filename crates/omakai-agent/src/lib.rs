@@ -15,4 +15,4 @@ mod store;
 
 pub use agent::{Agent, AgentDeps, SpaceUntrustedFn, Steer};
 pub use prompt::{INSTRUCTIONS, system_prompt};
-pub use store::{Origin, SessionRecord, Store};
+pub use store::{Origin, SUBAGENT_ORIGIN_PREFIX, SessionRecord, Store};

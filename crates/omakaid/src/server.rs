@@ -669,7 +669,7 @@ impl Daemon {
         p.keeper.touch();
         let browser_owner = match &origin {
             Origin::Channel(ch) => Some(ch.clone()),
-            Origin::Desktop | Origin::Trigger => None,
+            Origin::Desktop | Origin::Trigger | Origin::Subagent(_) => None,
         };
         let is_channel = matches!(origin, Origin::Channel(_));
         if let Some(session) = &params.session
@@ -770,6 +770,9 @@ impl Daemon {
     fn after_turn_switch(self: &Arc<Self>, pending: crate::switch::Pending, follow: Follow) {
         match follow.origin {
             Origin::Trigger => tracing::warn!(model = %pending.recipe, "an unattended run asked for a switch; dropped"),
+            // The agent loop refuses `model__use` in a sub-agent; one that got here anyway
+            // must not switch the model under the conversation that started it.
+            Origin::Subagent(_) => tracing::warn!(model = %pending.recipe, "a sub-agent asked for a switch; dropped"),
             Origin::Channel(_) => {
                 // The channel's loop waits for this and starts the follow-up itself, as
                 // one of its own turns with the channel's own mode.

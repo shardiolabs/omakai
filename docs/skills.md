@@ -59,6 +59,7 @@ Bundled, `~/.agents/skills`, and Omarchy skills are never deleted by `remove`; u
 | `vault` | Using a stored token, key or login without showing it to the model (listed only when `[vault] enabled = true`) |
 | `create-skill` | Teaching Omakai a new skill |
 | `spaces` | Creating and updating persistent Spaces and versioned artifacts |
+| `sub-agents` | Handing big reads and separate lookups to [sub-agents](sub-agents.md), which return only short results (listed only when `[subagents] enabled = true`) |
 | `local-models` | What runs and what fits, finding, adding and writing model recipes, and switching the model (see [Models](models.md#ask-omakai-to-do-it)) |
 | `omakai-self` | Omakai's own commands and settings |
 | `quick-reference` | The most common commands; always in view, not loaded on request |

@@ -133,6 +133,7 @@ impl Host for Daemon {
                         call_id: id.into(),
                         tool: tool.into(),
                         summary: String::new(),
+                        agent: None,
                     })
                     .await;
                 let _ = events
@@ -140,6 +141,7 @@ impl Host for Daemon {
                         call_id: id.into(),
                         ok,
                         preview: String::new(),
+                        agent: None,
                     })
                     .await;
             }
@@ -149,10 +151,11 @@ impl Host for Daemon {
                         call_id: "c5".into(),
                         tool: "browser__close_live".into(),
                         summary: String::new(),
+                        agent: None,
                     })
                     .await;
                 let _ = events
-                    .send(Event::ToolFinished { call_id: "c5".into(), ok: true, preview: String::new() })
+                    .send(Event::ToolFinished { call_id: "c5".into(), ok: true, preview: String::new(), agent: None })
                     .await;
             }
         }

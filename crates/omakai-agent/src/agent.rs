@@ -5,8 +5,11 @@
 //! session's stored tool specs. Nothing already sent is ever rebuilt or reordered, so
 //! request N is a byte prefix of request N+1 (compaction, logged, is the one exception).
 
+mod subagents;
+
 use crate::store::{Origin, SessionRecord, Store};
 use crate::{meta, prompt};
+use subagents::SubTurn;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
 use omakai_core::proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
@@ -101,6 +104,8 @@ pub struct Agent {
     model_slot: tokio::sync::Mutex<()>,
     /// Prime calls so far; a waiting call runs only if it is still the newest.
     prime_calls: AtomicU64,
+    /// Sub-agents that may run at once, across every turn: `[subagents] max_parallel`.
+    subagent_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Counts a turn out again however it ends.
@@ -174,11 +179,20 @@ struct Turn<'a> {
     tainted: AtomicBool,
     /// Web sites the user allowed for this turn only.
     sites: Mutex<HashSet<String>>,
+    /// Set when this turn is a sub-agent's, run by `agent__run` inside another turn.
+    sub: Option<&'a SubTurn>,
 }
 
 impl Turn<'_> {
     fn is_tainted(&self) -> bool {
         self.tainted.load(Ordering::SeqCst)
+    }
+
+    /// The session a question is asked for and an "allow for this session" is kept under:
+    /// the parent's, for a sub-agent. The person sees and answers one conversation, and a
+    /// channel's question must wait as long as the channel's own would.
+    fn approval_session(&self) -> &str {
+        self.sub.map_or(self.session, |sub| sub.parent_session.as_str())
     }
 }
 
@@ -188,7 +202,6 @@ impl Agent {
         let mut specs: Vec<ToolSpec> = deps.core_tools.iter().map(|t| t.spec()).collect();
         specs.extend(prompt::meta_tool_specs());
         Self {
-            deps,
             judge: None,
             space_untrusted: None,
             core,
@@ -200,6 +213,8 @@ impl Agent {
             turns: Default::default(),
             model_slot: Default::default(),
             prime_calls: AtomicU64::new(0),
+            subagent_slots: Arc::new(tokio::sync::Semaphore::new(deps.config.subagents.max_parallel.max(1) as usize)),
+            deps,
         }
     }
 
@@ -296,7 +311,7 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<Reply> {
         let mut inbox = None;
-        let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox).await;
+        let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox, None).await;
         // A message the turn accepted and never read (the model call failed, a step could
         // not be stored) goes back to whoever sent it, so it is not lost without a word.
         // A stop is the exception: the person asked for everything to end.
@@ -310,7 +325,8 @@ impl Agent {
     }
 
     /// The turn itself. `inbox` is set once the turn takes steering messages, so the
-    /// caller can close it on every way out.
+    /// caller can close it on every way out. `sub` is set for a sub-agent's turn, which
+    /// takes no steering messages: they are for the turn the person is talking to.
     async fn turn<'a>(
         &'a self,
         origin: Origin,
@@ -318,6 +334,7 @@ impl Agent {
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
         inbox: &mut Option<SteerGuard<'a>>,
+        sub: Option<SubTurn>,
     ) -> Result<Reply> {
         let text = params.text.trim();
         if text.is_empty() {
@@ -358,11 +375,13 @@ impl Agent {
             None => session.space.clone(),
         };
         let turn_id = self.next_turn.fetch_add(1, Ordering::SeqCst);
-        self.steers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session.id.clone(), Inbox { turn: turn_id, origin: origin.clone(), waiting: Vec::new() });
-        *inbox = Some(SteerGuard { steers: &self.steers, session: session.id.clone(), turn: turn_id });
+        if sub.is_none() {
+            self.steers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session.id.clone(), Inbox { turn: turn_id, origin: origin.clone(), waiting: Vec::new() });
+            *inbox = Some(SteerGuard { steers: &self.steers, session: session.id.clone(), turn: turn_id });
+        }
         let _ = events.send(Event::Session { session: session.id.clone() }).await;
 
         let desktop = (self.deps.context)().await;
@@ -379,7 +398,8 @@ impl Agent {
         let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
         let turn = Turn {
             session: &session.id,
-            user_prompt: params.text.trim(),
+            // The decision model is shown what the person asked, never a task the model wrote.
+            user_prompt: sub.as_ref().map_or(params.text.trim(), |sub| sub.parent_prompt.as_str()),
             cwd: params
                 .cwd
                 .as_deref()
@@ -394,6 +414,7 @@ impl Agent {
             asking: params.asking,
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
+            sub: sub.as_ref(),
         };
         if let (Some(space), Some(untrusted)) = (turn.space.as_deref(), &self.space_untrusted)
             && untrusted(space)
@@ -403,7 +424,7 @@ impl Agent {
         let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
         let mut last_text = String::new();
 
-        let max_steps = self.deps.config.agent.max_steps.max(1);
+        let max_steps = sub.as_ref().map_or(self.deps.config.agent.max_steps, |sub| sub.max_steps).max(1);
         // What the server counted for the last request of this turn: the byte estimate
         // runs low on code and JSON, and this is the real number.
         let mut last_prompt_tokens: Option<u32> = None;
@@ -669,6 +690,9 @@ impl Agent {
         let (mut messages, tools, space) = match session {
             Some(id) => {
                 let Some(session) = self.deps.store.session(id)? else { return Ok(()) };
+                if session.origin.starts_with(crate::store::SUBAGENT_ORIGIN_PREFIX) {
+                    return Ok(()); // nobody will ask it a next question
+                }
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
                 if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
                     return Ok(()); // a turn is open; the next request is not a new question
@@ -759,10 +783,14 @@ impl Agent {
         let output = cap(output, self.deps.config.agent.tool_output_bytes.saturating_mul(2));
         if !summary.is_empty() {
             // `dispatch` could not emit ToolStarted itself: nothing ran.
-            self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: tool_name, summary }).await;
+            self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: tool_name, summary, agent: None }).await;
         }
-        let event =
-            Event::ToolFinished { call_id: call.id.clone(), ok: !output.is_error, preview: preview(&output.content) };
+        let event = Event::ToolFinished {
+            call_id: call.id.clone(),
+            ok: !output.is_error,
+            preview: preview(&output.content),
+            agent: None,
+        };
         self.emit(turn, event).await;
         output
     }
@@ -779,13 +807,25 @@ impl Agent {
             Ok(args) => args,
             Err(why) => return fail(&call.name, format!("The arguments for {} are {why}. Send one JSON object that matches the tool's schema.", call.name)),
         };
+        let target = if call.name == "call_tool" { args.get("name").and_then(Value::as_str).map(str::trim) } else { Some(call.name.as_str()) };
+        if target == Some(subagents::RUN_TOOL)
+            && let Some(refusal) = self.subagent_refusal(turn)
+        {
+            return fail(subagents::RUN_TOOL, refusal);
+        }
+        // A switch runs after the turn that asked for it, and a sub-agent's turn is not
+        // the conversation's: the model it would change is the one its parent is using.
+        if target == Some("model__use") && turn.sub.is_some() {
+            return fail("model__use", "A sub-agent cannot switch the model. Say in your result which model would suit, and the main conversation can switch.".to_string());
+        }
 
         match call.name.as_str() {
             "find_tools" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let summary = format!("find_tools {query}");
-                self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary }).await;
-                let tools = self.deferred_tools().await;
+                self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary, agent: None })
+                    .await;
+                let tools = self.deferred_tools(turn).await;
                 // The model asks here for anything it cannot find, Omarchy's commands included.
                 let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
                 let (mut found, returned_untrusted) = meta::find_tools(&tools, &query, !commands.is_empty());
@@ -810,12 +850,12 @@ impl Agent {
                 // A core tool named here works too; small models mix the two up.
                 let (tool, is_deferred) = match self.core_tool(name) {
                     Some(tool) => (Some(tool), false),
-                    None => (self.deferred_tool(name).await, true),
+                    None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
                     Some(tool) => self.guarded(name, tool, is_deferred, inner, call, turn).await,
                     None => {
-                        let tools = self.deferred_tools().await;
+                        let tools = self.deferred_tools(turn).await;
                         let (msg, returned_untrusted) = meta::unknown_tool(&tools, name);
                         if returned_untrusted {
                             self.mark_tainted(turn);
@@ -828,7 +868,7 @@ impl Agent {
                 // A deferred tool called directly (without call_tool) is also accepted.
                 let (tool, is_deferred) = match self.core_tool(name) {
                     Some(tool) => (Some(tool), false),
-                    None => (self.deferred_tool(name).await, true),
+                    None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
                     Some(tool) => self.guarded(name, tool, is_deferred, args, call, turn).await,
@@ -855,7 +895,8 @@ impl Agent {
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
         let decision = tool.risk_in_session(&args, turn.session);
-        let started = Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone() };
+        let started =
+            Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone(), agent: None };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);
 
@@ -918,7 +959,7 @@ impl Agent {
                         Some(Asking::Ask) | None => self.deps.approver.approval_mode() == ApprovalMode::Auto,
                     };
                     let yolo_allowed = !force_ask && yolo_would_allow;
-                    let session_would_allow = self.is_allowed(turn.session, &key);
+                    let session_would_allow = self.is_allowed(turn.approval_session(), &key);
                     let session_allowed = !force_ask && session_would_allow;
                     // The one thing that outlasts `force_ask`: the person was asked about this
                     // site by name and said the agent may move around in it.
@@ -1004,9 +1045,24 @@ impl Agent {
                         } else {
                             decision.reason.clone()
                         };
+                        // The person must know which of several sub-agents asks, and for what.
+                        let reason = match turn.sub {
+                            Some(sub) => format!("{}: {reason}", sub.label),
+                            None => reason,
+                        };
+                        // Sub-agents of one call ask one question at a time: every client
+                        // shows one question for a turn, and an answer must meet the
+                        // question it was given for.
+                        let _one_question = match turn.sub {
+                            Some(sub) => tokio::select! {
+                                held = sub.ask_gate.lock() => Some(held),
+                                _ = turn.cancel.cancelled() => return done(ToolOutput::error("Stopped: the user cancelled.")),
+                            },
+                            None => None,
+                        };
                         let approval = Approval {
                             id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
-                            session: turn.session.to_string(),
+                            session: turn.approval_session().to_string(),
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
@@ -1034,7 +1090,7 @@ impl Agent {
                                 if let Some(site) = &decision.site {
                                     self.remember_site(turn, site);
                                 } else if !force_ask {
-                                    self.remember(turn.session, key);
+                                    self.remember(turn.approval_session(), key);
                                 }
                             }
                             Decision::Deny => {
@@ -1058,7 +1114,9 @@ impl Agent {
             unattended: turn.unattended.is_some(),
             read_only: turn.asking == Some(omakai_core::proto::Asking::ReadOnly),
         };
-        let call = tool.call(args, &ctx);
+        // `agent__run` runs turns of this agent, so it is run here, where the turn's rules
+        // are known, rather than by the tool (which only describes it to `find_tools`).
+        let call = if is_deferred && name == subagents::RUN_TOOL { self.run_subagents(args, turn) } else { tool.call(args, &ctx) };
         tokio::pin!(call);
         let output = tokio::select! {
             output = &mut call => output,
@@ -1095,17 +1153,23 @@ impl Agent {
         self.core.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
     }
 
-    async fn deferred_tools(&self) -> Vec<(ToolSpec, Arc<dyn Tool>)> {
+    /// The deferred tools this turn may find and call. `agent__run` belongs to the agent:
+    /// no provider's tool may take its name, and it is offered only where it may run.
+    async fn deferred_tools(&self, turn: &Turn<'_>) -> Vec<(ToolSpec, Arc<dyn Tool>)> {
         let mut out = Vec::new();
         for provider in &self.deps.deferred {
-            out.extend(provider.tools().await.into_iter().map(|t| (t.spec(), t)));
+            out.extend(provider.tools().await.into_iter().map(|t| (t.spec(), t)).filter(|(spec, _)| spec.name != subagents::RUN_TOOL));
+        }
+        if self.subagent_refusal(turn).is_none() {
+            let tool: Arc<dyn Tool> = Arc::new(subagents::RunTool);
+            out.push((tool.spec(), tool));
         }
         out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         out
     }
 
-    async fn deferred_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.deferred_tools().await.into_iter().find(|(spec, _)| spec.name == name).map(|(_, t)| t)
+    async fn deferred_tool(&self, name: &str, turn: &Turn<'_>) -> Option<Arc<dyn Tool>> {
+        self.deferred_tools(turn).await.into_iter().find(|(spec, _)| spec.name == name).map(|(_, t)| t)
     }
 
     fn is_allowed(&self, session: &str, key: &(String, String)) -> bool {

@@ -20,6 +20,7 @@ pub struct Config {
     pub spaces: SpacesConfig,
     pub vault: VaultConfig,
     pub sudo: SudoConfig,
+    pub subagents: SubagentsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -455,6 +456,30 @@ impl Default for SudoConfig {
     }
 }
 
+/// Sub-agents: the deferred `agent__run` tool, which hands self-contained tasks to fresh
+/// sessions and returns only their short results. Off by default, so a setup that does not
+/// use them sends the model nothing it did not send before (the `sub-agents` skill is left
+/// out of the skill list too).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubagentsConfig {
+    /// Offer `agent__run` through `find_tools`, and the `sub-agents` skill.
+    pub enabled: bool,
+    /// Sub-agents running at once, across the whole daemon. They share the one model, so
+    /// more only helps while some of them wait on a tool.
+    pub max_parallel: u32,
+    /// Model calls one sub-agent may make. Never more than `[agent] max_steps`.
+    pub max_steps: u32,
+    /// Seconds one `agent__run` call may take before every sub-agent still running is stopped.
+    pub timeout_secs: u64,
+}
+
+impl Default for SubagentsConfig {
+    fn default() -> Self {
+        Self { enabled: false, max_parallel: 2, max_steps: 20, timeout_secs: 900 }
+    }
+}
+
 /// The root-owned helper sudo is allowed to run without a password. The path is fixed:
 /// the sudoers rule names it, and a path from a file the user can write would not do.
 pub const ROOT_HELPER: &str = "/usr/local/lib/omakai/omakai-root";
@@ -491,6 +516,18 @@ mod tests {
         assert!(!c.cloud.enabled);
         assert!(c.spaces.artifact_server);
         assert!(!c.spaces.remote_view, "artifacts are not served to channels unless asked for");
+        assert!(!c.subagents.enabled, "sub-agents add nothing to what the model is sent unless asked for");
+    }
+
+    #[test]
+    fn a_subagents_section_keeps_the_defaults_it_does_not_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[subagents]\nenabled = true\nmax_parallel = 3\n").unwrap();
+        let c = Config::load_from(&path).unwrap();
+        assert!(c.subagents.enabled);
+        assert_eq!(c.subagents.max_parallel, 3);
+        assert_eq!((c.subagents.max_steps, c.subagents.timeout_secs), (20, 900));
     }
 
     #[test]

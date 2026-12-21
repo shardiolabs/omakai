@@ -9,6 +9,8 @@ Each task is a request with objective checks:
   answer_cmd / answer_re_cmd   the same, with the text or pattern looked up on this machine
   max_tools    it may try at most this many commands (0: answer without tools)
   asks         it must ask the user a question instead of acting
+  needs        settings, as given to --set, without which the task is left out of the run
+               (and of --sample), for a feature that is off by default
 `{fixture}` in a request is a folder of known files the run creates (see "fixture" in the tasks file).
 
   alt          other sets of the checks above; passing any one of them passes the task. For a
@@ -373,7 +375,8 @@ def main():
     label = args.label or Path(args.skills).name
     spec = json.load(open(args.tasks))
     spec = spec if isinstance(spec, dict) else {"tasks": spec}
-    wanted = lambda t: not args.group or any(t["group"] == g or t["group"].startswith(g + "/") for g in args.group)
+    in_group = lambda t: not args.group or any(t["group"] == g or t["group"].startswith(g + "/") for g in args.group)
+    wanted = lambda t: in_group(t) and all(need in args.set for need in t.get("needs", []))
     tasks = [t for t in spec["tasks"] if wanted(t) and (not args.only or t["id"] in args.only)]
     if args.sample and args.sample < len(tasks):
         # Every k-th task, in file order: the same sample every time, in the proportions of the whole.

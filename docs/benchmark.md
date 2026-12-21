@@ -4,7 +4,7 @@ How well Omakai does what it is asked, how fast, and how much its skills contrib
 
 ## How it is measured
 
-- **Tasks:** 562 graded requests in `bench/tasks.json`, from "what theme am I on?" to multi-step chores. The full run uses all of them; the comparisons use a fixed sample of 140, spread evenly over the groups.
+- **Tasks:** 562 graded requests in `bench/tasks.json` at the time of the run below, from "what theme am I on?" to multi-step chores. The full run uses all of them; the comparisons use a fixed sample of 140, spread evenly over the groups. Seven tasks in a `subagents` group were added later; they run only with `--set subagents.enabled=true`, so the full run and the sample are unchanged without it, and they are not in any number on this page.
 - **Grading:** each task has objective checks: the command the model must try, commands it must not try, what the answer must say, or that it must ask instead of acting. A task can list other outcomes that are also right, such as finding there is nothing to remove.
 - **Setup:** a separate daemon in a sandbox, talking to the model that is already running. Commands that only look (`status`, `list`, `get`) run. Shell commands run too, inside the sandbox: the filesystem is read-only, the session bus and other processes are out of reach, and only the network is open. Commands that would change the desktop are accepted without being run, so a request continues to its end and is graded by what was attempted.
 - **Machine:** a laptop with an 8 GB NVIDIA GPU and 38 GB of RAM, Omakai 0.2.0, December 2026.

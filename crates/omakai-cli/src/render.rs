@@ -136,6 +136,12 @@ pub fn one_line(text: &str) -> String {
     if lines.next().is_some() { format!("{first} …") } else { first.to_string() }
 }
 
+/// What a step run by a sub-agent of the turn starts with, so its line is told apart from
+/// the turn's own: `agent 2 · `. Empty for the turn's own steps.
+pub fn agent_mark(agent: Option<u32>) -> String {
+    agent.map(|n| format!("agent {n} · ")).unwrap_or_default()
+}
+
 pub fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
 }

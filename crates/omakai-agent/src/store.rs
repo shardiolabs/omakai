@@ -90,15 +90,23 @@ pub enum Origin {
     Channel(String),
     /// An unattended run.
     Trigger,
+    /// A sub-agent started by `agent__run` in the session named here. Such a session is
+    /// left out of the normal session list and is never read ahead; its turn runs under the
+    /// rules of the parent's turn, not under any of its own.
+    Subagent(String),
 }
 
+/// What the stored origin of a sub-agent's session starts with.
+pub const SUBAGENT_ORIGIN_PREFIX: &str = "agent:";
+
 impl Origin {
-    /// What is stored and shown: `desktop`, `channel:<name>` or `trigger`.
+    /// What is stored and shown: `desktop`, `channel:<name>`, `trigger` or `agent:<parent session>`.
     pub fn label(&self) -> String {
         match self {
             Self::Desktop => omakai_core::proto::ORIGIN_DESKTOP.to_string(),
             Self::Channel(name) => format!("channel:{name}"),
             Self::Trigger => "trigger".to_string(),
+            Self::Subagent(parent) => format!("{SUBAGENT_ORIGIN_PREFIX}{parent}"),
         }
     }
 }
@@ -281,6 +289,13 @@ impl Store {
         }))
     }
 
+    /// Name a session in the list. Only for a session nothing has been said in yet: the
+    /// first user message names it otherwise.
+    pub fn set_title(&self, session: &str, title: &str) -> Result<()> {
+        self.conn().execute("UPDATE sessions SET title = ?2 WHERE id = ?1", params![session, cut_chars(title, TITLE_CHARS - 1)])?;
+        Ok(())
+    }
+
     /// Permanently mark a session as having received untrusted external content.
     pub fn mark_tainted(&self, session: &str) -> Result<()> {
         self.conn().execute("UPDATE sessions SET tainted = 1 WHERE id = ?1", params![session])?;
@@ -415,7 +430,7 @@ impl Store {
     }
 
     /// Most recently used sessions first: the ones started at the desktop, or with `all`
-    /// also the ones channels and triggers started.
+    /// also the ones channels, triggers and sub-agents started.
     pub fn list(&self, limit: u32, all: bool) -> Result<Vec<SessionInfo>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(

@@ -99,9 +99,9 @@ async fn tool_call_then_answer() {
     );
     assert_eq!(
         t.events[2],
-        Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme current".into() }
+        Event::ToolStarted { call_id: "c1".into(), tool: "omarchy".into(), summary: "omarchy theme current".into(), agent: None }
     );
-    assert_eq!(t.events[3], Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "theme is nord".into() });
+    assert_eq!(t.events[3], Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "theme is nord".into(), agent: None });
 
     let second = &h.model.requests()[1];
     assert_eq!(second.messages.len(), 4);
