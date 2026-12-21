@@ -234,3 +234,41 @@ fn skills_say_which_tool_to_call() {
         }
     }
 }
+
+fn check_call_tool_json(payload: &str) -> Result<(), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(payload.trim()).map_err(|e| format!("`call_tool:` example is not valid JSON: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("`call_tool:` example must be a JSON object".into());
+    };
+    if !obj.get("name").and_then(|v| v.as_str()).is_some_and(|n| !n.is_empty()) {
+        return Err("`call_tool:` example must have a non-empty string `\"name\"`".into());
+    }
+    if !obj.get("arguments").is_some_and(|v| v.is_object()) {
+        return Err("`call_tool:` example must have a JSON object `\"arguments\"`".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn every_call_tool_example_is_valid_json() {
+    assert!(check_call_tool_json(r#"{"name": "browser__snapshot", "arguments": {}}"#).is_ok());
+    assert!(check_call_tool_json(r#"browser__snapshot {}"#).is_err());
+    assert!(check_call_tool_json(r#"{"name": "browser__snapshot"}"#).is_err());
+    assert!(check_call_tool_json(r#"{"arguments": {}}"#).is_err());
+
+    let skills = bundled();
+    let mut checked = 0;
+    for meta in skills.index() {
+        let body = skills.load(&meta.name).unwrap();
+        for f in code_fragments(&body) {
+            if let Some(payload) = f.trim_start().strip_prefix("call_tool: ") {
+                checked += 1;
+                if let Err(why) = check_call_tool_json(payload) {
+                    panic!("{}: {why} in `{f}`", meta.name);
+                }
+            }
+        }
+    }
+    assert!(checked >= 30, "only {checked} `call_tool: ` examples checked");
+}

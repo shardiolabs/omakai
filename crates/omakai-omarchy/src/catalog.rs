@@ -238,7 +238,8 @@ impl Catalog {
                 })
                 .collect()
         }
-        let docs: Vec<(&CommandEntry, Vec<String>, Vec<String>, Vec<String>)> = self
+        type IndexedDoc<'a> = (&'a CommandEntry, Vec<String>, Vec<String>, Vec<String>);
+        let docs: Vec<IndexedDoc<'_>> = self
             .entries
             .iter()
             .filter(|e| !e.hidden)

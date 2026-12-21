@@ -85,10 +85,10 @@ impl Env {
     /// from the directory name inside `$XDG_RUNTIME_DIR/hypr` (the newest one that has a
     /// control socket, because crashed instances leave their directory behind).
     pub fn hyprland_signature(&self) -> Option<String> {
-        if self.runtime_dir.is_none() {
-            if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty()) {
-                return Some(sig);
-            }
+        if self.runtime_dir.is_none()
+            && let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty())
+        {
+            return Some(sig);
         }
         let hypr = self.xdg_runtime_dir()?.join("hypr");
         let mut best: Option<(bool, std::time::SystemTime, String)> = None;
@@ -129,10 +129,10 @@ impl Env {
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         let mut path: Vec<PathBuf> = self.bin_dirs.clone().unwrap_or_default();
-        if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) {
-            if !path.contains(&dir.to_path_buf()) {
-                path.push(dir.to_path_buf());
-            }
+        if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty())
+            && !path.contains(&dir.to_path_buf())
+        {
+            path.push(dir.to_path_buf());
         }
         let inherited: Vec<PathBuf> =
             std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
@@ -152,15 +152,15 @@ impl Env {
         }
         if let Some(dir) = &self.runtime_dir {
             cmd.env("XDG_RUNTIME_DIR", dir);
-        } else if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            if let Some(dir) = self.xdg_runtime_dir() {
-                cmd.env("XDG_RUNTIME_DIR", dir);
-            }
+        } else if std::env::var_os("XDG_RUNTIME_DIR").is_none()
+            && let Some(dir) = self.xdg_runtime_dir()
+        {
+            cmd.env("XDG_RUNTIME_DIR", dir);
         }
-        if std::env::var_os("OMARCHY_PATH").is_none() {
-            if let Some(root) = omarchy_root(program) {
-                cmd.env("OMARCHY_PATH", root);
-            }
+        if std::env::var_os("OMARCHY_PATH").is_none()
+            && let Some(root) = omarchy_root(program)
+        {
+            cmd.env("OMARCHY_PATH", root);
         }
         cmd
     }

@@ -156,16 +156,19 @@ jobs:
             usr/bin/omakaid \
             usr/lib/systemd/user/omakai.service \
             usr/share/omakai/skills/ \
+            usr/share/omakai/recipes/ \
             usr/share/omakai/shell-plugin/manifest.json \
+            usr/share/omakai/shell-plugin/DesktopOverlay.qml \
             usr/share/omakai/install/install.sh \
             usr/share/omakai/install/uninstall.sh \
             usr/share/omakai/install/omakai.service \
             usr/share/omakai/install/omarchy-menu.jsonc \
-            usr/share/omakai/install/hypr-bindings.lua
+            usr/share/omakai/install/hypr-bindings.lua \
+            usr/share/licenses/omakai-bin/LICENSE
           do
             grep -qx "/\?$path" dist/pkg/files.txt || { echo "::error::$path is not in the package"; exit 1; }
           done
-          if grep -q 'usr/share/omakai/install/\(aur\|make-release.sh\|RELEASING.md\)' dist/pkg/files.txt; then
+          if grep -q 'usr/share/omakai/install/\(aur\|get\.sh\|make-release\.sh\|RELEASING\.md\)' dist/pkg/files.txt; then
             echo "::error::release tooling ended up in the package"
             exit 1
           fi
