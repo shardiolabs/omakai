@@ -5,9 +5,8 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, ArtifactInfo, Call, Decision, Event, Frame, PromptParams, Reply, Request, SecretRequest, SessionInfo,
-    State,
-    Status, StopReason, TranscriptEntry,
+    ActiveModel, Approval, ArtifactInfo, Call, Decision, Event, Frame, ImageInput, PromptParams, Reply, Request,
+    SecretRequest, SessionInfo, State, Status, StopReason, TranscriptEntry,
 };
 
 use super::mcp::{McpModal, McpOutcome};
@@ -60,6 +59,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
+    ("image", "/image <file> [question]: send an image to the model", Runs::Native),
 ];
 /// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
 /// Only the ones that work from the chat; a test checks each against the `omakai` command.
@@ -892,15 +892,27 @@ impl App {
     }
 
     fn start_prompt(&mut self, text: String, append_user: bool) -> Vec<Request> {
+        let display = text.clone();
+        self.start_prompt_with_images(text, Vec::new(), display, append_user)
+    }
+
+    fn start_prompt_with_images(
+        &mut self,
+        text: String,
+        images: Vec<ImageInput>,
+        display: String,
+        append_user: bool,
+    ) -> Vec<Request> {
         self.scroll = 0;
         self.streamed = false;
         self.turn_confirmed = false;
         if append_user {
-            self.entries.push(Entry::User(text.clone()));
+            self.entries.push(Entry::User(display));
         }
         let request = self.request(Call::Prompt(PromptParams {
             session: self.session.clone(),
             text,
+            images,
             cwd: self.cwd.clone(),
             space: self.space.clone(),
             unattended: None,
@@ -1003,6 +1015,16 @@ impl App {
                 self.notice(format!("Unknown command /{name}. See /help."));
                 return vec![];
             }
+        }
+        let base_dir = self.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::Path::new);
+        if let Some(dropped_path) = omakai_core::image::detect_image_path_in(&text, base_dir) {
+            if self.busy() || self.waiting_cli {
+                let queued = format!("/image {}", dropped_path.display());
+                self.queue(queued, "Queued image for when this turn finishes.".into());
+                return vec![];
+            }
+            self.input.clear();
+            return self.send_image_turn(dropped_path, String::new());
         }
         if self.waiting_cli {
             self.queue(text, "Queued message for after the pending command.".into());
@@ -1225,6 +1247,27 @@ impl App {
             _ => {}
         }
         match name {
+            "image" => {
+                let rest = command.strip_prefix("image").unwrap_or("").trim();
+                let Some((raw_path, caption)) = split_path_and_caption(rest) else {
+                    self.notice("Usage: /image <file> [question]");
+                    return vec![];
+                };
+                let Some(mut path) = omakai_core::image::normalize_image_path(&raw_path) else {
+                    self.entries.push(Entry::Error(format!("Invalid image path `{raw_path}`.")));
+                    return vec![];
+                };
+                if path.is_relative()
+                    && let Some(ref cwd) = self.cwd
+                {
+                    path = std::path::PathBuf::from(cwd).join(path);
+                }
+                if let Err(e) = omakai_core::image::load_image_file(&path) {
+                    self.entries.push(Entry::Error(format!("{e:#}")));
+                    return vec![];
+                }
+                self.send_image_turn(path, caption)
+            }
             "model" | "models" => vec![self.request(Call::ModelList)],
             "mcp" | "connectors" => {
                 let req = self.request(Call::McpList);
@@ -1303,6 +1346,17 @@ impl App {
                 vec![]
             }
         }
+    }
+
+    fn send_image_turn(&mut self, path: std::path::PathBuf, caption: String) -> Vec<Request> {
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        let display = if caption.trim().is_empty() {
+            format!("[Image: {filename}]")
+        } else {
+            format!("[Image: {filename}] {}", caption.trim())
+        };
+        let image = ImageInput { path: Some(path.display().to_string()), data_base64: None, mime: None };
+        self.start_prompt_with_images(caption, vec![image], display, true)
     }
 
     fn run_cli(&mut self, typed: &str, argv: Vec<String>) {
@@ -1985,6 +2039,31 @@ impl App {
     }
 }
 
+/// Split `/image` arguments into `(path, remaining_caption)`, supporting single- or
+/// double-quoted paths with spaces (e.g. `"/tmp/my shot.png" what is this?`).
+fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let first = rest.as_bytes()[0];
+    if first == b'"' || first == b'\'' {
+        let quote = first as char;
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        let path = inner[..end].to_string();
+        let caption = inner[end + 1..].trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        return Some((path, caption));
+    }
+    match rest.split_once(char::is_whitespace) {
+        Some((p, c)) => Some((p.to_string(), c.trim().to_string())),
+        None => Some((rest.to_string(), String::new())),
+    }
+}
+
 fn from_transcript(entry: TranscriptEntry) -> Entry {
     match entry.role.as_str() {
         "user" => Entry::User(entry.text),
@@ -2076,7 +2155,7 @@ mod tests {
         let mut app = App::new(false, Some("/home/me".into()));
         let sent = type_text(&mut app, "  hello  ");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), cwd: Some("/home/me".into()), space: None, unattended: None, asking: None }));
+        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), images: vec![], cwd: Some("/home/me".into()), space: None, unattended: None, asking: None }));
         assert!(app.busy());
         assert_eq!(app.input, "");
         assert_eq!(app.entries, [Entry::User("hello".into())]);
@@ -3376,5 +3455,42 @@ mod tests {
         assert_eq!(app.input, "/yolo on", "what did not fit is still there to send");
         assert!(matches!(app.entries.last(), Some(Entry::Notice(m)) if m.contains("too many are waiting")));
         assert_eq!(app.queued_commands.len(), MAX_QUEUED);
+    }
+
+    #[test]
+    fn slash_image_and_dropped_image_path_attach_image_to_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0D").unwrap();
+
+        let mut app = App::new(false, None);
+        let cmd = format!("/image {} what is in this?", img_path.display());
+        let sent = type_text(&mut app, &cmd);
+        assert_eq!(sent.len(), 1);
+        let Call::Prompt(p) = &sent[0].call else { panic!("expected prompt") };
+        assert_eq!(p.text, "what is in this?");
+        assert_eq!(p.images.len(), 1);
+        assert_eq!(p.images[0].path.as_deref(), Some(img_path.to_string_lossy().as_ref()));
+        assert!(matches!(app.entries.last(), Some(Entry::User(u)) if u == "[Image: shot.png] what is in this?"));
+
+        // Dropping a standalone local image path attaches it directly as well.
+        let mut app2 = App::new(false, None);
+        let sent2 = type_text(&mut app2, &format!("'{}'", img_path.display()));
+        assert_eq!(sent2.len(), 1);
+        let Call::Prompt(p2) = &sent2[0].call else { panic!("expected prompt") };
+        assert_eq!(p2.text, "");
+        assert_eq!(p2.images.len(), 1);
+        assert_eq!(p2.images[0].path.as_deref(), Some(img_path.to_string_lossy().as_ref()));
+        assert!(matches!(app2.entries.last(), Some(Entry::User(u)) if u == "[Image: shot.png]"));
+
+        // Dropping a relative path resolves against the TUI's `cwd`, not process cwd.
+        let mut app3 = App::new(false, None);
+        app3.cwd = Some(dir.path().display().to_string());
+        let sent3 = type_text(&mut app3, "./shot.png");
+        assert_eq!(sent3.len(), 1);
+        let Call::Prompt(p3) = &sent3[0].call else { panic!("expected prompt") };
+        assert_eq!(p3.text, "");
+        assert_eq!(p3.images.len(), 1);
+        assert_eq!(p3.images[0].path.as_deref(), Some(dir.path().join("./shot.png").to_string_lossy().as_ref()));
     }
 }

@@ -48,7 +48,7 @@ These work for every kind of channel:
 | `/mode` | Shows how this channel asks. `/mode ask` makes it ask before every change again and starts a fresh conversation. A chat message cannot make a channel ask less: `auto`, `yolo` and leaving `read-only` are set on the computer with `omakai channel approvals <name> <mode>` |
 | `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
 
-A conversation left alone for four hours starts fresh by itself. Text messages and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
+A conversation left alone for four hours starts fresh by itself. Text messages, images (PNG, JPEG, WebP, or GIF under 10 MiB, with an optional caption; forwarded to a vision-capable model and treated as untrusted input so approvals stay protected), and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
 You can write again while Omakai is still working on a request:
 

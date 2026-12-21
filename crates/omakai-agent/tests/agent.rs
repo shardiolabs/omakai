@@ -178,6 +178,7 @@ fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams
     omakai_core::proto::PromptParams {
         session: None,
         text: "use nord".into(),
+        images: vec![],
         cwd: Some("/tmp".into()),
         space: None,
         unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
@@ -461,7 +462,7 @@ async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable(
     let params = |session: Option<&str>, text: &str, space: Option<&str>| omakai_core::proto::PromptParams {
         session: session.map(str::to_string),
         text: text.into(),
-        cwd: None,
+        images: vec![], cwd: None,
         space: space.map(str::to_string),
         unattended: None,
         asking: None,
@@ -734,7 +735,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let reply = agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "run".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "run".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -867,14 +868,14 @@ async fn model_slot_serializes_concurrent_turns_and_releases_during_tools() {
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a1.run_turn(omakai_core::proto::PromptParams { session: None, text: "one".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     first_call_started.notified().await;
 
     let a2 = agent.clone();
     let t2 = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
-        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
+        a2.run_turn(omakai_core::proto::PromptParams { session: None, text: "two".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }, tx, CancellationToken::new()).await.unwrap()
     });
     // Let t2 queue on model_slot before releasing t1's first model call.
     tokio::task::yield_now().await;
@@ -901,7 +902,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let err = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "check".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "check".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -923,7 +924,7 @@ async fn failed_model_call_after_tool_closes_open_turn_and_keeps_prefix_stable()
     let reply = h
         .agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(sid), text: "next".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1011,7 +1012,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let a1 = agent.clone();
     let t1 = tokio::spawn(async move {
         a1.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "long".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "long".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1025,7 +1026,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     let r2 = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         agent.run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "quick".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "quick".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         ),
@@ -1133,7 +1134,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx1, _rx1) = tokio::sync::mpsc::channel(32);
     let Reply::Turn { session, .. } = agent1
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "fetch".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx1,
             CancellationToken::new(),
         )
@@ -1167,7 +1168,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
     let (tx2, _rx2) = tokio::sync::mpsc::channel(32);
     agent2
         .run_turn(
-            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: Some(session), text: "summarize".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx2,
             CancellationToken::new(),
         )
@@ -1281,7 +1282,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
             omakai_core::proto::PromptParams {
                 session: None,
                 text: "go".into(),
-                cwd: None,
+                images: vec![], cwd: None,
                 space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Never),
@@ -1308,6 +1309,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                 omakai_core::proto::PromptParams {
                     session: None,
                     text: "trigger".into(),
+                    images: vec![],
                     cwd: None,
                     space: None,
                     unattended: Some(omakai_core::proto::Unattended {
@@ -1362,7 +1364,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     agent
         .run_turn(
-            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), cwd: None, space: None, unattended: None, asking: None },
+            omakai_core::proto::PromptParams { session: None, text: "set theme to nord".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None },
             tx,
             CancellationToken::new(),
         )
@@ -1436,7 +1438,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
             omakai_core::proto::PromptParams {
                 session: None,
                 text: "nord".into(),
-                cwd: None,
+                images: vec![], cwd: None,
                 space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::Ask),
@@ -1463,7 +1465,7 @@ async fn read_only_channel_refuses_changes_even_after_allow_session_in_same_sess
             omakai_core::proto::PromptParams {
                 session: Some(sid),
                 text: "nord again".into(),
-                cwd: None,
+                images: vec![], cwd: None,
                 space: None,
                 unattended: None,
                 asking: Some(omakai_core::proto::Asking::ReadOnly),
@@ -1578,7 +1580,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     let b = r#"{"name":"web__step","arguments":{"site":"b.example"}}"#;
     let run_as = |session: Option<String>, unattended: Option<Unattended>, asking: Asking| {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let params = PromptParams { session, text: "go".into(), cwd: None, space: None, unattended, asking: Some(asking) };
+        let params = PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, unattended, asking: Some(asking) };
         agent.run_turn(params, tx, CancellationToken::new())
     };
     let run = |session: Option<String>, unattended: Option<Unattended>| run_as(session, unattended, Asking::Ask);
@@ -1808,7 +1810,7 @@ mod auto {
         pub async fn turn(&self, text: &str, asking: Asking) {
             let (tx, _rx) = tokio::sync::mpsc::channel(64);
             let params =
-                PromptParams { session: None, text: text.into(), cwd: None, space: None, unattended: None, asking: Some(asking) };
+                PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, unattended: None, asking: Some(asking) };
             self.agent.run_turn(params, tx, CancellationToken::new()).await.unwrap();
         }
         pub fn asked(&self) -> Vec<String> {
@@ -2018,7 +2020,7 @@ async fn a_message_sent_into_a_turn_is_never_consent_to_a_judged_step() {
         let params = PromptParams {
             session: None,
             text: "what theme is on".into(),
-            cwd: None,
+            images: vec![], cwd: None,
             space: None,
             unattended: None,
             asking: Some(Asking::Auto),
@@ -2071,7 +2073,7 @@ async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
         let params = omakai_core::proto::PromptParams {
             session: None,
             text: "check theme".into(),
-            cwd: None,
+            images: vec![], cwd: None,
             space: None,
             unattended: None,
             asking: None,
@@ -2122,7 +2124,7 @@ async fn turn_beside(
 ) -> (anyhow::Result<Reply>, Vec<Event>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let params =
-        omakai_core::proto::PromptParams { session: None, text: text.into(), cwd: None, space: None, unattended: None, asking: None };
+        omakai_core::proto::PromptParams { session: None, text: text.into(), images: vec![], cwd: None, space: None, unattended: None, asking: None };
     let handle = tokio::spawn(async move { agent.run_turn(params, tx, CancellationToken::new()).await });
     let mut events = Vec::new();
     let mut on_session = Some(on_session);
@@ -2379,7 +2381,7 @@ async fn a_stopped_call_that_reports_for_itself_is_heard_and_any_other_is_droppe
             context: Arc::new(|| Box::pin(async { "date".into() })),
             space_context: None,
         });
-        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), cwd: None, space: None, unattended: None, asking: None };
+        let params = |session: Option<String>| omakai_core::proto::PromptParams { session, text: "go".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None };
 
         model.push(vec![Step::Calls(vec![("c1", "linger", "{}")])]);
         let cancel = CancellationToken::new();
@@ -2399,4 +2401,96 @@ async fn a_stopped_call_that_reports_for_itself_is_heard_and_any_other_is_droppe
         let requests = model.requests();
         assert_eq!(tool_results(requests.last().unwrap()), [heard], "reports_after_stop = {reports}");
     }
+}
+
+#[tokio::test]
+async fn attached_image_reaches_model_and_channel_image_taints_session() {
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+    let b64 = omakai_core::image::encode_base64(&png);
+
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Say("I see a tiny PNG.")]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let Reply::Turn { session, text, .. } = h
+        .agent
+        .run_turn_from(
+            omakai_agent::Origin::Channel("telegram".into()),
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: String::new(),
+                images: vec![omakai_core::proto::ImageInput {
+                    path: None,
+                    data_base64: Some(b64.clone()),
+                    mime: Some("image/png".into()),
+                }],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not a turn");
+    };
+    assert_eq!(text, "I see a tiny PNG.");
+    let reqs = h.model.requests();
+    let user_msg = reqs[0].messages.iter().find(|m| m.role == omakai_core::Role::User).unwrap();
+    assert_eq!(user_msg.images.len(), 1);
+    assert_eq!(user_msg.images[0].mime, "image/png");
+    assert_eq!(user_msg.images[0].data_base64, b64);
+    assert!(user_msg.content.contains("Describe this image."));
+
+    // Transcript uses a clean [Image] marker and never exposes raw base64.
+    let Reply::Transcript { entries, .. } = h.agent.transcript(&session).unwrap() else { panic!("not transcript") };
+    assert!(entries[0].text.starts_with("[Image]"), "{:?}", entries[0].text);
+    assert!(!entries[0].text.contains(&b64));
+
+    // Channel image marks the session tainted so auto/yolo cannot bypass asking.
+    assert!(h.store.session(&session).unwrap().unwrap().tainted);
+}
+
+#[tokio::test]
+async fn relative_image_input_path_resolves_against_params_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+    std::fs::write(dir.path().join("shot.png"), png).unwrap();
+    let b64 = omakai_core::image::encode_base64(&png);
+
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Say("Loaded from client cwd.")]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let Reply::Turn { text, .. } = h
+        .agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "check".into(),
+                images: vec![omakai_core::proto::ImageInput {
+                    path: Some("./shot.png".into()),
+                    data_base64: None,
+                    mime: None,
+                }],
+                cwd: Some(dir.path().display().to_string()),
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not a turn");
+    };
+    assert_eq!(text, "Loaded from client cwd.");
+    let reqs = h.model.requests();
+    let user_msg = reqs[0].messages.iter().find(|m| m.role == omakai_core::Role::User).unwrap();
+    assert_eq!(user_msg.images.len(), 1);
+    assert_eq!(user_msg.images[0].mime, "image/png");
+    assert_eq!(user_msg.images[0].data_base64, b64);
 }

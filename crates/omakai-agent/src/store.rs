@@ -371,7 +371,12 @@ impl Store {
         if title.is_empty() && message.role == Role::User {
             let text = prompt::strip_context(&message.content);
             let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            tx.execute("UPDATE sessions SET title = ?2 WHERE id = ?1", params![session, cut_chars(first_line, TITLE_CHARS - 1)])?;
+            let title_text = if first_line.is_empty() && !message.images.is_empty() {
+                "[Image]"
+            } else {
+                first_line
+            };
+            tx.execute("UPDATE sessions SET title = ?2 WHERE id = ?1", params![session, cut_chars(title_text, TITLE_CHARS - 1)])?;
         }
         tx.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![session, now_ms()])?;
         tx.commit()?;
@@ -472,9 +477,17 @@ impl Store {
                 Role::System => {}
                 Role::User => {
                     turns += 1;
+                    let clean = prompt::strip_context(&m.content);
+                    let text = match m.images.len() {
+                        0 => clean.to_string(),
+                        1 if clean.trim().is_empty() => "[Image]".to_string(),
+                        1 => format!("[Image] {clean}"),
+                        n if clean.trim().is_empty() => format!("[{n} Images]"),
+                        n => format!("[{n} Images] {clean}"),
+                    };
                     entries.push(TranscriptEntry {
                         role: "user".into(),
-                        text: prompt::strip_context(&m.content).to_string(),
+                        text,
                         tool: None,
                         failed: false,
                     });

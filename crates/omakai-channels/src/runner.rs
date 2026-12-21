@@ -4,7 +4,7 @@
 
 use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply};
+use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -43,11 +43,28 @@ pub struct Runner {
     pub on_ask: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
+/// One queued message (text and optional attached images) waiting for the current turn to end.
+#[derive(Debug, Clone)]
+struct QueuedItem {
+    text: String,
+    images: Vec<ImageInput>,
+}
+
+impl QueuedItem {
+    fn text(text: impl Into<String>) -> Self {
+        Self { text: text.into(), images: Vec::new() }
+    }
+
+    fn from_parts(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
+        Self { text: text.into(), images }
+    }
+}
+
 /// What the loop keeps for a chat beside its running turn.
 #[derive(Default)]
 struct Conversation {
     /// Commands sent while a turn runs, and anything sent after one, in the order sent.
-    queued_commands: VecDeque<String>,
+    queued_commands: VecDeque<QueuedItem>,
     /// Plain messages the running turn did not take: they run as the next prompt.
     fallback_prompts: Vec<String>,
     /// The numbered menu a bare number still answers.
@@ -61,7 +78,7 @@ struct Conversation {
     asks_again: bool,
     /// What was sent after `stop`, while the stopped turn was still ending. It runs once
     /// the turn is gone: a stop clears what waited before it, not what was said after it.
-    after_stop: VecDeque<String>,
+    after_stop: VecDeque<QueuedItem>,
 }
 
 enum Note {
@@ -372,7 +389,8 @@ impl Runner {
             return;
         }
         let text = message.text.trim();
-        if text.is_empty() {
+        let images = message.images;
+        if text.is_empty() && images.is_empty() {
             return;
         }
         let word = text.to_lowercase();
@@ -430,17 +448,17 @@ impl Runner {
                 // The turn was told to stop and has not ended yet. It takes nothing more,
                 // and its queues are cleared when it ends: this is kept for after that.
                 if self.has_room(conv.after_stop.len()).await {
-                    conv.after_stop.push_back(text.to_string());
+                    conv.after_stop.push_back(QueuedItem::from_parts(text, images));
                 }
-            } else if is_answer_word(word) {
+            } else if images.is_empty() && is_answer_word(word) {
                 // No question is waiting, so this answers nothing, and a bare yes or no
                 // means nothing to the model either: it stays out of the turn.
                 let _ = self.say(STILL_WORKING).await;
-            } else if is_queued_command(text, word) || !conv.queued_commands.is_empty() {
-                // Commands run in order once the active turn finishes; any plain message sent
-                // after a queued command (e.g. `/new` then a new question) waits behind it.
+            } else if !images.is_empty() || is_queued_command(text, word) || !conv.queued_commands.is_empty() {
+                // Images and slash commands wait in FIFO order for the active turn to end,
+                // along with any plain message sent behind them (e.g. `/new` then a question).
                 if self.has_room(conv.queued_commands.len()).await {
-                    conv.queued_commands.push_back(text.to_string());
+                    conv.queued_commands.push_back(QueuedItem::from_parts(text, images));
                 }
             } else if let Some(sid) = running.session.clone() {
                 // A plain message while busy goes into the running turn. One the turn does
@@ -458,7 +476,7 @@ impl Runner {
         // not at all: a number sent later is an ordinary message again.
         let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
-        if matches!(word, "/new" | "new") {
+        if images.is_empty() && matches!(word, "/new" | "new") {
             self.host.revoke_artifact_links(&self.name);
             self.forget_session();
             if self.previews {
@@ -470,12 +488,14 @@ impl Runner {
         }
 
         let mut parts = text.split_whitespace();
-        if parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
+        if images.is_empty() && parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
             let _ = self.say(&self.mode_command(parts.next(), conv)).await;
             return;
         }
 
-        if let Some(menu) = menu
+        if images.is_empty()
+            && let Some(menu) = menu
+            && !text.is_empty()
             && text.bytes().all(|b| b.is_ascii_digit())
         {
             match text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| menu.choices.get(i)) {
@@ -492,14 +512,16 @@ impl Runner {
             return;
         }
 
-        if let Some(arg) = parse_spaces_command(text) {
+        if images.is_empty()
+            && let Some(arg) = parse_spaces_command(text)
+        {
             self.handle_spaces_command(arg, &mut conv.pending_menu).await;
             return;
         }
 
         // Nothing runs, so `stop` can only mean the live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
-        if self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
+        if images.is_empty() && self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
             self.host.browser_session_ended(&self.name);
             conv.live_link_sent = false;
             let _ = self.say("Closed the live browser view.").await;
@@ -509,32 +531,49 @@ impl Runner {
         // If the person sent several short messages back to back before the turn began,
         // combine consecutive plain messages so the model sees the full thought at once.
         let mut combined = text.to_string();
+        let mut combined_images = images;
         let mut deferred_control: Option<Inbound> = None;
         while let Ok(next) = inbox.try_recv() {
             if next.approval_reply.is_some() {
                 continue;
             }
             let next_text = next.text.trim();
-            if next_text.is_empty() {
+            if next_text.is_empty() && next.images.is_empty() {
                 continue;
             }
             let next_word = next_text.to_lowercase();
             let next_word = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-            if is_control_word(next_word) || next_text.starts_with('/') {
+            if next.images.is_empty() && (is_control_word(next_word) || next_text.starts_with('/')) {
                 deferred_control = Some(next);
                 break;
             }
-            combined.push('\n');
-            combined.push_str(next_text);
+            if combined_images.len() + next.images.len() > omakai_core::image::MAX_IMAGES_PER_TURN {
+                deferred_control = Some(next);
+                break;
+            }
+            if !next_text.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(next_text);
+            }
+            combined_images.extend(next.images);
         }
 
-        self.start_turn(&combined, turn, conv, notes);
+        self.start_turn(&combined, combined_images, turn, conv, notes);
         if let Some(ctrl) = deferred_control {
             Box::pin(self.on_message(ctrl, turn, conv, inbox, notes)).await;
         }
     }
 
-    fn start_turn(&self, text: &str, turn: &mut Option<Turn>, conv: &mut Conversation, notes: &mpsc::Sender<Note>) {
+    fn start_turn(
+        &self,
+        text: &str,
+        images: Vec<ImageInput>,
+        turn: &mut Option<Turn>,
+        conv: &mut Conversation,
+        notes: &mpsc::Sender<Note>,
+    ) {
         // A numbered menu is answered by the very next message or not at all, and a turn
         // started from the queue never went through the place that forgets it.
         conv.pending_menu = None;
@@ -558,6 +597,7 @@ impl Runner {
         let params = PromptParams {
             session,
             text: text.to_string(),
+            images,
             cwd: std::env::var("HOME").ok(),
             space: None,
             unattended: None,
@@ -641,7 +681,7 @@ impl Runner {
                 if turn.is_some() {
                     conv.fallback_prompts.push(text);
                 } else {
-                    self.start_turn(&text, turn, conv, notes);
+                    self.start_turn(&text, Vec::new(), turn, conv, notes);
                 }
             }
             Note::Event(Event::Session { session }) => {
@@ -796,11 +836,11 @@ impl Runner {
                         let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
                         if matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
-                        } else if is_queued_command(trimmed, w_clean) {
+                        } else if stale.images.is_empty() && is_queued_command(trimmed, w_clean) {
                             if self.has_room(conv.queued_commands.len()).await {
-                                conv.queued_commands.push_back(trimmed.to_string());
+                                conv.queued_commands.push_back(QueuedItem::text(trimmed));
                             }
-                        } else if !w.is_empty() {
+                        } else if !w.is_empty() || !stale.images.is_empty() {
                             dropped += 1;
                         }
                     }
@@ -985,7 +1025,7 @@ impl Runner {
                     conv.fallback_prompts = returned;
                     if !conv.fallback_prompts.is_empty() {
                         let follow_up = std::mem::take(&mut conv.fallback_prompts).join("\n");
-                        self.start_turn(&follow_up, turn, conv, notes);
+                        self.start_turn(&follow_up, Vec::new(), turn, conv, notes);
                     } else {
                         self.drain_queued_commands(turn, conv, inbox, notes).await;
                     }
@@ -1007,28 +1047,37 @@ impl Runner {
             let Some(next) = conv.queued_commands.pop_front() else {
                 break;
             };
-            let word = next.trim().to_lowercase();
+            let word = next.text.trim().to_lowercase();
             let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
             // A number sent behind a queued `/spaces` picks from the menu that command has
             // just shown; it is not a prompt.
-            let menu_choice = conv.pending_menu.is_some() && next.trim().bytes().all(|b| b.is_ascii_digit());
-            if is_queued_command(&next, word) || menu_choice {
-                Box::pin(self.on_message(Inbound::text(next), turn, conv, inbox, notes)).await;
+            let menu_choice =
+                next.images.is_empty() && conv.pending_menu.is_some() && next.text.trim().bytes().all(|b| b.is_ascii_digit());
+            if next.images.is_empty() && (is_queued_command(&next.text, word) || menu_choice) {
+                Box::pin(self.on_message(Inbound::text(next.text), turn, conv, inbox, notes)).await;
             } else {
                 // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
-                let mut combined = next;
+                let mut combined = next.text;
+                let mut combined_images = next.images;
                 while let Some(front) = conv.queued_commands.front() {
-                    let w = front.trim().to_lowercase();
+                    let w = front.text.trim().to_lowercase();
                     let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-                    if is_queued_command(front, w) {
+                    if (front.images.is_empty() && is_queued_command(&front.text, w))
+                        || combined_images.len() + front.images.len() > omakai_core::image::MAX_IMAGES_PER_TURN
+                    {
                         break;
                     }
                     if let Some(more) = conv.queued_commands.pop_front() {
-                        combined.push('\n');
-                        combined.push_str(&more);
+                        if !more.text.is_empty() {
+                            if !combined.is_empty() {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&more.text);
+                        }
+                        combined_images.extend(more.images);
                     }
                 }
-                self.start_turn(&combined, turn, conv, notes);
+                self.start_turn(&combined, combined_images, turn, conv, notes);
             }
         }
     }

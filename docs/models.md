@@ -48,6 +48,13 @@ The third recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q
 
 All three need Keystone, or CapyCTL 0.2.3 or later, with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without either, all three are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
+To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in CapyCTL, download the matching multimodal projector into the model directory and set `mmproj_file` under `engine_config.llamacpp` in your copy of `deployment.yaml`:
+
+- **`qwen4-35b-a3b-8gib`:** `mmproj-F16.gguf` (~858 MiB from `unsloth/Qwen4-35B-A3B-GGUF`)
+- **`gemma4-26b-8gib`:** `gemma-4-26B-it-mmproj.gguf` (~1.11 GiB from `google/gemma-4-26B-A4B-it-qat-q4_0-gguf`)
+
+The shipped 8 GB recipes leave under 600 MiB of free VRAM headroom, so on an 8 GB card also add `--no-mmproj-offload` under `engine_config.extra_args` to keep the vision projector on CPU. Endpoints that accept OpenAI `image_url` content parts work without extra setup.
+
 Which model starts when the daemon does:
 
 1. the one you chose last with `omakai model use`,

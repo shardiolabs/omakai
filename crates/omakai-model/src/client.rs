@@ -111,7 +111,14 @@ impl OpenAiClient {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            bail!("the model endpoint returned HTTP {}: {}", status.as_u16(), server_message(&text));
+            let detail = server_message(&text);
+            let has_images = request.messages.iter().any(|m| !m.images.is_empty());
+            if has_images && status.as_u16() == 400 {
+                bail!(
+                    "the model endpoint returned HTTP 400: {detail}. The active model may not support image input; switch to a vision-capable model with `omakai model list`."
+                );
+            }
+            bail!("the model endpoint returned HTTP {}: {detail}", status.as_u16());
         }
 
         let mut acc = Accumulator::default();
@@ -194,20 +201,55 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-/// Field order is the wire order. `content` is always a string, never null, so a message
-/// serializes the same way every time it is replayed.
+/// Field order is the wire order. For text-only messages, `content` is always a plain
+/// JSON string (never null, never an array), so existing prompt prefixes stay byte-identical.
+/// When a user message carries images, `content` is an OpenAI multimodal parts array with
+/// the text first and each image as a `data:<mime>;base64,...` `image_url`.
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
-    content: &'a str,
+    content: WireContent<'a>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireCall<'a>>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireContent<'a> {
+    Text(&'a str),
+    Parts(Vec<WireContentPart<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Serialize)]
+struct WireImageUrl {
+    url: String,
+}
+
 impl<'a> From<&'a Message> for WireMessage<'a> {
     fn from(m: &'a Message) -> Self {
+        let content = if m.images.is_empty() {
+            WireContent::Text(&m.content)
+        } else {
+            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            parts.push(WireContentPart::Text { text: &m.content });
+            for img in &m.images {
+                parts.push(WireContentPart::ImageUrl {
+                    image_url: WireImageUrl {
+                        url: format!("data:{};base64,{}", img.mime, img.data_base64),
+                    },
+                });
+            }
+            WireContent::Parts(parts)
+        };
         Self {
             role: match m.role {
                 Role::System => "system",
@@ -216,7 +258,7 @@ impl<'a> From<&'a Message> for WireMessage<'a> {
                 Role::Tool => "tool",
             },
             tool_call_id: m.tool_call_id.as_deref(),
-            content: &m.content,
+            content,
             tool_calls: m
                 .tool_calls
                 .iter()

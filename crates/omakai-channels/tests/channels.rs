@@ -1182,7 +1182,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
         msgs,
         [
             Inbound::text("check disk"),
-            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
         ]
     );
     assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
@@ -1226,7 +1226,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Orphan button tap when no turn is running must NOT start a turn.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     // Start a real turn that asks for approval `a1`.
     write.send(Ok(Inbound::text("please change it"))).unwrap();
@@ -1235,14 +1235,14 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
 
     // Tap with matching `a1` answers `a1` cleanly.
     write
-        .send(Ok(Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
@@ -2468,7 +2468,7 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     let msgs = tg.receive().await.unwrap();
     assert_eq!(
         msgs,
-        [Inbound { text: String::new(), approval_reply: None, menu_command: Some("/spaces research".into()) }]
+        [Inbound { text: String::new(), images: vec![], approval_reply: None, menu_command: Some("/spaces research".into()) }]
     );
     server.abort();
 
@@ -2562,9 +2562,9 @@ async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions
     assert_eq!(
         got,
         vec![
-            Inbound { text: String::new(), approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
-            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
-            Inbound { text: String::new(), approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
             Inbound::text("[Reacted 👍]"),
         ]
     );
@@ -2749,4 +2749,291 @@ async fn after_a_model_switch_the_chat_continues_or_is_told_what_failed() {
     assert!(told.starts_with("The switch to huge did not work") && told.ends_with("Still running on big."), "{told}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(s.daemon.prompts.lock().unwrap().len(), 3, "no turn follows a failed switch");
+}
+
+#[tokio::test]
+async fn runner_forwards_inbound_images_to_prompt_params() {
+    let mut s = start(false);
+    let png_b64 = omakai_core::image::encode_base64(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0D");
+    s.write
+        .send(Ok(Inbound::with_images(
+            "what is this?",
+            vec![omakai_proto::ImageInput {
+                path: None,
+                data_base64: Some(png_b64.clone()),
+                mime: Some("image/png".into()),
+            }],
+        )))
+        .unwrap();
+    assert_eq!(s.next().await, "echo: what is this?");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].images.len(), 1);
+    assert_eq!(prompts[0].images[0].data_base64.as_deref(), Some(png_b64.as_str()));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_downloads_authorized_photo_and_skips_unauthorized() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDR";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_paths.clone();
+
+    let srv = tokio::spawn(async move {
+        let mut updates_calls = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            seen_srv.lock().unwrap().push(path.clone());
+
+            if path.ends_with("/getUpdates") {
+                updates_calls += 1;
+                let body = if updates_calls == 1 {
+                    r#"{"ok":true,"result":[]}"#.to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            {
+                                "update_id": 10,
+                                "message": {
+                                    "chat": { "id": 999 },
+                                    "from": { "id": 999 },
+                                    "photo": [{ "file_id": "unauth-file", "file_size": 16 }]
+                                }
+                            },
+                            {
+                                "update_id": 11,
+                                "message": {
+                                    "chat": { "id": 42 },
+                                    "from": { "id": 42 },
+                                    "caption": "look at this",
+                                    "photo": [
+                                        { "file_id": "small-id", "file_size": 10 },
+                                        { "file_id": "big-id", "file_size": 16 }
+                                    ]
+                                }
+                            }
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path.ends_with("/getFile") {
+                assert!(req.contains("big-id"), "must only fetch largest authorized photo, got: {req}");
+                let body = r#"{"ok":true,"result":{"file_path":"photos/p1.png"}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path.ends_with("/photos/p1.png") {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png_bytes.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(png_bytes).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = omakai_channels::telegram::Telegram::new(
+        "test-token".into(),
+        42,
+        &format!("http://{addr}"),
+        dir.path().join("tg.cursor"),
+    );
+    let got = tg.receive().await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "look at this");
+    assert_eq!(got[0].images.len(), 1);
+    assert_eq!(got[0].images[0].mime.as_deref(), Some("image/png"));
+    assert_eq!(got[0].images[0].data_base64.as_deref(), Some(omakai_core::image::encode_base64(png_bytes).as_str()));
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(paths.iter().filter(|p| p.ends_with("/getFile")).count(), 1);
+}
+
+#[tokio::test]
+async fn whatsapp_downloads_image_and_rejects_untrusted_media_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let jpeg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let base_srv = base_url.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+
+            if path.starts_with("/updates") {
+                let body = serde_json::json!({
+                    "entry": [{
+                        "changes": [{
+                            "value": {
+                                "messages": [
+                                    { "id": "w1", "from": "u1", "type": "image", "image": { "id": "media_ok", "caption": "check this" } },
+                                    { "id": "w2", "from": "u1", "type": "image", "image": { "id": "media_evil" } }
+                                ]
+                            }
+                        }]
+                    }],
+                    "next_offset": 5
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/media_ok" {
+                let body = serde_json::json!({ "url": format!("{base_srv}/dl/pic.jpg") }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/media_evil" {
+                // Untrusted third-party URL must be refused without sending the bearer token there.
+                let body = serde_json::json!({ "url": "https://evil.example/steal.jpg" }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/dl/pic.jpg" {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg_bytes.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(jpeg_bytes).await;
+            } else if path == "/messages" {
+                let body = r#"{"messages":[{"id":"wamid.reply"}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let wa = omakai_channels::whatsapp::WhatsApp::new("wa-key".into(), &base_url, dir.path().join("wa.cursor"));
+    let got = wa.receive().await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "check this");
+    assert_eq!(got[0].images.len(), 1);
+    assert_eq!(got[0].images[0].mime.as_deref(), Some("image/jpeg"));
+    assert_eq!(got[0].images[0].data_base64.as_deref(), Some(omakai_core::image::encode_base64(jpeg_bytes).as_str()));
+}
+
+#[tokio::test]
+async fn whatsapp_batch_preserves_order_between_images_and_text_commands() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let jpeg_bytes: &'static [u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let base_srv = base_url.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else { continue };
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+
+            if path.starts_with("/updates") {
+                let body = serde_json::json!({
+                    "entry": [{
+                        "changes": [{
+                            "value": {
+                                "messages": [
+                                    { "id": "w1", "from": "u1", "type": "image", "image": { "id": "media_first", "caption": "first" } },
+                                    { "id": "w2", "from": "u1", "type": "text", "text": { "body": "/new" } },
+                                    { "id": "w3", "from": "u1", "type": "text", "text": { "body": "after" } }
+                                ]
+                            }
+                        }]
+                    }],
+                    "next_offset": 9
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/media_first" {
+                let body = serde_json::json!({ "url": format!("{base_srv}/dl/first.jpg") }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/dl/first.jpg" {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg_bytes.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(jpeg_bytes).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let wa = omakai_channels::whatsapp::WhatsApp::new("wa-key".into(), &base_url, dir.path().join("wa.cursor"));
+    let got = wa.receive().await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].text, "first");
+    assert_eq!(got[0].images.len(), 1);
+    assert_eq!(got[1].text, "/new");
+    assert!(got[1].images.is_empty());
+    assert_eq!(got[2].text, "after");
+    assert!(got[2].images.is_empty());
+}
+
+#[tokio::test]
+async fn idle_image_with_command_or_menu_digit_caption_starts_turn_instead_of_command() {
+    let mut s = start(false);
+    one_space(&s);
+    let sample_img = || omakai_proto::ImageInput {
+        path: None,
+        data_base64: Some(omakai_core::image::encode_base64(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0D")),
+        mime: Some("image/png".into()),
+    };
+
+    // Photo captioned "new" must NOT reset the conversation; it must run as a turn with the image.
+    s.write.send(Ok(Inbound::with_images("new", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: new");
+
+    // Photo captioned "/mode" must NOT run /mode; it must run as a turn with the image.
+    s.write.send(Ok(Inbound::with_images("/mode", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: /mode");
+
+    // Open a numbered /spaces menu, then send a photo captioned "1" — must run as a turn, not select menu item 1.
+    s.say("/spaces");
+    let menu = s.next().await;
+    assert!(menu.contains("1. research (1 artifact)"), "{menu}");
+    s.write.send(Ok(Inbound::with_images("1", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: 1");
+
+    // Open the menu again, then send an uncaptioned photo — must run as a turn, not fail digit parsing.
+    s.say("/spaces");
+    let menu2 = s.next().await;
+    assert!(menu2.contains("1. research (1 artifact)"), "{menu2}");
+    s.write.send(Ok(Inbound::with_images("", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo:");
+
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["new", "/mode", "1", ""]);
+    assert!(prompts.iter().all(|p| p.images.len() == 1));
+    s.stop.cancel();
 }

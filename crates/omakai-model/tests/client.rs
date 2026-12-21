@@ -254,3 +254,45 @@ async fn no_tools_omits_the_tools_field() {
     let body = client.request_body(&ChatRequest { messages: vec![Message::user("x")], tools: vec![], max_tokens: None, temperature: None, reasoning_effort: None });
     assert_eq!(body, r#"{"model":"m","messages":[{"role":"user","content":"x"}],"stream":true,"stream_options":{"include_usage":true}}"#);
 }
+
+#[tokio::test]
+async fn multimodal_user_message_serializes_openai_image_url_parts() {
+    let client = OpenAiClient::new("http://127.0.0.1:1/v1", None, "vision-model");
+    let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
+    let body = client.request_body(&ChatRequest {
+        messages: vec![Message::system("be brief"), Message::user_with_images("what is this?", vec![img])],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        reasoning_effort: None,
+    });
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    // System message remains a plain string; multimodal user message uses OpenAI parts array.
+    assert_eq!(parsed["messages"][0]["content"], "be brief");
+    assert_eq!(
+        parsed["messages"][1]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "what is this?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0=" } }
+        ])
+    );
+
+    // A non-vision model rejecting an image request with HTTP 400 gets a plain vision hint.
+    let fake = serve(vec![Resp {
+        status: 400,
+        content_type: "application/json",
+        steps: vec![Step::Send(r#"{"error":{"message":"image input is not supported"}}"#.into())],
+    }])
+    .await;
+    let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
+    let req = ChatRequest {
+        messages: vec![Message::user_with_images("describe", vec![img])],
+        tools: vec![],
+        max_tokens: Some(32),
+        temperature: None,
+        reasoning_effort: None,
+    };
+    let (res, _) = run(&fake.url, req).await;
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains("vision-capable model") && err.contains("omakai model list"), "{err}");
+}

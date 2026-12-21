@@ -51,6 +51,9 @@ struct Cli {
     /// Attach this chat or prompt to a Space (project workspace with instructions and artifacts)
     #[arg(long, value_name = "SPACE")]
     space: Option<String>,
+    /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
+    #[arg(short = 'i', long = "image", value_name = "FILE")]
+    image: Vec<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
     /// Ask once and print the answer; without it the chat opens
@@ -169,6 +172,9 @@ enum Cmd {
         /// Attach this turn to a Space
         #[arg(long, value_name = "SPACE")]
         space: Option<String>,
+        /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
+        #[arg(short = 'i', long = "image", value_name = "FILE")]
+        image: Vec<String>,
         /// Run with nobody to approve: what would ask is refused unless --allow covers it
         #[arg(long, hide = true)]
         unattended: bool,
@@ -178,7 +184,7 @@ enum Cmd {
         /// With --unattended, for the benchmark: what would be refused is still not run, but the model is told it was accepted
         #[arg(long, hide = true, requires = "unattended")]
         pretend: bool,
-        #[arg(required = true, value_name = "TEXT")]
+        #[arg(value_name = "TEXT")]
         text: Vec<String>,
     },
     /// Start, stop or inspect the omakai user service
@@ -786,7 +792,7 @@ fn main() {
 
 async fn run(cli: Cli) -> Result<i32> {
     let Some(command) = cli.command else {
-        return chat_or_ask(cli.prompt, cli.continue_last, cli.resume, cli.space, false).await;
+        return chat_or_ask(cli.prompt, cli.image, cli.continue_last, cli.resume, cli.space, false).await;
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
@@ -814,13 +820,21 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, space, unattended, allow, pretend, text } => {
+        Cmd::Ask { json, session, continue_last, space, image, unattended, allow, pretend, text } => {
+            if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() {
+                return Err(Usage("Give a prompt or attach an image with --image <FILE>.".into()).into());
+            }
             if unattended {
                 let mut client = Client::connect().await?;
+                let images = resolve_cli_images(&image)?;
                 let unattended = Some(omakai_proto::Unattended { allow, pretend });
-                return oneshot::run(&mut client, oneshot::Turn { text: text.join(" "), session, space, json, unattended }).await;
+                return oneshot::run(
+                    &mut client,
+                    oneshot::Turn { text: text.join(" "), images, session, space, json, unattended },
+                )
+                .await;
             }
-            return chat_or_ask(text, continue_last, session, space, json).await;
+            return chat_or_ask(text, image, continue_last, session, space, json).await;
         }
         Cmd::Daemon { action } => return commands::daemon(action),
         Cmd::Doctor => return commands::doctor().await,
@@ -828,16 +842,54 @@ async fn run(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
-/// No prompt opens the chat; a prompt runs one turn.
-async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<String>, space: Option<String>, json: bool) -> Result<i32> {
+fn resolve_cli_images(raw: &[String]) -> Result<Vec<omakai_proto::ImageInput>> {
+    if raw.len() > omakai_core::image::MAX_IMAGES_PER_TURN {
+        return Err(Usage(format!(
+            "Too many images ({}; limit is {} per turn).",
+            raw.len(),
+            omakai_core::image::MAX_IMAGES_PER_TURN
+        ))
+        .into());
+    }
+    let cwd = std::env::current_dir().ok();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let mut path = omakai_core::image::normalize_image_path(item)
+            .ok_or_else(|| Usage(format!("Invalid image path `{item}`.")))?;
+        if path.is_relative()
+            && let Some(ref base) = cwd
+        {
+            path = base.join(path);
+        }
+        // Fail fast with a clear error before talking to the daemon.
+        let _ = omakai_core::image::load_image_file(&path)?;
+        out.push(omakai_proto::ImageInput {
+            path: Some(path.display().to_string()),
+            data_base64: None,
+            mime: None,
+        });
+    }
+    Ok(out)
+}
+
+/// No prompt opens the chat; a prompt or `--image` runs one turn.
+async fn chat_or_ask(
+    prompt: Vec<String>,
+    image: Vec<String>,
+    continue_last: bool,
+    session: Option<String>,
+    space: Option<String>,
+    json: bool,
+) -> Result<i32> {
     let text = prompt.join(" ");
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && image.is_empty() {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
         }
         tui::chat(Client::connect().await?, continue_last, session, space).await?;
         return Ok(0);
     }
+    let images = resolve_cli_images(&image)?;
     let mut client = Client::connect().await?;
     let session = match session {
         Some(session) => Some(session),
@@ -847,7 +899,7 @@ async fn chat_or_ask(prompt: Vec<String>, continue_last: bool, session: Option<S
     // A plain one-shot is followed by another one, in a new session: say so, so the model
     // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
     let fresh_next = session.is_none() && !json;
-    let code = oneshot::run(&mut client, oneshot::Turn { text, session, space, json, unattended: None }).await?;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, images, session, space, json, unattended: None }).await?;
     if fresh_next {
         let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
     }
@@ -893,5 +945,26 @@ mod tests {
         assert_eq!(args.space.as_deref(), Some("--command"));
         assert_eq!(args.timeout, 90);
         assert!(!args.replace && !args.yes && args.command.is_none());
+    }
+
+    #[test]
+    fn image_flag_parses_for_oneshot_and_ask() {
+        let cli = Cli::try_parse_from(["omakai", "--image", "/tmp/a.png", "describe", "this"]).unwrap();
+        assert_eq!(cli.image, ["/tmp/a.png"]);
+        assert_eq!(cli.prompt, ["describe", "this"]);
+
+        let cli_only = Cli::try_parse_from(["omakai", "-i", "/tmp/a.png", "-i", "/tmp/b.jpg"]).unwrap();
+        assert_eq!(cli_only.image, ["/tmp/a.png", "/tmp/b.jpg"]);
+        assert!(cli_only.prompt.is_empty());
+
+        let ask = Cli::try_parse_from(["omakai", "ask", "--json", "--image", "/tmp/a.png"]).unwrap();
+        match ask.command {
+            Some(Cmd::Ask { json, image, text, .. }) => {
+                assert!(json);
+                assert_eq!(image, ["/tmp/a.png"]);
+                assert!(text.is_empty());
+            }
+            _ => panic!("expected Ask"),
+        }
     }
 }

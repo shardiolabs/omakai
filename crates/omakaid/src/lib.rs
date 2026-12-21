@@ -422,6 +422,18 @@ pub async fn build(config: Config) -> Result<Built> {
     if let Some(channels) = daemon.channels() {
         self_tools.set_channels(channels);
     }
+    if let Some(ref srv) = artifact_server {
+        let daemon_weak = Arc::downgrade(&daemon);
+        srv.set_ask_handler(Arc::new(move |space, text, images| {
+            let daemon_weak = daemon_weak.clone();
+            Box::pin(async move {
+                let Some(daemon) = daemon_weak.upgrade() else {
+                    return Err("daemon is shutting down".into());
+                };
+                daemon.prompt_from_web(space, text, images).await
+            })
+        }));
+    }
     Ok(Built { daemon, mcp, hub, browser, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 

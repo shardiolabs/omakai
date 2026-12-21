@@ -40,6 +40,17 @@ use tokio::task::JoinHandle;
 const PANEL_HEARTBEAT_TTL: Duration = Duration::from_secs(3);
 const TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 64;
+const MAX_REQ_BYTES: usize = 16 * 1024;
+/// Larger cap strictly for `POST /t/<token>/api/ask` which may carry base64 image uploads
+/// (up to 10 MiB raw -> ~13.4 MiB base64 plus JSON framing).
+const MAX_ASK_REQ_BYTES: usize = 15 * 1024 * 1024;
+
+/// Async callback wired by `omakaid` so `POST /t/<token>/api/ask` runs a normal desktop turn
+/// (including optional image attachments) and returns `(session_id, reply_text)`.
+pub type WebAskFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(String, String), String>> + Send>>;
+pub type WebAskHandler =
+    Arc<dyn Fn(Option<String>, String, Vec<omakai_proto::ImageInput>) -> WebAskFuture + Send + Sync>;
 
 #[derive(Clone)]
 struct LaunchTicket {
@@ -152,6 +163,7 @@ enum ServerRoot {
         space_tokens: Arc<Mutex<HashMap<String, String>>>,
         panel: Arc<Mutex<PanelState>>,
         tickets: TicketStore,
+        ask_handler: Arc<Mutex<Option<WebAskHandler>>>,
     },
     Sandbox {
         root: PathBuf,
@@ -178,6 +190,7 @@ pub struct ArtifactServer {
     sandbox_addr: Option<SocketAddr>,
     token: String,
     tickets: TicketStore,
+    ask_handler: Arc<Mutex<Option<WebAskHandler>>>,
     task: JoinHandle<()>,
     sandbox_task: Option<JoinHandle<()>>,
 }
@@ -210,6 +223,7 @@ impl ArtifactServer {
         let base_url = format!("http://{addr}/t/{token}");
         let space_tokens = Arc::new(Mutex::new(HashMap::new()));
         let tickets = TicketStore::default();
+        let ask_handler = Arc::new(Mutex::new(None));
 
         let api_mode = ServerRoot::AllSpaces {
             root: root.clone(),
@@ -220,6 +234,7 @@ impl ArtifactServer {
             space_tokens: space_tokens.clone(),
             panel: Arc::new(Mutex::new(PanelState::default())),
             tickets: tickets.clone(),
+            ask_handler: ask_handler.clone(),
         };
         let sandbox_mode = ServerRoot::Sandbox {
             root,
@@ -229,7 +244,15 @@ impl ArtifactServer {
         };
         let task = spawn_accept_loop(listener, api_mode);
         let sandbox_task = spawn_accept_loop(sandbox_listener, sandbox_mode);
-        Ok(Self { addr, sandbox_addr: Some(sandbox_addr), token, tickets, task, sandbox_task: Some(sandbox_task) })
+        Ok(Self {
+            addr,
+            sandbox_addr: Some(sandbox_addr),
+            token,
+            tickets,
+            ask_handler,
+            task,
+            sandbox_task: Some(sandbox_task),
+        })
     }
 
     async fn spawn_single(root: PathBuf, port: u16) -> Result<Self> {
@@ -239,6 +262,7 @@ impl ArtifactServer {
         let addr = listener.local_addr()?;
         let token = generate_token()?;
         let tickets = TicketStore::default();
+        let ask_handler = Arc::new(Mutex::new(None));
         let mode = ServerRoot::SingleSpace {
             root,
             port: addr.port(),
@@ -246,7 +270,13 @@ impl ArtifactServer {
             tickets: tickets.clone(),
         };
         let task = spawn_accept_loop(listener, mode);
-        Ok(Self { addr, sandbox_addr: None, token, tickets, task, sandbox_task: None })
+        Ok(Self { addr, sandbox_addr: None, token, tickets, ask_handler, task, sandbox_task: None })
+    }
+
+    /// Attach a handler for `POST /t/<token>/api/ask` (used by `omakaid` so the Preview Panel
+    /// can send prompts and image uploads directly to the local daemon).
+    pub fn set_ask_handler(&self, handler: WebAskHandler) {
+        *self.ask_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -538,14 +568,19 @@ pub async fn request_launch_ticket(base_url: &str, space: &str, file: &str) -> R
     Ok(resp.url)
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
-    const MAX_REQ_BYTES: usize = 16 * 1024;
+enum ReadOutcome {
+    Ok(Vec<u8>),
+    TooLarge,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut chunk = [0u8; 8192];
+    let mut deadline = Instant::now() + Duration::from_secs(3);
+    let mut max_bytes = MAX_REQ_BYTES;
     let mut expected_total: Option<usize> = None;
 
-    while buf.len() < MAX_REQ_BYTES {
+    while buf.len() < max_bytes {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
         let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut chunk)).await else { break };
         if n == 0 {
@@ -555,33 +590,65 @@ async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
         if expected_total.is_none()
             && let Some(hdr_end) = find_header_end(&buf)
         {
-            let content_len = parse_content_length(&buf[..hdr_end]);
-            expected_total = Some((hdr_end + content_len).min(MAX_REQ_BYTES));
+            let head = String::from_utf8_lossy(&buf[..hdr_end]);
+            let first = head.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+            if method == "POST" && target.ends_with("/api/ask") {
+                max_bytes = MAX_ASK_REQ_BYTES;
+                deadline = Instant::now() + Duration::from_secs(15);
+            }
+            if let Some(content_len) = parse_content_length(&buf[..hdr_end]) {
+                if hdr_end.saturating_add(content_len) > max_bytes {
+                    return ReadOutcome::TooLarge;
+                }
+                expected_total = Some(hdr_end + content_len);
+            } else if !has_transfer_encoding(&buf[..hdr_end]) {
+                expected_total = Some(hdr_end);
+            }
         }
         if let Some(total) = expected_total
             && buf.len() >= total
         {
             break;
         }
+        if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
+            return ReadOutcome::TooLarge;
+        }
     }
-    buf
+    if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
+        return ReadOutcome::TooLarge;
+    }
+    ReadOutcome::Ok(buf)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_content_length(headers: &[u8]) -> usize {
+fn parse_content_length(headers: &[u8]) -> Option<usize> {
     let text = String::from_utf8_lossy(headers);
     for line in text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-            && let Ok(n) = v.trim().parse::<usize>()
+            && k.trim().eq_ignore_ascii_case("content-length")
         {
-            return n;
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
         }
     }
-    0
+    None
+}
+
+fn has_transfer_encoding(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers);
+    text.lines().skip(1).any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && !v.trim().is_empty())
+    })
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -596,7 +663,20 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 }
 
 async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<()> {
-    let buf = read_http_request(&mut stream).await;
+    let buf = match read_http_request(&mut stream).await {
+        ReadOutcome::Ok(buf) => buf,
+        ReadOutcome::TooLarge => {
+            write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json; charset=utf-8",
+                br#"{"error":"payload too large"}"#,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     if buf.is_empty() {
         return Ok(());
     }
@@ -661,7 +741,7 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             let csp = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
             serve_from_artifacts_dir(&mut stream, root, inner, None, Some(token), Some(csp), head_only).await
         }
-        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel, tickets } => {
+        ServerRoot::AllSpaces { root, port, token, base_url, sandbox_addr, space_tokens, panel, tickets, ask_handler } => {
             if let Some(ticket) = rel.strip_prefix("open/") {
                 return handle_open_ticket(&mut stream, method, tickets, ticket).await;
             }
@@ -671,7 +751,21 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             };
             if method == "POST" {
                 let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                return handle_post(&mut stream, root, *port, token, base_url, panel, tickets, inner, query, &req, body).await;
+                return handle_post(
+                    &mut stream,
+                    root,
+                    *port,
+                    token,
+                    base_url,
+                    panel,
+                    tickets,
+                    ask_handler,
+                    inner,
+                    query,
+                    &req,
+                    body,
+                )
+                .await;
             }
             serve_all_spaces(&mut stream, root, token, *sandbox_addr, space_tokens, panel, inner, query, head_only).await
         }
@@ -749,7 +843,18 @@ fn default_toggle_mode() -> PanelMode {
     PanelMode::Toggle
 }
 
+#[derive(Deserialize)]
+struct WebAskBody {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    space: Option<String>,
+    #[serde(default)]
+    images: Vec<omakai_proto::ImageInput>,
+}
+
 /// Loopback-only POST endpoints (already authenticated via `/t/<token>/...`):
+/// - `POST /t/<token>/api/ask`: ask Omakai from the Preview Panel (text and/or base64 images).
 /// - `POST /t/<token>/api/ticket`: issue a single-use `/open/<ticket>` launch URL for one target.
 /// - `POST /t/<token>/api/edit/<space>/<file>`: open an artifact in an external editor.
 /// - `POST /t/<token>/api/panel/toggle`: open, focus-navigate, or collapse the right-side Preview Panel.
@@ -764,6 +869,7 @@ async fn handle_post(
     base_url: &str,
     panel: &Arc<Mutex<PanelState>>,
     tickets: &TicketStore,
+    ask_handler: &Arc<Mutex<Option<WebAskHandler>>>,
     rel: &str,
     query: &str,
     raw_req: &str,
@@ -772,6 +878,66 @@ async fn handle_post(
     // Reject cross-origin POSTs and unauthenticated Origin-less POSTs.
     if !is_allowed_post_origin(raw_req, port, token) {
         return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
+    }
+
+    if rel == "api/ask" {
+        let req_body: WebAskBody = match serde_json::from_str(body.trim()) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return write_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid JSON payload"}"#, false).await;
+            }
+        };
+        let space = match req_body.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sp) => {
+                if check_slug(sp).is_err() {
+                    return write_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid space name"}"#, false).await;
+                }
+                Some(sp.to_string())
+            }
+            None => None,
+        };
+        // Web uploads must carry inline base64 data, never arbitrary server-side paths.
+        if req_body.images.iter().any(|img| img.path.is_some()) {
+            return write_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"image uploads must use inline base64 data"}"#,
+                false,
+            )
+            .await;
+        }
+        if req_body.text.trim().is_empty() && req_body.images.is_empty() {
+            return write_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"enter a question or attach an image"}"#,
+                false,
+            )
+            .await;
+        }
+        let handler = ask_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(handler) = handler else {
+            return write_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                br#"{"error":"daemon ask handler is not attached"}"#,
+                false,
+            )
+            .await;
+        };
+        match handler(space, req_body.text, req_body.images).await {
+            Ok((session, text)) => {
+                let resp = serde_json::to_vec(&serde_json::json!({ "session": session, "text": text }))?;
+                return write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await;
+            }
+            Err(err) => {
+                let resp = serde_json::to_vec(&serde_json::json!({ "error": err }))?;
+                return write_response(stream, "400 Bad Request", "application/json; charset=utf-8", &resp, false).await;
+            }
+        }
     }
 
     if rel == "api/ticket" {
@@ -1016,7 +1182,7 @@ async fn serve_all_spaces(
         let sandbox_url = format!("http://{sandbox_addr}/s/{sp_tok}");
         let html = render_viewer_shell(space, file_rel, panel_id, token, &sandbox_url);
         let shell_csp = format!(
-            "default-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:{} http://localhost:{}; connect-src 'self'; form-action 'none'; base-uri 'none'",
+            "default-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src http://127.0.0.1:{} http://localhost:{}; connect-src 'self'; form-action 'none'; base-uri 'none'",
             sandbox_addr.port(),
             sandbox_addr.port()
         );
@@ -1283,6 +1449,30 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
     font-family: inherit; font-size: 11px; padding: 4px 9px; border-radius: 7px; cursor: pointer;
   }}
   .edit-btn:hover {{ border-color: #89b4fa; color: #89b4fa; }}
+  .edit-btn.active {{ border-color: #89dceb; color: #89dceb; background: #24273a; }}
+  .img-bar {{
+    display: none; flex-direction: column; gap: 8px;
+    padding: 8px 12px; background: #1e1e2e; border-bottom: 1px solid #313244;
+    font-size: 12px; flex-shrink: 0;
+  }}
+  .img-bar.open {{ display: flex; }}
+  .img-row {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .img-thumb {{
+    width: 36px; height: 36px; object-fit: cover; border-radius: 6px;
+    border: 1px solid #45475a; display: none;
+  }}
+  .img-name {{ color: #89dceb; font-family: ui-monospace, monospace; font-size: 11px; }}
+  .img-input {{
+    flex: 1; min-width: 180px; background: #181825; color: #cdd6f4;
+    border: 1px solid #313244; border-radius: 7px; padding: 5px 9px; font-size: 12px;
+  }}
+  .img-input:focus {{ outline: none; border-color: #89dceb; }}
+  .img-reply {{
+    display: none; max-height: 140px; overflow: auto;
+    background: #181825; border: 1px solid #313244; border-radius: 7px;
+    padding: 8px 10px; line-height: 1.45; white-space: pre-wrap; color: #cdd6f4;
+  }}
+  .img-reply.err {{ border-color: #f38ba8; color: #f38ba8; }}
   .close-btn {{
     appearance: none; border: 1px solid #313244; background: #181825; color: #a6adc8;
     font-family: inherit; font-size: 14px; line-height: 1;
@@ -1332,10 +1522,23 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
         <button data-mode="code">Code</button>
         <button data-mode="diff">Diff</button>
       </div>
+      <button class="edit-btn" id="img-toggle-btn" title="Upload, drop, or paste an image to ask Omakai">Image</button>
       <button class="edit-btn" id="edit-btn" title="Open in external editor">Edit ↗</button>
       <span class="dot" title="Live synced with Omakai"></span>
       <button class="close-btn" id="collapse-btn" title="Collapse panel (Esc / Ctrl+W · Ctrl+O in chat)">×</button>
     </div>
+  </div>
+  <div class="img-bar" id="img-bar">
+    <div class="img-row">
+      <input type="file" id="img-file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none" />
+      <button class="edit-btn" id="img-pick-btn">Choose image</button>
+      <img class="img-thumb" id="img-thumb" alt="" />
+      <span class="img-name" id="img-name">Drop, paste, or choose PNG/JPEG/WebP/GIF</span>
+      <input class="img-input" id="img-prompt" type="text" placeholder="Ask Omakai about this image..." />
+      <button class="edit-btn" id="img-send-btn">Ask</button>
+      <button class="edit-btn" id="img-clear-btn" style="display:none">Clear</button>
+    </div>
+    <div class="img-reply" id="img-reply"></div>
   </div>
   <div class="stage">
     <iframe id="frame" title="Omakai Artifact" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
@@ -1519,6 +1722,120 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
     fetch(`${{API_BASE}}/api/edit/${{encodeURIComponent(SPACE)}}/${{encodeURIComponent(activeFile)}}`, {{ method: 'POST', headers: {{ 'X-Omakai-Token': API_TOKEN }} }});
   }});
   document.getElementById('collapse-btn').addEventListener('click', () => collapsePanel(true));
+
+  let pendingImage = null; // {{ name, data_base64, mime }}
+  const imgBar = document.getElementById('img-bar');
+  const imgToggleBtn = document.getElementById('img-toggle-btn');
+  const imgFileInput = document.getElementById('img-file');
+  const imgThumb = document.getElementById('img-thumb');
+  const imgName = document.getElementById('img-name');
+  const imgPrompt = document.getElementById('img-prompt');
+  const imgSendBtn = document.getElementById('img-send-btn');
+  const imgClearBtn = document.getElementById('img-clear-btn');
+  const imgReply = document.getElementById('img-reply');
+
+  const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  function openImageBar() {{
+    imgBar.classList.add('open');
+    imgToggleBtn.classList.add('active');
+  }}
+  function loadImageFile(file) {{
+    if (!file) return;
+    if (file.size > MAX_IMAGE_BYTES) {{
+      openImageBar();
+      imgReply.classList.add('err');
+      imgReply.style.display = 'block';
+      imgReply.textContent = `Image is too large (${{(file.size / (1024 * 1024)).toFixed(1)}} MiB; limit is 10 MiB).`;
+      imgFileInput.value = '';
+      return;
+    }}
+    const reader = new FileReader();
+    reader.onload = () => {{
+      const dataUrl = String(reader.result || '');
+      pendingImage = {{ name: file.name || 'image', data_base64: dataUrl, mime: file.type || '' }};
+      imgThumb.src = dataUrl;
+      imgThumb.style.display = 'inline-block';
+      imgName.textContent = pendingImage.name;
+      imgClearBtn.style.display = 'inline-block';
+      if (imgReply.classList.contains('err')) {{
+        imgReply.classList.remove('err');
+        imgReply.style.display = 'none';
+        imgReply.textContent = '';
+      }}
+      openImageBar();
+      imgPrompt.focus();
+    }};
+    reader.readAsDataURL(file);
+  }}
+  function clearImage() {{
+    pendingImage = null;
+    imgFileInput.value = '';
+    imgThumb.src = '';
+    imgThumb.style.display = 'none';
+    imgName.textContent = 'Drop, paste, or choose PNG/JPEG/WebP/GIF';
+    imgClearBtn.style.display = 'none';
+  }}
+  async function sendImageAsk() {{
+    const text = imgPrompt.value.trim();
+    if (!pendingImage && !text) return;
+    imgSendBtn.disabled = true;
+    imgReply.classList.remove('err');
+    imgReply.style.display = 'block';
+    imgReply.textContent = 'Thinking...';
+    try {{
+      const payload = {{
+        text,
+        space: SPACE || null,
+        images: pendingImage ? [{{ data_base64: pendingImage.data_base64, mime: pendingImage.mime || null }}] : [],
+      }};
+      const res = await fetch(`${{API_BASE}}/api/ask`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json', 'X-Omakai-Token': API_TOKEN }},
+        body: JSON.stringify(payload),
+      }});
+      const raw = await res.text();
+      let data = null;
+      try {{
+        data = raw ? JSON.parse(raw) : null;
+      }} catch (_) {{}}
+      if (!res.ok) {{
+        imgReply.classList.add('err');
+        imgReply.textContent = (data && data.error) || raw.trim() || `Request failed (${{res.status}})`;
+      }} else {{
+        imgReply.textContent = (data && data.text) || 'Done.';
+      }}
+    }} catch (e) {{
+      imgReply.classList.add('err');
+      imgReply.textContent = `Could not reach Omakai: ${{e}}`;
+    }} finally {{
+      imgSendBtn.disabled = false;
+    }}
+  }}
+  imgToggleBtn.addEventListener('click', () => {{
+    imgBar.classList.toggle('open');
+    imgToggleBtn.classList.toggle('active', imgBar.classList.contains('open'));
+    if (imgBar.classList.contains('open')) imgPrompt.focus();
+  }});
+  document.getElementById('img-pick-btn').addEventListener('click', () => imgFileInput.click());
+  imgFileInput.addEventListener('change', () => {{ if (imgFileInput.files && imgFileInput.files[0]) loadImageFile(imgFileInput.files[0]); }});
+  imgClearBtn.addEventListener('click', clearImage);
+  imgSendBtn.addEventListener('click', sendImageAsk);
+  imgPrompt.addEventListener('keydown', e => {{ if (e.key === 'Enter') {{ e.preventDefault(); sendImageAsk(); }} }});
+  window.addEventListener('dragover', e => {{ e.preventDefault(); }});
+  window.addEventListener('drop', e => {{
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f && f.type && f.type.startsWith('image/')) {{ e.preventDefault(); loadImageFile(f); }}
+  }});
+  window.addEventListener('paste', e => {{
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {{
+      if (item.type && item.type.startsWith('image/')) {{
+        const f = item.getAsFile();
+        if (f) {{ e.preventDefault(); loadImageFile(f); break; }}
+      }}
+    }}
+  }});
 
   async function syncPanel() {{
     if (closing) return;

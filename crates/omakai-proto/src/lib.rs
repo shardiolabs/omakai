@@ -137,11 +137,28 @@ pub enum Call {
     Shutdown,
 }
 
+/// One image attached to a prompt, either as a local file path or inline base64 data.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageInput {
+    /// Local path on the machine running the daemon (used by CLI and TUI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Raw base64 or `data:<mime>;base64,...` payload (used by channels and the loopback web UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Optional declared MIME hint; the daemon always verifies magic bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PromptParams {
     /// Continue this session; `None` starts a new one.
     pub session: Option<String>,
     pub text: String,
+    /// Optional images attached to this turn (PNG, JPEG, WebP, or GIF).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
     /// Working directory of the client, for the shell tool.
     pub cwd: Option<String>,
     /// Optional Space name to attach to this turn/session (injects space instructions & artifacts).
@@ -754,7 +771,7 @@ mod tests {
 
     #[test]
     fn request_wire_shape() {
-        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), cwd: None, space: None, unattended: None, asking: None }) };
+        let r = Request { id: 7, call: Call::Prompt(PromptParams { session: None, text: "hi".into(), images: vec![], cwd: None, space: None, unattended: None, asking: None }) };
         let v: serde_json::Value = serde_json::from_str(&encode(&r)).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "prompt");
@@ -1060,5 +1077,34 @@ mod tests {
         assert_eq!(newer, Event::Steered { text: "t".into(), answer: "a".into() });
         let newer: Request = serde_json::from_str(r#"{"id":1,"method":"steer","params":{"session":"s1","text":"t","later":1}}"#).unwrap();
         assert_eq!(newer.call, Call::Steer { session: "s1".into(), text: "t".into() });
+    }
+
+    #[test]
+    fn prompt_images_roundtrip_and_stay_backwards_compatible() {
+        // Older clients omit `images`; deserializing defaults to empty.
+        let old = r#"{"id":3,"method":"prompt","params":{"session":null,"text":"hi","cwd":null}}"#;
+        let decoded: Request = serde_json::from_str(old).unwrap();
+        let Call::Prompt(params) = decoded.call else { panic!("expected prompt") };
+        assert!(params.images.is_empty());
+
+        // Empty `images` is omitted on the wire so older daemons keep accepting text turns.
+        let text_only = Request {
+            id: 4,
+            call: Call::Prompt(PromptParams { text: "hello".into(), ..PromptParams::default() }),
+        };
+        assert!(!encode(&text_only).contains("\"images\""));
+
+        // Non-empty `images` round-trips cleanly.
+        let with_img = Request {
+            id: 5,
+            call: Call::Prompt(PromptParams {
+                text: "what is this?".into(),
+                images: vec![ImageInput { path: Some("/tmp/shot.png".into()), data_base64: None, mime: None }],
+                ..PromptParams::default()
+            }),
+        };
+        let encoded = encode(&with_img);
+        assert!(encoded.contains("\"images\""));
+        assert_eq!(serde_json::from_str::<Request>(&encoded).unwrap(), with_img);
     }
 }

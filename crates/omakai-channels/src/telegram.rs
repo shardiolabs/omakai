@@ -4,9 +4,12 @@
 //! messages or button taps from any other user or chat are silently ignored.
 
 use crate::multipart::Form;
-use crate::{Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown, store};
+use crate::{
+    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown,
+    read_bounded, store,
+};
 use async_trait::async_trait;
-use omakai_proto::{Decision, SecretRequest};
+use omakai_proto::{Decision, ImageInput, SecretRequest};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,6 +23,7 @@ const LONG_POLL_SECS: u64 = 25;
 
 pub struct Telegram {
     http: reqwest::Client,
+    media_http: reqwest::Client,
     token: String,
     chat_id: i64,
     base: String,
@@ -55,8 +59,14 @@ impl Telegram {
             .timeout(Duration::from_secs(LONG_POLL_SECS + 15))
             .build()
             .unwrap_or_default();
+        let media_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
         Self {
             http,
+            media_http,
             token,
             chat_id,
             base,
@@ -189,6 +199,106 @@ impl Telegram {
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         ChannelError::Temporary(format!("Telegram returned {detail}"))
     }
+
+    async fn download_image(&self, file_id: &str) -> Result<ImageInput, String> {
+        let resp = self
+            .http
+            .post(self.url("getFile"))
+            .json(&json!({ "file_id": file_id }))
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach Telegram getFile: {}", sanitize_err(&e, &self.token)))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("cannot read Telegram getFile reply: {}", sanitize_err(&e, &self.token)))?;
+        if !status.is_success() {
+            return Err(format!("Telegram getFile returned HTTP {}", status.as_u16()));
+        }
+        let parsed: GetFileResponse =
+            serde_json::from_str(&text).map_err(|e| format!("unexpected Telegram getFile response: {e}"))?;
+        let file_path = parsed
+            .result
+            .and_then(|r| r.file_path)
+            .filter(|p| is_safe_telegram_file_path(p))
+            .ok_or_else(|| "Telegram did not return a valid file path".to_string())?;
+        let url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
+        let file_resp = self
+            .media_http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("cannot download Telegram image: {}", sanitize_err(&e, &self.token)))?;
+        if !file_resp.status().is_success() {
+            return Err(format!("Telegram file download returned HTTP {}", file_resp.status().as_u16()));
+        }
+        let bytes = read_bounded(file_resp, omakai_core::image::MAX_IMAGE_BYTES).await?;
+        let part = omakai_core::image::load_image_bytes(&bytes).map_err(|e| format!("{e:#}"))?;
+        Ok(ImageInput { path: None, data_base64: Some(part.data_base64), mime: Some(part.mime) })
+    }
+}
+
+fn is_safe_telegram_file_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains("..")
+        && !path.contains("://")
+        && !path.contains('?')
+        && !path.contains('#')
+        && !path.contains('\\')
+}
+
+fn pick_telegram_image_id(msg: &TgMessage) -> Option<String> {
+    if let Some(photos) = &msg.photo
+        && !photos.is_empty()
+    {
+        let cap = omakai_core::image::MAX_IMAGE_BYTES as u64;
+        if let Some(best) = photos
+            .iter()
+            .filter(|p| p.file_size.is_none_or(|sz| sz <= cap))
+            .max_by_key(|p| p.file_size.unwrap_or(0))
+        {
+            return Some(best.file_id.clone());
+        }
+        return photos.last().map(|p| p.file_id.clone());
+    }
+    if let Some(doc) = &msg.document
+        && let Some(mime) = doc.mime_type.as_deref()
+        && mime.starts_with("image/")
+        && !mime.eq_ignore_ascii_case("image/svg+xml")
+        && doc.file_size.is_none_or(|sz| sz <= omakai_core::image::MAX_IMAGE_BYTES as u64)
+    {
+        return Some(doc.file_id.clone());
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct GetFileResponse {
+    #[serde(default)]
+    result: Option<TgFile>,
+}
+
+#[derive(Deserialize)]
+struct TgFile {
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TgPhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TgDocument {
+    file_id: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +329,12 @@ struct TgMessage {
     chat: TgChat,
     from: Option<TgUser>,
     text: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    photo: Option<Vec<TgPhotoSize>>,
+    #[serde(default)]
+    document: Option<TgDocument>,
 }
 
 #[derive(Deserialize)]
@@ -297,8 +413,19 @@ impl Channel for Telegram {
                     tracing::debug!(chat_id = msg.chat.id, "ignoring Telegram message from unauthorized chat");
                     continue;
                 }
-                if let Some(text) = msg.text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+                if let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                     inbound.push(Inbound::text(text));
+                } else if let Some(file_id) = pick_telegram_image_id(&msg) {
+                    let caption = msg.caption.map(|c| c.trim().to_string()).unwrap_or_default();
+                    match self.download_image(&file_id).await {
+                        Ok(image) => inbound.push(Inbound::with_images(caption, vec![image])),
+                        Err(why) => {
+                            tracing::warn!(chat_id = msg.chat.id, "could not download Telegram image: {why}");
+                            let _ = self
+                                .send("Could not read that image. Send a PNG, JPEG, WebP, or GIF under 10 MiB.")
+                                .await;
+                        }
+                    }
                 }
             } else if let Some(cb) = upd.callback_query {
                 let chat_id = cb.message.as_ref().map(|m| m.chat.id).unwrap_or(cb.from.id);
@@ -311,9 +438,19 @@ impl Channel for Telegram {
                     if let Some(msg_id) = cb.message.as_ref().and_then(|m| m.message_id) {
                         self.clear_keyboard(chat_id, msg_id).await;
                     }
-                    inbound.push(Inbound { text: String::new(), approval_reply: Some(parsed), menu_command: None });
+                    inbound.push(Inbound {
+                        text: String::new(),
+                        images: Vec::new(),
+                        approval_reply: Some(parsed),
+                        menu_command: None,
+                    });
                 } else if let Some(cmd) = cb.data.as_deref().and_then(parse_menu_callback) {
-                    inbound.push(Inbound { text: String::new(), approval_reply: None, menu_command: Some(cmd) });
+                    inbound.push(Inbound {
+                        text: String::new(),
+                        images: Vec::new(),
+                        approval_reply: None,
+                        menu_command: Some(cmd),
+                    });
                 }
             }
         }

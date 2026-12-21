@@ -373,7 +373,7 @@ impl Harness {
         cancel: CancellationToken,
         asking: Option<omakai_core::proto::Asking>,
     ) -> anyhow::Result<Turn> {
-        let params = PromptParams { session: session.map(str::to_string), text: text.into(), cwd: Some("/tmp".into()), space: None, unattended: None, asking };
+        let params = PromptParams { session: session.map(str::to_string), text: text.into(), images: vec![], cwd: Some("/tmp".into()), space: None, unattended: None, asking };
         self.turn_params(params, cancel).await
     }
 
