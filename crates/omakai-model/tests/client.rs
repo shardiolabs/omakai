@@ -2,7 +2,7 @@ mod common;
 
 use common::{Resp, Step, serve, text_chunk};
 use omakai_core::{CancellationToken, ChatRequest, Message, ModelClient, ModelEvent, ToolCall, ToolSpec};
-use omakai_model::OpenAiClient;
+use omakai_model::{OpenAiClient, RetryPolicy};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -59,9 +59,9 @@ async fn sse_lines_split_at_arbitrary_bytes() {
     let fake = serve(vec![Resp {
         status: 200,
         content_type: "text/event-stream",
-        steps: vec![
-            Step::Bytes(bytes[..cut].to_vec()), Step::Bytes(bytes[cut..].to_vec())
-        ],
+        headers: vec![],
+        steps: vec![Step::Bytes(bytes[..cut].to_vec()), Step::Bytes(bytes[cut..].to_vec())],
+        drop_before_headers: false,
     }])
     .await;
     let (out, _) = run(&fake.url, request()).await;
@@ -188,14 +188,23 @@ async fn unreachable_endpoint_says_what_to_do() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     drop(listener);
+    let started = Instant::now();
     let (out, _) = run(&url, request()).await;
     let err = format!("{:#}", out.unwrap_err());
     assert!(err.contains("cannot reach") && err.contains("omakai model"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(400), "ConnectionRefused must fail fast without retrying, elapsed={:?}", started.elapsed());
 }
 
 #[tokio::test]
 async fn cancel_aborts_mid_stream() {
-    let fake = serve(vec![Resp { status: 200, content_type: "text/event-stream", steps: vec![Step::Send(text_chunk("first")), Step::Hang] }]).await;
+    let fake = serve(vec![Resp {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: vec![],
+        steps: vec![Step::Send(text_chunk("first")), Step::Hang],
+        drop_before_headers: false,
+    }])
+    .await;
     let client = OpenAiClient::new(&fake.url, None, "m");
     let (tx, mut rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
@@ -281,7 +290,9 @@ async fn multimodal_user_message_serializes_openai_image_url_parts() {
     let fake = serve(vec![Resp {
         status: 400,
         content_type: "application/json",
+        headers: vec![],
         steps: vec![Step::Send(r#"{"error":{"message":"image input is not supported"}}"#.into())],
+        drop_before_headers: false,
     }])
     .await;
     let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
@@ -335,7 +346,9 @@ async fn multimodal_user_audio_and_combined_media_serialize_and_tts_wraps_pcm16(
     let fake_err = serve(vec![Resp {
         status: 400,
         content_type: "application/json",
+        headers: vec![],
         steps: vec![Step::Send(r#"{"error":{"message":"input_audio is not supported"}}"#.into())],
+        drop_before_headers: false,
     }])
     .await;
     let clip = omakai_core::AudioPart { format: "wav".into(), data_base64: "UklGRg==".into() };
@@ -386,4 +399,269 @@ async fn multimodal_user_audio_and_combined_media_serialize_and_tts_wraps_pcm16(
     assert!(sent.contains("/v1/audio/speech"), "{sent}");
     assert!(sent.contains("\"stream_format\":\"audio\""), "{sent}");
     assert!(sent.contains("\"model\":\"fishaudio/s2-pro\""), "{sent}");
+}
+
+fn fast_retry() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(20),
+        total_budget: Duration::from_millis(500),
+    }
+}
+
+async fn run_with_client(client: &OpenAiClient, req: ChatRequest, cancel: CancellationToken) -> (anyhow::Result<omakai_core::ChatOutcome>, Vec<ModelEvent>) {
+    let (tx, mut rx) = mpsc::channel(256);
+    let out = client.chat(req, tx, cancel).await;
+    let mut events = vec![];
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    (out, events)
+}
+
+#[tokio::test]
+async fn http_429_with_retry_after_succeeds_and_preserves_request_bytes() {
+    // Retry-After: 5 exceeds the 60 ms test budget, so it overrides the 5 ms initial backoff
+    // and is capped to the remaining retry window.
+    let fake = serve(vec![
+        Resp::json(429, r#"{"error":{"message":"rate limited"}}"#).with_header("Retry-After", "5"),
+        Resp::sse(&[&text_chunk("recovered"), STOP, DONE]),
+    ])
+    .await;
+    let policy = RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(20),
+        total_budget: Duration::from_millis(60),
+    };
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(policy);
+    let started = Instant::now();
+    let (out, events) = run_with_client(&client, request(), CancellationToken::new()).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(out.unwrap().message.content, "recovered");
+    assert_eq!(events, vec![ModelEvent::TextDelta("recovered".into())]);
+    assert!(elapsed >= Duration::from_millis(45), "expected Retry-After to override 5ms initial backoff, elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500), "expected Retry-After to be capped to remaining budget, elapsed={elapsed:?}");
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0], reqs[1], "retry must transmit byte-identical request JSON");
+
+    // Numeric Retry-After: 0 retries immediately even when exponential backoff is long.
+    let fake_zero = serve(vec![
+        Resp::json(429, r#"{"error":{"message":"try again now"}}"#).with_header("Retry-After", "0"),
+        Resp::sse(&[&text_chunk("instant"), STOP, DONE]),
+    ])
+    .await;
+    let slow_backoff = RetryPolicy {
+        max_retries: 2,
+        initial_backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(10),
+        total_budget: Duration::from_secs(15),
+    };
+    let client = OpenAiClient::new(&fake_zero.url, None, "test-model").with_retry_policy(slow_backoff);
+    let started = Instant::now();
+    let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "instant");
+    assert!(started.elapsed() < Duration::from_millis(500), "Retry-After: 0 must not wait 10s backoff");
+    assert_eq!(fake_zero.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn http_503_and_other_transient_statuses_recover_on_retry() {
+    let fake = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"Loading model"}}"#),
+        Resp::json(503, r#"{"error":{"message":"Loading model"}}"#),
+        Resp::sse(&[&text_chunk("ready"), STOP, DONE]),
+    ])
+    .await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+    let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "ready");
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0], reqs[1]);
+    assert_eq!(reqs[1], reqs[2]);
+
+    for status in [408, 502, 504] {
+        let fake = serve(vec![
+            Resp::json(status, r#"{"error":{"message":"transient blip"}}"#),
+            Resp::sse(&[&text_chunk("ok"), STOP, DONE]),
+        ])
+        .await;
+        let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+        let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+        assert_eq!(out.unwrap().message.content, "ok", "status {status} should recover");
+        assert_eq!(fake.requests.lock().unwrap().len(), 2, "status {status} should retry once");
+    }
+
+    // Exhausting max_retries returns the last transient error.
+    let fake = serve(vec![Resp::json(503, r#"{"error":{"message":"still loading"}}"#)]).await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(RetryPolicy {
+        max_retries: 2,
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(10),
+        total_budget: Duration::from_secs(1),
+    });
+    let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("503") && err.contains("still loading"), "{err}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3, "1 initial + 2 retries");
+}
+
+#[tokio::test]
+async fn pre_response_connection_drop_recovers_on_retry() {
+    let fake = serve(vec![Resp::drop_connection(), Resp::sse(&[&text_chunk("back"), STOP, DONE])]).await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+    let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "back");
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0], reqs[1]);
+}
+
+#[tokio::test]
+async fn cancel_interrupts_retry_backoff_immediately() {
+    let fake = serve(vec![
+        Resp::json(429, r#"{"error":{"message":"rate limited"}}"#).with_header("Retry-After", "30"),
+        Resp::sse(&[&text_chunk("too late"), STOP, DONE]),
+    ])
+    .await;
+    let policy = RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(30),
+        total_budget: Duration::from_secs(60),
+    };
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(policy);
+    let cancel = CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let (tx, _rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { client.chat(request(), tx, cancel_task).await });
+
+    // Wait until the first request has reached the server and backoff has started.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "first request never reached the fake server");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let t = Instant::now();
+    cancel.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(2), task).await.expect("backoff did not stop on cancel").unwrap();
+    assert!(format!("{:#}", out.unwrap_err()).contains("cancelled"));
+    assert!(t.elapsed() < Duration::from_millis(500), "cancel took {:?}", t.elapsed());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1, "cancelled backoff must not issue a retry");
+}
+
+#[tokio::test]
+async fn retry_stop_interrupts_backoff_when_model_is_stopped() {
+    let fake = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"stopping"}}"#),
+        Resp::sse(&[&text_chunk("should not retry"), STOP, DONE]),
+    ])
+    .await;
+    let stop = CancellationToken::new();
+    let policy = RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(30),
+        total_budget: Duration::from_secs(60),
+    };
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(policy).with_retry_stop(stop.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { client.chat(request(), tx, CancellationToken::new()).await });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "first request never reached the fake server");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let t = Instant::now();
+    stop.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(2), task).await.expect("retry_stop did not abort backoff").unwrap();
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("503") && err.contains("stopping"), "{err}");
+    assert!(t.elapsed() < Duration::from_millis(500), "retry_stop took {:?}", t.elapsed());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn no_retry_after_partial_sse_stream_emits_deltas() {
+    // Premature EOF after emitting a delta must fail without retrying.
+    let fake = serve(vec![
+        Resp::sse(&[&text_chunk("partial")]),
+        Resp::sse(&[&text_chunk("retried"), STOP, DONE]),
+    ])
+    .await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+    let (out, events) = run_with_client(&client, request(), CancellationToken::new()).await;
+    assert!(out.is_err());
+    assert_eq!(events, vec![ModelEvent::TextDelta("partial".into())]);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1, "must not retry after emitting SSE deltas");
+
+    // Mid-stream transport break (truncated Content-Length after emitting a delta) must also never retry.
+    let fake_broken = serve(vec![
+        Resp::sse(&[&text_chunk("first")]).with_header("Content-Length", "10000"),
+        Resp::sse(&[&text_chunk("retried"), STOP, DONE]),
+    ])
+    .await;
+    let client = OpenAiClient::new(&fake_broken.url, None, "test-model").with_retry_policy(fast_retry());
+    let (out, events) = run_with_client(&client, request(), CancellationToken::new()).await;
+    let err = format!("{:#}", out.unwrap_err());
+    assert!(err.contains("broke off"), "{err}");
+    assert_eq!(events, vec![ModelEvent::TextDelta("first".into())]);
+    assert_eq!(fake_broken.requests.lock().unwrap().len(), 1, "must not retry after mid-stream break");
+}
+
+#[tokio::test]
+async fn no_retry_on_non_transient_errors() {
+    for (status, body) in [
+        (400, r#"{"error":{"message":"bad request"}}"#),
+        (401, r#"{"error":{"message":"invalid api key"}}"#),
+        (403, r#"{"error":{"message":"forbidden"}}"#),
+        (404, r#"{"error":{"message":"model not found"}}"#),
+        (422, r#"{"error":{"message":"unprocessable entity"}}"#),
+        (500, r#"{"error":{"message":"internal error"}}"#),
+        (503, r#"{"error":{"message":"request exceeds the available context size"}}"#),
+    ] {
+        let fake = serve(vec![
+            Resp::json(status, body),
+            Resp::sse(&[&text_chunk("should not retry"), STOP, DONE]),
+        ])
+        .await;
+        let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+        let (out, _) = run_with_client(&client, request(), CancellationToken::new()).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(err.contains(&status.to_string()), "status {status}: {err}");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1, "status {status} with body {body} must fail fast");
+    }
+}
+
+#[tokio::test]
+async fn transient_503_before_reasoning_effort_fallback_still_adapts() {
+    let refusal = "data: {\"error\":{\"message\":\"reasoning_effort \\\"minimal\\\" is not supported by the chat template, supported levels: low, high\"}}\n\n";
+    let fake = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"Loading model"}}"#),
+        Resp::sse(&[refusal]),
+        Resp::sse(&[&text_chunk("adapted"), STOP, DONE]),
+    ])
+    .await;
+    let client = OpenAiClient::new(&fake.url, None, "test-model").with_retry_policy(fast_retry());
+    let req = ChatRequest { reasoning_effort: Some("minimal".into()), ..request() };
+    let (out, _) = run_with_client(&client, req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "adapted");
+    let sent: Vec<String> = fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str::<serde_json::Value>(b).unwrap()["reasoning_effort"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sent, ["minimal", "minimal", "low"]);
 }

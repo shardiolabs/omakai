@@ -18,7 +18,7 @@ pub mod provider;
 pub mod recipe;
 pub mod tts;
 
-pub use client::{OpenAiClient, nearest_effort};
+pub use client::{OpenAiClient, RetryPolicy, nearest_effort};
 pub use decision::CapyctlDecisionJudge;
 pub use browse::add_recipes;
 pub use manager::{built_in_default, manager, manager_with, preferred_recipe, recommended};
