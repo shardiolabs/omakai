@@ -2215,6 +2215,7 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
         session: None,
         text: prompt.to_string(),
         images: Vec::new(),
+        audio: Vec::new(),
         cwd: std::env::var("HOME").ok(),
         space: space.map(str::to_string),
         audio_path: None,
@@ -2504,6 +2505,107 @@ pub fn open_desktop_target(target: &str) {
             .stderr(Stdio::null())
             .spawn();
     }
+}
+
+/// Synthesize speech through `[voice.tts]` (e.g. Fish Audio S2-Pro) and either write
+/// the WAV file to `out_path` or play it through the local audio server.
+pub async fn speak(text: &str, out_path: Option<&str>) -> Result<()> {
+    let cfg = omakai_core::Config::load()?;
+    let Some(client) = omakai_model::TtsClient::from_config_async(&cfg.voice.tts).await? else {
+        anyhow::bail!(
+            "Voice TTS is off. Enable `[voice.tts]` in `~/.config/omakai/config.toml` (for example `enabled = true`, `base_url = \"http://127.0.0.1:8091/v1\"`, `model = \"fishaudio/s2-pro\"`)."
+        );
+    };
+    let wav = client.synthesize_wav(text).await?;
+    if let Some(dest) = out_path {
+        tokio::fs::write(dest, &wav).await.with_context(|| format!("cannot write `{dest}`"))?;
+        say(&format!("Saved WAV ({} bytes) to {dest}.", wav.len()));
+        return Ok(());
+    }
+
+    let dir = paths::runtime_dir().join("tmp");
+    std::fs::create_dir_all(&dir).with_context(|| format!("Cannot create temp directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("speak-{}-{nanos}-{n}.wav", std::process::id()));
+
+    struct TempSpeakGuard(PathBuf);
+    impl Drop for TempSpeakGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("cannot create private temporary audio `{}`", tmp.display()))?;
+        file.write_all(&wav)
+            .and_then(|()| file.flush())
+            .with_context(|| format!("cannot write temporary audio `{}`", tmp.display()))?;
+    }
+    let guard = TempSpeakGuard(tmp.clone());
+
+    let mut signals = VoiceSignals::install()?;
+    let players: &[(&str, &[&str])] = &[
+        ("pw-play", &[]),
+        ("paplay", &[]),
+        ("aplay", &["-q"]),
+        ("afplay", &[]),
+    ];
+    let mut played = false;
+    for (bin, args) in players {
+        let Some(player_path) = find_in_path(bin) else {
+            continue;
+        };
+        let Ok(mut child) = tokio::process::Command::new(&player_path)
+            .args(*args)
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        tokio::select! {
+            res = child.wait() => {
+                if let Ok(status) = res && status.success() {
+                    played = true;
+                    break;
+                }
+            }
+            () = signals.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(guard);
+                return Ok(());
+            }
+        }
+    }
+    drop(guard);
+    if !played {
+        anyhow::bail!("No audio player (`pw-play`, `paplay`, `aplay`, or `afplay`) succeeded. Pass `--out <file.wav>` to save the audio.");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

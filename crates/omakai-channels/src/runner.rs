@@ -4,7 +4,7 @@
 
 use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem};
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, ImageInput, PromptParams, Reply};
+use omakai_proto::{Approval, ApprovalMode, Asking, AudioInput, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -48,20 +48,22 @@ pub struct Runner {
     pub on_mode: Option<OnModeFn>,
 }
 
-/// One queued message (text and optional attached images) waiting for the current turn to end.
+/// One queued message (text and optional attached images/audio) waiting for the current turn to end.
 #[derive(Debug, Clone)]
 struct QueuedItem {
     text: String,
     images: Vec<ImageInput>,
+    audio: Vec<AudioInput>,
+    tainted: bool,
 }
 
 impl QueuedItem {
     fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new() }
+        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: false }
     }
 
-    fn from_parts(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
-        Self { text: text.into(), images }
+    fn from_parts(text: impl Into<String>, images: Vec<ImageInput>, audio: Vec<AudioInput>, tainted: bool) -> Self {
+        Self { text: text.into(), images, audio, tainted }
     }
 }
 
@@ -127,6 +129,8 @@ struct Turn {
     /// The approval the turn waits on, whether or not its question reached the chat: it
     /// may be answered on the desktop hours later, and nothing is being worked on until then.
     waiting_approval: Option<String>,
+    /// True when this turn began with inbound voice/audio (triggers optional TTS voice reply).
+    had_audio: bool,
     /// When the next typing-indicator refresh is due, if the transport uses one.
     next_typing: Option<tokio::time::Instant>,
     /// The refresh on its way. One at a time, so a slow service never has calls piling up.
@@ -416,9 +420,11 @@ impl Runner {
         }
         let raw_text = message.text.trim();
         let images = message.images;
-        if raw_text.is_empty() && images.is_empty() {
+        let audio = message.audio;
+        if raw_text.is_empty() && images.is_empty() && audio.is_empty() {
             return;
         }
+        let has_media = !images.is_empty() || !audio.is_empty();
         let is_voice = message.tainted || omakai_core::voice::strip_voice_prefix(raw_text).is_some();
         let owned_text;
         let text = if message.tainted && !raw_text.contains(omakai_core::voice::VOICE_PREFIX) {
@@ -439,7 +445,7 @@ impl Runner {
 
         if let Some(running) = turn {
             if let Some(approval) = &running.asking {
-                if is_voice && word == "always" {
+                if !has_media && is_voice && word == "always" {
                     let _ = self
                         .say(&format!(
                             "Spoken \"always\" cannot grant session approval for `{}`. Type always, or say yes once or no.",
@@ -448,11 +454,15 @@ impl Runner {
                         .await;
                     return;
                 }
-                let decision = match word {
-                    "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
-                    "always" if approval.allows_always() && !is_voice => Some(Decision::AllowSession),
-                    "no" | "n" | "deny" => Some(Decision::Deny),
-                    _ => None,
+                let decision = if has_media {
+                    None
+                } else {
+                    match word {
+                        "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
+                        "always" if approval.allows_always() && !is_voice => Some(Decision::AllowSession),
+                        "no" | "n" | "deny" => Some(Decision::Deny),
+                        _ => None,
+                    }
                 };
                 match decision {
                     Some(decision) => {
@@ -463,7 +473,7 @@ impl Runner {
                         running.waiting_approval = None;
                         self.ping_working(running);
                     }
-                    None if matches!(word, "stop" | "cancel" | "/stop") => {
+                    None if !has_media && matches!(word, "stop" | "cancel" | "/stop") => {
                         running.stop();
                         running.pending_steers.clear();
                         conv.queued_commands.clear();
@@ -480,7 +490,7 @@ impl Runner {
                     }
                 }
             } else if running.waiting_secret {
-                if matches!(word, "stop" | "cancel" | "/stop") {
+                if !has_media && matches!(word, "stop" | "cancel" | "/stop") {
                     running.stop();
                     running.pending_steers.clear();
                     conv.queued_commands.clear();
@@ -495,7 +505,7 @@ impl Runner {
                         .say("Waiting for a credential in the Secure Store (do not paste passwords or keys into chat). Use the link or desktop prompt, or reply stop to cancel.")
                         .await;
                 }
-            } else if matches!(word, "stop" | "cancel" | "/stop") {
+            } else if !has_media && matches!(word, "stop" | "cancel" | "/stop") {
                 running.stop();
                 running.pending_steers.clear();
                 conv.queued_commands.clear();
@@ -510,17 +520,17 @@ impl Runner {
                 // The turn was told to stop and has not ended yet. It takes nothing more,
                 // and its queues are cleared when it ends: this is kept for after that.
                 if self.has_room(conv.after_stop.len()).await {
-                    conv.after_stop.push_back(QueuedItem::from_parts(text, images));
+                    conv.after_stop.push_back(QueuedItem::from_parts(text, images, audio, is_voice));
                 }
-            } else if images.is_empty() && is_answer_word(word) {
+            } else if !has_media && is_answer_word(word) {
                 // No question is waiting, so this answers nothing, and a bare yes or no
                 // means nothing to the model either: it stays out of the turn.
                 let _ = self.say(STILL_WORKING).await;
-            } else if !images.is_empty() || is_queued_command(text, word) || !conv.queued_commands.is_empty() {
-                // Images and slash commands wait in FIFO order for the active turn to end,
-                // along with any plain message sent behind them (e.g. `/new` then a question).
+            } else if has_media || is_queued_command(text, word) || !conv.queued_commands.is_empty() {
+                // Media messages and slash commands wait in FIFO order for the active turn
+                // to finish, along with any plain message sent behind them.
                 if self.has_room(conv.queued_commands.len()).await {
-                    conv.queued_commands.push_back(QueuedItem::from_parts(text, images));
+                    conv.queued_commands.push_back(QueuedItem::from_parts(text, images, audio, is_voice));
                 }
             } else if let Some(sid) = running.session.clone() {
                 // A plain message while busy goes into the running turn. One the turn does
@@ -538,7 +548,7 @@ impl Runner {
         // not at all: a number sent later is an ordinary message again.
         let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
-        if images.is_empty() && matches!(word, "/new" | "new" | "/clear") {
+        if !has_media && matches!(word, "/new" | "new" | "/clear") {
             self.host.revoke_artifact_links(&self.name);
             self.host.revoke_desktop_links(&self.name);
             self.forget_session();
@@ -552,12 +562,12 @@ impl Runner {
         }
 
         let mut parts = text.split_whitespace();
-        if images.is_empty() && parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
+        if !has_media && parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
             let _ = self.say(&self.mode_command(parts.next(), conv)).await;
             return;
         }
 
-        if images.is_empty()
+        if !has_media
             && let Some(menu) = menu
             && !text.is_empty()
             && text.bytes().all(|b| b.is_ascii_digit())
@@ -576,21 +586,21 @@ impl Runner {
             return;
         }
 
-        if images.is_empty()
+        if !has_media
             && let Some(arg) = parse_spaces_command(text)
         {
             self.handle_spaces_command(arg, &mut conv.pending_menu).await;
             return;
         }
 
-        if images.is_empty() && word == "/screen" {
+        if !has_media && word == "/screen" {
             self.handle_screen_command(conv).await;
             return;
         }
 
         // Nothing runs, so `stop` can only mean a live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
-        if images.is_empty()
+        if !has_media
             && matches!(word, "stop" | "cancel" | "/stop")
             && ((self.previews && conv.live_link_sent) || conv.desktop_link_sent)
         {
@@ -618,22 +628,27 @@ impl Runner {
         // combine consecutive plain messages so the model sees the full thought at once.
         let mut combined = text.to_string();
         let mut combined_images = images;
+        let mut combined_audio = audio;
+        let mut combined_voice = is_voice;
         let mut deferred_control: Option<Inbound> = None;
         while let Ok(next) = inbox.try_recv() {
             if next.approval_reply.is_some() {
                 continue;
             }
             let next_text = next.text.trim();
-            if next_text.is_empty() && next.images.is_empty() {
+            if next_text.is_empty() && next.images.is_empty() && next.audio.is_empty() {
                 continue;
             }
+            let next_has_media = !next.images.is_empty() || !next.audio.is_empty();
             let next_word = next_text.to_lowercase();
             let next_word = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-            if next.images.is_empty() && (is_control_word(next_word) || next_text.starts_with('/')) {
+            if !next_has_media && (is_control_word(next_word) || next_text.starts_with('/')) {
                 deferred_control = Some(next);
                 break;
             }
-            if combined_images.len() + next.images.len() > omakai_core::image::MAX_IMAGES_PER_TURN {
+            if combined_images.len() + next.images.len() > omakai_core::image::MAX_IMAGES_PER_TURN
+                || combined_audio.len() + next.audio.len() > omakai_core::audio::MAX_AUDIO_PER_TURN
+            {
                 deferred_control = Some(next);
                 break;
             }
@@ -647,19 +662,24 @@ impl Runner {
                     combined.push_str(next_text);
                 }
             }
+            combined_voice |= next.tainted || omakai_core::voice::strip_voice_prefix(next_text).is_some();
             combined_images.extend(next.images);
+            combined_audio.extend(next.audio);
         }
 
-        self.start_turn(&combined, combined_images, turn, conv, notes);
+        self.start_turn(&combined, combined_images, combined_audio, combined_voice, turn, conv, notes);
         if let Some(ctrl) = deferred_control {
             Box::pin(self.on_message(ctrl, turn, conv, inbox, notes)).await;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_turn(
         &self,
         text: &str,
         images: Vec<ImageInput>,
+        audio: Vec<AudioInput>,
+        has_voice: bool,
         turn: &mut Option<Turn>,
         conv: &mut Conversation,
         notes: &mpsc::Sender<Note>,
@@ -684,10 +704,12 @@ impl Runner {
             }
             self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
         }
+        let had_audio = !audio.is_empty() || has_voice;
         let params = PromptParams {
             session,
             text: text.to_string(),
             images,
+            audio,
             cwd: std::env::var("HOME").ok(),
             space: None,
             audio_path: None,
@@ -748,6 +770,7 @@ impl Runner {
             pending_secrets: Vec::new(),
             waiting_secret: false,
             waiting_approval: None,
+            had_audio,
             next_typing: None,
             typing: None,
         };
@@ -772,7 +795,7 @@ impl Runner {
                 if turn.is_some() {
                     conv.fallback_prompts.push(text);
                 } else {
-                    self.start_turn(&text, Vec::new(), turn, conv, notes);
+                    self.start_turn(&text, Vec::new(), Vec::new(), false, turn, conv, notes);
                 }
             }
             Note::Event(Event::Session { session }) => {
@@ -925,13 +948,14 @@ impl Runner {
                         let trimmed = stale.text.trim();
                         let w = trimmed.to_ascii_lowercase();
                         let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-                        if matches!(w_clean, "stop" | "cancel" | "/stop") {
+                        let stale_no_media = stale.images.is_empty() && stale.audio.is_empty();
+                        if stale_no_media && matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
-                        } else if stale.images.is_empty() && is_queued_command(trimmed, w_clean) {
+                        } else if stale_no_media && is_queued_command(trimmed, w_clean) {
                             if self.has_room(conv.queued_commands.len()).await {
                                 conv.queued_commands.push_back(QueuedItem::text(trimmed));
                             }
-                        } else if !w.is_empty() || !stale.images.is_empty() {
+                        } else if !w.is_empty() || !stale.images.is_empty() || !stale.audio.is_empty() {
                             dropped += 1;
                         }
                     }
@@ -1029,7 +1053,9 @@ impl Runner {
                 }
                 let mut leftover_steers = Vec::new();
                 let mut returned = Vec::new();
+                let mut had_audio = false;
                 if let Some(mut done) = turn.take() {
+                    had_audio = done.had_audio;
                     leftover_steers = std::mem::take(&mut done.pending_steers);
                     returned = std::mem::take(&mut done.returned);
                     for id in &done.pending_secrets {
@@ -1074,7 +1100,25 @@ impl Runner {
                     Ok(Reply::Turn { session, text, .. }) => {
                         self.remember(&session);
                         let text = text.trim();
-                        let _ = self.say(if text.is_empty() { "Done." } else { text }).await;
+                        let reply_text = if text.is_empty() { "Done." } else { text };
+                        let _ = self.say(reply_text).await;
+                        // Synthesize and upload any spoken voice reply off the event loop so
+                        // `/stop`, `/new`, approvals, and queued messages stay responsive.
+                        if had_audio {
+                            let (host, channel, name, spoken) = (
+                                self.host.clone(),
+                                self.channel.clone(),
+                                self.name.clone(),
+                                reply_text.to_string(),
+                            );
+                            tokio::spawn(async move {
+                                if let Some(ogg) = host.synthesize_voice(&spoken).await
+                                    && let Err(e) = channel.send_voice("audio/ogg", "reply.ogg", &ogg).await
+                                {
+                                    tracing::warn!(channel = %name, "could not send voice reply: {e}");
+                                }
+                            });
+                        }
                         // A switch the turn asked for runs now, and may take minutes: the
                         // loop keeps listening, and hears how it went as a note.
                         let (host, name, notes) = (self.host.clone(), self.name.clone(), notes.clone());
@@ -1119,7 +1163,8 @@ impl Runner {
                     conv.fallback_prompts = returned;
                     if !conv.fallback_prompts.is_empty() {
                         let follow_up = std::mem::take(&mut conv.fallback_prompts).join("\n");
-                        self.start_turn(&follow_up, Vec::new(), turn, conv, notes);
+                        let has_voice = omakai_core::voice::strip_voice_prefix(&follow_up).is_some();
+                        self.start_turn(&follow_up, Vec::new(), Vec::new(), has_voice, turn, conv, notes);
                     } else {
                         self.drain_queued_commands(turn, conv, inbox, notes).await;
                     }
@@ -1143,21 +1188,28 @@ impl Runner {
             };
             let word = next.text.trim().to_lowercase();
             let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            let next_no_media = next.images.is_empty() && next.audio.is_empty();
             // A number sent behind a queued `/spaces` picks from the menu that command has
             // just shown; it is not a prompt.
-            let menu_choice =
-                next.images.is_empty() && conv.pending_menu.is_some() && next.text.trim().bytes().all(|b| b.is_ascii_digit());
-            if next.images.is_empty() && (is_queued_command(&next.text, word) || menu_choice) {
+            let menu_choice = next_no_media
+                && conv.pending_menu.is_some()
+                && !next.text.trim().is_empty()
+                && next.text.trim().bytes().all(|b| b.is_ascii_digit());
+            if next_no_media && (is_queued_command(&next.text, word) || menu_choice) {
                 Box::pin(self.on_message(Inbound::text(next.text), turn, conv, inbox, notes)).await;
             } else {
                 // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
                 let mut combined = next.text;
                 let mut combined_images = next.images;
+                let mut combined_audio = next.audio;
+                let mut combined_voice = next.tainted;
                 while let Some(front) = conv.queued_commands.front() {
                     let w = front.text.trim().to_lowercase();
                     let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-                    if (front.images.is_empty() && is_queued_command(&front.text, w))
+                    let front_no_media = front.images.is_empty() && front.audio.is_empty();
+                    if (front_no_media && is_queued_command(&front.text, w))
                         || combined_images.len() + front.images.len() > omakai_core::image::MAX_IMAGES_PER_TURN
+                        || combined_audio.len() + front.audio.len() > omakai_core::audio::MAX_AUDIO_PER_TURN
                     {
                         break;
                     }
@@ -1168,10 +1220,12 @@ impl Runner {
                             }
                             combined.push_str(&more.text);
                         }
+                        combined_voice |= more.tainted;
                         combined_images.extend(more.images);
+                        combined_audio.extend(more.audio);
                     }
                 }
-                self.start_turn(&combined, combined_images, turn, conv, notes);
+                self.start_turn(&combined, combined_images, combined_audio, combined_voice, turn, conv, notes);
             }
         }
     }

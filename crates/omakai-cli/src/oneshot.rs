@@ -15,6 +15,7 @@ const NOTE_COLUMNS: usize = 200;
 pub struct Turn {
     pub text: String,
     pub images: Vec<omakai_proto::ImageInput>,
+    pub audio: Vec<omakai_proto::AudioInput>,
     pub audio_path: Option<String>,
     pub session: Option<String>,
     pub space: Option<String>,
@@ -31,6 +32,7 @@ pub async fn run(client: &mut Client, turn: Turn) -> Result<i32> {
             session: turn.session,
             text: turn.text,
             images: turn.images,
+            audio: turn.audio,
             cwd,
             space: turn.space,
             audio_path: turn.audio_path,

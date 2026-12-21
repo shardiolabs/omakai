@@ -15,6 +15,8 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | Command | Does |
 |---|---|
 | `/image <file> [question]` | send a local PNG, JPEG, WebP or GIF image to a vision-capable model (you can also drop or paste a local image file path directly) |
+| `/audio <file> [question]` | send a local WAV, OGG/Opus, MP3, M4A, FLAC or WebM audio clip to a native-audio model (such as Fish Audio Realtime1-Mini Thinker) |
+| `/speak <text>` | synthesize speech through `[voice.tts]` (such as Fish Audio S2-Pro) |
 | `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
 | `/new` or `/clear` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
@@ -36,7 +38,7 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
 
-**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--image <file>` (repeatable, up to four PNG, JPEG, WebP or GIF files under 10 MiB each) to ask a vision-capable model about images, `--voice <audio-file>` (or run `omakai transcribe <audio-file>`) to transcribe a local voice note (`ogg`, `opus`, `mp3`, `m4a`, `wav`, `webm`, `aac`, `flac`) via `superwhisper` and send it, or `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
+**One question.** `omakai "what is using my disk?"` prints the answer and exits. `omakai -c "and in Downloads?"` continues the last session. Pass `--image <file>` (repeatable, up to four PNG, JPEG, WebP or GIF files under 10 MiB each) to ask a vision-capable model about images, `--audio <file>` to send an audio clip directly to a native-audio model (see [Voice and Fish Audio](voice.md)), `--voice <audio-file>` (or run `omakai transcribe <audio-file>`) to transcribe a local voice note (`ogg`, `opus`, `mp3`, `m4a`, `wav`, `webm`, `aac`, `flac`) via `superwhisper` and send it, `omakai speak "<text>"` to test `[voice.tts]`, or `--space <name>` to attach a turn to a Space (see [Spaces and Artifacts](spaces.md)).
 
 **From your phone.** Connect a WhatsApp chat (`omakai channel add whatsapp`) or a Telegram bot (`omakai channel add telegram --chat-id <ID>`) and write to Omakai from anywhere. See [Channels](channels.md).
 

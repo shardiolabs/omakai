@@ -46,6 +46,11 @@ impl Channel for Chat {
         Ok(())
     }
 
+    async fn send_voice(&self, _mime: &str, _filename: &str, bytes: &[u8]) -> Result<(), ChannelError> {
+        let _ = self.sent.send(format!("[voice, {} bytes]", bytes.len()));
+        Ok(())
+    }
+
     fn max_len(&self) -> usize {
         120
     }
@@ -109,6 +114,8 @@ struct Daemon {
     forgotten_sessions: Mutex<Vec<String>>,
     /// What follows the next turn, as after one that asked for a model switch.
     after: Mutex<Option<omakai_channels::AfterTurn>>,
+    /// Optional OGG bytes returned by `Host::synthesize_voice` (with optional artificial delay).
+    voice_reply: Mutex<Option<(Duration, Vec<u8>)>>,
 }
 
 #[async_trait]
@@ -345,6 +352,14 @@ impl Host for Daemon {
         // The switch takes a while; the loop keeps listening meanwhile.
         tokio::time::sleep(Duration::from_millis(50)).await;
         after
+    }
+
+    async fn synthesize_voice(&self, _text: &str) -> Option<Vec<u8>> {
+        let (delay, bytes) = self.voice_reply.lock().unwrap().clone()?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Some(bytes)
     }
 }
 
@@ -1205,7 +1220,7 @@ async fn telegram_transport_filters_unauthorized_chats_handles_inline_buttons_an
         msgs,
         [
             Inbound::text("check disk"),
-            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
         ]
     );
     assert_eq!(std::fs::read_to_string(&cursor).unwrap(), r#"{"offset":103}"#, "the cursor is JSON, like WhatsApp's");
@@ -1250,7 +1265,7 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Orphan button tap when no turn is running must NOT start a turn.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("old-approval".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     // Start a real turn that asks for approval `a1`.
     write.send(Ok(Inbound::text("please change it"))).unwrap();
@@ -1259,14 +1274,14 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
 
     // Tap on an old prompt's Allow button (`wrong-id`) must be ignored, NOT approve `a1`.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("wrong-id".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(daemon.answers.lock().unwrap().is_empty(), "stale callback must not answer current approval");
 
     // Tap with matching `a1` answers `a1` cleanly.
     write
-        .send(Ok(Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
+        .send(Ok(Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None }))
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
     assert_eq!(reply, "Changed.");
@@ -2480,7 +2495,7 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     let msgs = tg.receive().await.unwrap();
     assert_eq!(
         msgs,
-        [Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: None, menu_command: Some("/spaces research".into()) }]
+        [Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: None, menu_command: Some("/spaces research".into()) }]
     );
     server.abort();
 
@@ -2574,9 +2589,9 @@ async fn whatsapp_reactions_answer_bound_approvals_and_forward_regular_reactions
     assert_eq!(
         got,
         vec![
-            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
-            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
-            Inbound { text: String::new(), images: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("a1".into(), Decision::Allow)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::AllowSession)), menu_command: None },
+            Inbound { text: String::new(), images: vec![], audio: vec![], tainted: false, approval_reply: Some(("a2".into(), Decision::Deny)), menu_command: None },
             Inbound::text("[Reacted 👍]"),
         ]
     );
@@ -3255,4 +3270,279 @@ async fn whatsapp_rejects_dot_and_dotdot_media_ids_and_sanitizes_network_errors(
     assert!(posts.iter().all(|p| p.contains("invalid media id")), "{posts:?}");
     // Neither "." nor ".." triggered a GET media lookup.
     assert!(!seen.iter().any(|(h, _)| h.starts_with("GET /.. ") || h.starts_with("GET /. ")), "{seen:?}");
+}
+
+#[tokio::test]
+async fn runner_forwards_inbound_audio_to_prompt_params() {
+    let mut s = start(false);
+    let wav = omakai_core::audio::pcm16_to_wav(&[0u8; 16], 16000, 1);
+    let wav_b64 = omakai_core::audio::encode_base64(&wav);
+    s.write
+        .send(Ok(Inbound::with_audio(
+            "summarize",
+            vec![omakai_proto::AudioInput {
+                path: None,
+                data_base64: Some(wav_b64.clone()),
+                format: Some("wav".into()),
+            }],
+        )))
+        .unwrap();
+    assert_eq!(s.next().await, "echo: summarize");
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].audio.len(), 1);
+    assert_eq!(prompts[0].audio[0].data_base64.as_deref(), Some(wav_b64.as_str()));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn empty_caption_audio_during_spaces_menu_and_audio_with_control_word_are_not_swallowed() {
+    let mut s = start(false);
+    s.daemon.spaces.lock().unwrap().push(omakai_channels::SpaceSummary {
+        name: "research".into(),
+        description: "notes".into(),
+        artifacts: 1,
+    });
+    // Open the numbered `/spaces` menu (text-only channel with pending_menu active).
+    s.say("/spaces");
+    let menu = s.next().await;
+    assert!(menu.contains("1. research"), "{menu}");
+
+    // Send an empty-caption audio clip right after `/spaces`: must NOT match bare-digit menu
+    // selection ("".bytes().all(is_ascii_digit)) and must start a turn carrying the audio!
+    let wav = omakai_core::audio::pcm16_to_wav(&[1u8; 16], 16000, 1);
+    let wav_b64 = omakai_core::audio::encode_base64(&wav);
+    s.write
+        .send(Ok(Inbound::with_audio(
+            "",
+            vec![omakai_proto::AudioInput {
+                path: None,
+                data_base64: Some(wav_b64.clone()),
+                format: Some("wav".into()),
+            }],
+        )))
+        .unwrap();
+    assert_eq!(s.next().await, "echo:");
+    {
+        let prompts = s.daemon.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].audio.len(), 1);
+        assert_eq!(prompts[0].audio[0].data_base64.as_deref(), Some(wav_b64.as_str()));
+    }
+
+    // Sending an audio clip whose caption is a control word (`/new`) must NOT drop the audio.
+    s.write
+        .send(Ok(Inbound::with_audio(
+            "/new",
+            vec![omakai_proto::AudioInput {
+                path: None,
+                data_base64: Some(wav_b64.clone()),
+                format: Some("wav".into()),
+            }],
+        )))
+        .unwrap();
+    assert_eq!(s.next().await, "echo: /new");
+    assert_eq!(s.daemon.prompts.lock().unwrap().len(), 2);
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn runner_synthesizes_voice_reply_asynchronously_without_blocking_next_command() {
+    let mut s = start(false);
+    // Simulate a slow TTS server (600 ms). The runner must deliver the text reply and stay
+    // immediately responsive to `/new` while TTS synthesizes in the background.
+    *s.daemon.voice_reply.lock().unwrap() = Some((Duration::from_millis(600), b"OggSfakeopus".to_vec()));
+    let wav = omakai_core::audio::pcm16_to_wav(&[0u8; 16], 16000, 1);
+    let wav_b64 = omakai_core::audio::encode_base64(&wav);
+    s.write
+        .send(Ok(Inbound::with_audio(
+            "hello",
+            vec![omakai_proto::AudioInput {
+                path: None,
+                data_base64: Some(wav_b64),
+                format: Some("wav".into()),
+            }],
+        )))
+        .unwrap();
+    assert_eq!(s.next().await, "echo: hello");
+
+    let started = std::time::Instant::now();
+    s.say("/new");
+    let new_reply = s.next().await;
+    assert_eq!(new_reply, "Started a new conversation.");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "/new should be answered immediately while TTS runs in the background, took {:?}",
+        started.elapsed()
+    );
+
+    // The background TTS task still delivers the voice note once synthesis finishes.
+    let voice_msg = s.next().await;
+    assert_eq!(voice_msg, "[voice, 12 bytes]");
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn telegram_native_audio_downloads_authorized_voice_and_sends_voice_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let wav_bytes = omakai_core::audio::pcm16_to_wav(&[1, 2, 3, 4], 16000, 1);
+    let wav_srv = wav_bytes.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_paths.clone();
+
+    let srv = tokio::spawn(async move {
+        let mut updates_calls = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            seen_srv.lock().unwrap().push(path.clone());
+
+            if path.ends_with("/getUpdates") {
+                updates_calls += 1;
+                let body = if updates_calls == 1 {
+                    r#"{"ok":true,"result":[]}"#.to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            {
+                                "update_id": 10,
+                                "message": {
+                                    "chat": { "id": 999 },
+                                    "from": { "id": 999 },
+                                    "voice": { "file_id": "unauth-voice", "file_size": 48 }
+                                }
+                            },
+                            {
+                                "update_id": 11,
+                                "message": {
+                                    "chat": { "id": 42 },
+                                    "from": { "id": 42 },
+                                    "caption": "from voice",
+                                    "voice": { "file_id": "ok-voice", "file_size": 48 }
+                                }
+                            }
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path.ends_with("/getFile") {
+                assert!(req.contains("ok-voice"), "must only download authorized voice: {req}");
+                let body = r#"{"ok":true,"result":{"file_path":"voice/v1.wav"}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path.ends_with("/voice/v1.wav") {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav_srv.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&wav_srv).await;
+            } else if path.ends_with("/sendVoice") {
+                let body = r#"{"ok":true,"result":{"message_id":7}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = omakai_channels::telegram::Telegram::new(
+        "test-token".into(),
+        42,
+        &format!("http://{addr}"),
+        dir.path().join("tg.cursor"),
+    )
+    .with_native_audio(true);
+    let got = tg.receive().await.unwrap();
+    tg.send_voice("audio/ogg", "reply.ogg", b"OggS\x00\x02").await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "from voice");
+    assert_eq!(got[0].audio.len(), 1);
+    assert_eq!(got[0].audio[0].format.as_deref(), Some("wav"));
+    assert_eq!(got[0].audio[0].data_base64.as_deref(), Some(omakai_core::audio::encode_base64(&wav_bytes).as_str()));
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(paths.iter().filter(|p| p.ends_with("/getFile")).count(), 1);
+    assert_eq!(paths.iter().filter(|p| p.ends_with("/sendVoice")).count(), 1);
+}
+
+#[tokio::test]
+async fn whatsapp_native_audio_downloads_audio_and_rejects_untrusted_media_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let wav_bytes = omakai_core::audio::pcm16_to_wav(&[5, 6, 7, 8], 16000, 1);
+    let wav_srv = wav_bytes.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let base_srv = base_url.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+
+            if path.starts_with("/updates") {
+                let body = serde_json::json!({
+                    "entry": [{
+                        "changes": [{
+                            "value": {
+                                "messages": [
+                                    { "id": "w1", "from": "u1", "type": "audio", "audio": { "id": "aud_ok" } },
+                                    { "id": "w2", "from": "u1", "type": "audio", "audio": { "id": "aud_evil" } }
+                                ]
+                            }
+                        }]
+                    }],
+                    "next_offset": 5
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/aud_ok" {
+                let body = serde_json::json!({ "url": format!("{base_srv}/dl/voice.wav") }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/aud_evil" {
+                let body = serde_json::json!({ "url": "https://evil.example/steal.wav" }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/dl/voice.wav" {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav_srv.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&wav_srv).await;
+            } else if path == "/messages" {
+                let body = r#"{"messages":[{"id":"wamid.reply"}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let wa = omakai_channels::whatsapp::WhatsApp::new("wa-key".into(), &base_url, dir.path().join("wa.cursor"))
+        .with_native_audio(true);
+    let got = wa.receive().await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].audio.len(), 1);
+    assert_eq!(got[0].audio[0].format.as_deref(), Some("wav"));
+    assert_eq!(got[0].audio[0].data_base64.as_deref(), Some(omakai_core::audio::encode_base64(&wav_bytes).as_str()));
 }

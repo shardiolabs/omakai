@@ -70,6 +70,8 @@ pub struct Daemon {
     shutdown_token: CancellationToken,
     /// Set once, right after the daemon exists: the channels call back into it.
     channels: std::sync::OnceLock<Arc<omakai_channels::Manager>>,
+    /// Cached TTS HTTP client (built lazily with async key-file read and tilde expansion).
+    tts: tokio::sync::OnceCell<Option<omakai_model::TtsClient>>,
 }
 
 /// The daemon as a channel sees it: a message is a turn like any other client's.
@@ -256,6 +258,22 @@ impl omakai_channels::Host for ChannelHost {
             daemon.parts.vault.end_session(session);
         }
     }
+
+    fn native_audio(&self) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.config.voice.native_audio)
+    }
+
+    async fn synthesize_voice(&self, text: &str) -> Option<Vec<u8>> {
+        let daemon = self.0.upgrade()?;
+        let client = daemon.tts_client().await?;
+        match client.synthesize_ogg_opus(text).await {
+            Ok(ogg) => Some(ogg),
+            Err(e) => {
+                tracing::warn!("could not synthesize voice reply: {e:#}");
+                None
+            }
+        }
+    }
 }
 
 /// An error the client can act on: a stable code and a sentence.
@@ -286,9 +304,29 @@ impl Daemon {
             shutdown: Notify::new(),
             shutdown_token: CancellationToken::new(),
             channels: std::sync::OnceLock::new(),
+            tts: tokio::sync::OnceCell::new(),
         });
         let _ = daemon.channels.set(omakai_channels::Manager::new(Arc::new(ChannelHost(Arc::downgrade(&daemon)))));
         daemon
+    }
+
+    async fn tts_client(&self) -> Option<omakai_model::TtsClient> {
+        let cfg = &self.parts.config.voice.tts;
+        if !cfg.enabled || !cfg.reply_on_voice {
+            return None;
+        }
+        self.tts
+            .get_or_init(|| async {
+                match omakai_model::TtsClient::from_config_async(cfg).await {
+                    Ok(client) => client,
+                    Err(e) => {
+                        tracing::warn!("could not configure TTS client: {e:#}");
+                        None
+                    }
+                }
+            })
+            .await
+            .clone()
     }
 
     /// Immediately halt desktop automation: enter emergency stop, pause `ComputerHost`,
@@ -760,6 +798,7 @@ impl Daemon {
             session,
             text,
             images,
+            audio: Vec::new(),
             cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
             space,
             audio_path: None,
@@ -976,6 +1015,7 @@ impl Daemon {
                 session: existing.clone(),
                 text: text.clone(),
                 images: Vec::new(),
+                audio: Vec::new(),
                 cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
                 space: None,
                 audio_path: None,
@@ -1027,21 +1067,30 @@ impl Daemon {
         allow_path_autodetect: bool,
     ) -> Result<Reply, Failure> {
         // Only direct Unix-socket desktop `Call::Prompt` turns may auto-attach a dropped
-        // standalone local image or audio path (e.g. `/tmp/shot.png`, `./memo.ogg`, or `file:///...`).
-        // Remote channels, unattended triggers, Web Preview (`api/ask`), and desktop-view web
-        // requests must never read or transcribe arbitrary host files.
+        // standalone local image or audio path (e.g. `/tmp/shot.png`, `./memo.ogg`, or `file:///...`)
+        // or pass host file paths in `images`/`audio`/`audio_path`. Remote channels, unattended
+        // triggers, Web Preview (`api/ask`), and desktop-view web requests must never read or
+        // exfiltrate arbitrary host files.
         let audio_path = params.audio_path.take();
         let is_local_desktop =
             allow_path_autodetect && matches!(origin, Origin::Desktop) && params.unattended.is_none();
-        if audio_path.is_some() && !is_local_desktop {
-            return Err(Failure::new(
-                "bad_request",
-                "Audio file paths are only accepted from local desktop clients.",
-            ));
+        if !is_local_desktop {
+            if audio_path.is_some() || params.audio.iter().any(|a| a.path.is_some()) {
+                return Err(Failure::new(
+                    "bad_request",
+                    "Audio file paths are only accepted from local desktop clients.",
+                ));
+            }
+            if params.images.iter().any(|i| i.path.is_some()) {
+                return Err(Failure::new(
+                    "bad_request",
+                    "Image file paths are only accepted from local desktop clients.",
+                ));
+            }
         }
         if is_local_desktop {
             let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
-            if params.images.is_empty() && audio_path.is_none() {
+            if params.images.is_empty() && params.audio.is_empty() && audio_path.is_none() {
                 let candidate = params.text.clone();
                 let base = base_dir.clone();
                 if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
@@ -1059,10 +1108,23 @@ impl Daemon {
             }
             if audio_path.is_some() {
                 params.text = resolve_voice_text(audio_path.as_deref(), params.text, base_dir.as_deref()).await?;
-            } else if params.images.is_empty() {
+            } else if params.images.is_empty() && params.audio.is_empty() {
                 let candidate = params.text.clone();
                 let base = base_dir.clone();
-                if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                if self.parts.config.voice.native_audio {
+                    if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                        omakai_core::audio::detect_audio_path_in(&candidate, base.as_deref())
+                    })
+                    .await
+                    {
+                        params.audio.push(omakai_proto::AudioInput {
+                            path: Some(path.display().to_string()),
+                            data_base64: None,
+                            format: None,
+                        });
+                        params.text.clear();
+                    }
+                } else if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
                     omakai_core::voice::detect_audio_path_in(&candidate, base.as_deref())
                 })
                 .await
@@ -1321,6 +1383,7 @@ impl Daemon {
                 session: Some(pending.session.clone()),
                 text: note,
                 images: Vec::new(),
+                audio: Vec::new(),
                 cwd: follow.cwd,
                 space: follow.space,
                 audio_path: None,

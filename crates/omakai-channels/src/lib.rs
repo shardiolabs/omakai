@@ -22,7 +22,7 @@ pub use runner::{Runner, split_message};
 
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
-use omakai_proto::{Decision, Event, ImageInput, PromptParams, Reply, SecretRequest};
+use omakai_proto::{AudioInput, Decision, Event, ImageInput, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
 /// One message (or bound inline button tap) from the person on the other end.
@@ -31,6 +31,8 @@ pub struct Inbound {
     pub text: String,
     /// Optional images attached to this message (validated PNG/JPEG/WebP/GIF as base64).
     pub images: Vec<ImageInput>,
+    /// Optional audio clips attached to this message (validated and normalized to WAV base64).
+    pub audio: Vec<AudioInput>,
     /// True when this message came from untrusted transcribed audio (e.g. a channel voice note),
     /// so the session is tainted and spoken words can never grant session-wide approval.
     pub tainted: bool,
@@ -44,15 +46,19 @@ pub struct Inbound {
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
+        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
     }
 
     pub fn voice(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), tainted: true, approval_reply: None, menu_command: None }
+        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: true, approval_reply: None, menu_command: None }
     }
 
     pub fn with_images(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
-        Self { text: text.into(), images, tainted: false, approval_reply: None, menu_command: None }
+        Self { text: text.into(), images, audio: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
+    }
+
+    pub fn with_audio(text: impl Into<String>, audio: Vec<AudioInput>) -> Self {
+        Self { text: text.into(), images: Vec::new(), audio, tainted: false, approval_reply: None, menu_command: None }
     }
 }
 
@@ -61,12 +67,12 @@ pub(crate) async fn read_bounded(mut resp: reqwest::Response, max_bytes: usize) 
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
-        return Err(format!("image exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+        return Err(format!("attachment exceeds {} MiB limit", max_bytes / (1024 * 1024)));
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download interrupted: {e}"))? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("image exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+            return Err(format!("attachment exceeds {} MiB limit", max_bytes / (1024 * 1024)));
         }
         out.extend_from_slice(&chunk);
     }
@@ -197,6 +203,11 @@ pub trait Channel: Send + Sync {
     async fn send_file(&self, _mime: &str, _filename: &str, _bytes: &[u8], _caption: &str) -> Result<(), ChannelError> {
         Err(ChannelError::Temporary("this kind of channel cannot send files".into()))
     }
+    /// Send a synthesized voice reply (OGG/Opus audio). Defaults to a no-op on transports
+    /// that do not support voice notes.
+    async fn send_voice(&self, _mime: &str, _filename: &str, _bytes: &[u8]) -> Result<(), ChannelError> {
+        Ok(())
+    }
     /// Called at the start of each new turn so channels can reset per-turn state (such as
     /// tracking a single in-place browser preview card).
     fn begin_turn(&self) {}
@@ -297,6 +308,16 @@ pub trait Host: Send + Sync {
     /// waits for the switch, which runs once no turn holds the model, and says what the
     /// chat gets next. `None` at once when no switch was asked for.
     async fn after_turn(&self, _channel: &str, _session: &str) -> Option<AfterTurn> {
+        None
+    }
+    /// Whether channels should forward voice notes directly as native `input_audio` WAV clips
+    /// (`[voice] native_audio = true`) instead of transcribing them locally with `superwhisper`.
+    fn native_audio(&self) -> bool {
+        false
+    }
+    /// Synthesize a spoken OGG/Opus voice reply when `[voice.tts]` is enabled.
+    /// Returns `None` when TTS is disabled or synthesis fails.
+    async fn synthesize_voice(&self, _text: &str) -> Option<Vec<u8>> {
         None
     }
 }

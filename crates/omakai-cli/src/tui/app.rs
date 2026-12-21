@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, ArtifactInfo, Call, Decision, Event, Frame, ImageInput, PromptParams, Reply, Request,
+    ActiveModel, Approval, ArtifactInfo, AudioInput, Call, Decision, Event, Frame, ImageInput, PromptParams, Reply, Request,
     SecretRequest, SessionInfo, State, Status, StopReason, TranscriptEntry,
 };
 
@@ -63,6 +63,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("resume", "resume desktop control after a pause or emergency stop", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
+    ("audio", "/audio <file> [question]: send an audio clip to a native-audio model", Runs::Native),
+    ("speak", "/speak <text>: synthesize speech with `[voice.tts]`", Runs::Cli),
     ("clear", "start a new session (same as /new)", Runs::Native),
 ];
 /// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
@@ -365,11 +367,18 @@ pub struct App {
     queued_commands: VecDeque<String>,
     /// True while a queued CLI slash command is running, so later queued commands/prompts wait for it.
     waiting_cli: bool,
+    /// When true (`[voice] native_audio = true`), dropped audio paths attach natively via `input_audio`
+    /// instead of transcribing with `/voice` (`superwhisper`).
+    native_audio: bool,
 }
 
 impl App {
     pub fn new(continue_last: bool, cwd: Option<String>) -> Self {
         Self { continue_last, cwd, next_id: 1, ..Self::default() }
+    }
+
+    pub fn set_native_audio(&mut self, enabled: bool) {
+        self.native_audio = enabled;
     }
 
     pub fn with_space(mut self, space: Option<String>) -> Self {
@@ -905,13 +914,34 @@ impl App {
 
     fn start_prompt(&mut self, text: String, append_user: bool) -> Vec<Request> {
         let display = text.clone();
-        self.start_prompt_with_images(text, Vec::new(), display, append_user)
+        self.start_prompt_with_media(text, Vec::new(), Vec::new(), display, append_user)
     }
 
     fn start_prompt_with_images(
         &mut self,
         text: String,
         images: Vec<ImageInput>,
+        display: String,
+        append_user: bool,
+    ) -> Vec<Request> {
+        self.start_prompt_with_media(text, images, Vec::new(), display, append_user)
+    }
+
+    fn start_prompt_with_audio(
+        &mut self,
+        text: String,
+        audio: Vec<AudioInput>,
+        display: String,
+        append_user: bool,
+    ) -> Vec<Request> {
+        self.start_prompt_with_media(text, Vec::new(), audio, display, append_user)
+    }
+
+    fn start_prompt_with_media(
+        &mut self,
+        text: String,
+        images: Vec<ImageInput>,
+        audio: Vec<AudioInput>,
         display: String,
         append_user: bool,
     ) -> Vec<Request> {
@@ -925,6 +955,7 @@ impl App {
             session: self.session.clone(),
             text,
             images,
+            audio,
             cwd: self.cwd.clone(),
             space: self.space.clone(),
             audio_path: None,
@@ -1038,6 +1069,17 @@ impl App {
             }
             self.input.clear();
             return self.send_image_turn(dropped_path, String::new());
+        }
+        if self.native_audio
+            && let Some(dropped_path) = omakai_core::audio::detect_audio_path_in(&text, base_dir)
+        {
+            if self.busy() || self.waiting_cli {
+                let queued = format!("/audio {}", dropped_path.display());
+                self.queue(queued, "Queued audio clip for when this turn finishes.".into());
+                return vec![];
+            }
+            self.input.clear();
+            return self.send_audio_turn(dropped_path, String::new());
         }
         if let Some(audio) = omakai_core::voice::detect_audio_path_in(&text, base_dir) {
             self.input.clear();
@@ -1308,6 +1350,27 @@ impl App {
                 }
                 self.send_image_turn(path, caption)
             }
+            "audio" => {
+                let rest = command.strip_prefix("audio").unwrap_or("").trim();
+                let Some((raw_path, caption)) = split_path_and_caption(rest) else {
+                    self.notice("Usage: /audio <file> [question]");
+                    return vec![];
+                };
+                let Some(mut path) = omakai_core::audio::normalize_audio_path(&raw_path) else {
+                    self.entries.push(Entry::Error(format!("Invalid audio path `{raw_path}`.")));
+                    return vec![];
+                };
+                if path.is_relative()
+                    && let Some(ref cwd) = self.cwd
+                {
+                    path = std::path::PathBuf::from(cwd).join(path);
+                }
+                if !path.is_file() {
+                    self.entries.push(Entry::Error(format!("Cannot read audio file `{}`.", path.display())));
+                    return vec![];
+                }
+                self.send_audio_turn(path, caption)
+            }
             "model" | "models" => vec![self.request(Call::ModelList)],
             "mcp" | "connectors" => {
                 let req = self.request(Call::McpList);
@@ -1406,6 +1469,17 @@ impl App {
         };
         let image = ImageInput { path: Some(path.display().to_string()), data_base64: None, mime: None };
         self.start_prompt_with_images(caption, vec![image], display, true)
+    }
+
+    fn send_audio_turn(&mut self, path: std::path::PathBuf, caption: String) -> Vec<Request> {
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
+        let display = if caption.trim().is_empty() {
+            format!("[Audio: {filename}]")
+        } else {
+            format!("[Audio: {filename}] {}", caption.trim())
+        };
+        let clip = AudioInput { path: Some(path.display().to_string()), data_base64: None, format: None };
+        self.start_prompt_with_audio(caption, vec![clip], display, true)
     }
 
     fn run_cli(&mut self, typed: &str, argv: Vec<String>) {
@@ -2101,8 +2175,8 @@ impl App {
     }
 }
 
-/// Split `/image` arguments into `(path, remaining_caption)`, supporting single- or
-/// double-quoted paths with spaces (e.g. `"/tmp/my shot.png" what is this?`).
+/// Split `/image` or `/audio` arguments into `(path, remaining_caption)`, supporting single-
+/// or double-quoted paths with spaces (e.g. `"/tmp/my shot.png" what is this?`).
 fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
     let rest = rest.trim();
     if rest.is_empty() {
@@ -2130,7 +2204,6 @@ fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
 fn approval_allows_always(approval: &Approval) -> bool {
     approval.allows_always()
 }
-
 fn from_transcript(entry: TranscriptEntry) -> Entry {
     match entry.role.as_str() {
         "user" => Entry::User(entry.text),
@@ -2226,7 +2299,7 @@ mod tests {
         let mut app = App::new(false, Some("/home/me".into()));
         let sent = type_text(&mut app, "  hello  ");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), images: vec![], cwd: Some("/home/me".into()), space: None, audio_path: None, unattended: None, asking: None }));
+        assert_eq!(sent[0].call, Call::Prompt(PromptParams { session: None, text: "hello".into(), images: vec![], audio: vec![], cwd: Some("/home/me".into()), space: None, audio_path: None, unattended: None, asking: None }));
         assert!(app.busy());
         assert_eq!(app.input, "");
         assert_eq!(app.entries, [Entry::User("hello".into())]);
@@ -3610,5 +3683,31 @@ mod tests {
         });
         assert_eq!(steer.len(), 1);
         assert!(matches!(&steer[0].call, Call::Steer { session, text } if session == "s1" && text == "[Voice note] make it shorter"));
+    }
+
+    #[test]
+    fn slash_audio_and_dropped_wav_path_with_native_audio_attach_audio_to_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("clip.wav");
+        std::fs::write(&wav_path, omakai_core::audio::pcm16_to_wav(&[0u8; 16], 16000, 1)).unwrap();
+
+        let mut app = App::new(false, None);
+        let cmd = format!("/audio {} what did I say?", wav_path.display());
+        let sent = type_text(&mut app, &cmd);
+        assert_eq!(sent.len(), 1);
+        let Call::Prompt(p) = &sent[0].call else { panic!("expected prompt") };
+        assert_eq!(p.text, "what did I say?");
+        assert_eq!(p.audio.len(), 1);
+        assert_eq!(p.audio[0].path.as_deref(), Some(wav_path.to_string_lossy().as_ref()));
+        assert!(matches!(app.entries.last(), Some(Entry::User(u)) if u == "[Audio: clip.wav] what did I say?"));
+
+        let mut app2 = App::new(false, None);
+        app2.set_native_audio(true);
+        let sent2 = type_text(&mut app2, &format!("'{}'", wav_path.display()));
+        assert_eq!(sent2.len(), 1);
+        let Call::Prompt(p2) = &sent2[0].call else { panic!("expected prompt") };
+        assert_eq!(p2.text, "");
+        assert_eq!(p2.audio.len(), 1);
+        assert!(matches!(app2.entries.last(), Some(Entry::User(u)) if u == "[Audio: clip.wav]"));
     }
 }

@@ -54,6 +54,9 @@ struct Cli {
     /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
     #[arg(short = 'i', long = "image", value_name = "FILE")]
     image: Vec<String>,
+    /// Attach a local audio clip (WAV, OGG/Opus, MP3, M4A, FLAC, WebM; repeat for multiple)
+    #[arg(short = 'a', long = "audio", value_name = "FILE")]
+    audio: Vec<String>,
     /// Transcribe an audio file (ogg, opus, mp3, m4a, wav, webm, aac, flac) and send it as the prompt
     #[arg(long, value_name = "AUDIO_FILE")]
     voice: Option<String>,
@@ -191,6 +194,9 @@ enum Cmd {
         /// Attach a local image file (PNG, JPEG, WebP, or GIF; repeat for multiple)
         #[arg(short = 'i', long = "image", value_name = "FILE")]
         image: Vec<String>,
+        /// Attach a local audio clip (WAV, OGG/Opus, MP3, M4A, FLAC, WebM; repeat for multiple)
+        #[arg(short = 'a', long = "audio", value_name = "FILE")]
+        audio: Vec<String>,
         /// Transcribe an audio file and send it as the prompt
         #[arg(long, value_name = "AUDIO_FILE")]
         voice: Option<String>,
@@ -204,6 +210,14 @@ enum Cmd {
         #[arg(long, hide = true, requires = "unattended")]
         pretend: bool,
         #[arg(value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Synthesize speech through `[voice.tts]` (e.g. Fish Audio S2-Pro) and save or play it
+    Speak {
+        /// Write synthesized WAV audio to this file instead of playing it
+        #[arg(short = 'o', long = "out", value_name = "FILE")]
+        out: Option<String>,
+        #[arg(required = true, value_name = "TEXT")]
         text: Vec<String>,
     },
     /// Transcribe a local audio file via the daemon and print the text
@@ -816,7 +830,7 @@ fn main() {
 
 async fn run(cli: Cli) -> Result<i32> {
     let Some(command) = cli.command else {
-        return chat_or_ask(cli.prompt, cli.image, cli.voice, cli.continue_last, cli.resume, cli.space, false).await;
+        return chat_or_ask(cli.prompt, cli.image, cli.audio, cli.voice, cli.continue_last, cli.resume, cli.space, false).await;
     };
     match command {
         Cmd::Status { json } => commands::status(json).await?,
@@ -847,25 +861,27 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Resume => commands::resume().await?,
         Cmd::Voice { max_secs, json } => commands::voice(max_secs, json).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, space, image, voice, unattended, allow, pretend, text } => {
-            if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() && voice.is_none() {
+        Cmd::Ask { json, session, continue_last, space, image, audio, voice, unattended, allow, pretend, text } => {
+            if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() && audio.is_empty() && voice.is_none() {
                 return Err(Usage(
-                    "Give a prompt, attach an image with --image <FILE>, or pass --voice <AUDIO_FILE>.".into(),
+                    "Give a prompt, attach an image with --image <FILE>, attach audio with --audio <FILE>, or pass --voice <AUDIO_FILE>.".into(),
                 )
                 .into());
             }
             if unattended {
                 let mut client = Client::connect().await?;
                 let images = resolve_cli_images(&image)?;
+                let audio = resolve_cli_audio(&audio)?;
                 let unattended = Some(omakai_proto::Unattended { allow, pretend });
                 return oneshot::run(
                     &mut client,
-                    oneshot::Turn { text: text.join(" "), images, audio_path: voice, session, space, json, unattended },
+                    oneshot::Turn { text: text.join(" "), images, audio, audio_path: voice, session, space, json, unattended },
                 )
                 .await;
             }
-            return chat_or_ask(text, image, voice, continue_last, session, space, json).await;
+            return chat_or_ask(text, image, audio, voice, continue_last, session, space, json).await;
         }
+        Cmd::Speak { out, text } => commands::speak(&text.join(" "), out.as_deref()).await?,
         Cmd::Transcribe { file } => commands::transcribe(file).await?,
         Cmd::Daemon { action } => return commands::daemon(action),
         Cmd::Doctor => return commands::doctor().await,
@@ -903,10 +919,45 @@ fn resolve_cli_images(raw: &[String]) -> Result<Vec<omakai_proto::ImageInput>> {
     Ok(out)
 }
 
-/// No prompt opens the chat; a prompt, `--image`, or `--voice` runs one turn.
+fn resolve_cli_audio(raw: &[String]) -> Result<Vec<omakai_proto::AudioInput>> {
+    if raw.len() > omakai_core::audio::MAX_AUDIO_PER_TURN {
+        return Err(Usage(format!(
+            "Too many audio clips ({}; limit is {} per turn).",
+            raw.len(),
+            omakai_core::audio::MAX_AUDIO_PER_TURN
+        ))
+        .into());
+    }
+    let cwd = std::env::current_dir().ok();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let mut path = omakai_core::audio::normalize_audio_path(item)
+            .ok_or_else(|| Usage(format!("Invalid audio path `{item}`.")))?;
+        if path.is_relative()
+            && let Some(ref base) = cwd
+        {
+            path = base.join(path);
+        }
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| Usage(format!("Cannot read audio file `{}` ({e}).", path.display())))?;
+        if !meta.is_file() {
+            return Err(Usage(format!("`{}` is not a regular file.", path.display())).into());
+        }
+        out.push(omakai_proto::AudioInput {
+            path: Some(path.display().to_string()),
+            data_base64: None,
+            format: None,
+        });
+    }
+    Ok(out)
+}
+
+/// No prompt opens the chat; a prompt, `--image`, `--audio`, or `--voice` runs one turn.
+#[allow(clippy::too_many_arguments)]
 async fn chat_or_ask(
     prompt: Vec<String>,
     image: Vec<String>,
+    audio: Vec<String>,
     audio_path: Option<String>,
     continue_last: bool,
     session: Option<String>,
@@ -914,7 +965,7 @@ async fn chat_or_ask(
     json: bool,
 ) -> Result<i32> {
     let text = prompt.join(" ");
-    if text.trim().is_empty() && image.is_empty() && audio_path.is_none() {
+    if text.trim().is_empty() && image.is_empty() && audio.is_empty() && audio_path.is_none() {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return Err(Usage("The chat needs a terminal. To ask once, run: omakai \"your question\"".into()).into());
         }
@@ -922,6 +973,7 @@ async fn chat_or_ask(
         return Ok(0);
     }
     let images = resolve_cli_images(&image)?;
+    let audio = resolve_cli_audio(&audio)?;
     let mut client = Client::connect().await?;
     let session = match session {
         Some(session) => Some(session),
@@ -931,7 +983,7 @@ async fn chat_or_ask(
     // A plain one-shot is followed by another one, in a new session: say so, so the model
     // reads ahead for that and not for a follow-up. Clients that keep the session (`--json`) do not.
     let fresh_next = session.is_none() && !json;
-    let code = oneshot::run(&mut client, oneshot::Turn { text, images, audio_path, session, space, json, unattended: None }).await?;
+    let code = oneshot::run(&mut client, oneshot::Turn { text, images, audio, audio_path, session, space, json, unattended: None }).await?;
     if fresh_next {
         let _ = client.call(omakai_proto::Call::Prime { session: None }).await;
     }
@@ -1024,5 +1076,21 @@ mod tests {
         assert!(matches!(def.command, Some(Cmd::Voice { max_secs: 12, json: false })));
         let custom = Cli::try_parse_from(["omakai", "voice", "--max-secs", "5", "--json"]).unwrap();
         assert!(matches!(custom.command, Some(Cmd::Voice { max_secs: 5, json: true })));
+    }
+
+    #[test]
+    fn audio_flag_and_speak_subcommand_parse() {
+        let cli = Cli::try_parse_from(["omakai", "--audio", "/tmp/a.wav", "answer", "this"]).unwrap();
+        assert_eq!(cli.audio, ["/tmp/a.wav"]);
+        assert_eq!(cli.prompt, ["answer", "this"]);
+
+        let sp = Cli::try_parse_from(["omakai", "speak", "--out", "/tmp/out.wav", "hello", "world"]).unwrap();
+        match sp.command {
+            Some(Cmd::Speak { out, text }) => {
+                assert_eq!(out.as_deref(), Some("/tmp/out.wav"));
+                assert_eq!(text, ["hello", "world"]);
+            }
+            _ => panic!("expected Speak"),
+        }
     }
 }

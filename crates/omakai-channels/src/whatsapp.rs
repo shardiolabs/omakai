@@ -9,7 +9,7 @@
 use crate::multipart::Form;
 use crate::{Channel, ChannelError, Inbound, Preview, default_secret_message, markdown, read_bounded, voice};
 use async_trait::async_trait;
-use omakai_proto::{Decision, ImageInput, SecretRequest};
+use omakai_proto::{AudioInput, Decision, ImageInput, SecretRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -62,6 +62,9 @@ pub struct WhatsApp {
     live_link_sent: AtomicBool,
     /// Optional speech-to-text executable override (for tests; defaults to `superwhisper`).
     transcriber: Option<PathBuf>,
+    /// When true (`[voice] native_audio = true`), forward incoming audio messages directly
+    /// as OpenAI `input_audio` WAV clips instead of transcribing with `superwhisper`.
+    native_audio: bool,
 }
 
 /// One update batch, reduced to what the channel uses.
@@ -243,12 +246,20 @@ impl WhatsApp {
             send_lock: Mutex::new(()),
             live_link_sent: AtomicBool::new(false),
             transcriber: None,
+            native_audio: false,
         }
     }
 
     /// Override the speech-to-text binary used for incoming voice/audio messages (for tests).
     pub fn with_transcriber(mut self, bin: PathBuf) -> Self {
         self.transcriber = Some(bin);
+        self
+    }
+
+    /// Forward incoming audio messages directly as native `input_audio` WAV clips instead of
+    /// transcribing them locally with `superwhisper`.
+    pub fn with_native_audio(mut self, enabled: bool) -> Self {
+        self.native_audio = enabled;
         self
     }
 
@@ -448,25 +459,79 @@ impl WhatsApp {
         let part = omakai_core::image::load_image_bytes(&bytes).map_err(|e| format!("{e:#}"))?;
         Ok(ImageInput { path: None, data_base64: Some(part.data_base64), mime: Some(part.mime) })
     }
+
+    async fn download_audio(&self, media_id: &str) -> Result<AudioInput, String> {
+        if media_id.is_empty()
+            || !media_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid WhatsApp media id".into());
+        }
+        let meta_resp = self
+            .media_http
+            .get(format!("{}/{media_id}", self.base_url))
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|e| format!("cannot fetch WhatsApp media info: {e}"))?;
+        let status = meta_resp.status().as_u16();
+        let meta_text = meta_resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(format!("WhatsApp media lookup returned HTTP {status}"));
+        }
+        let download_url = serde_json::from_str::<Value>(&meta_text)
+            .ok()
+            .and_then(|v| v["url"].as_str().map(str::to_string))
+            .ok_or_else(|| "WhatsApp media response had no download URL".to_string())?;
+        if !allowed_media_download_url(&self.base_url, &download_url) {
+            return Err("refused untrusted WhatsApp media download URL".into());
+        }
+        let resp = self
+            .media_http
+            .get(&download_url)
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|e| format!("cannot download WhatsApp audio: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("WhatsApp audio download returned HTTP {}", resp.status().as_u16()));
+        }
+        let bytes = read_bounded(resp, omakai_core::audio::MAX_AUDIO_BYTES).await?;
+        let part = tokio::task::spawn_blocking(move || omakai_core::audio::load_audio_bytes(&bytes))
+            .await
+            .map_err(|e| format!("audio processing task failed: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(AudioInput { path: None, data_base64: Some(part.data_base64), format: Some(part.format) })
+    }
 }
 
-/// Only allow media downloads from Meta/WhatsApp HTTPS hosts, or from the exact same
-/// local origin when `base_url` points to a loopback test server.
+/// Only allow media downloads from Meta/WhatsApp HTTPS hosts on port 443, or from the exact
+/// same origin as `base_url` (with loopback HTTP allowed only when `base_url` is loopback HTTP).
+/// Rejects embedded URL userinfo (`user:pass@host`) and non-443 ports on Meta HTTPS hosts.
 fn allowed_media_download_url(base_url: &str, url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Ok(base) = reqwest::Url::parse(base_url) else { return false };
     let Some(host) = parsed.host_str() else { return false };
     let host_lc = host.to_ascii_lowercase();
     if parsed.scheme() == "http" {
-        return matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        return base.scheme() == "http"
+            && matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
             && parsed.host_str() == base.host_str()
             && parsed.port_or_known_default() == base.port_or_known_default();
     }
     if parsed.scheme() != "https" {
         return false;
     }
-    if base.host_str().is_some_and(|bh| bh.eq_ignore_ascii_case(&host_lc)) {
+    if base.scheme() == "https"
+        && base.host_str().is_some_and(|bh| bh.eq_ignore_ascii_case(&host_lc))
+        && parsed.port_or_known_default() == base.port_or_known_default()
+    {
         return true;
+    }
+    if parsed.port_or_known_default() != Some(443) {
+        return false;
     }
     host_lc == "api.whatsapp.com"
         || host_lc == "graph.facebook.com"
@@ -579,6 +644,7 @@ impl Channel for WhatsApp {
                             pending.push(PendingInbound::Ready(Inbound {
                                 text: String::new(),
                                 images: Vec::new(),
+                                audio: Vec::new(),
                                 tainted: false,
                                 approval_reply: Some((approval_id, decision)),
                                 menu_command: None,
@@ -600,6 +666,7 @@ impl Channel for WhatsApp {
         self.save(&cursor);
         let mut out = Vec::with_capacity(pending.len());
         let mut image_failed = false;
+        let mut audio_failed = false;
         for item in pending {
             match item {
                 PendingInbound::Ready(inbound) => out.push(inbound),
@@ -610,22 +677,39 @@ impl Channel for WhatsApp {
                         image_failed = true;
                     }
                 },
-                PendingInbound::Audio(audio) => match self.fetch_audio(&audio).await {
-                    Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
-                        Ok(transcript) => out.push(Inbound::voice(voice::format_voice_inbound(&transcript, None))),
-                        Err(why) => {
-                            let _ = self.send(&why).await;
+                PendingInbound::Audio(audio) => {
+                    if self.native_audio {
+                        match self.download_audio(&audio.id).await {
+                            Ok(clip) => out.push(Inbound::with_audio(String::new(), vec![clip])),
+                            Err(why) => {
+                                tracing::warn!("could not download WhatsApp audio: {why}");
+                                audio_failed = true;
+                            }
                         }
-                    },
-                    Err(why) => {
-                        let _ = self.send(&why).await;
+                    } else {
+                        match self.fetch_audio(&audio).await {
+                            Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
+                                Ok(transcript) => out.push(Inbound::voice(voice::format_voice_inbound(&transcript, None))),
+                                Err(why) => {
+                                    let _ = self.send(&why).await;
+                                }
+                            },
+                            Err(why) => {
+                                let _ = self.send(&why).await;
+                            }
+                        }
                     }
-                },
+                }
             }
         }
         if image_failed {
             let _ = self
                 .send("Could not read that image. Send a PNG, JPEG, WebP, or GIF under 10 MiB.")
+                .await;
+        }
+        if audio_failed {
+            let _ = self
+                .send("Could not read that audio clip. Send a WAV, OGG/Opus, MP3, or M4A clip under 25 MiB.")
                 .await;
         }
         if unreadable {
@@ -687,6 +771,19 @@ impl Channel for WhatsApp {
 
     async fn send_file(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
         self.send_media("document", mime, filename, bytes, caption).await
+    }
+
+    async fn send_voice(&self, mime: &str, filename: &str, bytes: &[u8]) -> Result<(), ChannelError> {
+        let _sending = self.send_lock.lock().await;
+        let Some(user) = self.state.lock().await.cursor.user.clone() else {
+            return Err(ChannelError::Temporary(
+                "nobody has written to this agent yet, so there is nobody to answer".into(),
+            ));
+        };
+        let id = self.upload(mime, filename, bytes, false).await?;
+        pace(|s| &mut s.sends, &self.state, SENDS_PER_MINUTE).await;
+        self.post("/messages", json!({ "messaging_product": "whatsapp", "to": user, "type": "audio", "audio": { "id": id } }))
+            .await
     }
 
     async fn working(&self) {
@@ -816,6 +913,20 @@ mod tests {
             batch.messages[3].reaction,
             Some(Reaction { message_id: "wamid.PREV".into(), emoji: String::new() })
         );
+    }
+
+    #[test]
+    fn allowed_media_download_url_rejects_userinfo_and_non_443_ports() {
+        assert!(allowed_media_download_url(BASE_URL, "https://lookaside.fbsbx.com/a/b"));
+        assert!(allowed_media_download_url(BASE_URL, "https://mmg.whatsapp.net/v/1"));
+        assert!(allowed_media_download_url("http://127.0.0.1:12345", "http://127.0.0.1:12345/media/1"));
+        // Reject embedded userinfo and non-443 ports on Meta HTTPS hosts.
+        assert!(!allowed_media_download_url(BASE_URL, "https://user:pass@mmg.whatsapp.net/v/1"));
+        assert!(!allowed_media_download_url(BASE_URL, "https://user@lookaside.fbsbx.com/a/b"));
+        assert!(!allowed_media_download_url(BASE_URL, "https://mmg.whatsapp.net:8443/v/1"));
+        assert!(!allowed_media_download_url(BASE_URL, "https://api.whatsapp.com:8443/media/1"));
+        assert!(!allowed_media_download_url(BASE_URL, "http://127.0.0.1:12345/media/1"));
+        assert!(!allowed_media_download_url(BASE_URL, "https://evil.example/steal"));
     }
 
     #[test]

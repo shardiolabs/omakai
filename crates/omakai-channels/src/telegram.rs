@@ -9,7 +9,7 @@ use crate::{
     read_bounded, store, voice,
 };
 use async_trait::async_trait;
-use omakai_proto::{Decision, ImageInput, SecretRequest};
+use omakai_proto::{AudioInput, Decision, ImageInput, SecretRequest};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,6 +35,9 @@ pub struct Telegram {
     preview_msg_id: Mutex<Option<i64>>,
     /// Optional speech-to-text executable override (for tests; defaults to `superwhisper`).
     transcriber: Option<PathBuf>,
+    /// When true (`[voice] native_audio = true`), forward incoming voice/audio clips directly
+    /// as OpenAI `input_audio` WAV attachments instead of transcribing with `superwhisper`.
+    native_audio: bool,
 }
 
 /// Where reading stopped, kept in the channel's `.cursor` file as JSON with the same
@@ -77,12 +80,20 @@ impl Telegram {
             primed: AtomicBool::new(primed),
             preview_msg_id: Mutex::new(None),
             transcriber: None,
+            native_audio: false,
         }
     }
 
     /// Override the speech-to-text binary used for incoming voice/audio messages (for tests).
     pub fn with_transcriber(mut self, bin: PathBuf) -> Self {
         self.transcriber = Some(bin);
+        self
+    }
+
+    /// Forward incoming voice/audio messages directly as native `input_audio` WAV clips
+    /// instead of transcribing them locally with `superwhisper`.
+    pub fn with_native_audio(mut self, enabled: bool) -> Self {
+        self.native_audio = enabled;
         self
     }
 
@@ -299,6 +310,47 @@ impl Telegram {
         let part = omakai_core::image::load_image_bytes(&bytes).map_err(|e| format!("{e:#}"))?;
         Ok(ImageInput { path: None, data_base64: Some(part.data_base64), mime: Some(part.mime) })
     }
+
+    async fn download_audio(&self, file_id: &str) -> Result<AudioInput, String> {
+        let resp = self
+            .http
+            .post(self.url("getFile"))
+            .json(&json!({ "file_id": file_id }))
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach Telegram getFile: {}", sanitize_err(&e, &self.token)))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("cannot read Telegram getFile reply: {}", sanitize_err(&e, &self.token)))?;
+        if !status.is_success() {
+            return Err(format!("Telegram getFile returned HTTP {}", status.as_u16()));
+        }
+        let parsed: GetFileResponse =
+            serde_json::from_str(&text).map_err(|e| format!("unexpected Telegram getFile response: {e}"))?;
+        let file_path = parsed
+            .result
+            .and_then(|r| r.file_path)
+            .filter(|p| is_safe_telegram_file_path(p))
+            .ok_or_else(|| "Telegram did not return a valid file path".to_string())?;
+        let url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
+        let file_resp = self
+            .media_http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("cannot download Telegram audio: {}", sanitize_err(&e, &self.token)))?;
+        if !file_resp.status().is_success() {
+            return Err(format!("Telegram audio download returned HTTP {}", file_resp.status().as_u16()));
+        }
+        let bytes = read_bounded(file_resp, omakai_core::audio::MAX_AUDIO_BYTES).await?;
+        let part = tokio::task::spawn_blocking(move || omakai_core::audio::load_audio_bytes(&bytes))
+            .await
+            .map_err(|e| format!("audio processing task failed: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(AudioInput { path: None, data_base64: Some(part.data_base64), format: Some(part.format) })
+    }
 }
 
 fn is_safe_telegram_file_path(path: &str) -> bool {
@@ -335,7 +387,6 @@ fn pick_telegram_image_id(msg: &TgMessage) -> Option<String> {
     }
     None
 }
-
 #[derive(Deserialize)]
 struct GetFileResponse {
     #[serde(default)]
@@ -502,15 +553,32 @@ impl Channel for Telegram {
                         }
                     }
                 } else if let Some(audio) = msg.voice.or(msg.audio) {
-                    match self.fetch_voice(&audio).await {
-                        Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
-                            Ok(transcript) => inbound.push(Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
+                    if self.native_audio {
+                        if audio.file_size.is_some_and(|sz| sz > omakai_core::audio::MAX_AUDIO_BYTES as u64) {
+                            let _ = self.send("That audio clip is too large (limit is 25 MiB).").await;
+                        } else {
+                            let caption = msg.caption.as_deref().map(str::trim).unwrap_or_default().to_string();
+                            match self.download_audio(&audio.file_id).await {
+                                Ok(clip) => inbound.push(Inbound::with_audio(caption, vec![clip])),
+                                Err(why) => {
+                                    tracing::warn!(chat_id = msg.chat.id, "could not download Telegram audio: {why}");
+                                    let _ = self
+                                        .send("Could not read that audio clip. Send a WAV, OGG/Opus, MP3, or M4A clip under 25 MiB.")
+                                        .await;
+                                }
+                            }
+                        }
+                    } else {
+                        match self.fetch_voice(&audio).await {
+                            Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
+                                Ok(transcript) => inbound.push(Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
+                                Err(why) => {
+                                    let _ = self.send(&why).await;
+                                }
+                            },
                             Err(why) => {
                                 let _ = self.send(&why).await;
                             }
-                        },
-                        Err(why) => {
-                            let _ = self.send(&why).await;
                         }
                     }
                 }
@@ -528,6 +596,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        audio: Vec::new(),
                         tainted: false,
                         approval_reply: Some(parsed),
                         menu_command: None,
@@ -536,6 +605,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        audio: Vec::new(),
                         tainted: false,
                         approval_reply: None,
                         menu_command: Some(cmd),
@@ -808,6 +878,10 @@ impl Channel for Telegram {
 
     async fn send_file(&self, mime: &str, filename: &str, bytes: &[u8], caption: &str) -> Result<(), ChannelError> {
         self.send_upload("sendDocument", "document", mime, filename, bytes, caption).await
+    }
+
+    async fn send_voice(&self, mime: &str, filename: &str, bytes: &[u8]) -> Result<(), ChannelError> {
+        self.send_upload("sendVoice", "voice", mime, filename, bytes, "").await
     }
 
     async fn working(&self) {

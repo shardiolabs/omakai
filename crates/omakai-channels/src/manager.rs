@@ -23,10 +23,12 @@ const FILE_SEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// under what WhatsApp takes as a document). The file is held in memory while it is sent.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
-fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf) -> Arc<dyn Channel> {
+fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf, native_audio: bool) -> Arc<dyn Channel> {
     match file.kind.as_str() {
-        "telegram" => Arc::new(Telegram::new(key, file.chat_id.unwrap_or(0), &file.base_url, cursor)),
-        _ => Arc::new(WhatsApp::new(key, &file.base_url, cursor)),
+        "telegram" => Arc::new(
+            Telegram::new(key, file.chat_id.unwrap_or(0), &file.base_url, cursor).with_native_audio(native_audio),
+        ),
+        _ => Arc::new(WhatsApp::new(key, &file.base_url, cursor).with_native_audio(native_audio)),
     }
 }
 
@@ -50,7 +52,7 @@ pub async fn send_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, text: &st
     }
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor);
+    let channel = build_channel(&file, key, cursor, false);
     let body = text.trim();
     if body.is_empty() {
         return Ok(());
@@ -147,7 +149,7 @@ pub async fn send_image_bytes_to_in_dirs(
     };
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor);
+    let channel = build_channel(&file, key, cursor, false);
     tokio::time::timeout(IMAGE_SEND_TIMEOUT, channel.send_image(mime, &filename, &bytes, caption))
         .await
         .map_err(|_| anyhow!("sending image to channel `{name}` timed out after {} s", IMAGE_SEND_TIMEOUT.as_secs()))?
@@ -240,7 +242,7 @@ pub async fn send_file_bytes_to_in_dirs(
     let mime = file_mime(file_path);
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor);
+    let channel = build_channel(&file, key, cursor, false);
     tokio::time::timeout(FILE_SEND_TIMEOUT, channel.send_file(mime, filename, &bytes, caption))
         .await
         .map_err(|_| anyhow!("sending the file to channel `{name}` took longer than {} s and was stopped. Check the connection and the channel with: omakai channel", FILE_SEND_TIMEOUT.as_secs()))?
@@ -440,7 +442,7 @@ impl Manager {
                     return;
                 }
                 let cursor = state_dir.join(format!("{run_name}.cursor"));
-                let channel = build_channel(&run_file, run_key, cursor);
+                let channel = build_channel(&run_file, run_key, cursor, host.native_audio());
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let save_name = run_name.clone();
                 let on_mode_handle = run_mode.clone();

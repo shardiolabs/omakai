@@ -344,6 +344,7 @@ impl Agent {
             session: Some(session.id.clone()),
             text: first_message(task, context),
             images: Vec::new(),
+            audio: Vec::new(),
             cwd: Some(parent.cwd.to_string_lossy().into_owned()),
             space: parent.space.clone(),
             audio_path: None,

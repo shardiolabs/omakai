@@ -22,6 +22,7 @@ pub struct Config {
     pub vault: VaultConfig,
     pub sudo: SudoConfig,
     pub subagents: SubagentsConfig,
+    pub voice: VoiceConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -576,6 +577,63 @@ impl Default for ComputerConfig {
     }
 }
 
+/// Native audio input (`input_audio`, e.g. Fish Audio Realtime1-Mini Thinker) and
+/// optional streaming text-to-speech (`[voice.tts]`, e.g. `fishaudio/s2-pro`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceConfig {
+    /// Send channel voice notes and dropped audio paths directly as OpenAI `input_audio`
+    /// WAV attachments instead of transcribing them locally with `superwhisper`.
+    /// Off by default so standard text/vision models continue transcribing voice notes cleanly.
+    pub native_audio: bool,
+    pub tts: TtsConfig,
+}
+
+/// OpenAI-compatible `/v1/audio/speech` text-to-speech endpoint (e.g. CapyCTL / vLLM-Omni
+/// serving `fishaudio/s2-pro`). Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsConfig {
+    /// Enable speech synthesis for `omakai speak` and optional voice replies in channels.
+    pub enabled: bool,
+    /// Base URL ending in `/v1` (e.g. `http://127.0.0.1:8091/v1` or a remote CapyCTL host).
+    pub base_url: String,
+    /// Model identifier sent to `/audio/speech` (default: `fishaudio/s2-pro`).
+    pub model: String,
+    /// Optional voice name; empty leaves the server's default or configured reference voice.
+    pub voice: String,
+    /// Optional environment variable holding the bearer API key.
+    pub api_key_env: String,
+    /// Optional file holding the bearer API key (bare key, `api_key: ...`, or JSON).
+    pub api_key_file: Option<PathBuf>,
+    /// Streaming wire format sent alongside `stream: true`. `vLLM-Omni 0.35.0` S2-Pro
+    /// requires `"audio"` to emit raw binary PCM instead of SSE JSON.
+    pub stream_format: String,
+    /// Output sample rate in Hz for raw PCM16 responses (`fishaudio/s2-pro` outputs 44100 Hz).
+    pub sample_rate: u32,
+    /// When true, channels reply with a synthesized voice note whenever the user sent audio.
+    pub reply_on_voice: bool,
+    /// HTTP timeout for a single synthesis call, in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:8091/v1".into(),
+            model: "fishaudio/s2-pro".into(),
+            voice: String::new(),
+            api_key_env: String::new(),
+            api_key_file: None,
+            stream_format: "audio".into(),
+            sample_rate: 44100,
+            reply_on_voice: true,
+            timeout_secs: 60,
+        }
+    }
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         omakai_proto::paths::config_dir().join("config.toml")
@@ -790,5 +848,29 @@ model = "c"
         assert_eq!(c.computer.tts_api_key_file, "~/.config/omakai/tts.key");
         assert_eq!(c.computer.tts_ref_audio, "/tmp/ref.wav");
         assert_eq!(c.computer.tts_ref_text, "Hello world");
+    }
+
+    #[test]
+    fn voice_and_tts_config_defaults_and_parses() {
+        let def = Config::default();
+        assert!(!def.voice.native_audio);
+        assert!(!def.voice.tts.enabled);
+        assert_eq!(def.voice.tts.model, "fishaudio/s2-pro");
+        assert_eq!(def.voice.tts.stream_format, "audio");
+        assert_eq!(def.voice.tts.sample_rate, 44100);
+        assert!(def.voice.tts.reply_on_voice);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[voice]\nnative_audio = true\n[voice.tts]\nenabled = true\nbase_url = \"http://127.0.0.1:8091/v1\"\napi_key_file = \"~/.config/omakai/fish.key\"\nreply_on_voice = false\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.voice.native_audio);
+        assert!(c.voice.tts.enabled);
+        assert_eq!(c.voice.tts.api_key_file, Some(PathBuf::from("~/.config/omakai/fish.key")));
+        assert!(!c.voice.tts.reply_on_voice);
     }
 }
