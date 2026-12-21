@@ -1,11 +1,11 @@
 # What Omakai's model picker shows for this recipe, and how to fetch its model.
 description = "Qwen4 35B-A3B for a 12 GB+ NVIDIA GPU: full MoE on GPU, about 110 tokens a second. Needs CapyCTL 0.2.3 or later with a llamacpp engine."
 context_tokens = 32768
-# Measured through Omakai on a 16 GB laptop GPU; see docs/benchmark.md.
+# Measured through Omakai on a 16 GB laptop GPU using the 140-task sample from bench/run.py.
 tokens_per_second = 111
 tool_call_score = "126/140"
 gpu_mib = 11264
-ram_mib = 16384
+ram_mib = 14336
 download_mib = 20285
 
 [download]

@@ -223,11 +223,12 @@ fn the_shipped_qwen4_12gib_recipe_fits_a_12_gb_gpu_and_is_recommended_over_8gib_
     assert_eq!(r12.engine.as_deref(), Some("llamacpp"));
     assert_eq!(r12.context_tokens, Some(32768));
     assert!(!r12.optional);
-    let hw12 = Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(16 * 1024) };
+    // Real 16 GB Linux machines report MemTotal around 15,200–15,950 MiB.
+    let hw12 = Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(15_500) };
     let hw8 = Hardware { gpu_mib: Some(8 * 1024), ram_mib: Some(24 * 1024) };
     assert!(r12.unfit_reason(&hw12).is_none());
     assert!(r12.unfit_reason(&hw8).is_some());
-    assert!(r12.unfit_reason(&Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(12 * 1024) }).is_some());
+    assert!(r12.unfit_reason(&Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(12_000) }).is_some());
 
     // On a 12 GB+ GPU where both fit, the 12 GiB recipe is recommended over the 8 GiB one.
     let hw16 = Hardware { gpu_mib: Some(16 * 1024), ram_mib: Some(32 * 1024) };
