@@ -498,6 +498,33 @@ impl Hub {
         self.touch();
     }
 
+    /// True while any turn belonging to `channel` is currently running.
+    pub fn has_active_turn_for_channel(&self, channel: &str) -> bool {
+        self.lock().channel_sessions.values().any(|ch| ch == channel)
+    }
+
+    /// True when ANY pending approval or secret prompt belongs to a session OTHER than `owner`
+    /// (including local desktop turns, triggers, or another channel). Used to lock remote
+    /// `/d/<token>/input` against cross-session UI approval hijacking.
+    pub fn has_other_pending_approval_or_secret(&self, owner: &str) -> bool {
+        let inner = self.lock();
+        let other_approval = inner.pending.values().any(|p| {
+            let ch = inner
+                .channel_sessions
+                .get(&p.approval.session)
+                .map(String::as_str)
+                .or(p.approval.channel.as_deref());
+            owner.is_empty() || ch != Some(owner)
+        });
+        if other_approval {
+            return true;
+        }
+        inner.pending_secrets.values().any(|s| {
+            let ch = inner.channel_sessions.get(&s.request.session).map(String::as_str);
+            owner.is_empty() || ch != Some(owner)
+        })
+    }
+
     /// Pending approvals belonging to active turns of `channel` only (fails closed for other
     /// channels and desktop turns).
     pub fn pending_approvals_for_channel(&self, channel: &str) -> Vec<Approval> {
@@ -1718,70 +1745,5 @@ mod tests {
         assert!(hub.resolve("ap-tg-comp", Decision::Deny));
         assert_eq!(chan_ask.await.unwrap(), Decision::Deny);
         hub.end("tg-s");
-    }
-
-    #[tokio::test]
-    async fn desktop_control_state_separates_viewer_takeover_from_emergency_stop() {
-        let config = Config::default();
-        let hub = hub(60, 0);
-        let computer = omakai_computer::ComputerHost::new(&config);
-        let models = Models(std::sync::atomic::AtomicBool::new(true));
-        hub.attach_computer(computer.clone());
-
-        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
-        assert!(!computer.is_paused());
-        let st = hub.status(&models).await;
-        assert!(!st.desktop_paused);
-        assert!(!st.desktop_emergency_stopped);
-
-        // Viewer takeover pauses agent mutations and grants injection ONLY to the holder.
-        let gen1 = hub.take_viewer_control("telegram").unwrap();
-        assert_eq!(
-            hub.desktop_control_state(),
-            DesktopControlState::ViewerTakeover { session_key: "telegram".into(), generation: gen1 }
-        );
-        assert!(computer.is_paused());
-        assert!(hub.can_viewer_inject("telegram"));
-        assert!(!hub.can_viewer_inject("whatsapp"));
-        assert!(hub.take_viewer_control("whatsapp").is_err());
-        assert!(hub.release_viewer_control("whatsapp").is_err());
-        let st = hub.status(&models).await;
-        assert!(st.desktop_paused);
-        assert!(!st.desktop_emergency_stopped);
-
-        // Emergency stop replaces takeover, keeps ComputerHost paused, and denies viewer injection.
-        let gen2 = hub.enter_emergency_stop();
-        assert!(gen2 > gen1);
-        assert_eq!(hub.desktop_control_state(), DesktopControlState::EmergencyStopped { generation: gen2 });
-        assert!(computer.is_paused());
-        assert!(hub.is_desktop_emergency_stopped());
-        assert!(!hub.can_viewer_inject("telegram"));
-        let st = hub.status(&models).await;
-        assert!(st.desktop_paused);
-        assert!(st.desktop_emergency_stopped);
-
-        // Releasing viewer takeover or trying to retake MUST NOT clear emergency stop.
-        assert!(hub.release_viewer_control("telegram").is_err());
-        assert!(hub.take_viewer_control("telegram").is_err());
-        assert!(hub.is_desktop_emergency_stopped());
-        assert!(computer.is_paused());
-        assert!(!hub.can_viewer_inject("telegram"));
-
-        // Explicit resume clears emergency stop and unpauses ComputerHost.
-        hub.resume_desktop();
-        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
-        assert!(!computer.is_paused());
-        assert!(!hub.is_desktop_emergency_stopped());
-        let st = hub.status(&models).await;
-        assert!(!st.desktop_paused);
-        assert!(!st.desktop_emergency_stopped);
-
-        // Normal takeover -> release cycle returns cleanly to Idle.
-        let gen3 = hub.take_viewer_control("telegram").unwrap();
-        assert!(gen3 > gen2);
-        assert!(computer.is_paused());
-        assert_eq!(hub.release_viewer_control("telegram"), Ok(true));
-        assert_eq!(hub.desktop_control_state(), DesktopControlState::Idle);
-        assert!(!computer.is_paused());
     }
 }

@@ -217,6 +217,7 @@ pub struct Built {
     pub hub: Arc<Hub>,
     pub browser: Arc<omakai_browser::BrowserHost>,
     pub computer: Arc<omakai_computer::ComputerHost>,
+    pub vault: Arc<omakai_vault::Vault>,
     models: Arc<dyn ModelManager>,
     config: Config,
     agent: Arc<omakai_agent::Agent>,
@@ -426,7 +427,7 @@ pub async fn build(config: Config) -> Result<Built> {
         computer: computer.clone(),
         spaces: spaces.clone(),
         skills,
-        vault: vault_store,
+        vault: vault_store.clone(),
         keeper: keeper.clone(),
         switches,
     });
@@ -454,7 +455,7 @@ pub async fn build(config: Config) -> Result<Built> {
     }
     browser.set_mode_provider(Arc::new(DaemonModeProvider(Arc::downgrade(&daemon))));
     browser.set_approval_provider(Arc::new(DaemonApprovalProvider(hub.clone())));
-    Ok(Built { daemon, mcp, hub, browser, computer, models, config, agent, keeper, _artifact_server: artifact_server })
+    Ok(Built { daemon, mcp, hub, browser, computer, vault: vault_store, models, config, agent, keeper, _artifact_server: artifact_server })
 }
 
 impl Built {
@@ -675,12 +676,18 @@ struct ComputerDesktopProvider {
 }
 
 impl ComputerDesktopProvider {
-    fn ensure_viewer_input_allowed(&self) -> std::result::Result<(), String> {
+    fn ensure_viewer_input_allowed(&self, owner: &str) -> std::result::Result<(), String> {
+        if self.computer.dry_run() {
+            return Err("Desktop input is disabled while computer.dry_run is enabled.".into());
+        }
         if self.hub.is_desktop_emergency_stopped() {
             return Err("Desktop is emergency stopped. Resume on the desktop before sending input.".into());
         }
-        if !matches!(self.hub.desktop_control_state(), DesktopControlState::ViewerTakeover { .. }) {
+        if !self.hub.can_viewer_inject(owner) {
             return Err("Tap Take control before sending desktop input.".into());
+        }
+        if self.hub.has_other_pending_approval_or_secret(owner) {
+            return Err("Desktop input is locked while another session has a pending approval or secret prompt.".into());
         }
         Ok(())
     }
@@ -734,8 +741,8 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
         }
     }
 
-    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed()?;
+    async fn dispatch_click(&self, owner: &str, nx: f64, ny: f64, button: &str, double: bool) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed(owner)?;
         let btn = omakai_computer::MouseButton::parse(button).map_err(|e| format!("{e:#}"))?;
         let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
@@ -745,8 +752,8 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
             .map_err(|e| format!("{e:#}"))
     }
 
-    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed()?;
+    async fn dispatch_scroll(&self, owner: &str, nx: f64, ny: f64, dx: f64, dy: f64) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed(owner)?;
         let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         self.computer
@@ -755,13 +762,13 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
             .map_err(|e| format!("{e:#}"))
     }
 
-    async fn dispatch_text(&self, text: &str) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed()?;
+    async fn dispatch_text(&self, owner: &str, text: &str) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed(owner)?;
         self.computer.dispatch_type(text).await.map_err(|e| format!("{e:#}"))
     }
 
-    async fn dispatch_key(&self, combo: &str) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed()?;
+    async fn dispatch_key(&self, owner: &str, combo: &str) -> std::result::Result<(), String> {
+        self.ensure_viewer_input_allowed(owner)?;
         self.computer.dispatch_key(combo).await.map_err(|e| format!("{e:#}"))
     }
 
@@ -805,17 +812,21 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
         audio: Option<(Vec<u8>, String)>,
         text: Option<String>,
         want_tts: bool,
+        cancel: omakai_core::CancellationToken,
     ) -> std::result::Result<omakai_browser::DesktopVoiceReply, String> {
         let transcript = match (text, audio) {
             (Some(t), _) => t,
             (None, Some((bytes, mime))) => transcribe_voice_bytes(&bytes, &mime).await?,
             (None, None) => return Err("No voice audio or text provided.".into()),
         };
+        if cancel.is_cancelled() {
+            return Err("The request was cancelled.".into());
+        }
         let Some(daemon) = self.daemon.upgrade() else {
             return Err("Daemon is shutting down.".into());
         };
         let (reply, steered) = daemon
-            .prompt_from_desktop_view(channel, may_control, transcript.clone())
+            .prompt_from_desktop_view(channel, may_control, transcript.clone(), cancel)
             .await?;
         let (audio_base64, audio_mime, tts_source, tts_error) = if !steered && want_tts {
             match synthesize_desktop_tts(self.computer.config(), &reply).await {
@@ -991,6 +1002,29 @@ fn parse_superwhisper_transcribe(raw: &str) -> std::result::Result<SuperwhisperR
     Ok(SuperwhisperReply::Text(raw.trim().to_string()))
 }
 
+fn parse_superwhisper_read(
+    raw: &str,
+    expected_session_id: u64,
+) -> Option<std::result::Result<String, String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    if v.get("session_id").and_then(|n| n.as_u64()) != Some(expected_session_id) {
+        return None;
+    }
+    if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+        return Some(Err("Voice transcription failed. Try again or send text instead.".into()));
+    }
+    let text = v
+        .get("text")
+        .or_else(|| v.get("raw"))
+        .or_else(|| v.get("transcript"))
+        .and_then(|s| s.as_str())?;
+    Some(Ok(text.trim().to_string()))
+}
+
 async fn poll_superwhisper_read(
     expected_session_id: u64,
     deadline: tokio::time::Instant,
@@ -999,23 +1033,8 @@ async fn poll_superwhisper_read(
         let out = run_superwhisper_until(&[std::ffi::OsStr::new("read")], deadline).await?;
         if out.status.success() {
             let raw = String::from_utf8_lossy(&out.stdout);
-            let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && trimmed != "null"
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && v.get("session_id").and_then(|n| n.as_u64()) == Some(expected_session_id)
-            {
-                if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
-                    return Err("Voice transcription failed. Try again or send text instead.".into());
-                }
-                let text = v
-                    .get("text")
-                    .or_else(|| v.get("raw"))
-                    .or_else(|| v.get("transcript"))
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
-                return Ok(text);
+            if let Some(done) = parse_superwhisper_read(&raw, expected_session_id) {
+                return done;
             }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1089,7 +1108,8 @@ async fn synthesize_desktop_tts(
     let mut req = client.post(&url).json(&body);
     let key_file = cfg.tts_api_key_file.trim();
     if !key_file.is_empty() {
-        match std::fs::read_to_string(key_file) {
+        let key_path = omakai_proto::paths::expand_tilde(std::path::Path::new(key_file));
+        match std::fs::read_to_string(&key_path) {
             Ok(raw) if !raw.trim().is_empty() => {
                 req = req.bearer_auth(raw.trim());
             }
@@ -1177,7 +1197,8 @@ fn load_tts_ref_audio(spec: &str) -> std::result::Result<String, String> {
     if spec.starts_with("data:") || spec.starts_with("http://") || spec.starts_with("https://") {
         return Ok(spec.to_string());
     }
-    let bytes = std::fs::read(spec).map_err(|e| e.to_string())?;
+    let path = omakai_proto::paths::expand_tilde(std::path::Path::new(spec));
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.is_empty() {
         return Err("reference audio file is empty".into());
     }
@@ -1393,10 +1414,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn computer_desktop_provider_enforces_emergency_stop_and_owner_scoped_approvals() {
+    async fn computer_desktop_provider_enforces_emergency_stop_pending_locks_and_owner_scoped_approvals() {
         use omakai_browser::DesktopProvider;
-        use omakai_core::Approver;
-        use omakai_proto::{Approval, Decision};
+        use omakai_core::{Approver, SecretRequester};
+        use omakai_proto::{Approval, Decision, SecretRequest};
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(omakai_agent::Store::open(&dir.path().join("omakai.db")).unwrap());
@@ -1411,7 +1432,6 @@ mod tests {
         let provider = ComputerDesktopProvider {
             computer: computer.clone(),
             hub: hub.clone(),
-            store: store.clone(),
             daemon: std::sync::Weak::new(),
         };
 
@@ -1421,14 +1441,27 @@ mod tests {
         assert!(computer.is_paused());
         assert!(provider.can_viewer_inject("telegram"));
         assert!(!provider.can_viewer_inject("whatsapp"));
+        // Another viewer cannot pass the provider-side owner check (no TOCTOU window).
+        assert!(provider.ensure_viewer_input_allowed("whatsapp").is_err());
+        assert!(provider.ensure_viewer_input_allowed("telegram").is_ok());
+
+        // dry_run refuses remote input inside the provider too.
+        let mut dry_cfg = config.clone();
+        dry_cfg.computer.dry_run = true;
+        let dry_provider = ComputerDesktopProvider {
+            computer: omakai_computer::ComputerHost::new(&dry_cfg),
+            hub: hub.clone(),
+            daemon: std::sync::Weak::new(),
+        };
+        assert!(dry_provider.ensure_viewer_input_allowed("telegram").is_err());
 
         provider.emergency_stop();
         assert!(provider.is_paused());
         assert!(computer.is_paused());
         assert!(provider.is_emergency_stopped());
         assert!(!provider.can_viewer_inject("telegram"));
-        assert!(provider.dispatch_click(0.5, 0.5, "left", false).await.is_err());
-        assert!(provider.dispatch_text("hello").await.is_err());
+        assert!(provider.dispatch_click("telegram", 0.5, 0.5, "left", false).await.is_err());
+        assert!(provider.dispatch_text("telegram", "hello").await.is_err());
 
         assert!(provider.release_viewer_control("telegram").is_err());
         assert!(provider.is_emergency_stopped());
@@ -1438,7 +1471,7 @@ mod tests {
         assert!(!provider.is_emergency_stopped());
         assert!(!computer.is_paused());
 
-        // 2. Owner-scoped approvals: telegram sees/resolves only telegram's; cannot see or hijack whatsapp or desktop.
+        // 2. Owner-scoped approvals + cross-session pending approval/secret lock on remote input.
         let tg_sess = store.create_session("sys", &[], &omakai_agent::Origin::Channel("telegram".into())).unwrap().id;
         let wa_sess = store.create_session("sys", &[], &omakai_agent::Origin::Channel("whatsapp".into())).unwrap().id;
         let desk_sess = store.create_session("sys", &[], &omakai_agent::Origin::Desktop).unwrap().id;
@@ -1458,7 +1491,9 @@ mod tests {
                     summary: "click button".into(),
                     reason: "desktop click".into(),
                     always_ask: true,
+                    once_only: false,
                     site: None,
+                    channel: None,
                 })
                 .await
             })
@@ -1474,7 +1509,9 @@ mod tests {
                     summary: "rm -rf /tmp/x".into(),
                     reason: "shell".into(),
                     always_ask: true,
+                    once_only: true,
                     site: None,
+                    channel: None,
                 })
                 .await
             })
@@ -1490,7 +1527,9 @@ mod tests {
                     summary: "echo hi".into(),
                     reason: "shell".into(),
                     always_ask: false,
+                    once_only: false,
                     site: None,
+                    channel: None,
                 })
                 .await
             })
@@ -1498,24 +1537,34 @@ mod tests {
 
         // Wait until all three pending approvals are registered in the hub.
         for _ in 0..50 {
-            if hub.pending_approvals().len() == 3 {
+            if provider.pending_approvals(Some("telegram")).len() == 1
+                && provider.pending_approvals(Some("whatsapp")).len() == 1
+                && hub.has_other_pending_approval_or_secret("telegram")
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(hub.pending_approvals().len(), 3);
+
+        // While desktop or whatsapp has a pending approval, telegram takeover input is locked out!
+        provider.take_viewer_control("telegram").unwrap();
+        assert!(hub.has_other_pending_approval_or_secret("telegram"));
+        assert!(
+            provider.ensure_viewer_input_allowed("telegram").is_err(),
+            "remote input must be refused while another session has a pending approval"
+        );
 
         // Unscoped call fails closed.
         assert!(provider.pending_approvals(None).is_empty());
         assert!(provider.resolve_approval(None, "ap-tg", Decision::Allow).is_err());
 
-        // Telegram sees only ap-tg (with allow_always=true because tool starts with computer__).
+        // Telegram sees only ap-tg (with allow_always=true because once_only=false).
         let tg_list = provider.pending_approvals(Some("telegram"));
         assert_eq!(tg_list.len(), 1);
         assert_eq!(tg_list[0].id, "ap-tg");
         assert!(tg_list[0].allow_always);
 
-        // WhatsApp sees only ap-wa (with allow_always=false because always_ask=true and no site/computer__).
+        // WhatsApp sees only ap-wa (with allow_always=false because once_only=true and site=None).
         let wa_list = provider.pending_approvals(Some("whatsapp"));
         assert_eq!(wa_list.len(), 1);
         assert_eq!(wa_list[0].id, "ap-wa");
@@ -1525,22 +1574,85 @@ mod tests {
         assert!(provider.resolve_approval(Some("telegram"), "ap-wa", Decision::Allow).is_err());
         assert!(provider.resolve_approval(Some("telegram"), "ap-desk", Decision::Allow).is_err());
 
-        // WhatsApp cannot use AllowSession on an always_ask shell approval.
+        // WhatsApp cannot use AllowSession on a once_only shell approval.
         assert!(provider.resolve_approval(Some("whatsapp"), "ap-wa", Decision::AllowSession).is_err());
 
-        // Each owner can resolve its own approval cleanly.
-        assert!(provider.resolve_approval(Some("telegram"), "ap-tg", Decision::AllowSession).is_ok());
-        assert_eq!(tg_wait.await.unwrap(), Decision::AllowSession);
-
+        // Resolve whatsapp and desktop approvals; now only telegram's own approval remains,
+        // so telegram is no longer blocked by another session's approval.
         assert!(provider.resolve_approval(Some("whatsapp"), "ap-wa", Decision::Deny).is_ok());
         assert_eq!(wa_wait.await.unwrap(), Decision::Deny);
-
-        // Desktop approval is still pending and answered by desktop Hub directly.
         assert!(hub.resolve("ap-desk", Decision::Allow));
         assert_eq!(desk_wait.await.unwrap(), Decision::Allow);
+        assert!(!hub.has_other_pending_approval_or_secret("telegram"));
+        assert!(provider.ensure_viewer_input_allowed("telegram").is_ok());
+
+        // A pending desktop secret ALSO locks out telegram remote input until resolved.
+        let sec_wait = {
+            let h = hub.clone();
+            let s = desk_sess.clone();
+            tokio::spawn(async move {
+                h.request_secret(
+                    SecretRequest {
+                        id: "sec-desk".into(),
+                        session: s,
+                        name: "gh".into(),
+                        kind: "token".into(),
+                        origin: None,
+                        username: None,
+                        env_var: None,
+                        prompt: "Enter token".into(),
+                    },
+                    omakai_core::CancellationToken::new(),
+                )
+                .await
+            })
+        };
+        for _ in 0..50 {
+            if hub.has_pending_secret("sec-desk") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(hub.has_other_pending_approval_or_secret("telegram"));
+        assert!(provider.ensure_viewer_input_allowed("telegram").is_err());
+        assert!(hub.resolve_secret("sec-desk", omakai_core::SecretOutcome::Cancelled));
+        let _ = sec_wait.await.unwrap();
+        assert!(!hub.has_other_pending_approval_or_secret("telegram"));
+
+        assert!(provider.resolve_approval(Some("telegram"), "ap-tg", Decision::AllowSession).is_ok());
+        assert_eq!(tg_wait.await.unwrap(), Decision::AllowSession);
+        provider.release_viewer_control("telegram").unwrap();
 
         hub.end(&tg_sess);
         hub.end(&wa_sess);
         hub.end(&desk_sess);
+    }
+
+    #[test]
+    fn parse_superwhisper_read_keeps_polling_when_session_matches_without_text_yet() {
+        // In-progress JSON matching session_id without a string text/raw/transcript must return None (keep polling).
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":42,"status":"processing"}"#, 42), None);
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":42,"text":null}"#, 42), None);
+        assert_eq!(parse_superwhisper_read("null", 42), None);
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":99,"text":"other"}"#, 42), None);
+
+        // Once text/raw/transcript string arrives, return Ok.
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":42,"text":"  open firefox  "}"#, 42),
+            Some(Ok("open firefox".into()))
+        );
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":42,"raw":"hello"}"#, 42),
+            Some(Ok("hello".into()))
+        );
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":42,"transcript":"hi"}"#, 42),
+            Some(Ok("hi".into()))
+        );
+        // Non-empty error returns Err.
+        assert!(matches!(
+            parse_superwhisper_read(r#"{"session_id":42,"error":"boom"}"#, 42),
+            Some(Err(_))
+        ));
     }
 }

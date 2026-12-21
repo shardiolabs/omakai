@@ -125,8 +125,8 @@ impl Host for Daemon {
             return Err("No model is running. Start one with: omakai model".into());
         }
         if params.text == "computer" {
-            let _ = events.send(Event::ToolStarted { call_id: "c1".into(), tool: "computer__screenshot".into(), summary: "screenshot".into() }).await;
-            let _ = events.send(Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "ok".into() }).await;
+            let _ = events.send(Event::ToolStarted { call_id: "c1".into(), tool: "computer__screenshot".into(), summary: "screenshot".into(), agent: None }).await;
+            let _ = events.send(Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "ok".into(), agent: None }).await;
             return Ok(Reply::Turn { session, text: "took screenshot".into(), stopped: StopReason::Done });
         }
         // "browse": the agent opens a page, reads it, clicks at once, then a click fails.

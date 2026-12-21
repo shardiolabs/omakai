@@ -1532,6 +1532,9 @@ struct FakeDesktop {
     actions: Mutex<Vec<String>>,
     /// `(owner_channel, approval)` pairs so tests can exercise owner-scoped approvals.
     approvals: Mutex<Vec<(String, DesktopApproval)>>,
+    /// Optional barrier: when set, `submit_voice` waits until either notified or `cancel` fires.
+    voice_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    voice_started: Arc<tokio::sync::Notify>,
 }
 
 impl FakeDesktop {
@@ -1550,6 +1553,8 @@ impl FakeDesktop {
                     site: None,
                 },
             )]),
+            voice_gate: Mutex::new(None),
+            voice_started: Arc::new(tokio::sync::Notify::new()),
         })
     }
 }
@@ -1614,20 +1619,32 @@ impl DesktopProvider for FakeDesktop {
         guard.0 = FakeControlState::Idle;
         self.actions.lock().unwrap().push("resume_emergency_stop".into());
     }
-    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String> {
-        self.actions.lock().unwrap().push(format!("click:{nx:.2},{ny:.2}:{button}:{double}"));
+    async fn dispatch_click(&self, owner: &str, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String> {
+        if !self.can_viewer_inject(owner) {
+            return Err("not in control".into());
+        }
+        self.actions.lock().unwrap().push(format!("click:{owner}:{nx:.2},{ny:.2}:{button}:{double}"));
         Ok(())
     }
-    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String> {
-        self.actions.lock().unwrap().push(format!("scroll:{nx:.2},{ny:.2}:{dx:.0},{dy:.0}"));
+    async fn dispatch_scroll(&self, owner: &str, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String> {
+        if !self.can_viewer_inject(owner) {
+            return Err("not in control".into());
+        }
+        self.actions.lock().unwrap().push(format!("scroll:{owner}:{nx:.2},{ny:.2}:{dx:.0},{dy:.0}"));
         Ok(())
     }
-    async fn dispatch_text(&self, text: &str) -> Result<(), String> {
-        self.actions.lock().unwrap().push(format!("text:{text}"));
+    async fn dispatch_text(&self, owner: &str, text: &str) -> Result<(), String> {
+        if !self.can_viewer_inject(owner) {
+            return Err("not in control".into());
+        }
+        self.actions.lock().unwrap().push(format!("text:{owner}:{text}"));
         Ok(())
     }
-    async fn dispatch_key(&self, combo: &str) -> Result<(), String> {
-        self.actions.lock().unwrap().push(format!("key:{combo}"));
+    async fn dispatch_key(&self, owner: &str, combo: &str) -> Result<(), String> {
+        if !self.can_viewer_inject(owner) {
+            return Err("not in control".into());
+        }
+        self.actions.lock().unwrap().push(format!("key:{owner}:{combo}"));
         Ok(())
     }
     fn pending_approvals(&self, owner: Option<&str>) -> Vec<DesktopApproval> {
@@ -1668,12 +1685,24 @@ impl DesktopProvider for FakeDesktop {
         audio: Option<(Vec<u8>, String)>,
         text: Option<String>,
         want_tts: bool,
+        cancel: CancellationToken,
     ) -> Result<DesktopVoiceReply, String> {
         let transcript = match (text, audio) {
             (Some(t), _) => t,
             (None, Some((bytes, mime))) => format!("audio({}B,{mime})", bytes.len()),
             (None, None) => return Err("empty".into()),
         };
+        let gate = self.voice_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.voice_started.notify_waiters();
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.actions.lock().unwrap().push(format!("voice_cancelled:{channel}:{transcript}"));
+                    return Err("cancelled".into());
+                }
+                _ = gate.notified() => {}
+            }
+        }
         self.actions
             .lock()
             .unwrap()
@@ -2118,4 +2147,144 @@ async fn live_desktop_approvals_are_scoped_to_their_authenticated_owner() {
     assert!(desk.actions.lock().unwrap().iter().any(|a| a == "approve:work:ap-work:allow"));
 
     live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_desktop_json_posts_require_json_content_type() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+    let phone = live.server.desktop_view_url_over("phone", true, true).unwrap();
+
+    for route in ["mode", "approve", "control", "input", "stop"] {
+        let endpoint = format!("{phone}/{route}");
+        let res = live.http.post(&endpoint).body("{}").send().await.unwrap();
+        assert_eq!(res.status(), 415, "missing Content-Type on /d/<token>/{route}");
+
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("active=true")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "form Content-Type on /d/<token>/{route}");
+
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "text/plain Content-Type on /d/<token>/{route}");
+    }
+    // Rejected /stop without JSON Content-Type must not trigger emergency stop or revoke link.
+    assert!(!desk.is_emergency_stopped());
+    assert_eq!(live.http.get(&phone).send().await.unwrap().status(), 200);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_watchdog_expires_idle_takeover_and_revoking_link_cancels_in_flight_voice_job() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+
+    let phone = live.server.desktop_view_url_over("phone", true, true).unwrap();
+
+    // 1. Acquire viewer takeover, then simulate CONTROL_IDLE elapsing without viewer polls.
+    assert_eq!(
+        live.http.post(format!("{phone}/control")).json(&json!({"active": true})).send().await.unwrap().status(),
+        200
+    );
+    assert!(desk.can_viewer_inject("phone"));
+    assert!(desk.is_paused());
+
+    // Calling expire_desktop past CONTROL_IDLE releases takeover cleanly without emergency stop.
+    live.server.shared.expire_desktop(Instant::now() + CONTROL_IDLE + Duration::from_secs(1), CONTROL_IDLE);
+    assert!(!desk.can_viewer_inject("phone"), "idle takeover must be released by watchdog");
+    assert!(!desk.is_paused());
+
+    // 2. Start a gated async voice job; a second concurrent voice job for the same channel is rejected (409).
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *desk.voice_gate.lock().unwrap() = Some(gate.clone());
+    let started = desk.voice_started.notified();
+    let first = live
+        .http
+        .post(format!("{phone}/voice"))
+        .json(&json!({"text": "long task", "async": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202);
+    tokio::time::timeout(Duration::from_secs(2), started).await.unwrap();
+
+    let second = live
+        .http
+        .post(format!("{phone}/voice"))
+        .json(&json!({"text": "overlap", "async": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 409, "at most 1 in-flight desktop voice job per channel");
+
+    // 3. Revoking the desktop link cancels the in-flight voice job immediately.
+    live.server.revoke_desktop_links("phone");
+    for _ in 0..40 {
+        if desk.actions.lock().unwrap().iter().any(|a| a == "voice_cancelled:phone:long task") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        desk.actions.lock().unwrap().iter().any(|a| a == "voice_cancelled:phone:long task"),
+        "revoking desktop link must cancel in-flight desktop voice job"
+    );
+    assert!(lock(&live.server.shared.desktop_jobs).is_empty());
+
+    // 4. Token expiry in expire_desktop also cancels an in-flight job and removes the link.
+    let phone2 = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    let started2 = desk.voice_started.notified();
+    let res = live
+        .http
+        .post(format!("{phone2}/voice"))
+        .json(&json!({"text": "expiring task", "async": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 202);
+    tokio::time::timeout(Duration::from_secs(2), started2).await.unwrap();
+
+    live.server.shared.expire_desktop(Instant::now() + TOKEN_TTL + Duration::from_secs(1), CONTROL_IDLE);
+    for _ in 0..40 {
+        if desk.actions.lock().unwrap().iter().any(|a| a == "voice_cancelled:phone:expiring task") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        desk.actions.lock().unwrap().iter().any(|a| a == "voice_cancelled:phone:expiring task"),
+        "expiring desktop link must cancel in-flight desktop voice job"
+    );
+    assert_eq!(live.http.get(&phone2).send().await.unwrap().status(), 403);
+
+    live.server.shutdown().await;
+}
+
+#[test]
+fn desktop_live_html_binds_in_control_and_emergency_stopped_and_has_valid_css_vars() {
+    assert!(DESKTOP_HTML.contains("X-In-Control"), "must parse X-In-Control header");
+    assert!(DESKTOP_HTML.contains("X-Emergency-Stopped"), "must parse X-Emergency-Stopped header");
+    assert!(DESKTOP_HTML.contains("st.in_control"), "must read st.in_control from /state");
+    assert!(DESKTOP_HTML.contains("st.emergency_stopped"), "must read st.emergency_stopped from /state");
+    assert!(DESKTOP_HTML.contains("data.in_control"), "must read data.in_control from /control");
+    assert!(DESKTOP_HTML.contains("data.emergency_stopped"), "must read data.emergency_stopped from /control");
+    assert!(DESKTOP_HTML.contains("Emergency stopped (run omakai resume locally)"));
+    assert!(DESKTOP_HTML.contains("Paused — Take control to interact"));
+    assert!(DESKTOP_HTML.contains("svg class=\"brand-mark\""), "must include origami samurai brand mark");
+    assert!(!DESKTOP_HTML.contains("var(--fg)"), "must not use undefined --fg CSS variable");
+    assert!(!DESKTOP_HTML.contains("var(--border-hi)"), "must not use undefined --border-hi CSS variable");
 }

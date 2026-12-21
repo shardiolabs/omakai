@@ -444,6 +444,10 @@ impl Runner {
                         running.pending_steers.clear();
                         conv.queued_commands.clear();
                         conv.fallback_prompts.clear();
+                        if conv.desktop_link_sent {
+                            self.host.revoke_desktop_links(&self.name);
+                            conv.desktop_link_sent = false;
+                        }
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
@@ -457,6 +461,10 @@ impl Runner {
                     running.pending_steers.clear();
                     conv.queued_commands.clear();
                     conv.fallback_prompts.clear();
+                    if conv.desktop_link_sent {
+                        self.host.revoke_desktop_links(&self.name);
+                        conv.desktop_link_sent = false;
+                    }
                     let _ = self.say("Stopping.").await;
                 } else {
                     let _ = self
@@ -469,6 +477,10 @@ impl Runner {
                 conv.queued_commands.clear();
                 conv.fallback_prompts.clear();
                 conv.after_stop.clear();
+                if conv.desktop_link_sent {
+                    self.host.revoke_desktop_links(&self.name);
+                    conv.desktop_link_sent = false;
+                }
                 let _ = self.say("Stopping.").await;
             } else if running.cancel.is_cancelled() {
                 // The turn was told to stop and has not ended yet. It takes nothing more,

@@ -75,6 +75,10 @@ const MAX_BODY_BYTES: usize = 4096;
 const MAX_VOICE_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent live desktop links kept in memory.
 const MAX_DESKTOP_LINKS: usize = 16;
+/// Maximum finished or running async desktop voice/text jobs kept in memory.
+const MAX_DESKTOP_JOBS: usize = 64;
+/// How long a finished async desktop voice/text job stays pollable before pruning.
+const DESKTOP_JOB_FINISHED_TTL: Duration = Duration::from_secs(120);
 /// Read timeout for a voice upload on `/d/<token>/voice`.
 const VOICE_BODY_LIMIT: Duration = Duration::from_secs(15);
 /// Posts to one Secure Store link that may fail (no secret, not JSON, the vault refused)
@@ -88,7 +92,7 @@ const HEAD_LIMIT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: Duration = Duration::from_secs(3);
 /// One connection, start to finish (for normal fast routes).
 const CONNECTION_LIMIT: Duration = Duration::from_secs(30);
-/// Full turn + approval wait + TTS synthesis budget for `/d/<token>/prompt` and `/d/<token>/voice`.
+/// Full turn + approval wait + TTS synthesis budget for `/d/<token>/voice`.
 const DESKTOP_TURN_LIMIT: Duration = Duration::from_secs(300);
 /// A takeover waits this long for a tool call in the middle of acting on the page.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
@@ -276,10 +280,10 @@ pub trait DesktopProvider: Send + Sync {
     fn emergency_stop(&self);
     /// Clear `EmergencyStopped` and resume desktop automation.
     fn resume_emergency_stop(&self);
-    async fn dispatch_click(&self, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String>;
-    async fn dispatch_scroll(&self, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String>;
-    async fn dispatch_text(&self, text: &str) -> Result<(), String>;
-    async fn dispatch_key(&self, combo: &str) -> Result<(), String>;
+    async fn dispatch_click(&self, owner: &str, nx: f64, ny: f64, button: &str, double: bool) -> Result<(), String>;
+    async fn dispatch_scroll(&self, owner: &str, nx: f64, ny: f64, dx: f64, dy: f64) -> Result<(), String>;
+    async fn dispatch_text(&self, owner: &str, text: &str) -> Result<(), String>;
+    async fn dispatch_key(&self, owner: &str, combo: &str) -> Result<(), String>;
     /// Pending approvals scoped to `owner` (the authenticated `/d/<token>` channel).
     /// Returns empty when `owner` is `None`.
     fn pending_approvals(&self, owner: Option<&str>) -> Vec<DesktopApproval>;
@@ -297,6 +301,7 @@ pub trait DesktopProvider: Send + Sync {
         audio: Option<(Vec<u8>, String)>,
         text: Option<String>,
         want_tts: bool,
+        cancel: CancellationToken,
     ) -> Result<DesktopVoiceReply, String>;
     fn stop_channel(&self, channel: &str);
 }
@@ -309,8 +314,15 @@ enum DesktopJobState {
 
 struct DesktopJob {
     token: String,
+    owner: String,
     created_at: Instant,
+    finished_at: Option<Instant>,
     state: DesktopJobState,
+}
+
+struct DesktopInFlight {
+    seq: u64,
+    cancel: CancellationToken,
 }
 
 struct PendingDesktopLink {
@@ -375,7 +387,10 @@ struct Shared {
     approval_provider: Mutex<Option<Arc<dyn ApprovalProvider>>>,
     desktop_provider: Mutex<Option<Arc<dyn DesktopProvider>>>,
     desktop_links: Mutex<Vec<PendingDesktopLink>>,
+    desktop_control: Mutex<Option<(String, Instant)>>,
     desktop_jobs: Mutex<std::collections::HashMap<String, DesktopJob>>,
+    desktop_in_flight: Mutex<std::collections::HashMap<String, DesktopInFlight>>,
+    desktop_in_flight_seq: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -506,6 +521,127 @@ impl Shared {
         }
         self.wake_pump.notify_one();
     }
+
+    fn touch_desktop_control(&self, owner: &str, now: Instant) {
+        if let Some((holder, seen)) = lock(&self.desktop_control).as_mut()
+            && holder == owner
+        {
+            *seen = now;
+        }
+    }
+
+    fn cancel_desktop_channel_jobs(&self, owner: &str) {
+        if let Some(in_flight) = lock(&self.desktop_in_flight).remove(owner) {
+            in_flight.cancel.cancel();
+        }
+        lock(&self.desktop_jobs).retain(|_, j| j.owner != owner);
+    }
+
+    fn revoke_desktop_owner(&self, owner: &str) {
+        lock(&self.desktop_links).retain(|l| l.owner != owner);
+        {
+            let mut ctrl = lock(&self.desktop_control);
+            if ctrl.as_ref().is_some_and(|(holder, _)| holder == owner) {
+                *ctrl = None;
+            }
+        }
+        self.cancel_desktop_channel_jobs(owner);
+        let provider = lock(&self.desktop_provider).clone();
+        if let Some(provider) = provider {
+            let _ = provider.release_viewer_control(owner);
+        }
+    }
+
+    /// Expire idle desktop takeover leases, expired `/d/<token>` links, and finished/expired
+    /// async desktop jobs, releasing `Hub` takeover and cancelling orphaned in-flight turns so
+    /// a closed tab or expired link never wedges `ComputerHost`.
+    fn expire_desktop(&self, now: Instant, idle: Duration) {
+        let mut release_owners: Vec<String> = Vec::new();
+        let mut cancel_owners: Vec<String> = Vec::new();
+        let live_tokens: Vec<String>;
+        let live_owners: Vec<String>;
+        {
+            let mut links = lock(&self.desktop_links);
+            let mut expired_owners = Vec::new();
+            links.retain(|l| {
+                if l.expires_at > now {
+                    true
+                } else {
+                    expired_owners.push(l.owner.clone());
+                    false
+                }
+            });
+            live_tokens = links.iter().map(|l| l.token.clone()).collect();
+            live_owners = links.iter().map(|l| l.owner.clone()).collect();
+            for owner in expired_owners {
+                if !live_owners.contains(&owner) {
+                    if !release_owners.contains(&owner) {
+                        release_owners.push(owner.clone());
+                    }
+                    if !cancel_owners.contains(&owner) {
+                        cancel_owners.push(owner);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut ctrl = lock(&self.desktop_control);
+            if let Some((holder, seen)) = ctrl.as_ref() {
+                let silent = now.saturating_duration_since(*seen) > idle;
+                let link_gone = !live_owners.iter().any(|o| o == holder);
+                if silent || link_gone {
+                    let holder = holder.clone();
+                    *ctrl = None;
+                    if !release_owners.contains(&holder) {
+                        release_owners.push(holder);
+                    }
+                }
+            }
+        }
+
+        for owner in &cancel_owners {
+            self.cancel_desktop_channel_jobs(owner);
+        }
+
+        if let Some(provider) = lock(&self.desktop_provider).clone() {
+            for owner in release_owners {
+                let _ = provider.release_viewer_control(&owner);
+            }
+        }
+
+        let mut jobs = lock(&self.desktop_jobs);
+        jobs.retain(|_, j| {
+            if !live_tokens.iter().any(|t| constant_time_eq(t.as_bytes(), j.token.as_bytes())) {
+                return false;
+            }
+            if now.saturating_duration_since(j.created_at) >= TOKEN_TTL {
+                return false;
+            }
+            if let Some(done_at) = j.finished_at
+                && now.saturating_duration_since(done_at) >= DESKTOP_JOB_FINISHED_TTL
+            {
+                return false;
+            }
+            true
+        });
+    }
+}
+
+/// Removes `owner` from `desktop_in_flight` on drop unless superseded by a newer sequence number.
+struct DesktopInFlightGuard {
+    shared: Arc<Shared>,
+    owner: String,
+    seq: u64,
+}
+
+impl Drop for DesktopInFlightGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.shared.desktop_in_flight);
+        if map.get(&self.owner).is_some_and(|e| e.seq == self.seq) {
+            map.remove(&self.owner);
+        }
+    }
 }
 
 pub(crate) struct LiveServer {
@@ -619,7 +755,10 @@ impl LiveServer {
             approval_provider: Mutex::new(None),
             desktop_provider: Mutex::new(None),
             desktop_links: Mutex::new(Vec::new()),
+            desktop_control: Mutex::new(None),
             desktop_jobs: Mutex::new(std::collections::HashMap::new()),
+            desktop_in_flight: Mutex::new(std::collections::HashMap::new()),
+            desktop_in_flight_seq: std::sync::atomic::AtomicU64::new(1),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -692,9 +831,11 @@ impl LiveServer {
                 tokio::select! {
                     _ = watch_shared.stop.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let now = Instant::now();
                         watch_shared.expire_control(CONTROL_IDLE);
-                        expire_secrets(&watch_shared, Instant::now()).await;
-                        expire_artifacts(&watch_shared, Instant::now());
+                        watch_shared.expire_desktop(now, CONTROL_IDLE);
+                        expire_secrets(&watch_shared, now).await;
+                        expire_artifacts(&watch_shared, now);
                     }
                 }
             }
@@ -910,14 +1051,10 @@ impl LiveServer {
         self.desktop_view_url_over(channel, may_control, false)
     }
 
-    /// End every live desktop link made for `channel` and release any takeover lease it held
-    /// (never clears an active emergency stop).
+    /// End every live desktop link made for `channel`, cancel any in-flight `/d/<token>/voice`
+    /// job for `channel`, and release any takeover lease it held (never clears an active emergency stop).
     pub(crate) fn revoke_desktop_links(&self, channel: &str) {
-        lock(&self.shared.desktop_links).retain(|l| l.owner != channel);
-        let provider = lock(&self.shared.desktop_provider).clone();
-        if let Some(provider) = provider {
-            let _ = provider.release_viewer_control(channel);
-        }
+        self.shared.revoke_desktop_owner(channel);
     }
 
     fn desktop_view_url_over(&self, channel: &str, may_control: bool, plain_http: bool) -> Option<String> {
@@ -960,6 +1097,7 @@ impl LiveServer {
             }
         };
         for owner in expired_owners {
+            self.shared.cancel_desktop_channel_jobs(&owner);
             let _ = provider.release_viewer_control(&owner);
         }
         url
@@ -1014,6 +1152,10 @@ impl LiveServer {
         lock(&self.shared.secrets).clear();
         lock(&self.shared.artifacts).clear();
         let desktop_owners: Vec<String> = lock(&self.shared.desktop_links).drain(..).map(|l| l.owner).collect();
+        *lock(&self.shared.desktop_control) = None;
+        for (_, in_flight) in lock(&self.shared.desktop_in_flight).drain() {
+            in_flight.cancel.cancel();
+        }
         lock(&self.shared.desktop_jobs).clear();
         if let Some(provider) = lock(&self.shared.desktop_provider).clone() {
             for owner in desktop_owners {
@@ -1201,8 +1343,7 @@ where
     let path = request.target.split_once('?').map_or(request.target.as_str(), |(p, _)| p);
     // Long-running desktop turns (multi-step tool calls + approval wait + neural TTS) need more
     // than the 30s default connection limit; every other route keeps the tight CONNECTION_LIMIT.
-    let is_desktop_turn = path.starts_with("/d/")
-        && (path.ends_with("/prompt") || path.ends_with("/voice"));
+    let is_desktop_turn = path.starts_with("/d/") && path.ends_with("/voice");
     let limit = if is_desktop_turn { DESKTOP_TURN_LIMIT } else { CONNECTION_LIMIT };
     let _ = tokio::time::timeout(limit, dispatch_request(stream, request, shared)).await;
 }
@@ -2379,10 +2520,22 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
         let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
         return;
     }
+    if post && matches!(sub, "mode" | "approve" | "control" | "input" | "stop") && !is_json(request) {
+        let _ = write_response(
+            stream,
+            "415 Unsupported Media Type",
+            "text/plain",
+            &[],
+            b"expected application/json",
+        )
+        .await;
+        return;
+    }
     let Some(provider) = lock(&shared.desktop_provider).clone() else {
         let _ = write_response(stream, "404 Not Found", "text/plain", &[], b"not found").await;
         return;
     };
+    shared.touch_desktop_control(&owner, Instant::now());
 
     match (post, sub) {
         (false, "") => {
@@ -2478,6 +2631,14 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
             };
             match res {
                 Ok(()) => {
+                    if active {
+                        *lock(&shared.desktop_control) = Some((owner.clone(), Instant::now()));
+                    } else {
+                        let mut ctrl = lock(&shared.desktop_control);
+                        if ctrl.as_ref().is_some_and(|(holder, _)| holder == &owner) {
+                            *ctrl = None;
+                        }
+                    }
                     respond_json(
                         stream,
                         "200 OK",
@@ -2533,22 +2694,22 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                     let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
                     let btn = parsed.get("button").and_then(Value::as_str).unwrap_or("left");
                     let double = parsed.get("double").and_then(Value::as_bool).unwrap_or(false);
-                    provider.dispatch_click(nx, ny, btn, double).await
+                    provider.dispatch_click(&owner, nx, ny, btn, double).await
                 }
                 "scroll" => {
                     let nx = parsed.get("nx").and_then(Value::as_f64).unwrap_or(0.5);
                     let ny = parsed.get("ny").and_then(Value::as_f64).unwrap_or(0.5);
                     let dx = parsed.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
                     let dy = parsed.get("dy").and_then(Value::as_f64).unwrap_or(40.0);
-                    provider.dispatch_scroll(nx, ny, dx, dy).await
+                    provider.dispatch_scroll(&owner, nx, ny, dx, dy).await
                 }
                 "text" => {
                     let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
-                    provider.dispatch_text(text).await
+                    provider.dispatch_text(&owner, text).await
                 }
                 "key" => {
                     let combo = parsed.get("combo").and_then(Value::as_str).unwrap_or("");
-                    provider.dispatch_key(combo).await
+                    provider.dispatch_key(&owner, combo).await
                 }
                 _ => Err("unknown input kind".into()),
             };
@@ -2631,31 +2792,86 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                     .to_string();
                 (Some((request.body.clone(), mime)), None)
             };
+            let acquired = {
+                let mut map = lock(&shared.desktop_in_flight);
+                if map.contains_key(&owner) {
+                    None
+                } else {
+                    let seq = shared.desktop_in_flight_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cancel = shared.stop.child_token();
+                    map.insert(owner.clone(), DesktopInFlight { seq, cancel: cancel.clone() });
+                    Some((cancel, DesktopInFlightGuard { shared: Arc::clone(shared), owner: owner.clone(), seq }))
+                }
+            };
+            let Some((job_cancel, in_flight_guard)) = acquired else {
+                respond_json(
+                    stream,
+                    "409 Conflict",
+                    json!({ "error": "A request is already running for this channel; wait for it to finish or tap Stop." }),
+                )
+                .await;
+                return;
+            };
             if want_async {
                 let Some(job_id) = new_token() else {
+                    drop(in_flight_guard);
                     respond_json(stream, "500 Internal Server Error", json!({ "error": "could not allocate job id" })).await;
                     return;
                 };
                 let now = Instant::now();
-                {
+                let inserted = {
                     let mut jobs = lock(&shared.desktop_jobs);
-                    jobs.retain(|_, j| now.saturating_duration_since(j.created_at) < TOKEN_TTL);
-                    jobs.insert(
-                        job_id.clone(),
-                        DesktopJob {
-                            token: token.to_string(),
-                            created_at: now,
-                            state: DesktopJobState::Running,
-                        },
-                    );
+                    jobs.retain(|_, j| {
+                        now.saturating_duration_since(j.created_at) < TOKEN_TTL
+                            && j.finished_at.is_none_or(|t| now.saturating_duration_since(t) < DESKTOP_JOB_FINISHED_TTL)
+                    });
+                    let mut has_room = true;
+                    while jobs.len() >= MAX_DESKTOP_JOBS {
+                        let oldest_finished = jobs
+                            .iter()
+                            .filter(|(_, j)| j.finished_at.is_some())
+                            .min_by_key(|(_, j)| j.created_at)
+                            .map(|(k, _)| k.clone());
+                        if let Some(k) = oldest_finished {
+                            jobs.remove(&k);
+                        } else {
+                            has_room = false;
+                            break;
+                        }
+                    }
+                    if has_room {
+                        jobs.insert(
+                            job_id.clone(),
+                            DesktopJob {
+                                token: token.to_string(),
+                                owner: owner.clone(),
+                                created_at: now,
+                                finished_at: None,
+                                state: DesktopJobState::Running,
+                            },
+                        );
+                    }
+                    has_room
+                };
+                if !inserted {
+                    drop(in_flight_guard);
+                    respond_json(
+                        stream,
+                        "429 Too Many Requests",
+                        json!({ "error": "Too many live desktop jobs are in flight; try again shortly." }),
+                    )
+                    .await;
+                    return;
                 }
                 let shared_bg = Arc::clone(shared);
                 let job_id_bg = job_id.clone();
                 let owner_bg = owner.clone();
                 tokio::spawn(async move {
-                    let result = provider.submit_voice(&owner_bg, may_control, audio, text, want_tts).await;
+                    let _guard = in_flight_guard;
+                    let result = provider.submit_voice(&owner_bg, may_control, audio, text, want_tts, job_cancel).await;
                     let mut jobs = lock(&shared_bg.desktop_jobs);
                     if let Some(job) = jobs.get_mut(&job_id_bg) {
+                        job.finished_at = Some(Instant::now());
                         job.state = match result {
                             Ok(reply) => DesktopJobState::Done(reply),
                             Err(err) => DesktopJobState::Failed(err),
@@ -2665,7 +2881,8 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                 respond_json(stream, "202 Accepted", json!({ "ok": true, "pending": true, "job_id": job_id })).await;
                 return;
             }
-            match provider.submit_voice(&owner, may_control, audio, text, want_tts).await {
+            let _guard = in_flight_guard;
+            match provider.submit_voice(&owner, may_control, audio, text, want_tts, job_cancel).await {
                 Ok(reply) => respond_json(stream, "200 OK", voice_reply_json(reply)).await,
                 Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
             }
@@ -2673,8 +2890,7 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
         (true, "stop") => {
             provider.emergency_stop();
             provider.stop_channel(&owner);
-            lock(&shared.desktop_links).retain(|l| !constant_time_eq(l.token.as_bytes(), token.as_bytes()));
-            lock(&shared.desktop_jobs).retain(|_, j| !constant_time_eq(j.token.as_bytes(), token.as_bytes()));
+            shared.revoke_desktop_owner(&owner);
             respond_json(stream, "200 OK", json!({ "stopped": true, "emergency_stopped": true })).await;
         }
         _ => {

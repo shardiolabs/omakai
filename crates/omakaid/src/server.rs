@@ -747,7 +747,7 @@ impl Daemon {
             session: None,
             text,
             images,
-            cwd: omakai_proto::paths::home_dir().map(|p| p.display().to_string()),
+            cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
             space,
             unattended: None,
             asking: None,
@@ -846,6 +846,7 @@ impl Daemon {
         channel: &str,
         may_control: bool,
         text: String,
+        cancel: CancellationToken,
     ) -> Result<(String, bool), String> {
         let origin = Origin::Channel(channel.to_string());
         let session_path = omakai_proto::paths::state_dir().join("channels").join(format!("{channel}.session"));
@@ -858,7 +859,19 @@ impl Daemon {
                 return Ok((self.handle_web_mode_command(Some(channel), may_control, parts.next()), true));
             }
             if (cmd.eq_ignore_ascii_case("/clear") || cmd.eq_ignore_ascii_case("/new")) && parts.next().is_none() {
+                if self.parts.hub.has_active_turn_for_channel(channel) {
+                    return Err("Cannot clear the conversation while a turn is running. Wait for it to finish or stop it first.".into());
+                }
+                let old_session = std::fs::read_to_string(&session_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let _ = std::fs::remove_file(&session_path);
+                if let Some(old_sid) = old_session {
+                    self.parts.vault.end_session(&old_sid);
+                }
+                self.parts.browser.live_session_ended(channel);
+                self.parts.browser.revoke_artifact_links(channel);
                 return Ok(("Started a new conversation.".into(), true));
             }
         }
@@ -887,21 +900,44 @@ impl Daemon {
             omakai_proto::Asking::ReadOnly
         });
 
+        let turn_cancel = self.shutdown_token.child_token();
+        if cancel.is_cancelled() {
+            turn_cancel.cancel();
+        } else {
+            let dst = turn_cancel.clone();
+            let src = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = src.cancelled() => dst.cancel(),
+                    _ = dst.cancelled() => {}
+                }
+            });
+        }
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel_bridge_cleanup = CancelOnDrop(turn_cancel.clone());
+
         let mut attempts = 0u8;
         loop {
+            if turn_cancel.is_cancelled() {
+                return Err("The turn was cancelled.".into());
+            }
             let params = omakai_proto::PromptParams {
                 session: existing.clone(),
                 text: text.clone(),
                 images: Vec::new(),
-                cwd: omakai_proto::paths::home_dir().map(|p| p.display().to_string()),
+                cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
                 space: None,
                 unattended: None,
                 asking,
             };
             let (tx, mut rx) = mpsc::channel::<Frame>(256);
             let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            let cancel = self.shutdown_token.child_token();
-            let reply = self.prompt(0, origin.clone(), params, &tx, cancel, false).await;
+            let reply = self.prompt(0, origin.clone(), params, &tx, turn_cancel.clone(), false).await;
             drop(tx);
             let _ = drain.await;
             match reply {
@@ -922,7 +958,10 @@ impl Daemon {
                             Steer::NoTurn => {}
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::select! {
+                        _ = turn_cancel.cancelled() => return Err("The turn was cancelled.".into()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+                    }
                 }
                 Err(f) => return Err(f.message),
             }
