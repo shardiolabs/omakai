@@ -71,13 +71,16 @@ Keys and files
 - `shell: fd -HI -t f '^\.' <folder>` (hidden files, subfolders too)
 - `shell: df -h ~`
 
-Omakai itself
-- `shell: omakai status`
+Omakai itself (reads need no approval; use `call_tool` directly)
+- `call_tool: {"name": "omakai__status", "arguments": {}}`
+- `call_tool: {"name": "model__list", "arguments": {}}`
+- `call_tool: {"name": "model__keep", "arguments": {"mode": "always"}}` (`"smart"` lets it sleep)
+- `call_tool: {"name": "trigger__list", "arguments": {}}` (one in full: `trigger__show` with `{"name": "<name>"}`)
+- `call_tool: {"name": "skill__list", "arguments": {}}` (after a skill file changed: `skill__reload`)
+- `call_tool: {"name": "mcp__list", "arguments": {}}`, `call_tool: {"name": "channel__list", "arguments": {}}`, `call_tool: {"name": "site__list", "arguments": {}}`
+- `call_tool: {"name": "omakai__sessions", "arguments": {"limit": 20}}` (recent conversations)
+- Send image(s) or a file into chat: `call_tool: {"name": "channel__send_image", "arguments": {"path": "<path>", "caption": "<text>"}}` (or `"paths": [...]`, up to 10; omit `channel` for the active chat; files: `channel__send_file`)
 - `shell: omakai yolo on` (stop asking for approval; `off` asks again)
-- `shell: omakai model keep always` (keep the model loaded; `smart` lets it sleep)
-- `shell: omakai trigger list` (one in full: `shell: omakai trigger show <name>`)
-- `shell: omakai skill list` (after a skill file changed: `shell: omakai skill reload`)
-- `shell: omakai sessions` (recent conversations)
 - `shell: omakai doctor` (check that Omakai's whole setup is healthy)
 - Unload the model: you cannot, it is writing this answer. Tell the user to type `omakai model stop`.
 

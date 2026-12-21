@@ -26,8 +26,9 @@ const EXPECTED: [&str; 17] = [
     "vault",
 ];
 
-/// Skills whose tools are only reached through `find_tools` and `call_tool`. Every other
-/// skill must name one of the tools the model always has.
+/// Skills whose tools must be discovered through `find_tools` before calling `call_tool`.
+/// Every other skill must name one of the tools the model always has (`omarchy`, `hyprctl`,
+/// `shell`, or direct `call_tool`).
 const DEFERRED_ONLY: [&str; 4] = ["local-models", "spaces", "sub-agents", "vault"];
 
 fn skills_dir() -> PathBuf {
@@ -212,7 +213,11 @@ fn skills_say_which_tool_to_call() {
         if DEFERRED_ONLY.contains(&meta.name.as_str()) {
             assert!(uses("find_tools") && uses("call_tool"), "{}: no `find_tools:` and `call_tool:` lines", meta.name);
         } else {
-            assert!(uses("omarchy") || uses("hyprctl") || uses("shell"), "{}: no `tool: argument` line", meta.name);
+            assert!(
+                uses("omarchy") || uses("hyprctl") || uses("shell") || uses("call_tool"),
+                "{}: no `tool: argument` line",
+                meta.name
+            );
         }
         // Tool lines never repeat the binary: the omarchy tool takes "theme set x", not "omarchy theme set x".
         for f in &fragments {
