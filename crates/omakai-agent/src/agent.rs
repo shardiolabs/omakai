@@ -1199,6 +1199,7 @@ impl Agent {
                             },
                             once_only,
                             site: decision.site.clone(),
+                            channel: None,
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();

@@ -565,6 +565,7 @@ fn approval() -> Approval {
         always_ask: false,
         once_only: false,
         site: None,
+        channel: None,
     }
 }
 
@@ -605,6 +606,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
         always_ask: true,
         once_only: true,
         site: None,
+        channel: None,
     };
     for (label, want) in [("Allow", None), ("Allow for session", None), ("Deny", Some(Decision::Deny))] {
         let machine = Machine::new();

@@ -8,7 +8,7 @@ mod self_tools;
 mod server;
 mod switch;
 
-pub use hub::Hub;
+pub use hub::{DesktopControlState, Hub};
 pub use server::{Daemon, Parts};
 
 use anyhow::{Context, Result};
@@ -423,6 +423,7 @@ pub async fn build(config: Config) -> Result<Built> {
         models: models.clone(),
         mcp: mcp.clone(),
         browser: browser.clone(),
+        computer: computer.clone(),
         spaces: spaces.clone(),
         skills,
         vault: vault_store,

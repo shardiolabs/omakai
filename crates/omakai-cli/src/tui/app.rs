@@ -58,6 +58,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("schedules", "the same as /schedule", Runs::Native),
     ("doctor", "check the setup", Runs::Cli),
     ("cancel", "stop every running turn", Runs::Cli),
+    ("stop", "emergency stop: pause desktop control and cancel running turns", Runs::Cli),
+    ("resume", "resume desktop control after a pause or emergency stop", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
     ("clear", "start a new session (same as /new)", Runs::Native),
@@ -1007,7 +1009,7 @@ impl App {
             if known {
                 self.input.clear();
                 let has_args = command.trim().contains(char::is_whitespace);
-                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "help" | "status" | "doctor" | "artifacts")
+                let immediate = matches!(name, "quit" | "q" | "exit" | "cancel" | "stop" | "resume" | "help" | "status" | "doctor" | "artifacts")
                     || (!has_args && matches!(name, "space" | "spaces" | "schedule" | "schedules" | "triggers" | "vault"));
                 if (self.busy() || self.waiting_cli) && !immediate {
                     let note = format!("Queued {text} for when this turn finishes.");
@@ -2128,11 +2130,15 @@ mod tests {
             model_problem: None,
             artifacts_url: None,
             fixed_prompt_tokens: None,
+            computer_enabled: false,
+            desktop_paused: false,
+            desktop_emergency_stopped: false,
+            desktop_overlay: None,
         }
     }
 
     fn approval(id: &str) -> Approval {
-        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, once_only: false, site: None }
+        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, once_only: false, site: None, channel: None }
     }
 
     /// An app with a turn in flight; returns the turn's request id.
@@ -2794,7 +2800,7 @@ mod tests {
     fn a_letter_typed_ahead_never_answers_an_approval() {
         let mut app = App::new(false, None);
         app.input = "ye".into();
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None, channel: None };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
@@ -3003,6 +3009,7 @@ mod tests {
             always_ask: true,
             once_only: true,
             site: None,
+            channel: None,
         };
         event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });
         let (question, keys) = app.approval_prompt().unwrap();

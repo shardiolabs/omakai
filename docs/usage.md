@@ -2,9 +2,9 @@
 
 ## Ways to ask
 
-**Bar widget.** Click the samurai in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval mode, the sleep switch, and your triggers.
+**Bar widget.** Click the samurai in the top bar and type. The answer appears in the popup; a second question continues the same conversation. Opening the popup also wakes a sleeping model, so it is usually ready before you finish typing. Right-click the widget, or press Settings, for models, the approval mode, the sleep switch, and your triggers. Press `SUPER + SHIFT + ALT + O` (or click Capsule in the popup) to open the bottom-center floating capsule with text and push-to-talk voice input.
 
-**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A client that stops reading for 30 seconds (a chat suspended with `Ctrl+Z`, `omakai ask` piped into a pager that is left waiting) is treated as closed, and its answer is stopped like any other whose client went away. `Enter` while an answer is running adds what you typed to it: the model reads it before its next step, and a message that came too late for that runs as the next one. A command typed meanwhile waits and runs when the answer ends, as does anything typed after it; `/help`, `/status`, `/doctor`, `/cancel` and `/quit` run at once. Pending steers and queued commands are shown in a line above the input box until they run or are dropped. `/cancel` while an answer is running stops this session's answer only, and drops what was waiting. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
+**Chat window.** `SUPER + ALT + O`, the Omakai entry in the Omarchy menu, or `omakai` in a terminal. The header shows the loaded model, how approvals are set, and the session. `Esc` stops the running answer. A client that stops reading for 30 seconds (a chat suspended with `Ctrl+Z`, `omakai ask` piped into a pager that is left waiting) is treated as closed, and its answer is stopped like any other whose client went away. `Enter` while an answer is running adds what you typed to it: the model reads it before its next step, and a message that came too late for that runs as the next one. A command typed meanwhile waits and runs when the answer ends, as does anything typed after it; `/help`, `/status`, `/doctor`, `/cancel`, `/stop`, `/resume` and `/quit` run at once. Pending steers and queued commands are shown in a line above the input box until they run or are dropped. `/cancel` while an answer is running stops this session's answer only, and drops what was waiting. A long question wraps, and the box grows so all of it stays in view. `Ctrl+O` toggles the right-side artifact preview panel, and `Ctrl+A` toggles the Spaces and Artifacts sidebar.
 
 ## Slash commands
 
@@ -30,6 +30,8 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
 | `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|auto\|yolo\|read-only`) |
 | `/doctor` | check the setup |
+| `/stop` | emergency stop: pause desktop control and cancel running turns |
+| `/resume` | resume desktop control after a pause or emergency stop |
 | `/chat` | open the full chat (widget only) |
 | `/quit` | leave the chat |
 
@@ -69,7 +71,7 @@ When it asks, answer in the popup (Allow, Always, or Deny), in the chat (`y`, `s
 
 Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai yolo`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
-After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off.
+After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off. Built-in desktop control (`computer__*`) has its own streamlined approval rules (`ask`, `auto`, `yolo`, and session-scoped `Allow always`), described in [Computer use](computer-use.md#approvals-and-safety).
 
 A question about a web page names its site. There, `s` means always: Omakai works on that site without asking, in this and every later conversation, until you take it back. [Allowing a site](browser.md#allowing-a-site) says what that covers and what still asks.
 
@@ -116,6 +118,33 @@ You are always asked yourself, never the decision model, about:
 What Omakai refuses outright stays refused. Triggers and read-only channels never use the decision model. You can give it rules of your own: see [a skill as the rules for auto mode](skills.md#a-skill-as-the-rules-for-auto-mode).
 
 The widget's Settings list the three modes; pick one. On a writable [channel](channels.md), you can also switch modes with `/mode ask`, `/mode auto`, or `/mode yolo` in the chat or from the live browser view; a `read-only` channel can only be changed on the computer with `omakai channel approvals <name> <mode>`.
+
+## Desktop control, overlay, and voice
+
+When `[computer] enabled = true` is set in [`config.toml`](configuration.md) (see [Computer use](computer-use.md)), daemon overlay signals activate the full-screen click-through overlay (`DesktopOverlay.qml`), which marks pointer targets, numbered "Show Me" rings (`computer__annotate`), and pointer-anchored approval cards on screen. Pointer movement and typing speed are set with `[computer] pointer_speed` (`human`, `fast`, or `instant`). While `[computer] enabled = false`, no desktop overlay signals are emitted.
+
+Press `SUPER + SHIFT + ALT + O` (or click Capsule in the bar widget) to toggle the bottom-center floating capsule (`omarchy-shell omakai capsule`). The capsule shows the current action and offers text input, a push-to-talk Mic button, approval mode switching, and Allow, Always, Deny, Stop, and Resume controls.
+
+"Show Me" markers highlight 1 to 6 targets as numbered rings without sending mouse or keyboard input, while the matching explanation appears in chat and in the capsule reply card (with a "Do it for me" button to let Omakai perform the highlighted steps if you want it to take over). Markers never render arbitrary text or oversized boxes, auto-clear after 5 to 30 seconds (default 25 seconds), vanish as soon as a desktop action starts, and are always hidden during screenshots, approvals, secret prompts, and pause or emergency stop.
+
+```
+omakai stop     # pause desktop control and cancel every running turn
+omakai resume   # clear the pause or emergency stop and resume desktop control
+```
+
+`SUPER + ALT + ESCAPE` runs `omakai stop` from anywhere on the desktop (installed into `~/.config/hypr/bindings.lua`). While emergency-stopped or paused after physical mouse movement, desktop automation stays paused until you run `omakai resume` (or click Resume in the capsule or bar widget). `omakai status` shows when desktop control is paused.
+
+### Local push-to-talk voice
+
+```
+omakai voice                  # record up to 12 seconds and print the transcript
+omakai voice --max-secs 20    # set the recording limit (1..60 seconds)
+omakai voice --json           # print {"transcript":"..."} as one JSON line
+```
+
+`omakai voice` records mono 16 kHz audio via PipeWire (`pw-record`, falling back to `parecord` or `arecord`) and transcribes it locally with `superwhisper` (or the binary in `OMAKAI_VOICE_STT`). Sending `SIGTERM` stops recording early and transcribes immediately; the floating capsule's Mic button uses `omakai voice --json` this way.
+
+`omakai voice` only records audio, transcribes it, and prints the transcript. It never connects to `omakaid`, never changes `/mode`, never answers approvals, and never calls `omakai resume`.
 
 ## Sessions
 

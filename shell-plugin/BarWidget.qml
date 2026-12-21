@@ -23,7 +23,9 @@ import qs.Ui
 //                                          every provider (capyctl, omarchy, endpoint);
 //                                          `needs_setup` says what a model waits for
 //   switch    omakai model use <name>      the listed name, whichever provider runs it
-//   stop      end the `omakai ask` process; the daemon cancels its turn
+//   stop      omakai stop                  immediately halt desktop automation and cancel turns
+//                                          (also stops any active `omakai ask` process)
+//   resume    omakai resume                clear desktop pause or emergency stop
 //   chat      omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai
 //   /command  omakai <command> <words>     a line typed with a leading slash; its
 //                                          output is shown as plain text
@@ -44,6 +46,8 @@ import qs.Ui
 //   secret    omakai vault respond <id> [--cancel | --name <n> --kind <k> ...]
 //                                          answers a Secure Store request; the secret
 //                                          goes to the command's stdin, never its argv
+//   voice     omakai voice --json          record a short local voice clip and print
+//                                          one `{"transcript":"..."}` JSON line
 //
 // Everything the CLI prints is untrusted text: it is only ever bound to
 // Text.PlainText, and it reaches a command line only as an argv entry.
@@ -67,6 +71,22 @@ BarWidget {
     : (status && typeof status.state === "string" ? status.state : "idle")
   readonly property var approvals: status && status.pending_approvals instanceof Array ? status.pending_approvals : []
   readonly property var secretRequests: status && status.pending_secrets instanceof Array ? status.pending_secrets : []
+  readonly property bool desktopPaused: Boolean(status && status.desktop_paused === true)
+  readonly property bool desktopEmergencyStopped: Boolean(status && status.desktop_emergency_stopped === true)
+  readonly property bool desktopHalted: desktopPaused || desktopEmergencyStopped
+  readonly property var desktopOverlay: status && status.desktop_overlay && typeof status.desktop_overlay === "object"
+    ? status.desktop_overlay
+    : null
+  readonly property bool desktopActing: Boolean(desktopOverlay && desktopOverlay.mode === "acting")
+  property bool capsuleOpen: false
+  property bool voiceListening: false
+  property bool voiceStopping: false
+  property bool voiceCancelled: false
+  property string voiceError: ""
+  property bool voiceDone: false
+  property int voiceExitCode: 0
+  property bool voiceOutDone: false
+  property bool voiceErrDone: false
   property string pendingSecretInput: ""
   property string secretError: ""
   // The model that is asleep to free its memory; it loads when the popup opens.
@@ -140,13 +160,14 @@ BarWidget {
   // The field is disabled while a turn runs, which drops its focus.
   onAskingChanged: if (!asking && popupOpen && view === "ask") focusInput.restart()
 
-  // `omarchy-shell omakai toggle` (or ask / close) opens the ask box from a keybinding.
+  // `omarchy-shell omakai toggle` (or ask / close / capsule) opens the ask box or capsule from a keybinding.
   IpcHandler {
     target: "omakai"
     function toggle(): void { if (root.popupOpen) root.close(); else root.open() }
     function ask(): void { root.open() }
     function close(): void { root.close() }
     function settings(): void { root.showView("menu") }
+    function capsule(): void { root.toggleCapsule() }
   }
 
   // The popup has to be mapped before an item inside it can take the keyboard.
@@ -196,7 +217,9 @@ BarWidget {
     return "data:image/svg+xml;utf8," + encodeURIComponent(svg)
   }
 
-  readonly property string phaseText: phase === "thinking" ? "Thinking…"
+  readonly property string phaseText: desktopEmergencyStopped ? "Desktop control paused (emergency stop)"
+    : desktopPaused ? "Desktop control paused"
+    : phase === "thinking" ? "Thinking…"
     : phase === "waiting_approval" ? "Needs your approval"
     : phase === "model_down" ? "No model running"
     : phase === "asleep" ? (asleepName !== "" ? asleepName + " is asleep, wakes when you ask" : "Asleep, wakes when you ask")
@@ -207,7 +230,7 @@ BarWidget {
     : (modelName !== "" ? modelName : "Ready")
 
   // The dot beside the status: calm when ready, loud only when something is wanted of you.
-  readonly property color phaseColor: phase === "waiting_approval" ? Commons.Color.urgent
+  readonly property color phaseColor: phase === "waiting_approval" || desktopHalted ? Commons.Color.urgent
     : phase === "thinking" || phase === "loading" ? Commons.Color.warning
     : phase === "idle" ? Commons.Color.accent
     : dimColor
@@ -335,7 +358,7 @@ BarWidget {
     "/doctor               check the setup"
   ]
   readonly property var spaceWords: ["list", "new", "show", "instructions", "remove"]
-  readonly property var cliCommands: ["status", "mode", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "model", "sessions", "daemon"]
+  readonly property var cliCommands: ["status", "mode", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "stop", "resume", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -470,10 +493,147 @@ BarWidget {
     return String(text || "").replace(/</g, "&lt;").replace(/!\[/g, "[")
   }
 
+  function stopVoice() {
+    voiceCancelled = true
+    voiceListening = false
+    voiceStopping = false
+    if (voiceProc.running) voiceProc.running = false
+  }
+
   // Also stops turns started elsewhere, such as in the chat.
   function stopEverything() {
+    stopVoice()
     stopAsking()
     run(["cancel"])
+  }
+
+  function emergencyStop() {
+    stopVoice()
+    stopAsking()
+    run(["stop"])
+  }
+
+  function hasComputerControlActive() {
+    if (desktopHalted || desktopOverlayItem.hasOverlay) return true
+    for (var i = 0; i < approvals.length; i++) {
+      var item = approvals[i]
+      var isChannel = item && typeof item.channel === "string" && item.channel !== ""
+      if (item && !isChannel && String(item.tool || "").indexOf("computer__") === 0) return true
+    }
+    return false
+  }
+
+  // Normal Stop cancels the local ask/voice turn when computer control is not active;
+  // Emergency Stop (`omakai stop`) runs when computer control is active.
+  function stopFromCapsule() {
+    var wasAsking = asking
+    stopVoice()
+    if (hasComputerControlActive()) {
+      emergencyStop()
+      return
+    }
+    if (wasAsking) {
+      stopAsking()
+    } else if (phase === "thinking" || phase === "waiting_approval") {
+      run(["cancel"])
+    }
+  }
+
+  function resumeDesktop() {
+    run(["resume"])
+  }
+
+  function setApprovalMode(mode) {
+    var next = String(mode || "")
+    if (next === "ask" || next === "auto" || next === "yolo") run(["mode", next])
+  }
+
+  function toggleCapsule() {
+    capsuleOpen = !capsuleOpen
+    if (capsuleOpen && link !== "ok" && !watchProc.running) startWatch()
+  }
+
+  // Strip every leading "/" so room audio can never trigger a slash command like /mode yolo or /resume.
+  function sanitizeVoiceTranscript(raw) {
+    var text = String(raw || "").trim()
+    while (text.length > 0 && text.charAt(0) === "/") {
+      text = text.slice(1).trim()
+    }
+    return text
+  }
+
+  // Send a plain prompt directly to `omakai ask --json` (never slash-command parsing)
+  // and open the capsule reply card cleanly.
+  function runAsk(text) {
+    var words = String(text || "").trim()
+    if (words === "" || link !== "ok" || cmdProc.running) return false
+    if (askProc.running) stopAsking()
+    capsuleOpen = true
+    desktopOverlayItem.askedFromCapsule = true
+    desktopOverlayItem.replyDismissed = false
+    return ask(words)
+  }
+
+  function toggleVoice() {
+    if (link !== "ok") return
+    if (voiceListening && voiceProc.running) {
+      voiceListening = false
+      voiceStopping = true
+      if (typeof voiceProc.signal === "function") voiceProc.signal(15)
+      else voiceProc.running = false
+      return
+    }
+    if (voiceProc.running) return
+    voiceErrorTimer.stop()
+    voiceError = ""
+    voiceStopping = false
+    voiceDone = false
+    voiceOutDone = false
+    voiceErrDone = false
+    // Barge-in immediately if Omakai is currently thinking or acting on screen.
+    if (phase === "thinking" || asking || desktopActing) {
+      stopEverything()
+    }
+    voiceCancelled = false
+    capsuleOpen = true
+    voiceListening = true
+    voiceProc.command = cli(["voice", "--json"])
+    voiceProc.running = true
+  }
+
+  function finishVoice() {
+    if (!voiceDone || !voiceOutDone || !voiceErrDone) return
+    voiceDone = false
+    voiceListening = false
+    voiceStopping = false
+    if (voiceCancelled) {
+      voiceCancelled = false
+      return
+    }
+    var rawOut = String(voiceOut.text || "").trim()
+    var rawErr = String(voiceErr.text || "").trim()
+    if (voiceExitCode === 0) {
+      var parsed = null
+      var lines = rawOut.split("\n")
+      for (var i = lines.length - 1; i >= 0; i--) {
+        var candidate = parse(lines[i])
+        if (candidate && typeof candidate.transcript === "string") {
+          parsed = candidate
+          break
+        }
+      }
+      var clean = parsed ? sanitizeVoiceTranscript(parsed.transcript) : ""
+      if (clean !== "") {
+        voiceError = ""
+        runAsk(clean)
+        return
+      }
+      voiceError = "No speech detected."
+      voiceErrorTimer.restart()
+      return
+    }
+    voiceError = (rawErr !== "" ? rawErr : "Voice input failed.").slice(0, 240)
+    voiceErrorTimer.restart()
   }
 
   function appendAnswer(text) {
@@ -634,8 +794,10 @@ BarWidget {
   Component.onCompleted: startWatch()
   Component.onDestruction: {
     retry.stop()
+    voiceErrorTimer.stop()
     watchProc.running = false
     askProc.running = false
+    voiceProc.running = false
   }
 
   Process {
@@ -798,6 +960,44 @@ BarWidget {
     }
   }
 
+  Timer {
+    id: voiceErrorTimer
+    interval: 5000
+    onTriggered: root.voiceError = ""
+  }
+
+  // Local push-to-talk runner: SIGTERM stops recording cleanly so `omakai voice`
+  // flushes the WAV header and prints `{"transcript":"..."}`.
+  Process {
+    id: voiceProc
+    stdout: StdioCollector {
+      id: voiceOut
+      waitForEnd: true
+      onStreamFinished: {
+        root.voiceOutDone = true
+        root.finishVoice()
+      }
+    }
+    stderr: StdioCollector {
+      id: voiceErr
+      waitForEnd: true
+      onStreamFinished: {
+        root.voiceErrDone = true
+        root.finishVoice()
+      }
+    }
+    onStarted: {
+      root.voiceDone = false
+      root.voiceOutDone = false
+      root.voiceErrDone = false
+    }
+    onExited: function(exitCode) {
+      root.voiceExitCode = exitCode
+      root.voiceDone = true
+      root.finishVoice()
+    }
+  }
+
   // --- bar button -----------------------------------------------------------
 
   WidgetButton {
@@ -807,9 +1007,11 @@ BarWidget {
     text: root.useBrandIcon ? "" : root.glyph
     hasVisualContent: root.useBrandIcon || text !== ""
     fixedWidth: root.useBrandIcon ? Style.bar.iconSlot : -1
-    active: root.phase === "waiting_approval"
+    active: root.phase === "waiting_approval" || root.desktopHalted
     dimmed: root.phase === "model_down" || root.phase === "asleep" || root.phase === "stopped" || root.phase === "missing" || root.phase === "starting"
-    tooltipText: root.popupOpen ? "" : "Omakai: " + root.plain(root.phaseText)
+    tooltipText: root.popupOpen ? ""
+      : root.desktopHalted ? "Omakai: desktop control paused — click to resume"
+      : "Omakai: " + root.plain(root.phaseText)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.popupOpen && root.view === "menu") root.close()
@@ -989,7 +1191,7 @@ BarWidget {
           id: names
           anchors.left: logo.right
           anchors.leftMargin: Style.space(10)
-          anchors.right: pill.left
+          anchors.right: headerRight.left
           anchors.rightMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
           spacing: Style.space(1)
@@ -1012,47 +1214,64 @@ BarWidget {
           }
         }
 
-        Rectangle {
-          id: pill
+        Row {
+          id: headerRight
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          width: pillRow.implicitWidth + Style.space(16)
-          height: pillRow.implicitHeight + Style.space(8)
-          radius: height / 2
-          color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.14)
+          spacing: Style.space(6)
 
-          Row {
-            id: pillRow
-            anchors.centerIn: parent
-            spacing: Style.space(6)
+          Button {
+            visible: root.link === "ok"
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.capsuleOpen ? "Hide capsule" : "Capsule"
+            bordered: true
+            selected: root.capsuleOpen
+            onClicked: root.toggleCapsule()
+          }
 
-            Rectangle {
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(7)
-              height: Style.space(7)
-              radius: width / 2
-              color: root.phaseColor
+          Rectangle {
+            id: pill
+            anchors.verticalCenter: parent.verticalCenter
+            width: pillRow.implicitWidth + Style.space(16)
+            height: pillRow.implicitHeight + Style.space(8)
+            radius: height / 2
+            color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.14)
 
-              SequentialAnimation on opacity {
-                running: root.popupOpen && (root.phase === "thinking" || root.phase === "loading")
-                loops: Animation.Infinite
-                alwaysRunToEnd: true
-                NumberAnimation { to: 0.25; duration: 550 }
-                NumberAnimation { to: 1; duration: 550 }
+            Row {
+              id: pillRow
+              anchors.centerIn: parent
+              spacing: Style.space(6)
+
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(7)
+                height: Style.space(7)
+                radius: width / 2
+                color: root.phaseColor
+
+                SequentialAnimation on opacity {
+                  running: root.popupOpen && (root.phase === "thinking" || root.phase === "loading")
+                  loops: Animation.Infinite
+                  alwaysRunToEnd: true
+                  NumberAnimation { to: 0.25; duration: 550 }
+                  NumberAnimation { to: 1; duration: 550 }
+                }
               }
-            }
-            Label {
-              text: root.phase === "thinking" ? "Thinking"
-                : root.phase === "waiting_approval" ? "Needs you"
-                : root.phase === "loading" ? "Loading"
-                : root.phase === "asleep" ? "Asleep"
-                : root.phase === "model_down" ? "No model"
-                : root.phase === "stopped" ? "Off"
-                : root.phase === "missing" ? "Not installed"
-                : root.phase === "starting" ? "Connecting"
-                : "Ready"
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.NoWrap
+              Label {
+                text: root.desktopEmergencyStopped ? "Stopped"
+                  : root.desktopPaused ? "Paused"
+                  : root.phase === "thinking" ? "Thinking"
+                  : root.phase === "waiting_approval" ? "Needs you"
+                  : root.phase === "loading" ? "Loading"
+                  : root.phase === "asleep" ? "Asleep"
+                  : root.phase === "model_down" ? "No model"
+                  : root.phase === "stopped" ? "Off"
+                  : root.phase === "missing" ? "Not installed"
+                  : root.phase === "starting" ? "Connecting"
+                  : "Ready"
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.NoWrap
+              }
             }
           }
         }
@@ -1079,6 +1298,46 @@ BarWidget {
           onClicked: {
             root.run(["daemon", "start"])
             root.startWatch()
+          }
+        }
+      }
+
+      // Desktop control paused or emergency stopped, resumable from either view.
+      Rectangle {
+        visible: root.link === "ok" && root.desktopHalted
+        width: column.width
+        height: desktopPausedBody.implicitHeight + Style.space(16)
+        radius: Style.cornerRadius
+        color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.12)
+        border.width: 1
+        border.color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.50)
+
+        Column {
+          id: desktopPausedBody
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.margins: Style.space(8)
+          spacing: Style.space(5)
+
+          Label {
+            width: parent.width
+            text: root.desktopEmergencyStopped ? "Desktop control emergency stopped" : "Desktop control paused"
+            font.bold: true
+          }
+          Label {
+            width: parent.width
+            text: root.desktopEmergencyStopped
+              ? "Computer input is blocked until you resume."
+              : "Computer input is paused until you resume."
+            color: root.dimColor
+            font.pixelSize: Style.font.bodySmall
+          }
+          Button {
+            text: "Resume"
+            bordered: true
+            selected: true
+            onClicked: root.resumeDesktop()
           }
         }
       }
@@ -1460,10 +1719,11 @@ BarWidget {
 
           MenuRow {
             required property var modelData
+            enabled: !root.desktopActing
             title: modelData.title
             detail: modelData.detail
             checked: root.approvalMode === modelData.mode
-            onTriggered: if (!checked) root.run(["mode", modelData.mode])
+            onTriggered: if (!checked && !root.desktopActing) root.run(["mode", modelData.mode])
           }
         }
         Label {
@@ -1589,5 +1849,32 @@ BarWidget {
     id: triggerRefresh
     interval: 400
     onTriggered: root.refreshTriggers()
+  }
+
+  DesktopOverlay {
+    id: desktopOverlayItem
+    status: root.status
+    phase: root.phase
+    approvals: root.approvals
+    secretRequests: root.secretRequests
+    approvalMode: root.approvalMode
+    capsuleOpen: root.capsuleOpen
+    voiceListening: root.voiceListening
+    voiceTranscribing: root.voiceStopping
+    voiceError: root.voiceError
+    activity: root.activity
+    answer: root.answer
+    output: root.output
+    askError: root.askError
+    asking: root.asking
+    modelName: root.modelName
+    onAsk: function(text) { root.submit(text) }
+    onApprove: function(id, decision) { root.approve(id, decision) }
+    onSetMode: function(mode) { root.setApprovalMode(mode) }
+    onStop: root.stopFromCapsule()
+    onResume: root.resumeDesktop()
+    onToggleVoice: root.toggleVoice()
+    onDoShowMe: root.runAsk("Go ahead and perform the numbered steps you just highlighted.")
+    onCloseCapsule: root.capsuleOpen = false
   }
 }

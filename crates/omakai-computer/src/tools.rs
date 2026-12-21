@@ -826,6 +826,49 @@ impl ComputerHost {
         Some((nx, ny, mon_name))
     }
 
+    /// Name of the last known focused monitor (or first cached monitor), if any.
+    pub fn focused_monitor_name(&self) -> Option<String> {
+        let monitors = self.inner.last_monitors.read().ok()?;
+        monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| monitors.first())
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+    }
+
+    /// Map a virtual-desktop logical point `(lx, ly)` onto its owning monitor's normalized
+    /// `0..=1000` coordinates plus the monitor name, using the last cached monitor layout.
+    pub fn normalize_logical_point(&self, lx: f64, ly: f64) -> Option<(f64, f64, String)> {
+        let monitors = self.inner.last_monitors.read().ok()?;
+        let mon = monitors
+            .iter()
+            .find(|m| {
+                let mx = m.x as f64;
+                let my = m.y as f64;
+                lx >= mx && lx < mx + m.logical_width() && ly >= my && ly < my + m.logical_height()
+            })
+            .or_else(|| monitors.iter().find(|m| m.focused))
+            .or_else(|| monitors.first())?;
+        let mw = mon.logical_width().max(1.0);
+        let mh = mon.logical_height().max(1.0);
+        let nx = ((lx - mon.x as f64) / mw * 1000.0).clamp(0.0, 1000.0);
+        let ny = ((ly - mon.y as f64) / mh * 1000.0).clamp(0.0, 1000.0);
+        Some((nx, ny, mon.name.clone()))
+    }
+
+    /// Map a virtual-desktop logical point `(lx, ly)` onto the named monitor's normalized
+    /// `0..=1000` coordinate space (used for trail start points on the same output).
+    pub fn normalize_logical_point_on(&self, lx: f64, ly: f64, monitor: &str) -> Option<(f64, f64)> {
+        let monitors = self.inner.last_monitors.read().ok()?;
+        let mon = monitors.iter().find(|m| m.name == monitor)?;
+        let mw = mon.logical_width().max(1.0);
+        let mh = mon.logical_height().max(1.0);
+        let nx = ((lx - mon.x as f64) / mw * 1000.0).clamp(0.0, 1000.0);
+        let ny = ((ly - mon.y as f64) / mh * 1000.0).clamp(0.0, 1000.0);
+        Some((nx, ny))
+    }
+
     /// Resolve a cached AT-SPI2 element `ref` into virtual-desktop coordinates while enforcing
     /// the wrong-window guard (active window address must still match the snapshot and the
     /// element center must fall within `active_window`'s bounds).

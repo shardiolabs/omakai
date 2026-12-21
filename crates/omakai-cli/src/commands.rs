@@ -1295,6 +1295,411 @@ pub async fn cancel(session: Option<String>) -> Result<()> {
     Ok(())
 }
 
+pub async fn stop() -> Result<()> {
+    let reply = Client::connect().await?.call(Call::EmergencyStop).await?;
+    let Reply::Status { .. } = reply else { return Err(unexpected(&reply)) };
+    say("Stopped. Desktop control is paused. Resume with: omakai resume");
+    Ok(())
+}
+
+pub async fn resume() -> Result<()> {
+    let reply = Client::connect().await?.call(Call::DesktopResume).await?;
+    let Reply::Status { .. } = reply else { return Err(unexpected(&reply)) };
+    say("Desktop control resumed.");
+    Ok(())
+}
+
+/// Record a short local voice clip and transcribe it via `superwhisper` (or `OMAKAI_VOICE_STT`).
+///
+/// Security boundary: this command ONLY captures audio, transcribes it, and prints the
+/// transcript. It never connects to the daemon, never changes approval modes, never
+/// resolves approvals, and never calls `resume`.
+pub async fn voice(max_secs: u64, json: bool) -> Result<()> {
+    let max_secs = max_secs.clamp(1, 60);
+    let (recorder_bin, recorder_args) = resolve_voice_recorder()?;
+    let stt_bin = resolve_voice_stt()?;
+
+    let dir = paths::runtime_dir().join("tmp");
+    std::fs::create_dir_all(&dir).with_context(|| format!("Cannot create temp directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wav_path = dir.join(format!("voice-{}-{nanos}-{n}.wav", std::process::id()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&wav_path)
+            .with_context(|| format!("Cannot create private temp WAV file {}", wav_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&wav_path)
+            .with_context(|| format!("Cannot create temp WAV file {}", wav_path.display()))?;
+    }
+
+    struct TempWavGuard(PathBuf);
+    impl Drop for TempWavGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let wav_guard = TempWavGuard(wav_path.clone());
+
+    let mut signals = VoiceSignals::install()?;
+
+    let mut recorder = tokio::process::Command::new(&recorder_bin)
+        .args(recorder_args)
+        .arg(&wav_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("Cannot start audio recorder `{}`", recorder_bin.display()))?;
+
+    let recorder_pid = recorder.id();
+    let sleep = tokio::time::sleep(std::time::Duration::from_secs(max_secs));
+    tokio::pin!(sleep);
+
+    let mut stop_recorder = false;
+    let mut exited_status: Option<std::process::ExitStatus> = None;
+
+    tokio::select! {
+        res = recorder.wait() => {
+            exited_status = Some(res.context("Failed while waiting for the audio recorder")?);
+        }
+        () = &mut sleep => {
+            stop_recorder = true;
+        }
+        () = signals.cancelled() => {
+            stop_recorder = true;
+        }
+    }
+
+    if stop_recorder {
+        // Send SIGINT so pw-record/parecord/arecord flushes the WAV header cleanly.
+        #[cfg(unix)]
+        if let Some(pid) = recorder_pid {
+            send_sigint(pid);
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(2), recorder.wait()).await.is_err() {
+            let _ = recorder.kill().await;
+            let _ = recorder.wait().await;
+        }
+    } else if let Some(status) = exited_status
+        && !status.success()
+    {
+        let mut err = String::new();
+        if let Some(mut stderr) = recorder.stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = stderr.read_to_string(&mut err).await;
+        }
+        let err = err.trim();
+        return Err(if err.is_empty() {
+            anyhow!("Audio recording failed. Check your microphone and try again.")
+        } else {
+            anyhow!("Audio recording failed: {err}")
+        });
+    }
+
+    let wav_len = std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
+    if wav_len == 0 {
+        return Err(anyhow!("No speech detected."));
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = run_voice_stt_until(
+        &stt_bin,
+        &[std::ffi::OsStr::new("transcribe"), wav_path.as_os_str()],
+        deadline,
+        &mut signals,
+    )
+    .await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            anyhow!("Voice transcription failed. Try again or type your request instead.")
+        } else {
+            anyhow!("Voice transcription failed: {err}")
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = match parse_superwhisper_transcribe(&raw)? {
+        SuperwhisperReply::Text(t) => t,
+        SuperwhisperReply::Session(sid) => poll_voice_stt_read(&stt_bin, sid, deadline, &mut signals).await?,
+    };
+
+    // Remove the temporary WAV file before writing stdout (which may exit on broken pipe).
+    drop(wav_guard);
+
+    let transcript = text.trim();
+    if transcript.is_empty() {
+        return Err(anyhow!("No speech detected."));
+    }
+
+    if json {
+        say(&serde_json::json!({ "transcript": transcript }).to_string());
+    } else {
+        say(transcript);
+    }
+    Ok(())
+}
+
+fn resolve_voice_recorder() -> Result<(PathBuf, &'static [&'static str])> {
+    const RECORDERS: &[(&str, &[&str])] = &[
+        ("pw-record", &["--format=s16", "--rate=16000", "--channels=1"]),
+        ("parecord", &["--format=s16le", "--rate=16000", "--channels=1", "--file-format=wav"]),
+        ("arecord", &["-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"]),
+    ];
+    for &(name, args) in RECORDERS {
+        if let Some(bin) = find_in_path(name) {
+            return Ok((bin, args));
+        }
+    }
+    Err(anyhow!(
+        "No audio recorder found on PATH. Install PipeWire (`pw-record`), PulseAudio (`parecord`), or ALSA (`arecord`) to use voice input."
+    ))
+}
+
+fn resolve_voice_stt() -> Result<PathBuf> {
+    if let Some(override_bin) = std::env::var_os("OMAKAI_VOICE_STT").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(&override_bin);
+        if path.components().count() > 1 {
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(anyhow!(
+                "Voice transcriber `{}` from OMAKAI_VOICE_STT was not found. Check the path or unset OMAKAI_VOICE_STT.",
+                path.display()
+            ));
+        }
+        if let Some(found) = find_in_path(&override_bin.to_string_lossy()) {
+            return Ok(found);
+        }
+        return Err(anyhow!(
+            "Voice transcriber `{}` from OMAKAI_VOICE_STT was not found on PATH.",
+            override_bin.to_string_lossy()
+        ));
+    }
+    find_in_path("superwhisper").ok_or_else(|| {
+        anyhow!("Local voice transcription requires `superwhisper` on PATH. Install superwhisper or set OMAKAI_VOICE_STT.")
+    })
+}
+
+#[cfg(unix)]
+fn send_sigint(pid: u32) {
+    // POSIX SIGINT is 2 on both Linux and macOS; sending it lets the recorder flush the WAV header.
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    if let Ok(pid) = std::ffi::c_int::try_from(pid)
+        && pid > 0
+    {
+        unsafe {
+            let _ = kill(pid, SIGINT);
+        }
+    }
+}
+
+struct VoiceSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl VoiceSignals {
+    fn install() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .context("Cannot register SIGTERM handler")?,
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .context("Cannot register SIGINT handler")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn cancelled(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigterm.recv() => {}
+                _ = self.sigint.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+enum SuperwhisperReply {
+    Text(String),
+    Session(u64),
+}
+
+async fn run_voice_stt_until(
+    stt_bin: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+    deadline: tokio::time::Instant,
+    signals: &mut VoiceSignals,
+) -> Result<std::process::Output> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(anyhow!("Voice transcription timed out. Try a shorter clip or type your request instead."));
+    }
+    let mut child = tokio::process::Command::new(stt_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("Cannot start voice transcriber `{}`", stt_bin.display()))?;
+
+    let stdout_task = child.stdout.take().map(|mut out| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
+    let sleep = tokio::time::sleep(remaining);
+    tokio::pin!(sleep);
+
+    let status = tokio::select! {
+        res = child.wait() => res.context("Voice transcription failed")?,
+        () = &mut sleep => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(anyhow!("Voice transcription timed out. Try a shorter clip or type your request instead."));
+        }
+        () = signals.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(anyhow!("Voice transcription cancelled."));
+        }
+    };
+
+    let stdout = match stdout_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+fn parse_superwhisper_transcribe(raw: &str) -> Result<SuperwhisperReply> {
+    if raw.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+    {
+        if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+            return Err(anyhow!("Voice transcription failed. Try again or type your request instead."));
+        }
+        if let Some(t) = v.get("text").or_else(|| v.get("transcript")).and_then(|s| s.as_str()) {
+            return Ok(SuperwhisperReply::Text(t.trim().to_string()));
+        }
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(true)
+            && let Some(sid) = v.get("session_id").and_then(|n| n.as_u64())
+        {
+            return Ok(SuperwhisperReply::Session(sid));
+        }
+        return Ok(SuperwhisperReply::Text(String::new()));
+    }
+    Ok(SuperwhisperReply::Text(raw.trim().to_string()))
+}
+
+/// Parse one `superwhisper read` output line for `expected_session_id`.
+/// Returns `Ok(None)` while the session is still in progress (empty, `null`, different session,
+/// or matching session where `text`/`raw`/`transcript` is absent or `null`).
+fn parse_superwhisper_read(raw: &str, expected_session_id: u64) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Ok(None);
+    };
+    if v.get("session_id").and_then(|n| n.as_u64()) != Some(expected_session_id) {
+        return Ok(None);
+    }
+    if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
+        return Err(anyhow!("Voice transcription failed. Try again or type your request instead."));
+    }
+    let Some(text) = ["text", "raw", "transcript"]
+        .into_iter()
+        .find_map(|key| v.get(key).and_then(|val| val.as_str()))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(text.trim().to_string()))
+}
+
+async fn poll_voice_stt_read(
+    stt_bin: &std::path::Path,
+    expected_session_id: u64,
+    deadline: tokio::time::Instant,
+    signals: &mut VoiceSignals,
+) -> Result<String> {
+    loop {
+        let out = run_voice_stt_until(stt_bin, &[std::ffi::OsStr::new("read")], deadline, signals).await?;
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(text) = parse_superwhisper_read(&raw, expected_session_id)? {
+                return Ok(text);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("Voice transcription timed out. Try a shorter clip or type your request instead."));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(150).min(remaining)) => {}
+            () = signals.cancelled() => {
+                return Err(anyhow!("Voice transcription cancelled."));
+            }
+        }
+    }
+}
+
 pub async fn approve(approval_id: String, decision: Decision) -> Result<()> {
     Client::connect().await?.call(Call::Approve { approval_id, decision }).await?;
     say(match decision {
@@ -2167,5 +2572,36 @@ mod tests {
         }
         let refused = approvals_mode("maybe").unwrap_err();
         assert!(refused.contains("ask, auto, yolo or read-only") && refused.contains("maybe"), "{refused}");
+    }
+
+    #[test]
+    fn parse_superwhisper_read_waits_past_in_progress_json_and_extracts_completed_text() {
+        use super::parse_superwhisper_read;
+
+        // Empty, null, or other sessions keep polling.
+        assert_eq!(parse_superwhisper_read("", 7).unwrap(), None);
+        assert_eq!(parse_superwhisper_read("null", 7).unwrap(), None);
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":6,"text":"old"}"#, 7).unwrap(), None);
+
+        // In-progress matching session where text/raw/transcript is absent or null MUST keep polling.
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":7,"status":"processing"}"#, 7).unwrap(), None);
+        assert_eq!(parse_superwhisper_read(r#"{"session_id":7,"text":null,"raw":null}"#, 7).unwrap(), None);
+
+        // Completed payloads extract trimmed text (including fallback from null `text` to `transcript`).
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":7,"text":null,"transcript":"  hello world  "}"#, 7).unwrap(),
+            Some("hello world".into())
+        );
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":7,"text":"  done  "}"#, 7).unwrap(),
+            Some("done".into())
+        );
+        // Explicit empty string means transcription finished with no speech.
+        assert_eq!(
+            parse_superwhisper_read(r#"{"session_id":7,"text":""}"#, 7).unwrap(),
+            Some(String::new())
+        );
+        // Error field fails immediately.
+        assert!(parse_superwhisper_read(r#"{"session_id":7,"error":"decode failed"}"#, 7).is_err());
     }
 }

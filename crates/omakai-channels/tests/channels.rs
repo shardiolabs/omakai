@@ -214,7 +214,7 @@ impl Host for Daemon {
         }
         if params.text.contains("change") {
             let once_only = !params.text.contains("session");
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, once_only, site: params.text.contains("site").then(|| "shop.example".to_string()) };
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, once_only, site: params.text.contains("site").then(|| "shop.example".to_string()), channel: None };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);

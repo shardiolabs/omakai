@@ -100,8 +100,8 @@ enum Cmd {
         id: String,
         #[arg(long, conflicts_with = "session")]
         deny: bool,
-        /// Allow this and identical requests for the rest of the session; for a question
-        /// about a web site, allow the site until `omakai site remove`
+        /// Allow this and identical requests for the rest of the session (or desktop
+        /// control for the session; for a web site, until `omakai site remove`)
         #[arg(long, visible_alias = "always")]
         session: bool,
     },
@@ -153,6 +153,19 @@ enum Cmd {
     },
     /// Stop the running turn of a session (every running turn when no session is given)
     Cancel { session: Option<String> },
+    /// Immediately pause desktop control and cancel all running turns
+    Stop,
+    /// Clear desktop pause or emergency stop and resume desktop control
+    Resume,
+    /// Record a short voice clip from the microphone and transcribe it locally
+    Voice {
+        /// Maximum recording duration in seconds (clamped to 1..=60)
+        #[arg(long, default_value_t = 12)]
+        max_secs: u64,
+        /// Print `{"transcript":"..."}` as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a line on every status change until the daemon stops
     Watch {
         /// One JSON Status per line
@@ -819,6 +832,9 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Sudo { action } => sudo::run(action)?,
         Cmd::Prime { session } => commands::prime(session).await?,
         Cmd::Cancel { session } => commands::cancel(session).await?,
+        Cmd::Stop => commands::stop().await?,
+        Cmd::Resume => commands::resume().await?,
+        Cmd::Voice { max_secs, json } => commands::voice(max_secs, json).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
         Cmd::Ask { json, session, continue_last, space, image, unattended, allow, pretend, text } => {
             if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() {
@@ -966,5 +982,31 @@ mod tests {
             }
             _ => panic!("expected Ask"),
         }
+    }
+
+    #[test]
+    fn stop_and_resume_subcommands_parse_alongside_resume_flag() {
+        assert!(matches!(Cli::try_parse_from(["omakai", "stop"]).unwrap().command, Some(Cmd::Stop)));
+        assert!(matches!(Cli::try_parse_from(["omakai", "resume"]).unwrap().command, Some(Cmd::Resume)));
+        let flag = Cli::try_parse_from(["omakai", "--resume", "s1"]).unwrap();
+        assert!(flag.command.is_none());
+        assert_eq!(flag.resume.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn approve_always_alias_parses_as_session() {
+        let parsed = Cli::try_parse_from(["omakai", "approve", "a1", "--always"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Cmd::Approve { id, deny: false, session: true }) if id == "a1"
+        ));
+    }
+
+    #[test]
+    fn voice_subcommand_parses_defaults_and_flags() {
+        let def = Cli::try_parse_from(["omakai", "voice"]).unwrap();
+        assert!(matches!(def.command, Some(Cmd::Voice { max_secs: 12, json: false })));
+        let custom = Cli::try_parse_from(["omakai", "voice", "--max-secs", "5", "--json"]).unwrap();
+        assert!(matches!(custom.command, Some(Cmd::Voice { max_secs: 5, json: true })));
     }
 }
