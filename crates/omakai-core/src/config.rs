@@ -536,7 +536,8 @@ pub struct ComputerConfig {
     /// Serve a live desktop + voice page (`/d/<token>`) to channels over Tailscale HTTPS.
     pub remote_view: bool,
     /// Optional OpenAI-compatible `/v1` TTS base URL (e.g. a local `fishaudio/s2-pro` endpoint)
-    /// used by `/d/<token>/voice` to synthesize neural spoken replies. Empty falls back to browser speech.
+    /// used by `/d/<token>/voice` to synthesize neural spoken replies. When empty, falls back to
+    /// `[voice.tts]` if enabled, otherwise browser speech synthesis.
     pub tts_url: String,
     /// TTS model name sent to `{tts_url}/audio/speech` (default: `fishaudio/s2-pro`).
     pub tts_model: String,
@@ -544,7 +545,8 @@ pub struct ComputerConfig {
     pub tts_voice: String,
     /// Optional environment variable holding the Bearer API key for `tts_url`.
     pub tts_api_key_env: String,
-    /// Optional private file path holding the Bearer API key for `tts_url` (e.g. a CapyCTL key file).
+    /// Optional private file path holding the Bearer API key for `tts_url`
+    /// (e.g. a Shardio Keystone JSON/YAML/raw key file).
     pub tts_api_key_file: String,
     /// Optional reference audio file path (WAV/MP3) or data URI for zero-shot voice cloning
     /// (such as Fish Audio `s2-pro`, which otherwise picks a random voice per request).
@@ -596,14 +598,15 @@ pub struct VoiceConfig {
     pub tts: TtsConfig,
 }
 
-/// OpenAI-compatible `/v1/audio/speech` text-to-speech endpoint (e.g. CapyCTL / vLLM-Omni
+/// OpenAI-compatible `/v1/audio/speech` text-to-speech endpoint (e.g. Shardio Keystone / vLLM-Omni
 /// serving `fishaudio/s2-pro`). Off by default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TtsConfig {
-    /// Enable speech synthesis for `omakai speak` and optional voice replies in channels.
+    /// Enable speech synthesis for `omakai speak`, optional voice replies in channels,
+    /// and `/screen` live desktop voice replies when `[computer] tts_url` is unset.
     pub enabled: bool,
-    /// Base URL ending in `/v1` (e.g. `http://127.0.0.1:8091/v1` or a remote CapyCTL host).
+    /// Base URL ending in `/v1` or `/audio/speech` (e.g. `http://127.0.0.1:8091/v1` or a remote Shardio Keystone host).
     pub base_url: String,
     /// Model identifier sent to `/audio/speech` (default: `fishaudio/s2-pro`).
     pub model: String,
@@ -613,6 +616,14 @@ pub struct TtsConfig {
     pub api_key_env: String,
     /// Optional file holding the bearer API key (bare key, `api_key: ...`, or JSON).
     pub api_key_file: Option<PathBuf>,
+    /// Optional reference audio file path (WAV/MP3/OGG/FLAC) or `data:`/`http://`/`https://` URI
+    /// for zero-shot voice cloning (such as Fish Audio `s2-pro`, which otherwise picks a random
+    /// voice per request).
+    #[serde(default)]
+    pub ref_audio: String,
+    /// Transcript of `ref_audio`, required by Fish Audio `s2-pro` when `ref_audio` is set.
+    #[serde(default)]
+    pub ref_text: String,
     /// Streaming wire format sent alongside `stream: true`. `vLLM-Omni 0.35.0` S2-Pro
     /// requires `"audio"` to emit raw binary PCM instead of SSE JSON.
     pub stream_format: String,
@@ -633,6 +644,8 @@ impl Default for TtsConfig {
             voice: String::new(),
             api_key_env: String::new(),
             api_key_file: None,
+            ref_audio: String::new(),
+            ref_text: String::new(),
             stream_format: "audio".into(),
             sample_rate: 44100,
             reply_on_voice: true,
@@ -863,6 +876,8 @@ model = "c"
         assert!(!def.voice.native_audio);
         assert!(!def.voice.tts.enabled);
         assert_eq!(def.voice.tts.model, "fishaudio/s2-pro");
+        assert!(def.voice.tts.ref_audio.is_empty());
+        assert!(def.voice.tts.ref_text.is_empty());
         assert_eq!(def.voice.tts.stream_format, "audio");
         assert_eq!(def.voice.tts.sample_rate, 44100);
         assert!(def.voice.tts.reply_on_voice);
@@ -871,13 +886,15 @@ model = "c"
         let p = dir.path().join("config.toml");
         std::fs::write(
             &p,
-            "[voice]\nnative_audio = true\n[voice.tts]\nenabled = true\nbase_url = \"http://127.0.0.1:8091/v1\"\napi_key_file = \"~/.config/omakai/fish.key\"\nreply_on_voice = false\n",
+            "[voice]\nnative_audio = true\n[voice.tts]\nenabled = true\nbase_url = \"http://127.0.0.1:8091/v1\"\napi_key_file = \"~/.config/omakai/fish.key\"\nref_audio = \"~/.config/omakai/voice-ref.wav\"\nref_text = \"Hello from reference clip.\"\nreply_on_voice = false\n",
         )
         .unwrap();
         let c = Config::load_from(&p).unwrap();
         assert!(c.voice.native_audio);
         assert!(c.voice.tts.enabled);
         assert_eq!(c.voice.tts.api_key_file, Some(PathBuf::from("~/.config/omakai/fish.key")));
+        assert_eq!(c.voice.tts.ref_audio, "~/.config/omakai/voice-ref.wav");
+        assert_eq!(c.voice.tts.ref_text, "Hello from reference clip.");
         assert!(!c.voice.tts.reply_on_voice);
     }
 

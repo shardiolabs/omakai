@@ -310,6 +310,10 @@ impl Daemon {
         daemon
     }
 
+    pub(crate) fn voice_tts_config(&self) -> &omakai_core::config::TtsConfig {
+        &self.parts.config.voice.tts
+    }
+
     async fn tts_client(&self) -> Option<omakai_model::TtsClient> {
         let cfg = &self.parts.config.voice.tts;
         if !cfg.enabled || !cfg.reply_on_voice {
