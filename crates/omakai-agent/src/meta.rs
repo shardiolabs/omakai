@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const MAX_RESULTS: usize = 5;
+const MAX_RESULTS: usize = 10;
 const DESCRIPTION_CHARS: usize = 300;
 const NAMES_LISTED: usize = 30;
 
@@ -48,8 +48,9 @@ fn names(tools: &[(ToolSpec, Arc<dyn Tool>)]) -> String {
     list.join(", ")
 }
 
-/// `tools` is sorted by name. Returns up to 5 matches, best first, with their schemas,
-/// plus whether the reply includes any untrusted deferred tool's name, description, or schema.
+/// `tools` is sorted by name. Returns up to `MAX_RESULTS` matches, best first, with their
+/// schemas (and names any remaining matches), plus whether the reply includes any untrusted
+/// deferred tool's name, description, or schema.
 pub(crate) fn find_tools(
     tools: &[(ToolSpec, Arc<dyn Tool>)],
     query: &str,
@@ -96,7 +97,8 @@ pub(crate) fn find_tools(
     }
     let mut out = String::new();
     let mut untrusted = false;
-    for (_, spec, tool) in ranked.into_iter().take(MAX_RESULTS) {
+    let total = ranked.len();
+    for (_, spec, tool) in ranked.iter().take(MAX_RESULTS) {
         if tool.returns_untrusted().unwrap_or(true) {
             untrusted = true;
         }
@@ -106,6 +108,20 @@ pub(crate) fn find_tools(
             cut_chars(&spec.description, DESCRIPTION_CHARS),
             serde_json::to_string(&spec.parameters).unwrap_or_else(|_| "{}".into()),
         ));
+    }
+    if total > MAX_RESULTS {
+        let more: Vec<&str> = ranked
+            .iter()
+            .skip(MAX_RESULTS)
+            .take(NAMES_LISTED)
+            .map(|(_, spec, tool)| {
+                if tool.returns_untrusted().unwrap_or(true) {
+                    untrusted = true;
+                }
+                spec.name.as_str()
+            })
+            .collect();
+        out.push_str(&format!("More matching tools: {}\n\n", more.join(", ")));
     }
     out.push_str("Run one with call_tool: {\"name\": \"<name>\", \"arguments\": {...}}");
     (ToolOutput::ok(out), untrusted)

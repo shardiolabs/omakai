@@ -236,6 +236,14 @@ impl McpFile {
             .with_context(|| format!("{} is not valid; fix it or delete it and add the servers again", path.display()))?;
         for (name, entry) in &file.servers {
             validate_name(name).with_context(|| format!("in {}", path.display()))?;
+            if is_reserved_name(name) {
+                bail!(
+                    "`{name}` in {} is reserved for Omakai's own `{}__*` tools, so an MCP server cannot use it. Rename or remove `[servers.{name}]` in {} and run `omakai daemon restart`.",
+                    path.display(),
+                    name.to_ascii_lowercase(),
+                    path.display()
+                );
+            }
             validate_tool_overrides(name, entry).with_context(|| format!("in {}", path.display()))?;
         }
         Ok(file)
@@ -296,10 +304,12 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// The prefixes of Omakai's own deferred tools (`browser__open`, `vault__exec`,
-/// `trigger__add`). A server's tools are named `<server>__<tool>`, so a server with one
-/// of these names could offer a tool under a built-in tool's name.
-pub const RESERVED_NAMES: [&str; 13] =
-    ["omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe", "capyctl"];
+/// `trigger__add`, `computer__screenshot`). A server's tools are named `<server>__<tool>`,
+/// so a server with one of these names could offer a tool under a built-in tool's name.
+pub const RESERVED_NAMES: [&str; 14] = [
+    "omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe",
+    "capyctl", "computer",
+];
 
 /// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.
 pub fn is_reserved_name(name: &str) -> bool {
@@ -492,15 +502,40 @@ mod tests {
         assert!(validate_new_name("_legacy").is_err());
         assert!(validate_new_name("-flag").is_err());
         validate_new_name("github").unwrap();
-        // A new server cannot take the prefix of Omakai's own tools; one already in
-        // `mcp.toml` still loads, and the daemon hides the tools that clash.
+        // A new server cannot take the prefix of Omakai's own tools; `validate_name`
+        // checks syntax only (so token cleanup can still address legacy entries), while
+        // `validate_new_name` and `McpFile::load` both reject reserved names.
         for reserved in RESERVED_NAMES {
             let err = validate_new_name(reserved).unwrap_err().to_string();
             assert!(err.contains("Pick another name"), "{err}");
             validate_name(reserved).unwrap();
         }
+        assert!(RESERVED_NAMES.contains(&"computer"));
+        assert!(validate_new_name("computer").is_err());
+        assert!(validate_new_name("Computer").is_err());
         assert!(validate_new_name("Vault").is_err());
         validate_new_name("vault-notes").unwrap();
+        validate_new_name("computer-lab").unwrap();
+    }
+
+    #[test]
+    fn loading_mcp_toml_rejects_reserved_server_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+
+        for reserved in ["computer", "Computer", "vault", "browser"] {
+            std::fs::write(&path, format!("[servers.{reserved}]\ncommand = \"npx\"\n")).unwrap();
+            let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+            assert!(
+                err.contains(reserved) && err.contains("reserved") && err.contains("mcp.toml"),
+                "expected reserved-name rejection for `{reserved}`, got: {err}"
+            );
+        }
+
+        // Non-reserved names with a similar prefix still load cleanly.
+        std::fs::write(&path, "[servers.computer-tools]\ncommand = \"npx\"\n").unwrap();
+        let loaded = McpFile::load(&path).unwrap();
+        assert!(loaded.servers.contains_key("computer-tools"));
     }
 
     #[test]

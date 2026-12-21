@@ -41,7 +41,7 @@ fn cwd_of(ctx: &ToolCtx) -> Option<&std::path::Path> {
 
 fn finish(finished: run::Finished) -> ToolOutput {
     let (content, is_error) = finished.into_text();
-    ToolOutput { content, is_error, untrusted: false }
+    ToolOutput { content, is_error, untrusted: false, images: Vec::new() }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -412,7 +412,7 @@ fn finish_root(finished: run::Finished) -> ToolOutput {
     } else if still_running {
         content.push_str("\nWhat was started as root cannot be stopped from here: it may still be running. Do not start it again.");
     }
-    ToolOutput { content, is_error, untrusted: false }
+    ToolOutput { content, is_error, untrusted: false, images: Vec::new() }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -567,7 +567,7 @@ async fn update_in_window(env: Arc<Env>, sudo: std::path::PathBuf, omarchy: std:
     let Some(finished) = update else {
         let (mut content, _) = opened.into_text();
         content.push_str("\nThe update was not started: the full update is not set up on this machine. The user sets it up once, in a terminal: omakai sudo setup --full-update");
-        return ToolOutput { content, is_error: true, untrusted: false };
+        return ToolOutput { content, is_error: true, untrusted: false, images: Vec::new() };
     };
     let stopped = matches!(finished.outcome, run::Outcome::TimedOut(_) | run::Outcome::Cancelled);
     let (mut content, is_error) = finished.into_text();
@@ -577,7 +577,7 @@ async fn update_in_window(env: Arc<Env>, sudo: std::path::PathBuf, omarchy: std:
     if !closed {
         content.push_str("\nRoot could not be closed again for this user. It closes by itself within two and a half hours. Tell the user to close it now, in a terminal: sudo rm /etc/sudoers.d/zz-omakai-update-window");
     }
-    ToolOutput { content, is_error, untrusted: false }
+    ToolOutput { content, is_error, untrusted: false, images: Vec::new() }
 }
 
 /// Close a root window that a daemon killed in the middle of an update left open. Called
@@ -631,7 +631,7 @@ impl ShellTool {
         } else if still_running {
             content.push_str("\nA command run as root cannot be stopped from here: it may still be running. Do not start it again.");
         }
-        ToolOutput { content, is_error, untrusted: false }
+        ToolOutput { content, is_error, untrusted: false, images: Vec::new() }
     }
 
     /// The verdict on a command line, by what this machine's owner allowed as root.
@@ -699,7 +699,7 @@ impl Tool for ShellTool {
 
     fn risk(&self, args: &Value) -> RiskDecision {
         match string_arg(args, "command", "ls -la") {
-            Ok(command) => decision(self.verdict(command), command.to_string()),
+            Ok(command) => policy::shell_verdict_decision(self.verdict(command), command),
             // Still Ask: the shell tool is never below it. `call` returns the error.
             Err(_) => RiskDecision::ask("shell (invalid arguments)", "the arguments could not be read"),
         }

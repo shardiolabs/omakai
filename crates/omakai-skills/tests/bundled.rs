@@ -6,8 +6,9 @@ use omakai_skills::{Skills, index_text};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const EXPECTED: [&str; 17] = [
+const EXPECTED: [&str; 18] = [
     "browser-navigation",
+    "computer-use",
     "create-skill",
     "find-files",
     "local-models",
@@ -29,7 +30,7 @@ const EXPECTED: [&str; 17] = [
 /// Skills whose tools must be discovered through `find_tools` before calling `call_tool`.
 /// Every other skill must name one of the tools the model always has (`omarchy`, `hyprctl`,
 /// `shell`, or direct `call_tool`).
-const DEFERRED_ONLY: [&str; 4] = ["local-models", "spaces", "sub-agents", "vault"];
+const DEFERRED_ONLY: [&str; 5] = ["computer-use", "local-models", "spaces", "sub-agents", "vault"];
 
 fn skills_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills")
@@ -164,11 +165,11 @@ fn every_bundled_skill_fits_a_small_model() {
         assert!(words >= 120, "{}: {words} words is too thin to be useful", meta.name);
     }
     // The whole index is a few lines of the fixed prompt (budget: 4k tokens for everything).
-    // This counts every bundled skill, also the five that are only offered while their
-    // feature is turned on (browser, vault, spaces, root, sub-agents), so no machine has all of it
-    // by default. It grew by one line each for `local-models` and `sub-agents`; a new skill is paid for here too.
+    // This counts every bundled skill, also the six that are only offered while their
+    // feature is turned on (browser, computer, vault, spaces, root, sub-agents), so no machine has all of it
+    // by default. It grew by one line each for `local-models`, `sub-agents`, and `computer-use`; a new skill is paid for here too.
     let index = index_text(&skills.index());
-    assert!(index.len() < 2300, "index is {} bytes", index.len());
+    assert!(index.len() < 2500, "index is {} bytes", index.len());
 }
 
 #[test]

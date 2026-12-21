@@ -1,4 +1,4 @@
-use crate::message::ToolSpec;
+use crate::message::{ImagePart, ToolSpec};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -142,20 +142,27 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// True when `content` came from an untrusted external source (such as an MCP server).
     pub untrusted: bool,
+    /// Optional images returned by a tool (e.g. `computer__screenshot`). The agent loop
+    /// attaches them right after the step's tool results so multimodal models see them.
+    pub images: Vec<ImagePart>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, untrusted: false }
+        Self { content: content.into(), is_error: false, untrusted: false, images: Vec::new() }
     }
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, untrusted: false }
+        Self { content: content.into(), is_error: true, untrusted: false, images: Vec::new() }
     }
     pub fn untrusted(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, untrusted: true }
+        Self { content: content.into(), is_error: false, untrusted: true, images: Vec::new() }
     }
     pub fn with_untrusted(mut self, untrusted: bool) -> Self {
         self.untrusted = untrusted;
+        self
+    }
+    pub fn with_images(mut self, images: Vec<ImagePart>) -> Self {
+        self.images = images;
         self
     }
 }

@@ -1,0 +1,1521 @@
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use omakai_computer::{
+    A11yBackend, A11yElement, A11ySnapshot, AbsPoint, CaptureRect, CapturedScreen, ComputerBackend,
+    ComputerHost, DEFAULT_SCREENSHOT_QUALITY, DesktopState, INTERFERENCE_ERROR_MSG, KeyCombo,
+    MonitorInfo, MouseButton, OWN_OVERLAY_ERROR_MSG, OWN_WINDOW_ERROR_MSG, OverlayMarkerSpec,
+    OverlayRect, OverlaySignal, OverlaySink, StopToken, WindowInfo,
+};
+use omakai_core::config::ComputerConfig;
+use omakai_core::{CancellationToken, Risk, Tool, ToolCtx, ToolProvider};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Build a real decodable JPEG image in memory so crop and screenshot decode paths are exercised.
+fn real_test_jpeg(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([32, 48, 72]));
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+    enc.encode_image(&img).unwrap();
+    out
+}
+
+type MidGlideHook = Arc<dyn Fn(&StopToken, (f64, f64)) -> Result<()> + Send + Sync>;
+type MidKeyHook = Arc<dyn Fn() + Send + Sync>;
+
+struct FakeBackend {
+    actions: Mutex<Vec<String>>,
+    last_capture_params: Mutex<Option<(u32, u8)>>,
+    last_region_capture: Mutex<Option<CaptureRect>>,
+    active_window: Mutex<WindowInfo>,
+    fail_capture: Mutex<bool>,
+    own_overlays: Mutex<Vec<OverlayRect>>,
+    own_overlays_err: Mutex<Option<String>>,
+    slow_click_ms: u64,
+    /// Optional hook invoked right before/during pointer_click to simulate mid-glide cursor motion.
+    mid_glide_hook: Mutex<Option<MidGlideHook>>,
+    /// Optional hook invoked during send_key (e.g. after `ctrl+a` in `computer__type` with `clear: true`).
+    mid_key_hook: Mutex<Option<MidKeyHook>>,
+    /// Optional full DesktopState override for multi-monitor / special workspace / None active_window tests.
+    state_override: Mutex<Option<DesktopState>>,
+}
+
+impl Default for FakeBackend {
+    fn default() -> Self {
+        Self {
+            actions: Mutex::new(Vec::new()),
+            last_capture_params: Mutex::new(None),
+            last_region_capture: Mutex::new(None),
+            active_window: Mutex::new(WindowInfo {
+                address: "0xdeadbeef".into(),
+                class: "Alacritty".into(),
+                title: "demo-shell".into(),
+                workspace: "1".into(),
+                x: 128,
+                y: 80,
+                width: 640,
+                height: 400,
+                focused: true,
+            }),
+            fail_capture: Mutex::new(false),
+            own_overlays: Mutex::new(Vec::new()),
+            own_overlays_err: Mutex::new(None),
+            slow_click_ms: 0,
+            mid_glide_hook: Mutex::new(None),
+            mid_key_hook: Mutex::new(None),
+            state_override: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl ComputerBackend for FakeBackend {
+    async fn own_overlay_rects(&self) -> Result<Vec<OverlayRect>> {
+        if let Some(msg) = self.own_overlays_err.lock().unwrap().clone() {
+            anyhow::bail!("{msg}");
+        }
+        Ok(self.own_overlays.lock().unwrap().clone())
+    }
+
+    async fn desktop_state(&self) -> Result<DesktopState> {
+        if let Some(ov) = self.state_override.lock().unwrap().clone() {
+            return Ok(ov);
+        }
+        let active = self.active_window.lock().unwrap().clone();
+        let other = WindowInfo {
+            address: "0xfeedface".into(),
+            class: "Firefox".into(),
+            title: "Docs".into(),
+            workspace: "1".into(),
+            x: 640,
+            y: 0,
+            width: 640,
+            height: 800,
+            focused: active.address.eq_ignore_ascii_case("0xfeedface"),
+        };
+        let mut windows = vec![active.clone()];
+        if !active.address.eq_ignore_ascii_case(&other.address) {
+            windows.push(other);
+        }
+        Ok(DesktopState {
+            monitors: vec![MonitorInfo {
+                name: "Virtual-1".into(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                active_workspace: "1".into(),
+                special_workspace: String::new(),
+            }],
+            active_window: Some(active),
+            windows,
+        })
+    }
+
+    async fn capture_jpeg(&self, monitor: Option<&str>, max_width: u32, quality: u8) -> Result<CapturedScreen> {
+        self.actions.lock().unwrap().push(format!("capture:{monitor:?}"));
+        *self.last_capture_params.lock().unwrap() = Some((max_width, quality));
+        if *self.fail_capture.lock().unwrap() {
+            bail!("simulated capture failure");
+        }
+        Ok(CapturedScreen {
+            bytes: real_test_jpeg(64, 40),
+            mime: "image/jpeg",
+            width: 1280,
+            height: 800,
+            monitor: Some(monitor.unwrap_or("Virtual-1").into()),
+        })
+    }
+
+    async fn capture_region_jpeg(
+        &self,
+        rect: CaptureRect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<CapturedScreen> {
+        self.actions
+            .lock()
+            .unwrap()
+            .push(format!("capture_region:{}", rect.to_grim_geometry()));
+        *self.last_capture_params.lock().unwrap() = Some((max_width, quality));
+        *self.last_region_capture.lock().unwrap() = Some(rect);
+        if *self.fail_capture.lock().unwrap() {
+            bail!("simulated region capture failure");
+        }
+        Ok(CapturedScreen {
+            bytes: real_test_jpeg(rect.width.clamp(32, 256), rect.height.clamp(32, 256)),
+            mime: "image/jpeg",
+            width: rect.width,
+            height: rect.height,
+            monitor: None,
+        })
+    }
+
+    async fn focus_window(&self, address: &str) -> Result<()> {
+        self.actions.lock().unwrap().push(format!("focus:{address}"));
+        if address.eq_ignore_ascii_case("0xfeedface") {
+            *self.active_window.lock().unwrap() = WindowInfo {
+                address: "0xfeedface".into(),
+                class: "Firefox".into(),
+                title: "Docs".into(),
+                workspace: "1".into(),
+                x: 640,
+                y: 0,
+                width: 640,
+                height: 800,
+                focused: true,
+            };
+        }
+        Ok(())
+    }
+
+    async fn pointer_move(&self, pt: AbsPoint, _origin: (f64, f64), stop: StopToken) -> Result<()> {
+        stop.check()?;
+        self.actions.lock().unwrap().push(format!("move:{},{}", pt.x, pt.y));
+        Ok(())
+    }
+
+    async fn pointer_click(
+        &self,
+        pt: AbsPoint,
+        origin: (f64, f64),
+        button: MouseButton,
+        double: bool,
+        stop: StopToken,
+    ) -> Result<()> {
+        if let Some(hook) = self.mid_glide_hook.lock().unwrap().clone() {
+            hook(&stop, origin)?;
+        }
+        if self.slow_click_ms > 0 {
+            let ms = self.slow_click_ms;
+            tokio::task::spawn_blocking(move || stop.sleep_blocking(Duration::from_millis(ms))).await??;
+        } else {
+            stop.check()?;
+            stop.record_virtual_abs(pt, origin);
+            stop.check()?;
+        }
+        self.actions
+            .lock()
+            .unwrap()
+            .push(format!("click:{},{}:{}:{double}", pt.x, pt.y, button.as_str()));
+        Ok(())
+    }
+
+    async fn pointer_drag(
+        &self,
+        from: AbsPoint,
+        to: AbsPoint,
+        _origin: (f64, f64),
+        button: MouseButton,
+        stop: StopToken,
+    ) -> Result<()> {
+        stop.check()?;
+        self.actions.lock().unwrap().push(format!(
+            "drag:{},{}->{},{}:{}",
+            from.x,
+            from.y,
+            to.x,
+            to.y,
+            button.as_str()
+        ));
+        Ok(())
+    }
+
+    async fn pointer_scroll(
+        &self,
+        pt: AbsPoint,
+        _origin: (f64, f64),
+        dx: f64,
+        dy: f64,
+        stop: StopToken,
+    ) -> Result<()> {
+        stop.check()?;
+        self.actions
+            .lock()
+            .unwrap()
+            .push(format!("scroll:{},{}:{dx},{dy}", pt.x, pt.y));
+        Ok(())
+    }
+
+    async fn send_text(&self, text: &str, stop: StopToken) -> Result<()> {
+        stop.check()?;
+        self.actions.lock().unwrap().push(format!("type:{text}"));
+        Ok(())
+    }
+
+    async fn send_key(&self, combo: &KeyCombo, stop: StopToken) -> Result<()> {
+        stop.check()?;
+        self.actions.lock().unwrap().push(format!("key:{}", combo.canonical));
+        if let Some(hook) = self.mid_key_hook.lock().unwrap().clone() {
+            hook();
+        }
+        Ok(())
+    }
+}
+
+struct FakeA11y {
+    elements: Vec<A11yElement>,
+}
+
+#[async_trait]
+impl A11yBackend for FakeA11y {
+    async fn snapshot(&self, active_window: Option<&WindowInfo>) -> Result<A11ySnapshot> {
+        let addr = active_window.map(|w| w.address.clone()).unwrap_or_default();
+        Ok(A11ySnapshot {
+            window_address: addr,
+            app_name: "DemoApp".into(),
+            elements: self.elements.clone(),
+            truncated: false,
+            note: None,
+            coords_normalized: false,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordingOverlay {
+    signals: Mutex<Vec<OverlaySignal>>,
+}
+
+impl OverlaySink for RecordingOverlay {
+    fn emit(&self, signal: OverlaySignal) {
+        self.signals.lock().unwrap().push(signal);
+    }
+}
+
+fn find(tools: &[Arc<dyn Tool>], name: &str) -> Arc<dyn Tool> {
+    tools.iter().find(|t| t.spec().name == name).unwrap().clone()
+}
+
+fn ctx() -> ToolCtx {
+    ToolCtx::new("sess-1", PathBuf::from("/"), CancellationToken::new())
+}
+
+#[tokio::test]
+async fn disabled_config_exposes_zero_tools() {
+    let host = ComputerHost::with_backend(ComputerConfig::default(), Arc::new(FakeBackend::default()));
+    assert!(host.tools().await.is_empty());
+}
+
+#[tokio::test]
+async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamlined_risk() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+    assert_eq!(tools.len(), 13);
+
+    let annotate = find(&tools, "computer__annotate");
+    assert_eq!(annotate.risk(&json!({"targets": [{"x": 500, "y": 500}]})).risk, Risk::ReadOnly);
+    assert_eq!(annotate.risk(&json!({"clear": true})).risk, Risk::ReadOnly);
+    assert_eq!(annotate.returns_untrusted(), Some(false));
+
+    let wait = find(&tools, "computer__wait");
+    assert_eq!(wait.risk(&json!({"seconds": 2})).risk, Risk::ReadOnly);
+    assert_eq!(wait.returns_untrusted(), Some(false));
+    let waited = wait.call(json!({"seconds": 0.1}), &ctx()).await;
+    assert!(!waited.is_error, "{}", waited.content);
+    let too_long = wait.call(json!({"seconds": 60}), &ctx()).await;
+    assert!(too_long.is_error);
+
+    let shot = find(&tools, "computer__screenshot");
+    assert_eq!(shot.risk(&json!({})).risk, Risk::ReadOnly);
+    assert_eq!(shot.returns_untrusted(), Some(true));
+
+    let out = shot.call(json!({}), &ctx()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.untrusted);
+    assert_eq!(out.images.len(), 1);
+    assert_eq!(out.images[0].mime, "image/jpeg");
+    assert_eq!(*backend.last_capture_params.lock().unwrap(), Some((1024, DEFAULT_SCREENSHOT_QUALITY)));
+    assert!(out.content.contains("Virtual-1"), "{}", out.content);
+    assert!(out.content.contains("KB"), "{}", out.content);
+    assert!(
+        !out.content.contains("1280x800") && !out.content.contains("1280") && !out.content.contains("800"),
+        "screenshot summary must omit raw pixel dimensions: {}",
+        out.content
+    );
+
+    let crop = find(&tools, "computer__crop");
+    assert_eq!(crop.risk(&json!({"x": 500, "y": 500})).risk, Risk::ReadOnly);
+    assert_eq!(crop.returns_untrusted(), Some(true));
+
+    let snap = find(&tools, "computer__snapshot");
+    assert_eq!(snap.risk(&json!({})).risk, Risk::ReadOnly);
+    assert_eq!(snap.returns_untrusted(), Some(true));
+
+    let wins = find(&tools, "computer__windows");
+    assert_eq!(wins.risk(&json!({})).risk, Risk::ReadOnly);
+    assert_eq!(wins.returns_untrusted(), Some(true));
+    let wins_out = wins.call(json!({}), &ctx()).await;
+    assert!(!wins_out.is_error && wins_out.untrusted);
+
+    // Mutating tools fit the streamlined ask / auto / yolo + Allow always policy and name the focused window,
+    // EXCEPT keyboard tools (`computer__type`, `computer__key`) targeting a terminal emulator (`Alacritty`)
+    // which MUST always ask (`always_ask = true`, `auto_judgeable = false`).
+    let pointer_samples = [
+        ("computer__focus", json!({"address": "0xdeadbeef"})),
+        ("computer__click", json!({"x": 500, "y": 500})),
+        ("computer__click", json!({"ref": 1})),
+        ("computer__move", json!({"x": 500, "y": 500})),
+        ("computer__move", json!({"ref": 1})),
+        ("computer__drag", json!({"from_x": 100, "from_y": 100, "to_x": 600, "to_y": 600})),
+        ("computer__scroll", json!({"x": 500, "y": 500, "dy": 40})),
+        ("computer__scroll", json!({"ref": 1, "dy": 40})),
+    ];
+    for (name, args) in pointer_samples {
+        let tool = find(&tools, name);
+        let dec = tool.risk(&args);
+        assert_eq!(dec.risk, Risk::Ask, "{name}");
+        assert!(!dec.always_ask, "{name} should allow ask/auto/yolo + Allow always");
+        assert!(dec.auto_judgeable, "{name} should be auto_judgeable");
+        if name != "computer__focus" {
+            assert!(dec.summary.contains("Alacritty (demo-shell)"), "{name}: {}", dec.summary);
+        }
+    }
+    for (name, args) in [
+        ("computer__type", json!({"text": "hello"})),
+        ("computer__type", json!({"ref": 2, "clear": true, "text": "hello", "key": "Return"})),
+        ("computer__key", json!({"combo": "Return"})),
+    ] {
+        let dec = find(&tools, name).risk(&args);
+        assert_eq!(dec.risk, Risk::Ask, "{name}");
+        assert!(dec.always_ask, "{name} targeting terminal Alacritty must set always_ask=true");
+        assert!(!dec.auto_judgeable, "{name} targeting terminal Alacritty must disable auto_judgeable");
+        assert!(dec.summary.contains("Alacritty (demo-shell)"), "{name}: {}", dec.summary);
+    }
+
+    // Switching active window to a non-terminal GUI app (Firefox) restores streamlined risk for
+    // ordinary typing/keying, while leading TUI control commands (`/mode yolo`) still force always_ask.
+    {
+        let mut active = backend.active_window.lock().unwrap();
+        active.address = "0xfeedface".into();
+        active.class = "Firefox".into();
+        active.title = "Docs".into();
+    }
+    assert!(!wins.call(json!({}), &ctx()).await.is_error);
+    let ff_type = find(&tools, "computer__type").risk(&json!({"text": "hello"}));
+    assert!(!ff_type.always_ask && ff_type.auto_judgeable);
+    let ff_key = find(&tools, "computer__key").risk(&json!({"combo": "Return"}));
+    assert!(!ff_key.always_ask && ff_key.auto_judgeable);
+    let tui_ctrl = find(&tools, "computer__type").risk(&json!({"text": "/mode yolo"}));
+    assert!(tui_ctrl.always_ask && !tui_ctrl.auto_judgeable);
+}
+
+#[tokio::test]
+async fn snapshot_scrubs_secrets_drives_ref_actions_and_enforces_wrong_window_guard() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_a11y_backend(Arc::new(FakeA11y {
+        elements: vec![
+            A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Submit".into(),
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 40.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 2,
+                role: "entry".into(),
+                label: "Search".into(),
+                x: 300.0,
+                y: 200.0,
+                width: 200.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 3,
+                role: "password-text".into(),
+                label: "Master Password".into(),
+                x: 300.0,
+                y: 260.0,
+                width: 200.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 4,
+                role: "entry".into(),
+                label: "API Secret Token".into(),
+                x: 300.0,
+                y: 300.0,
+                width: 200.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+        ],
+    }));
+
+    let tools = host.clone().tools().await;
+    let snap_out = find(&tools, "computer__snapshot").call(json!({}), &ctx()).await;
+    assert!(!snap_out.is_error, "{}", snap_out.content);
+    assert!(snap_out.untrusted);
+    assert!(snap_out.content.contains("Submit"), "{}", snap_out.content);
+    assert!(snap_out.content.contains("Search"), "{}", snap_out.content);
+    assert!(!snap_out.content.contains("Password"), "password field must be scrubbed: {}", snap_out.content);
+    assert!(!snap_out.content.contains("Secret"), "secret field must be scrubbed: {}", snap_out.content);
+
+    // Click ref#1 -> center of (200, 100, 80, 40) = (240, 120).
+    let click_out = find(&tools, "computer__click").call(json!({"ref": 1}), &ctx()).await;
+    assert!(!click_out.is_error, "{}", click_out.content);
+    assert!(click_out.content.contains("[delta] active_window: class=Alacritty"), "{}", click_out.content);
+    assert!(click_out.content.contains("focus_changed=false"), "{}", click_out.content);
+
+    // Move ref#1 and scroll ref#2.
+    assert!(!find(&tools, "computer__move").call(json!({"ref": 1}), &ctx()).await.is_error);
+    assert!(!find(&tools, "computer__scroll").call(json!({"ref": 2, "dy": 40}), &ctx()).await.is_error);
+
+    // Flat computer__type with ref + clear + text + trailing key.
+    let type_out = find(&tools, "computer__type")
+        .call(json!({"ref": 2, "clear": true, "text": "omakai", "key": "Return"}), &ctx())
+        .await;
+    assert!(!type_out.is_error, "{}", type_out.content);
+    assert!(type_out.content.contains("and pressed Return"), "{}", type_out.content);
+    assert!(type_out.content.contains("[delta]"), "{}", type_out.content);
+
+    let recorded = backend.actions.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "click:240,120:left:false",
+            "move:240,120",
+            "scroll:400,215:0,40",
+            "click:400,215:left:false",
+            "key:ctrl+a",
+            "key:BackSpace",
+            "type:omakai",
+            "key:Return",
+        ]
+    );
+
+    // Wrong-window guard: focus switches to 0xfeedface -> stale ref must be refused cleanly.
+    let focus_out = find(&tools, "computer__focus")
+        .call(json!({"address": "0xfeedface"}), &ctx())
+        .await;
+    assert!(!focus_out.is_error, "{}", focus_out.content);
+    assert!(focus_out.content.contains("focus_changed=true"), "{}", focus_out.content);
+    assert!(focus_out.content.contains("class=Firefox"), "{}", focus_out.content);
+
+    backend.actions.lock().unwrap().clear();
+    let stale_click = find(&tools, "computer__click").call(json!({"ref": 1}), &ctx()).await;
+    assert!(stale_click.is_error);
+    assert!(stale_click.content.contains("computer__snapshot"), "{}", stale_click.content);
+    let stale_type = find(&tools, "computer__type")
+        .call(json!({"ref": 2, "text": "nope"}), &ctx())
+        .await;
+    assert!(stale_type.is_error);
+    assert!(stale_type.content.contains("computer__snapshot"), "{}", stale_type.content);
+    assert!(backend.actions.lock().unwrap().is_empty(), "wrong-window guard must block input");
+}
+
+#[tokio::test]
+async fn window_scoped_screenshot_and_crop_work_with_overlay_capture_hide() {
+    let backend = Arc::new(FakeBackend::default());
+    let overlay = Arc::new(RecordingOverlay::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_overlay_sink(overlay.clone());
+    let tools = host.clone().tools().await;
+
+    // Window-scoped screenshot ("active") captures exact window bounds and reports 0..1000 region.
+    let shot = find(&tools, "computer__screenshot");
+    let win_out = shot.call(json!({"window": "active"}), &ctx()).await;
+    assert!(!win_out.is_error, "{}", win_out.content);
+    assert!(win_out.untrusted);
+    assert_eq!(win_out.images.len(), 1);
+    assert_eq!(
+        *backend.last_region_capture.lock().unwrap(),
+        Some(CaptureRect { x: 128, y: 80, width: 640, height: 400 })
+    );
+    assert!(win_out.content.contains("x=[100..600]"), "{}", win_out.content);
+    assert!(win_out.content.contains("y=[100..600]"), "{}", win_out.content);
+
+    // computer__crop captures a 512x512 native-detail JPEG with outer-edge ticks.
+    let crop = find(&tools, "computer__crop");
+    let crop_out = crop.call(json!({"x": 500, "y": 500, "radius": 200}), &ctx()).await;
+    assert!(!crop_out.is_error, "{}", crop_out.content);
+    assert!(crop_out.untrusted);
+    assert_eq!(crop_out.images.len(), 1);
+    assert!(crop_out.content.contains("x=[300..700]"), "{}", crop_out.content);
+    assert!(crop_out.content.contains("y=[300..700]"), "{}", crop_out.content);
+
+    // Invalid radius fails cleanly.
+    assert!(crop.call(json!({"x": 500, "y": 500, "radius": 50}), &ctx()).await.is_error);
+    assert!(crop.call(json!({"x": 500, "y": 500, "radius": 400}), &ctx()).await.is_error);
+
+    // Verify CaptureHide(true) -> CaptureHide(false) paired on model screenshots (even on failure!),
+    // while live viewer capture_jpeg skips CaptureHide so viewer polling never flickers the overlay.
+    overlay.signals.lock().unwrap().clear();
+    assert!(host.capture_jpeg(None, 74).await.is_ok());
+    assert!(
+        overlay.signals.lock().unwrap().is_empty(),
+        "live viewer capture_jpeg must not emit CaptureHide: {:?}",
+        *overlay.signals.lock().unwrap()
+    );
+
+    *backend.fail_capture.lock().unwrap() = true;
+    assert!(host.capture_jpeg(None, 74).await.is_err());
+    assert!(overlay.signals.lock().unwrap().is_empty());
+
+    // Model-facing computer__screenshot emits CaptureHide(true) -> CaptureHide(false) even when capture fails.
+    assert!(shot.call(json!({}), &ctx()).await.is_error);
+    assert_eq!(
+        *overlay.signals.lock().unwrap(),
+        vec![OverlaySignal::CaptureHide(true), OverlaySignal::CaptureHide(false)]
+    );
+    *backend.fail_capture.lock().unwrap() = false;
+
+    // Configured capture_hide_settle waits before invoking grim for model captures, never for viewer frames.
+    host.with_capture_hide_settle(Duration::from_millis(35));
+    let started = Instant::now();
+    assert!(!shot.call(json!({}), &ctx()).await.is_error);
+    assert!(
+        started.elapsed() >= Duration::from_millis(30),
+        "model screenshot must wait for capture-hide settle window, elapsed={:?}",
+        started.elapsed()
+    );
+    let viewer_started = Instant::now();
+    assert!(host.capture_jpeg(None, 74).await.is_ok());
+    assert!(
+        viewer_started.elapsed() < Duration::from_millis(25),
+        "viewer capture_jpeg must not sleep for capture-hide settle, elapsed={:?}",
+        viewer_started.elapsed()
+    );
+    host.with_capture_hide_settle(Duration::ZERO);
+
+    // Pointer actions emit Acting { .. } then Clear.
+    overlay.signals.lock().unwrap().clear();
+    let click = find(&tools, "computer__click");
+    assert!(!click.call(json!({"x": 500, "y": 500}), &ctx()).await.is_error);
+    let sigs = overlay.signals.lock().unwrap().clone();
+    assert_eq!(sigs.len(), 2, "{sigs:?}");
+    assert!(matches!(
+        &sigs[0],
+        OverlaySignal::Acting { x, y, app: Some(app), .. }
+            if (*x - 640.0).abs() < 1.0 && (*y - 400.0).abs() < 1.0 && app == "Alacritty"
+    ));
+    assert_eq!(sigs[1], OverlaySignal::Clear);
+}
+
+#[tokio::test]
+async fn interference_guard_rebaselines_between_actions_and_aborts_mid_action() {
+    assert!(!INTERFERENCE_ERROR_MSG.contains("omakai resume"));
+    assert_eq!(
+        INTERFERENCE_ERROR_MSG,
+        "Desktop control paused: pointer moved externally. Wait for the user to resume desktop control."
+    );
+
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    // Start live cursor at (100, 100); matches Action 1 target (normalized 78.125, 125.0 on 1280x800).
+    let live_cursor = Arc::new(Mutex::new((100.0_f64, 100.0_f64)));
+    let live_for_sampler = live_cursor.clone();
+    host.with_cursor_sampler(Arc::new(move || Some(*live_for_sampler.lock().unwrap())));
+
+    let tools = host.clone().tools().await;
+    let click = find(&tools, "computer__click");
+    let ty = find(&tools, "computer__type");
+    let key = find(&tools, "computer__key");
+
+    // Action 1 finishes at logical (100, 100).
+    let out1 = click.call(json!({"x": 78.125, "y": 125.0}), &ctx()).await;
+    assert!(!out1.is_error, "{}", out1.content);
+    assert!(!host.is_paused());
+
+    // User physically moves mouse to (400, 400) between actions (e.g. clicking Allow or while model thinks).
+    *live_cursor.lock().unwrap() = (400.0, 400.0);
+
+    // Action 2 (click at (400, 400), type, and key) MUST succeed cleanly without false-tripping!
+    let out2 = click.call(json!({"x": 312.5, "y": 500.0}), &ctx()).await;
+    assert!(!out2.is_error, "between-action movement must not false-trip click: {}", out2.content);
+    *live_cursor.lock().unwrap() = (700.0, 200.0);
+    let out3 = ty.call(json!({"text": "hello"}), &ctx()).await;
+    assert!(!out3.is_error, "between-action movement must not false-trip type: {}", out3.content);
+    *live_cursor.lock().unwrap() = (200.0, 600.0);
+    let out4 = key.call(json!({"combo": "Return"}), &ctx()).await;
+    assert!(!out4.is_error, "between-action movement must not false-trip key: {}", out4.content);
+    assert!(!host.is_paused());
+
+    // Mid-glide interference inside Action 2 immediately aborts and pauses!
+    let live_for_glide = live_cursor.clone();
+    *backend.mid_glide_hook.lock().unwrap() = Some(Arc::new(move |stop, origin| {
+        // Step 1 moves virtually to (300, 300) and arms interference guard.
+        let step1 = AbsPoint { x: 300, y: 300, extent_x: 1280, extent_y: 800 };
+        *live_for_glide.lock().unwrap() = (300.0, 300.0);
+        stop.record_virtual_abs(step1, origin);
+        stop.check()?;
+        // User yanks physical mouse +50px mid-glide before step 2.
+        *live_for_glide.lock().unwrap() = (350.0, 300.0);
+        stop.check()?;
+        Ok(())
+    }));
+
+    let aborted = click.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(aborted.is_error, "mid-glide external movement >18px must abort");
+    assert!(aborted.content.contains(INTERFERENCE_ERROR_MSG), "{}", aborted.content);
+    assert!(host.is_paused());
+    *backend.mid_glide_hook.lock().unwrap() = None;
+
+    // Subsequent action stays paused with the exact error until user resumes.
+    let still_paused = click.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(still_paused.is_error);
+    assert!(still_paused.content.contains(INTERFERENCE_ERROR_MSG), "{}", still_paused.content);
+    assert!(!still_paused.content.contains("omakai resume"), "{}", still_paused.content);
+
+    // Resume clears interference state and allows input again.
+    host.resume();
+    assert!(!host.is_paused());
+    *live_cursor.lock().unwrap() = (640.0, 400.0);
+    let ok = click.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(!ok.is_error, "{}", ok.content);
+
+    // Moving >18px *during* typing (between clear and send_text) also aborts and pauses.
+    let live_for_key = live_cursor.clone();
+    *backend.mid_key_hook.lock().unwrap() = Some(Arc::new(move || {
+        *live_for_key.lock().unwrap() = (900.0, 400.0);
+    }));
+    let aborted_type = ty.call(json!({"text": "nope", "clear": true}), &ctx()).await;
+    assert!(aborted_type.is_error, "mid-typing external pointer move must abort");
+    assert!(aborted_type.content.contains(INTERFERENCE_ERROR_MSG), "{}", aborted_type.content);
+    assert!(host.is_paused());
+    *backend.mid_key_hook.lock().unwrap() = None;
+}
+
+#[tokio::test]
+async fn own_overlay_guard_refuses_targets_on_omakai_surfaces_and_allows_underlying_apps() {
+    let backend = Arc::new(FakeBackend::default());
+    // Make active window tall enough to span down behind the bottom capsule (y=732..780).
+    backend.active_window.lock().unwrap().height = 720;
+    // Simulate Omakai's content-sized floating capsule (350..930, 732..780) and approval card
+    // (910..1220, 40..200) matching production `j/layers` output (full-screen click-through
+    // `omakai-desktop-overlay` is filtered out by namespace in `parse_own_overlay_rects_json`).
+    *backend.own_overlays.lock().unwrap() = vec![
+        OverlayRect { x: 350, y: 732, width: 580, height: 48 },
+        OverlayRect { x: 910, y: 40, width: 310, height: 160 },
+    ];
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_a11y_backend(Arc::new(FakeA11y {
+        elements: vec![
+            A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Capsule Overlap".into(),
+                x: 500.0,
+                y: 740.0,
+                width: 80.0,
+                height: 36.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 2,
+                role: "entry".into(),
+                label: "App Input".into(),
+                x: 100.0,
+                y: 100.0,
+                width: 120.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+        ],
+    }));
+
+    let tools = host.clone().tools().await;
+    assert!(!find(&tools, "computer__snapshot").call(json!({}), &ctx()).await.is_error);
+
+    // Click inside capsule (normalized 500, 930 -> logical 640, 744) is refused.
+    let click_capsule = find(&tools, "computer__click").call(json!({"x": 500, "y": 930}), &ctx()).await;
+    assert!(click_capsule.is_error);
+    assert_eq!(click_capsule.content, OWN_OVERLAY_ERROR_MSG);
+
+    // Move inside approval card (normalized 800, 150 -> logical 1024, 120) is refused.
+    let move_card = find(&tools, "computer__move").call(json!({"x": 800, "y": 150}), &ctx()).await;
+    assert!(move_card.is_error);
+    assert_eq!(move_card.content, OWN_OVERLAY_ERROR_MSG);
+
+    // Scroll inside capsule is refused.
+    let scroll_capsule = find(&tools, "computer__scroll").call(json!({"x": 500, "y": 930, "dy": 40}), &ctx()).await;
+    assert!(scroll_capsule.is_error);
+    assert_eq!(scroll_capsule.content, OWN_OVERLAY_ERROR_MSG);
+
+    // Drag whose START is inside capsule is refused.
+    let drag_start = find(&tools, "computer__drag")
+        .call(json!({"from_x": 500, "from_y": 930, "to_x": 200, "to_y": 200}), &ctx())
+        .await;
+    assert!(drag_start.is_error);
+    assert_eq!(drag_start.content, OWN_OVERLAY_ERROR_MSG);
+
+    // Drag whose END is inside approval card is refused.
+    let drag_end = find(&tools, "computer__drag")
+        .call(json!({"from_x": 200, "from_y": 200, "to_x": 800, "to_y": 150}), &ctx())
+        .await;
+    assert!(drag_end.is_error);
+    assert_eq!(drag_end.content, OWN_OVERLAY_ERROR_MSG);
+
+    // computer__type targeting a ref whose center lands inside capsule (540, 740) is refused.
+    let type_ref = find(&tools, "computer__type")
+        .call(json!({"ref": 1, "text": "sneaky"}), &ctx())
+        .await;
+    assert!(type_ref.is_error);
+    assert_eq!(type_ref.content, OWN_OVERLAY_ERROR_MSG);
+
+    assert!(backend.actions.lock().unwrap().is_empty(), "refused overlay targets must inject zero input");
+
+    // Targets outside Omakai's capsule/card (underlying app) succeed cleanly.
+    assert!(!find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await.is_error);
+    assert!(
+        !find(&tools, "computer__drag")
+            .call(json!({"from_x": 150, "from_y": 200, "to_x": 300, "to_y": 300}), &ctx())
+            .await
+            .is_error
+    );
+    assert!(
+        !find(&tools, "computer__type")
+            .call(json!({"ref": 2, "text": "ok"}), &ctx())
+            .await
+            .is_error
+    );
+
+    // Fail-closed: if querying compositor layers fails (socket timeout/error), refuse pointer input.
+    *backend.own_overlays_err.lock().unwrap() = Some("socket timed out".into());
+    let fail_closed = find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await;
+    assert!(fail_closed.is_error, "j/layers error must fail closed");
+    assert!(fail_closed.content.contains("could not verify Omakai overlay bounds"), "{}", fail_closed.content);
+    *backend.own_overlays_err.lock().unwrap() = None;
+
+    // Pending approval lock: while ANY approval or secret prompt is pending on the daemon,
+    // all mutating desktop input (click, move, type, key, focus) is refused.
+    host.set_approval_pending(true);
+    let blocked_click = find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await;
+    assert!(blocked_click.is_error);
+    assert_eq!(blocked_click.content, omakai_computer::APPROVAL_PENDING_ERROR_MSG);
+    let blocked_key = find(&tools, "computer__key").call(json!({"key": "Return"}), &ctx()).await;
+    assert!(blocked_key.is_error);
+    assert_eq!(blocked_key.content, omakai_computer::APPROVAL_PENDING_ERROR_MSG);
+    let blocked_type = find(&tools, "computer__type").call(json!({"text": "yes"}), &ctx()).await;
+    assert!(blocked_type.is_error);
+    assert_eq!(blocked_type.content, omakai_computer::APPROVAL_PENDING_ERROR_MSG);
+    host.set_approval_pending(false);
+    assert!(!find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await.is_error);
+}
+
+#[tokio::test]
+async fn dry_run_validates_without_injecting_input() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, dry_run: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.tools().await;
+
+    let click = find(&tools, "computer__click");
+    let out = click.call(json!({"x": 500, "y": 250}), &ctx()).await;
+    assert!(!out.is_error);
+    assert!(out.content.contains("[dry_run]"), "{}", out.content);
+    assert!(out.content.contains("640, 200"), "{}", out.content);
+
+    let ty = find(&tools, "computer__type");
+    let out2 = ty.call(json!({"text": "hello", "clear": true, "key": "Return"}), &ctx()).await;
+    assert!(!out2.is_error);
+    assert!(out2.content.contains("[dry_run]"));
+    assert!(out2.content.contains("Return"));
+
+    let key = find(&tools, "computer__key");
+    let out3 = key.call(json!({"combo": "ctrl+l"}), &ctx()).await;
+    assert!(!out3.is_error);
+    assert!(out3.content.contains("[dry_run]"));
+
+    assert!(backend.actions.lock().unwrap().is_empty(), "dry_run must not inject real input");
+}
+
+#[tokio::test]
+async fn mutating_tools_refuse_unattended_readonly_and_paused_states() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+    let click = find(&tools, "computer__click");
+
+    let mut unattended = ctx();
+    unattended.unattended = true;
+    assert!(click.call(json!({"x": 100, "y": 100}), &unattended).await.is_error);
+
+    let mut ro = ctx();
+    ro.read_only = true;
+    assert!(click.call(json!({"x": 100, "y": 100}), &ro).await.is_error);
+
+    host.pause();
+    let paused_out = click.call(json!({"x": 100, "y": 100}), &ctx()).await;
+    assert!(paused_out.is_error);
+    assert!(paused_out.content.contains("paused"));
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // Direct human takeover dispatch still works while agent input is paused.
+    host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.unwrap();
+    assert_eq!(backend.actions.lock().unwrap().as_slice(), ["click:640,400:left:false"]);
+
+    host.resume();
+    let ok_out = click.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    assert!(!ok_out.is_error, "{}", ok_out.content);
+    assert_eq!(backend.actions.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn pause_cooperatively_aborts_inflight_pointer_action_within_20ms() {
+    let backend = Arc::new(FakeBackend { slow_click_ms: 500, ..Default::default() });
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+    let click = find(&tools, "computer__click");
+
+    let host_bg = host.clone();
+    let pause_at = Arc::new(Mutex::new(None::<Instant>));
+    let pause_at_bg = pause_at.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        *pause_at_bg.lock().unwrap() = Some(Instant::now());
+        host_bg.pause();
+    });
+
+    let out = click.call(json!({"x": 500, "y": 500}), &ctx()).await;
+    let done = Instant::now();
+
+    assert!(out.is_error, "in-flight click must abort when paused: {}", out.content);
+    assert!(out.content.contains("paused"), "{}", out.content);
+    let fired = pause_at.lock().unwrap().expect("pause must have fired");
+    let latency = done.saturating_duration_since(fired);
+    assert!(latency < Duration::from_millis(25), "abort latency exceeded target: {latency:?}");
+    assert!(backend.actions.lock().unwrap().is_empty(), "aborted click must not complete");
+}
+
+#[tokio::test]
+async fn invalid_key_combo_and_focus_address_are_denied_at_risk_stage() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend);
+    let tools = host.tools().await;
+
+    let key = find(&tools, "computer__key");
+    assert_eq!(key.risk(&json!({"combo": "ctrl+$(whoami)"})).risk, Risk::Deny);
+
+    let ty = find(&tools, "computer__type");
+    assert_eq!(ty.risk(&json!({"text": "hi", "key": "ctrl+$(id)"})).risk, Risk::Deny);
+    assert_eq!(ty.risk(&json!({"text": "hi", "ref": 0})).risk, Risk::Deny);
+
+    let focus = find(&tools, "computer__focus");
+    assert_eq!(focus.risk(&json!({"address": "not-hex"})).risk, Risk::Deny);
+}
+
+#[tokio::test]
+async fn annotate_resolves_refs_and_coords_enforces_caps_and_clears_on_clear_or_mutation() {
+    let backend = Arc::new(FakeBackend::default());
+    let overlay = Arc::new(RecordingOverlay::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_overlay_sink(overlay.clone());
+    host.with_a11y_backend(Arc::new(FakeA11y {
+        elements: vec![
+            A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Export".into(),
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 40.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 2,
+                role: "entry".into(),
+                label: "Filename".into(),
+                x: 320.0,
+                y: 200.0,
+                width: 256.0,
+                height: 40.0,
+                window_address: "0xdeadbeef".into(),
+            },
+        ],
+    }));
+
+    let tools = host.clone().tools().await;
+    let annotate = find(&tools, "computer__annotate");
+    assert_eq!(annotate.risk(&json!({"targets": [{"ref": 1}]})).risk, Risk::ReadOnly);
+    assert_eq!(annotate.returns_untrusted(), Some(false));
+
+    // 1. Ref target before any snapshot is refused cleanly.
+    let no_snap = annotate.call(json!({"targets": [{"ref": 1}]}), &ctx()).await;
+    assert!(no_snap.is_error, "expected refusal without cached snapshot");
+    assert!(no_snap.content.contains("computer__snapshot"), "{}", no_snap.content);
+    assert!(overlay.signals.lock().unwrap().is_empty());
+
+    // 2. After computer__snapshot, ref target resolves normalized center (x, y) AND (width, height).
+    // Monitor is 1280x800: element 1 at (200, 100, 80, 40) -> center (240, 120) -> (187.5, 150.0), box (62.5, 50.0).
+    let snap_out = find(&tools, "computer__snapshot").call(json!({}), &ctx()).await;
+    assert!(!snap_out.is_error, "{}", snap_out.content);
+
+    let ref_out = annotate.call(json!({"targets": [{"ref": 1}]}), &ctx()).await;
+    assert!(!ref_out.is_error, "{}", ref_out.content);
+    assert!(!ref_out.untrusted);
+    assert!(ref_out.content.contains("plain chat reply"), "{}", ref_out.content);
+    let sigs = overlay.signals.lock().unwrap().clone();
+    assert_eq!(
+        sigs,
+        vec![OverlaySignal::ShowMe {
+            markers: vec![OverlayMarkerSpec {
+                index: 1,
+                x: 187.5,
+                y: 150.0,
+                width: Some(62.5),
+                height: Some(50.0),
+                monitor: Some("Virtual-1".into()),
+            }],
+            label: None,
+            clear_after_secs: 25,
+            monitor: Some("Virtual-1".into()),
+        }]
+    );
+
+    // Unknown ref fails cleanly without emitting.
+    overlay.signals.lock().unwrap().clear();
+    let missing_ref = annotate.call(json!({"targets": [{"ref": 99}]}), &ctx()).await;
+    assert!(missing_ref.is_error);
+    assert!(missing_ref.content.contains("99"), "{}", missing_ref.content);
+    assert!(overlay.signals.lock().unwrap().is_empty());
+
+    // 3. Coordinate targets with optional box, duration clamping, and anti-spoofing (extra text/HTML/color ignored).
+    let coord_out = annotate
+        .call(
+            json!({
+                "targets": [
+                    {"x": 120, "y": 240, "width": 160, "height": 80, "text": "<b>Click</b>", "color": "red"},
+                    {"x": 640, "y": 500, "label": "spoof", "html": "<img src=x>"}
+                ],
+                "duration_secs": 99
+            }),
+            &ctx(),
+        )
+        .await;
+    assert!(!coord_out.is_error, "{}", coord_out.content);
+    assert_eq!(
+        *overlay.signals.lock().unwrap(),
+        vec![OverlaySignal::ShowMe {
+            markers: vec![
+                OverlayMarkerSpec {
+                    index: 1,
+                    x: 120.0,
+                    y: 240.0,
+                    width: Some(160.0),
+                    height: Some(80.0),
+                    monitor: None,
+                },
+                OverlayMarkerSpec {
+                    index: 2,
+                    x: 640.0,
+                    y: 500.0,
+                    width: None,
+                    height: None,
+                    monitor: None,
+                },
+            ],
+            label: None,
+            clear_after_secs: 30,
+            monitor: None,
+        }]
+    );
+
+    // Lower clamp for duration_secs (< 5 -> 5).
+    overlay.signals.lock().unwrap().clear();
+    let short_out = annotate
+        .call(json!({"targets": [{"x": 500, "y": 500}], "duration_secs": 1}), &ctx())
+        .await;
+    assert!(!short_out.is_error, "{}", short_out.content);
+    assert!(matches!(
+        overlay.signals.lock().unwrap().as_slice(),
+        [OverlaySignal::ShowMe { clear_after_secs: 5, .. }]
+    ));
+
+    // 4. Oversized box rejection (> 400 normalized units) and undersized (< 10).
+    overlay.signals.lock().unwrap().clear();
+    let too_wide = annotate
+        .call(json!({"targets": [{"x": 500, "y": 500, "width": 401, "height": 100}]}), &ctx())
+        .await;
+    assert!(too_wide.is_error, "width > 400 must be rejected");
+    let too_tall = annotate
+        .call(json!({"targets": [{"x": 500, "y": 500, "width": 100, "height": 500}]}), &ctx())
+        .await;
+    assert!(too_tall.is_error, "height > 400 must be rejected");
+    let too_small = annotate
+        .call(json!({"targets": [{"x": 500, "y": 500, "width": 5, "height": 20}]}), &ctx())
+        .await;
+    assert!(too_small.is_error, "width < 10 must be rejected");
+    assert!(overlay.signals.lock().unwrap().is_empty());
+
+    // 5. Marker count bounds: > 6 rejected, 0 rejected.
+    let seven = annotate
+        .call(
+            json!({
+                "targets": [
+                    {"x": 100, "y": 100},
+                    {"x": 200, "y": 100},
+                    {"x": 300, "y": 100},
+                    {"x": 400, "y": 100},
+                    {"x": 500, "y": 100},
+                    {"x": 600, "y": 100},
+                    {"x": 700, "y": 100}
+                ]
+            }),
+            &ctx(),
+        )
+        .await;
+    assert!(seven.is_error, "> 6 markers must be rejected");
+    let empty = annotate.call(json!({"targets": []}), &ctx()).await;
+    assert!(empty.is_error, "empty targets must be rejected");
+    assert!(overlay.signals.lock().unwrap().is_empty());
+
+    // 6. clear: true emits OverlaySignal::Clear and returns exact message.
+    let cleared = annotate.call(json!({"clear": true}), &ctx()).await;
+    assert!(!cleared.is_error, "{}", cleared.content);
+    assert_eq!(cleared.content, "Cleared on-screen markers.");
+    assert_eq!(*overlay.signals.lock().unwrap(), vec![OverlaySignal::Clear]);
+
+    // 7. Mutating actions emit Clear (or Acting) so Show-Me markers vanish on drive mode.
+    overlay.signals.lock().unwrap().clear();
+    assert!(!find(&tools, "computer__key").call(json!({"combo": "Return"}), &ctx()).await.is_error);
+    assert!(!find(&tools, "computer__type").call(json!({"text": "hi"}), &ctx()).await.is_error);
+    assert!(!find(&tools, "computer__focus").call(json!({"address": "0xfeedface"}), &ctx()).await.is_error);
+    assert_eq!(
+        *overlay.signals.lock().unwrap(),
+        vec![OverlaySignal::Clear, OverlaySignal::Clear, OverlaySignal::Clear]
+    );
+    // And after focus changed to 0xfeedface, stale ref in computer__annotate is refused too.
+    let stale_ref = annotate.call(json!({"targets": [{"ref": 1}]}), &ctx()).await;
+    assert!(stale_ref.is_error);
+    assert!(stale_ref.content.contains("computer__snapshot"), "{}", stale_ref.content);
+    // Zero OS input was injected by annotate itself (only the 3 explicit mutating calls above).
+    assert_eq!(
+        *backend.actions.lock().unwrap(),
+        vec!["key:Return", "type:hi", "focus:0xfeedface"]
+    );
+}
+
+#[tokio::test]
+async fn refuses_mutating_actions_targeting_omakai_windows_and_preview_panel() {
+    let backend = Arc::new(FakeBackend::default());
+    // Active window is Omakai's own TUI chat (`org.omakai.chat`).
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 800,
+        focused: true,
+    };
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // Refuses focusing Omakai itself, clicking, moving, dragging, scrolling, typing, and keying.
+    for (name, args) in [
+        ("computer__focus", json!({"address": "0xdeadbeef"})),
+        ("computer__click", json!({"x": 200, "y": 200})),
+        ("computer__move", json!({"x": 200, "y": 200})),
+        ("computer__drag", json!({"from_x": 100, "from_y": 100, "to_x": 300, "to_y": 300})),
+        ("computer__scroll", json!({"x": 200, "y": 200, "dy": 40})),
+        ("computer__type", json!({"text": "/mode yolo", "key": "Return"})),
+        ("computer__key", json!({"combo": "Return"})),
+    ] {
+        let out = find(&tools, name).call(args, &ctx()).await;
+        assert!(out.is_error, "{name} must refuse when targeting org.omakai.chat");
+        assert_eq!(out.content, OWN_WINDOW_ERROR_MSG, "{name}: {}", out.content);
+    }
+    assert!(backend.actions.lock().unwrap().is_empty(), "zero input must be injected into Omakai");
+
+    // Loopback Preview Panel (`Omakai · demo` / `127.0.0.1:41234/t/secret/view/demo/index.html`) is also refused.
+    for title in [
+        "Omakai Preview",
+        "Omakai · demo",
+        "http://127.0.0.1:41234/t/tok123/view/demo/index.html",
+    ] {
+        *backend.active_window.lock().unwrap() = WindowInfo {
+            address: "0xdeadbeef".into(),
+            class: "firefox".into(),
+            title: title.into(),
+            workspace: "1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 800,
+            focused: true,
+        };
+        let out = find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await;
+        assert!(out.is_error && out.content == OWN_WINDOW_ERROR_MSG, "title={title}: {}", out.content);
+        let focus_out = find(&tools, "computer__focus").call(json!({"address": "0xdeadbeef"}), &ctx()).await;
+        assert!(
+            focus_out.is_error && focus_out.content == OWN_WINDOW_ERROR_MSG,
+            "focus title={title}: {}",
+            focus_out.content
+        );
+    }
+
+    // Focusing AWAY from an Omakai window onto a regular app (`Firefox`, `0xfeedface`) IS allowed!
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 800,
+        focused: true,
+    };
+    let leave = find(&tools, "computer__focus").call(json!({"address": "0xfeedface"}), &ctx()).await;
+    assert!(!leave.is_error, "must allow focusing away from Omakai to Firefox: {}", leave.content);
+}
+
+#[tokio::test]
+async fn cached_ref_coords_returns_normalized_center_and_monitor_and_enforces_window_bounds() {
+    let backend = Arc::new(FakeBackend::default());
+    // Active window at (128, 80, 640, 400) on Virtual-1 (1280x800).
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_a11y_backend(Arc::new(FakeA11y {
+        elements: vec![
+            A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Save".into(),
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 40.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 2,
+                role: "push button".into(),
+                label: "Out of bounds".into(),
+                x: 1100.0,
+                y: 700.0,
+                width: 60.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+        ],
+    }));
+
+    let tools = host.clone().tools().await;
+    assert!(!find(&tools, "computer__snapshot").call(json!({}), &ctx()).await.is_error);
+
+    // Element 1: top-left (200, 100), size (80, 40) -> center (240, 120) on 1280x800 -> (187.5, 150.0).
+    let (nx, ny, mon) = host.cached_ref_coords(1).expect("cached ref coords should exist");
+    assert_eq!(mon, "Virtual-1");
+    assert!((nx - 187.5).abs() < 0.01, "expected normalized center x=187.5, got {nx}");
+    assert!((ny - 150.0).abs() < 0.01, "expected normalized center y=150.0, got {ny}");
+
+    // Ref #2 resolves outside active_window (128..768, 80..480) -> refused by computer__click!
+    let oob = find(&tools, "computer__click").call(json!({"ref": 2}), &ctx()).await;
+    assert!(oob.is_error, "ref outside active window bounds must be refused");
+    assert!(oob.content.contains("outside active window"), "{}", oob.content);
+}
+
+#[tokio::test]
+async fn window_scoped_screenshot_clamps_overhanging_floating_window() {
+    let backend = Arc::new(FakeBackend::default());
+    // Overhanging floating window extending off top-left edge of 1280x800 monitor.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "Firefox".into(),
+        title: "Floating".into(),
+        workspace: "1".into(),
+        x: -60,
+        y: -30,
+        width: 500,
+        height: 400,
+        focused: true,
+    };
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    let out = find(&tools, "computer__screenshot")
+        .call(json!({"window": "active"}), &ctx())
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        *backend.last_region_capture.lock().unwrap(),
+        Some(CaptureRect { x: 0, y: 0, width: 440, height: 370 })
+    );
+}
+
+#[tokio::test]
+async fn keyboard_toctou_guard_refuses_unexpected_terminal_switch_and_updates_cache() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // 1. None cached -> Terminal A live succeeds (because `risk()` already forced `ask_always` when None).
+    assert!(host.last_active_window().is_none());
+    let dec_unknown = find(&tools, "computer__type").risk(&json!({"text": "echo 1"}));
+    assert!(dec_unknown.always_ask);
+    let ok_from_none = find(&tools, "computer__type").call(json!({"text": "echo 1"}), &ctx()).await;
+    assert!(!ok_from_none.is_error, "None cached -> Terminal A should succeed: {}", ok_from_none.content);
+
+    // 2. Terminal A (0xdeadbeef) cached -> Terminal A (0xdeadbeef) live succeeds.
+    let ok_same_term = find(&tools, "computer__key").call(json!({"combo": "Return"}), &ctx()).await;
+    assert!(!ok_same_term.is_error, "Terminal A -> Terminal A should succeed: {}", ok_same_term.content);
+
+    // 3. Terminal A (0xdeadbeef) cached -> Terminal B (0x2222) live REFUSES before wtype.
+    backend.actions.lock().unwrap().clear();
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x2222".into(),
+        class: "kitty".into(),
+        title: "other-shell".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+        focused: true,
+    };
+    let refused_term_b = find(&tools, "computer__type").call(json!({"text": "whoami"}), &ctx()).await;
+    assert!(refused_term_b.is_error, "Terminal A -> Terminal B must refuse");
+    assert!(refused_term_b.content.contains("active window changed to terminal"), "{}", refused_term_b.content);
+    assert!(backend.actions.lock().unwrap().is_empty(), "wtype must not run on Terminal A -> B TOCTOU");
+    // Cache was updated to Terminal B so a retry immediately sees Terminal B.
+    assert_eq!(host.last_active_window().unwrap().address, "0x2222");
+
+    // 4. Firefox cached -> Alacritty live REFUSES both computer__type and computer__key before wtype,
+    //    and updates cache so retry immediately hits `always_ask = true`.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    assert!(!find(&tools, "computer__type").risk(&json!({"text": "hello"})).always_ask);
+
+    // Focus silently switches to Alacritty before call() runs.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x9999".into(),
+        class: "Alacritty".into(),
+        title: "bash".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    let refused_type = find(&tools, "computer__type").call(json!({"text": "rm -rf ~"}), &ctx()).await;
+    assert!(refused_type.is_error, "Firefox -> Alacritty must refuse computer__type");
+    assert!(refused_type.content.contains("active window changed to terminal"), "{}", refused_type.content);
+    assert!(backend.actions.lock().unwrap().is_empty());
+    // Retry immediately hits ask_always because record_window updated last_active_window.
+    assert!(find(&tools, "computer__type").risk(&json!({"text": "rm -rf ~"})).always_ask);
+
+    // Same TOCTOU check for computer__key (Firefox cached -> Alacritty live).
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x9999".into(),
+        class: "Alacritty".into(),
+        title: "bash".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    let refused_key = find(&tools, "computer__key").call(json!({"combo": "Return"}), &ctx()).await;
+    assert!(refused_key.is_error, "Firefox -> Alacritty must refuse computer__key");
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // 5. Firefox cached -> active_window = None live fails closed.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![MonitorInfo {
+            name: "Virtual-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: String::new(),
+        }],
+        active_window: None,
+        windows: vec![],
+    });
+    let refused_none = find(&tools, "computer__type").call(json!({"text": "hi"}), &ctx()).await;
+    assert!(refused_none.is_error, "Firefox cached -> None active_window must fail closed");
+    assert!(backend.actions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pointer_guard_blocks_visible_omakai_window_on_secondary_monitor_and_special_workspace() {
+    let backend = Arc::new(FakeBackend::default());
+    let firefox = WindowInfo {
+        address: "0x1111".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: true,
+    };
+    let omakai_mon2 = WindowInfo {
+        address: "0x2222".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "2".into(),
+        x: 1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: false,
+    };
+    let omakai_hidden_ws = WindowInfo {
+        address: "0x3333".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "9".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: false,
+    };
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![
+            MonitorInfo {
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                active_workspace: "1".into(),
+                special_workspace: String::new(),
+            },
+            MonitorInfo {
+                name: "DP-2".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                active_workspace: "2".into(),
+                special_workspace: String::new(),
+            },
+        ],
+        active_window: Some(firefox.clone()),
+        windows: vec![firefox.clone(), omakai_mon2, omakai_hidden_ws],
+    });
+
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // Clicking on secondary monitor DP-2 where Omakai chat is visibly displayed on ws "2" is REFUSED!
+    let click_mon2 = find(&tools, "computer__click")
+        .call(json!({"x": 500, "y": 500, "monitor": "DP-2"}), &ctx())
+        .await;
+    assert!(click_mon2.is_error, "visible Omakai window on DP-2 must refuse clicks");
+    assert_eq!(click_mon2.content, OWN_WINDOW_ERROR_MSG);
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // Clicking on DP-1 (Firefox on ws "1") is NOT blocked by hidden Omakai on ws "9".
+    let click_mon1 = find(&tools, "computer__click")
+        .call(json!({"x": 500, "y": 500, "monitor": "DP-1"}), &ctx())
+        .await;
+    assert!(!click_mon1.is_error, "hidden ws 9 Omakai must not block DP-1 Firefox: {}", click_mon1.content);
+
+    // Omakai window on a `special:*` workspace overlapping DP-1 MUST be refused!
+    backend.actions.lock().unwrap().clear();
+    let omakai_special = WindowInfo {
+        address: "0x4444".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "special:omakai".into(),
+        x: 200,
+        y: 100,
+        width: 800,
+        height: 600,
+        focused: false,
+    };
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![MonitorInfo {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: "special:omakai".into(),
+        }],
+        active_window: Some(firefox.clone()),
+        windows: vec![firefox, omakai_special],
+    });
+    // Normalized (300, 300) on 1920x1080 -> logical (576, 324), inside special:omakai (200..1000, 100..700).
+    let click_special = find(&tools, "computer__click")
+        .call(json!({"x": 300, "y": 300, "monitor": "DP-1"}), &ctx())
+        .await;
+    assert!(click_special.is_error, "special:* workspace Omakai window must refuse clicks");
+    assert_eq!(click_special.content, OWN_WINDOW_ERROR_MSG);
+    assert!(backend.actions.lock().unwrap().is_empty());
+}

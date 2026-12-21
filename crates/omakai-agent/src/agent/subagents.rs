@@ -216,7 +216,7 @@ fn report(tasks: &[String], outcomes: &[Outcome]) -> ToolOutput {
     // Untrusted text a sub-agent read may have shaped its answer, so the parent counts as
     // having read it too.
     let untrusted = outcomes.iter().any(|o| o.tainted);
-    ToolOutput { content: out, is_error: failed, untrusted }
+    ToolOutput { content: out, is_error: failed, untrusted, images: Vec::new() }
 }
 
 /// A sub-agent's event as the parent's client is shown it, or nothing. Its own text and

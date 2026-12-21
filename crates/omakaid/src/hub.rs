@@ -31,6 +31,14 @@ struct Inner {
     model_problem: Option<String>,
     loading: bool,
     artifacts_url: Option<String>,
+    computer: Option<Arc<omakai_computer::ComputerHost>>,
+}
+
+fn sync_computer_approval_pending(inner: &Inner) {
+    if let Some(computer) = &inner.computer {
+        let pending = !inner.pending.is_empty() || !inner.pending_secrets.is_empty();
+        computer.set_approval_pending(pending);
+    }
 }
 
 pub struct Hub {
@@ -65,7 +73,37 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if self.hub.lock().pending.remove(&self.id).is_some() {
+        let removed = {
+            let mut inner = self.hub.lock();
+            let removed = inner.pending.remove(&self.id).is_some();
+            if removed {
+                sync_computer_approval_pending(&inner);
+            }
+            removed
+        };
+        if removed {
+            self.hub.touch();
+        }
+    }
+}
+
+/// Removes a pending secret request even when `Hub::request_secret` is dropped mid-select.
+struct PendingSecretGuard<'a> {
+    hub: &'a Hub,
+    id: String,
+}
+
+impl Drop for PendingSecretGuard<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut inner = self.hub.lock();
+            let removed = inner.pending_secrets.remove(&self.id).is_some();
+            if removed {
+                sync_computer_approval_pending(&inner);
+            }
+            removed
+        };
+        if removed {
             self.hub.touch();
         }
     }
@@ -156,6 +194,14 @@ impl Hub {
         self.touch();
     }
 
+    /// Attach the native desktop computer host so pending approval and secret prompts
+    /// immediately lock out agent-initiated pointer and keyboard input.
+    pub fn attach_computer(&self, computer: Arc<omakai_computer::ComputerHost>) {
+        let mut inner = self.lock();
+        inner.computer = Some(computer);
+        sync_computer_approval_pending(&inner);
+    }
+
     /// Whether any turn or read-ahead prime is running.
     pub fn busy(&self) -> bool {
         self.active_work.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.lock().busy.is_empty()
@@ -201,7 +247,15 @@ impl Hub {
 
     /// Answer a pending approval. False when the id is unknown (already answered or timed out).
     pub fn resolve(&self, approval_id: &str, decision: Decision) -> bool {
-        let Some(pending) = self.lock().pending.remove(approval_id) else { return false };
+        let pending = {
+            let mut inner = self.lock();
+            let p = inner.pending.remove(approval_id);
+            if p.is_some() {
+                sync_computer_approval_pending(&inner);
+            }
+            p
+        };
+        let Some(pending) = pending else { return false };
         let _ = pending.answer.send(decision);
         self.touch();
         true
@@ -214,7 +268,15 @@ impl Hub {
 
     /// Answer a pending secret request. False when the id is unknown (already answered or timed out).
     pub fn resolve_secret(&self, request_id: &str, outcome: SecretOutcome) -> bool {
-        let Some(pending) = self.lock().pending_secrets.remove(request_id) else { return false };
+        let pending = {
+            let mut inner = self.lock();
+            let p = inner.pending_secrets.remove(request_id);
+            if p.is_some() {
+                sync_computer_approval_pending(&inner);
+            }
+            p
+        };
+        let Some(pending) = pending else { return false };
         let _ = pending.answer.send(outcome);
         self.touch();
         true
@@ -282,6 +344,7 @@ impl Approver for Hub {
             let mut inner = self.lock();
             let ch = inner.channel_sessions.contains(&approval.session);
             inner.pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
+            sync_computer_approval_pending(&inner);
             ch
         };
         let _cleanup = PendingGuard { hub: self, id: id.clone() };
@@ -329,7 +392,12 @@ impl SecretRequester for Hub {
     async fn request_secret(&self, request: SecretRequest, cancel: CancellationToken) -> SecretOutcome {
         let (answer, wait) = oneshot::channel();
         let id = request.id.clone();
-        self.lock().pending_secrets.insert(id.clone(), PendingSecret { request, answer });
+        {
+            let mut inner = self.lock();
+            inner.pending_secrets.insert(id.clone(), PendingSecret { request, answer });
+            sync_computer_approval_pending(&inner);
+        }
+        let _cleanup = PendingSecretGuard { hub: self, id: id.clone() };
         self.touch();
 
         // Give the user enough time to look up a credential in a password manager (at least 10 minutes, or no limit when timeout_secs = 0).
@@ -347,8 +415,7 @@ impl SecretRequester for Hub {
                 SecretOutcome::Cancelled
             }
         };
-        self.lock().pending_secrets.remove(&id);
-        self.touch();
+        drop(_cleanup);
         outcome
     }
 }
@@ -494,5 +561,46 @@ mod tests {
         assert!(!hub.resolve("a-desk", Decision::Allow), "a late yes finds nothing to allow");
         hub.end("desktop-s");
         assert!(!hub.busy());
+    }
+
+    #[tokio::test]
+    async fn pending_approvals_and_secrets_sync_computer_approval_lock() {
+        let mut cfg = Config::default();
+        cfg.approvals.notify = false;
+        cfg.computer.enabled = true;
+        let hub = Hub::new(&cfg);
+        let computer = omakai_computer::ComputerHost::new(&cfg);
+        hub.attach_computer(computer.clone());
+        assert!(!computer.is_approval_pending());
+
+        // Pending approval immediately locks ComputerHost until resolved.
+        let req_hub = hub.clone();
+        let req_task = tokio::spawn(async move { req_hub.request(approval("ap-lock", "s1")).await });
+        tokio::task::yield_now().await;
+        assert!(computer.is_approval_pending());
+        assert!(hub.resolve("ap-lock", Decision::Allow));
+        assert_eq!(req_task.await.unwrap(), Decision::Allow);
+        assert!(!computer.is_approval_pending());
+
+        // Pending secret request locks ComputerHost and unlocks even if the task is aborted mid-select.
+        let sec_hub = hub.clone();
+        let cancel = CancellationToken::new();
+        let sec_req = SecretRequest {
+            id: "sec-lock".into(),
+            session: "s1".into(),
+            name: "api_key".into(),
+            kind: "token".into(),
+            origin: None,
+            username: None,
+            env_var: None,
+            prompt: "Enter API key".into(),
+        };
+        let sec_task = tokio::spawn(async move { sec_hub.request_secret(sec_req, cancel).await });
+        tokio::task::yield_now().await;
+        assert!(computer.is_approval_pending());
+        sec_task.abort();
+        let _ = sec_task.await;
+        assert!(!computer.is_approval_pending());
+        assert!(!hub.has_pending_secret("sec-lock"));
     }
 }

@@ -5,7 +5,7 @@
 //! `Ask`, where a person reads the exact command before it runs. When in doubt a rule
 //! picks the stricter tier.
 
-use omakai_core::Risk;
+use omakai_core::{Risk, RiskDecision};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
@@ -551,6 +551,43 @@ pub fn full_update_risk(allowed: bool) -> Verdict {
             "blocked: the full Omarchy update is not allowed on this machine. Update the packages instead with              `sudo pacman -Syu` in the shell tool, or ask the user to run `omarchy update` in a terminal.              The user allows the full update with: omakai sudo setup --full-update",
         )
     }
+}
+
+/// Why a shell command must ALWAYS ask the person (never bypassed by `yolo`, `AllowSession`,
+/// or `auto` mode), or `None` for ordinary commands.
+///
+/// Any command naming Omakai's own CLI or config/state/runtime files (such as `omakai mode yolo`
+/// or `omakai approve ...`) could escalate approval mode or modify settings, so it must always
+/// be confirmed directly by the person.
+pub fn always_ask_reason(command: &str) -> Option<&'static str> {
+    if omakai_core::names_omakai(command) {
+        return Some(OWN_FILES);
+    }
+    None
+}
+
+/// Convert a shell [`Verdict`] into a [`RiskDecision`], promoting `Ask` commands that name
+/// Omakai's own CLI or config/state/runtime files to [`RiskDecision::ask_always`].
+pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
+    match verdict.risk {
+        Risk::ReadOnly => RiskDecision::read_only(command),
+        Risk::Deny => RiskDecision::deny(command, verdict.reason),
+        Risk::Ask => {
+            if always_ask_reason(command).is_some() {
+                RiskDecision::ask_always(command, verdict.reason)
+            } else if verdict.auto_judgeable {
+                RiskDecision::ask(command, verdict.reason)
+            } else {
+                RiskDecision::ask(command, verdict.reason).no_auto()
+            }
+        }
+    }
+}
+
+/// Classify a `bash -lc` command directly into a [`RiskDecision`], returning
+/// [`RiskDecision::ask_always`] for self-control/self-escalation commands.
+pub fn shell_risk_decision(command: &str) -> RiskDecision {
+    shell_verdict_decision(shell_risk(command), command)
 }
 
 /// Why a command is for the person and never for the decision model of `auto` mode, or
@@ -2028,6 +2065,40 @@ mod tests {
         assert!(window_deny_reason("s\\udo dmesg").is_some_and(|why| why.contains("shell tool")));
         for line in ["btop", "bash -lc 'git log'", "lazygit", "nvim notes.txt"] {
             assert_eq!(window_deny_reason(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn omakai_self_control_commands_always_ask_and_never_auto_judge() {
+        for cmd in [
+            "omakai resume",
+            "omakai stop",
+            "omakai mode yolo",
+            "omakai mode auto",
+            "omakai approve ap-123",
+            "omakai yolo on",
+            "bash -c 'omakai resume'",
+            r#"om"ak"ai resume"#,
+            r"om\akai approve ap-123",
+            "/usr/local/bin/omakai mode yolo",
+        ] {
+            let verdict = shell_risk(cmd);
+            assert_eq!(verdict.risk, Risk::Ask, "{cmd}");
+            assert!(!verdict.auto_judgeable, "must never be auto-judged: {cmd}");
+            assert!(always_ask_reason(cmd).is_some(), "must require always_ask: {cmd}");
+
+            let dec = shell_risk_decision(cmd);
+            assert_eq!(dec.risk, Risk::Ask, "{cmd}");
+            assert!(dec.always_ask, "shell_risk_decision must return ask_always for {cmd}");
+            assert!(!dec.auto_judgeable, "shell_risk_decision must disallow auto for {cmd}");
+        }
+
+        for ordinary in ["ls -la", "git status", "echo hello"] {
+            assert!(always_ask_reason(ordinary).is_none(), "{ordinary}");
+            let dec = shell_risk_decision(ordinary);
+            assert_eq!(dec.risk, Risk::Ask, "{ordinary}");
+            assert!(!dec.always_ask, "{ordinary}");
+            assert!(dec.auto_judgeable, "{ordinary}");
         }
     }
 }
