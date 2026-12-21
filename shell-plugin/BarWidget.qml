@@ -77,7 +77,7 @@ BarWidget {
   readonly property var desktopOverlay: status && status.desktop_overlay && typeof status.desktop_overlay === "object"
     ? status.desktop_overlay
     : null
-  readonly property bool desktopActing: Boolean(desktopOverlay && (desktopOverlay.active === true || desktopOverlay.mode === "acting" || desktopOverlay.mode === "glide" || desktopOverlay.mode === "click"))
+  readonly property bool desktopActing: Boolean(desktopOverlay && desktopOverlay.mode === "acting")
   property bool capsuleOpen: false
   property bool voiceListening: false
   property bool voiceStopping: false
@@ -517,7 +517,8 @@ BarWidget {
     if (desktopHalted || desktopOverlayItem.hasOverlay) return true
     for (var i = 0; i < approvals.length; i++) {
       var item = approvals[i]
-      if (item && String(item.tool || "").indexOf("computer__") === 0) return true
+      var isChannel = item && typeof item.channel === "string" && item.channel !== ""
+      if (item && !isChannel && String(item.tool || "").indexOf("computer__") === 0) return true
     }
     return false
   }
@@ -590,7 +591,7 @@ BarWidget {
     voiceOutDone = false
     voiceErrDone = false
     // Barge-in immediately if Omakai is currently thinking or acting on screen.
-    if (phase === "thinking" || asking || (desktopOverlay && desktopOverlay.active === true)) {
+    if (phase === "thinking" || asking || desktopActing) {
       stopEverything()
     }
     voiceCancelled = false

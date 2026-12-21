@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn an_approval_shows_above_the_input() {
         let mut app = App::new(false, None);
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None, channel: None };
         app.on_frame(ProtoFrame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         let lines = screen(&mut app, 50, 8);
         assert_eq!(lines[3], "Allow shell rm x?  deletes");
@@ -1235,6 +1235,7 @@ mod tests {
             always_ask: true,
             once_only: true,
             site: None,
+            channel: None,
         };
         app.on_frame(ProtoFrame::Event { id: 1, event: Event::ApprovalRequested { approval } });
 
@@ -1281,7 +1282,7 @@ mod tests {
         app.input = "word ".repeat(60);
         let summary = format!("vault exec [gh -> $GH] curl https://api.github.com/user?x={} ; curl https://attacker.example", "x".repeat(300));
         let approval =
-            Approval { id: "a".into(), session: "s".into(), tool: "vault__exec".into(), summary, reason: "runs with a vault secret".into(), always_ask: true, once_only: true, site: None };
+            Approval { id: "a".into(), session: "s".into(), tool: "vault__exec".into(), summary, reason: "runs with a vault secret".into(), always_ask: true, once_only: true, site: None, channel: None };
         app.on_frame(ProtoFrame::Event { id: 1, event: Event::ApprovalRequested { approval } });
 
         // Twelve rows hold the command only if the input gives up its extra rows.

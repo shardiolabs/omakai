@@ -240,22 +240,46 @@ impl Hub {
                 omakai_computer::OverlaySignal::Acting { x, y, from_x, from_y, label, app } => {
                     inner.overlay_seq = inner.overlay_seq.wrapping_add(1);
                     inner.overlay_expires_at = None;
+                    let (norm_x, norm_y, norm_from_x, norm_from_y, output) =
+                        if let Some((nx, ny, mon)) =
+                            inner.computer.as_ref().and_then(|c| c.normalize_logical_point(x, y))
+                        {
+                            let norm_from = from_x.zip(from_y).and_then(|(fx, fy)| {
+                                inner
+                                    .computer
+                                    .as_ref()
+                                    .and_then(|c| c.normalize_logical_point_on(fx, fy, &mon))
+                            });
+                            (
+                                nx,
+                                ny,
+                                norm_from.map(|p| p.0),
+                                norm_from.map(|p| p.1),
+                                (!mon.is_empty()).then_some(mon),
+                            )
+                        } else {
+                            (x, y, from_x, from_y, None)
+                        };
                     inner.desktop_overlay = Some(omakai_proto::DesktopOverlay {
                         mode: "acting".into(),
-                        x: Some(x),
-                        y: Some(y),
-                        from_x,
-                        from_y,
+                        x: Some(norm_x),
+                        y: Some(norm_y),
+                        from_x: norm_from_x,
+                        from_y: norm_from_y,
                         label: Some(label),
                         app,
                         approval_id: None,
+                        output,
                         markers: Vec::new(),
                         hide_for_capture: inner.overlay_capture_hide_depth > 0,
                     });
                 }
-                omakai_computer::OverlaySignal::ShowMe { markers, label, clear_after_secs } => {
+                omakai_computer::OverlaySignal::ShowMe { markers, label, clear_after_secs, monitor } => {
                     inner.overlay_seq = inner.overlay_seq.wrapping_add(1);
                     let seq = inner.overlay_seq;
+                    let output = monitor
+                        .filter(|m| !m.is_empty())
+                        .or_else(|| markers.iter().find_map(|m| m.monitor.clone().filter(|s| !s.is_empty())));
                     let proto_markers: Vec<omakai_proto::OverlayMarker> = markers
                         .into_iter()
                         .take(6)
@@ -271,6 +295,7 @@ impl Hub {
                         mode: "show_me".into(),
                         markers: proto_markers,
                         label: label.or_else(|| Some("Show me: follow numbered rings".into())),
+                        output,
                         hide_for_capture: inner.overlay_capture_hide_depth > 0,
                         ..Default::default()
                     });
@@ -558,7 +583,10 @@ impl Hub {
     /// no watcher is running, the toast still fires so approvals are never silently missed.
     fn should_notify_approval(&self, approval: &Approval) -> bool {
         let overlay_watcher_active = self.computer_enabled && self.changed.receiver_count() > 0;
-        self.notify && !(overlay_watcher_active && approval.tool.starts_with("computer__"))
+        self.notify
+            && !(overlay_watcher_active
+                && approval.channel.is_none()
+                && approval.tool.starts_with("computer__"))
     }
 
     pub async fn status(&self, models: &dyn ModelManager) -> Status {
@@ -625,7 +653,7 @@ impl Approver for Hub {
         Hub::approval_mode(self)
     }
 
-    async fn request(&self, approval: Approval) -> Decision {
+    async fn request(&self, mut approval: Approval) -> Decision {
         if self.yolo() && !approval.always_ask {
             return Decision::Allow; // turned on while this one was on its way
         }
@@ -633,10 +661,12 @@ impl Approver for Hub {
         let id = approval.id.clone();
         let is_channel = {
             let mut inner = self.lock();
-            let ch = inner.channel_sessions.contains_key(&approval.session);
+            let ch = inner.channel_sessions.get(&approval.session).cloned();
+            let is_ch = ch.is_some();
+            approval.channel = ch;
             inner.pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
             sync_computer_approval_pending(&inner);
-            ch
+            is_ch
         };
         let _cleanup = PendingGuard { hub: self, id: id.clone() };
         self.touch();
@@ -723,19 +753,21 @@ impl omakai_computer::OverlaySink for HubOverlaySink {
     }
 }
 
-/// Extract normalized `(x, y)` coordinates for a pending `computer__*` approval summary so the
-/// full-screen Quickshell overlay can anchor the approval popover right beside the target.
+/// Extract normalized `0..=1000` `(x, y)` coordinates and optional compositor output name for a
+/// pending `computer__*` approval summary so the full-screen Quickshell overlay can anchor the
+/// approval popover right beside the target on the matching monitor.
 fn extract_approval_coords(
     summary: &str,
     computer: Option<&omakai_computer::ComputerHost>,
-) -> Option<(f64, f64)> {
-    // 1. Check `ref#<id>` first against the cached AT-SPI2 snapshot.
+) -> Option<(f64, f64, Option<String>)> {
+    // 1. Check `ref#<id>` first against the cached AT-SPI2 snapshot (already normalized 0..=1000
+    //    center coordinates plus monitor/output name).
     if let Some(rest) = summary.split("ref#").nth(1) {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(ref_id) = digits.parse::<u32>()
-            && let Some(coords) = computer.and_then(|c| c.cached_ref_coords(ref_id))
+            && let Some((cx, cy, mon)) = computer.and_then(|c| c.cached_ref_coords(ref_id))
         {
-            return Some(coords);
+            return Some((cx, cy, (!mon.is_empty()).then_some(mon)));
         }
     }
     // 2. Fall back to explicit normalized `(<x>, <y>)` pairs (e.g. `computer click (500, 420)`).
@@ -749,7 +781,8 @@ fn extract_approval_coords(
             && (0.0..=1000.0).contains(&x)
             && (0.0..=1000.0).contains(&y)
         {
-            return Some((x, y));
+            let output = computer.and_then(|c| c.focused_monitor_name());
+            return Some((x, y, output));
         }
         search = &after[close + 1..];
     }
@@ -799,21 +832,37 @@ fn compute_desktop_overlay(
     }
 
     if !inner.pending.is_empty() || !inner.pending_secrets.is_empty() {
-        if let Some(first) = inner.pending.values().next()
-            && first.approval.tool.starts_with("computer__")
-        {
+        // Only desktop-owned `computer__*` approvals drive the desktop approval overlay;
+        // remote channel approvals (WhatsApp / Telegram) stay on their channel.
+        if let Some(first) = inner.pending.values().find(|p| {
+            p.approval.tool.starts_with("computer__")
+                && !inner.channel_sessions.contains_key(&p.approval.session)
+        }) {
             let approval = &first.approval;
-            let coords = extract_approval_coords(&approval.summary, inner.computer.as_deref())
-                .or_else(|| active_overlay.and_then(|o| o.x.zip(o.y)));
+            let (x, y, output) = match extract_approval_coords(&approval.summary, inner.computer.as_deref()) {
+                Some((cx, cy, out)) => (
+                    Some(cx),
+                    Some(cy),
+                    out.or_else(|| active_overlay.and_then(|o| o.output.clone())),
+                ),
+                None => (
+                    active_overlay.and_then(|o| o.x),
+                    active_overlay.and_then(|o| o.y),
+                    active_overlay
+                        .and_then(|o| o.output.clone())
+                        .or_else(|| inner.computer.as_ref().and_then(|c| c.focused_monitor_name())),
+                ),
+            };
             return Some(omakai_proto::DesktopOverlay {
                 mode: "approval".into(),
-                x: coords.map(|c| c.0),
-                y: coords.map(|c| c.1),
+                x,
+                y,
                 from_x: None,
                 from_y: None,
                 label: Some(approval.summary.clone()),
                 app: inner.computer.as_ref().and_then(|c| c.last_window_label()),
                 approval_id: Some(approval.id.clone()),
+                output,
                 markers: Vec::new(),
                 hide_for_capture: false,
             });
@@ -913,6 +962,7 @@ mod tests {
             always_ask: true,
             once_only: false,
             site: None,
+            channel: None,
         }
     }
 
@@ -1085,7 +1135,9 @@ mod tests {
                     summary: "computer click (512, 340) [left] in chromium".into(),
                     reason: "injects a real mouse click".into(),
                     always_ask: false,
+                    once_only: false,
                     site: None,
+                    channel: None,
                 })
                 .await
         });
@@ -1121,6 +1173,7 @@ mod tests {
                 y: 150.0,
                 width: Some(62.5),
                 height: Some(50.0),
+                monitor: Some("DP-1".into()),
             },
             omakai_computer::OverlayMarkerSpec {
                 index: 2,
@@ -1128,18 +1181,21 @@ mod tests {
                 y: 420.0,
                 width: None,
                 height: None,
+                monitor: Some("DP-1".into()),
             },
         ];
 
-        // 1. ShowMe populates Status.desktop_overlay with mode == "show_me" and numbered markers.
+        // 1. ShowMe populates Status.desktop_overlay with mode == "show_me", output, and numbered markers.
         hub.apply_overlay_signal(omakai_computer::OverlaySignal::ShowMe {
             markers: sample_markers.clone(),
             label: None,
             clear_after_secs: 15,
+            monitor: Some("DP-1".into()),
         });
         let ov = hub.status(&models).await.desktop_overlay.expect("show_me overlay");
         assert_eq!(ov.mode, "show_me");
         assert_eq!(ov.label.as_deref(), Some("Show me: follow numbered rings"));
+        assert_eq!(ov.output.as_deref(), Some("DP-1"));
         assert_eq!(ov.markers.len(), 2);
         assert_eq!(ov.markers[0].index, 1);
         assert_eq!(ov.markers[0].width, Some(62.5));
@@ -1181,7 +1237,9 @@ mod tests {
                     summary: "computer click (200, 300) [left]".into(),
                     reason: "click".into(),
                     always_ask: false,
+                    once_only: false,
                     site: None,
+                    channel: None,
                 })
                 .await
         });
@@ -1243,6 +1301,7 @@ mod tests {
             markers: sample_markers.clone(),
             label: None,
             clear_after_secs: 5,
+            monitor: Some("DP-1".into()),
         });
         tokio::time::advance(Duration::from_secs(3)).await;
         hub.apply_overlay_signal(omakai_computer::OverlaySignal::ShowMe {
@@ -1252,15 +1311,18 @@ mod tests {
                 y: 250.0,
                 width: None,
                 height: None,
+                monitor: Some("HDMI-A-1".into()),
             }],
             label: None,
             clear_after_secs: 20,
+            monitor: None,
         });
-        // Past the first 5s timer, the newer 20s overlay must still be active.
+        // Past the first 5s timer, the newer 20s overlay must still be active and inherit marker.monitor as output.
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         let still_active = hub.status(&models).await.desktop_overlay.expect("newer show_me still active");
         assert_eq!(still_active.mode, "show_me");
+        assert_eq!(still_active.output.as_deref(), Some("HDMI-A-1"));
         assert_eq!(still_active.markers.len(), 1);
         assert_eq!(still_active.markers[0].x, 750.0);
 
@@ -1280,7 +1342,9 @@ mod tests {
             summary: "computer click (500, 400) [left]".into(),
             reason: "click".into(),
             always_ask: false,
+            once_only: false,
             site: None,
+            channel: None,
         };
         let shell_approval = approval("ap-shell", "s1");
 
@@ -1443,5 +1507,217 @@ mod tests {
         hub.end("tg-s");
         hub.end("wa-s");
         hub.end("desk-s");
+    }
+
+    #[tokio::test]
+    async fn ref_approval_coords_use_normalized_center_and_output_not_raw_pixels() {
+        use omakai_computer::{
+            A11yBackend, A11yElement, A11ySnapshot, AbsPoint, CaptureRect, CapturedScreen,
+            ComputerBackend, DesktopState, KeyCombo, MonitorInfo, MouseButton, OverlayRect,
+            StopToken, WindowInfo,
+        };
+        use omakai_core::{ToolCtx, ToolProvider};
+
+        struct MultiMonBackend;
+        #[async_trait]
+        impl ComputerBackend for MultiMonBackend {
+            async fn own_overlay_rects(&self) -> anyhow::Result<Vec<OverlayRect>> {
+                Ok(vec![])
+            }
+            async fn desktop_state(&self) -> anyhow::Result<DesktopState> {
+                let win = WindowInfo {
+                    address: "0xabc123".into(),
+                    class: "Firefox".into(),
+                    title: "Settings".into(),
+                    workspace: "2".into(),
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    focused: true,
+                };
+                Ok(DesktopState {
+                    monitors: vec![
+                        MonitorInfo {
+                            name: "DP-1".into(),
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                            scale: 1.0,
+                            transform: 0,
+                            focused: false,
+                            active_workspace: "1".into(),
+                            special_workspace: String::new(),
+                        },
+                        MonitorInfo {
+                            name: "DP-2".into(),
+                            x: 1920,
+                            y: 0,
+                            width: 2560,
+                            height: 1440,
+                            scale: 1.0,
+                            transform: 0,
+                            focused: true,
+                            active_workspace: "2".into(),
+                            special_workspace: String::new(),
+                        },
+                    ],
+                    active_window: Some(win.clone()),
+                    windows: vec![win],
+                })
+            }
+            async fn capture_jpeg(&self, _: Option<&str>, _: u32, _: u8) -> anyhow::Result<CapturedScreen> {
+                anyhow::bail!("unused")
+            }
+            async fn capture_region_jpeg(&self, _: CaptureRect, _: u32, _: u8) -> anyhow::Result<CapturedScreen> {
+                anyhow::bail!("unused")
+            }
+            async fn focus_window(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn pointer_move(&self, _: AbsPoint, _: (f64, f64), _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn pointer_click(&self, _: AbsPoint, _: (f64, f64), _: MouseButton, _: bool, _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn pointer_drag(&self, _: AbsPoint, _: AbsPoint, _: (f64, f64), _: MouseButton, _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn pointer_scroll(&self, _: AbsPoint, _: (f64, f64), _: f64, _: f64, _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _: &str, _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn send_key(&self, _: &KeyCombo, _: StopToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FakeA11y;
+        #[async_trait]
+        impl A11yBackend for FakeA11y {
+            async fn snapshot(&self, active_window: Option<&WindowInfo>) -> anyhow::Result<A11ySnapshot> {
+                let addr = active_window.map(|w| w.address.clone()).unwrap_or_default();
+                Ok(A11ySnapshot {
+                    window_address: addr.clone(),
+                    app_name: "Firefox".into(),
+                    truncated: false,
+                    note: None,
+                    coords_normalized: true,
+                    elements: vec![A11yElement {
+                        r#ref: 1,
+                        role: "push button".into(),
+                        label: "Save".into(),
+                        // Placed on second monitor DP-2 (x=1920..4480, y=0..1440):
+                        // center = (1920 + 640 + 64, 360 + 36) = (2624, 396) in raw logical pixels,
+                        // which normalizes on DP-2 to (704/2560*1000 = 275.0, 396/1440*1000 = 275.0).
+                        x: 2560.0,
+                        y: 360.0,
+                        width: 128.0,
+                        height: 72.0,
+                        window_address: addr,
+                    }],
+                })
+            }
+        }
+
+        let cfg = omakai_core::config::ComputerConfig { enabled: true, ..Default::default() };
+        let computer = omakai_computer::ComputerHost::with_backend(cfg, Arc::new(MultiMonBackend));
+        computer.with_a11y_backend(Arc::new(FakeA11y));
+
+        // Populate cached snapshot and multi-monitor layout via computer__snapshot.
+        let tools = computer.clone().tools().await;
+        let snap_tool = tools.into_iter().find(|t| t.spec().name == "computer__snapshot").unwrap();
+        let ctx = ToolCtx::new("s1", std::env::temp_dir(), CancellationToken::new());
+        assert!(!snap_tool.call(serde_json::json!({}), &ctx).await.is_error);
+
+        let hub = hub(60, 0);
+        let models = Models(std::sync::atomic::AtomicBool::new(true));
+        hub.attach_computer(computer);
+
+        // 1. Desktop ref#1 approval produces normalized 0..=1000 center coords + DP-2 output (never raw x=2624!).
+        let h_req = hub.clone();
+        let ask = tokio::spawn(async move {
+            h_req
+                .request(Approval {
+                    id: "ap-ref".into(),
+                    session: "s1".into(),
+                    tool: "computer__click".into(),
+                    summary: "computer click ref#1 (push button \"Save\") [left] in Firefox".into(),
+                    reason: "click".into(),
+                    always_ask: false,
+                    once_only: false,
+                    site: None,
+                    channel: None,
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let st = hub.status(&models).await;
+        assert_eq!(st.pending_approvals.len(), 1);
+        assert_eq!(st.pending_approvals[0].channel, None);
+        let ov = st.desktop_overlay.expect("ref approval overlay");
+        assert_eq!(ov.mode, "approval");
+        assert_eq!(ov.output.as_deref(), Some("DP-2"));
+        let x = ov.x.expect("x");
+        let y = ov.y.expect("y");
+        assert!((0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y), "must be normalized 0..=1000, got ({x}, {y})");
+        assert!((x - 275.0).abs() < 0.01, "expected x=275.0, got {x}");
+        assert!((y - 275.0).abs() < 0.01, "expected y=275.0, got {y}");
+        assert!(hub.resolve("ap-ref", Decision::Deny));
+        assert_eq!(ask.await.unwrap(), Decision::Deny);
+
+        // 2. Acting signal on DP-2 normalizes logical pixels into 0..=1000 and populates output = DP-2.
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::Acting {
+            x: 1920.0 + 1280.0,
+            y: 720.0,
+            from_x: Some(1920.0 + 640.0),
+            from_y: Some(360.0),
+            label: "Click Save".into(),
+            app: Some("Firefox".into()),
+        });
+        let acting = hub.status(&models).await.desktop_overlay.expect("acting overlay");
+        assert_eq!(acting.mode, "acting");
+        assert_eq!(acting.output.as_deref(), Some("DP-2"));
+        assert!((acting.x.unwrap() - 500.0).abs() < 0.01);
+        assert!((acting.y.unwrap() - 500.0).abs() < 0.01);
+        assert!((acting.from_x.unwrap() - 250.0).abs() < 0.01);
+        assert!((acting.from_y.unwrap() - 250.0).abs() < 0.01);
+        hub.apply_overlay_signal(omakai_computer::OverlaySignal::Clear);
+
+        // 3. Remote channel computer__* approval carries `channel = Some("telegram")` and does NOT
+        //    drive the desktop approval overlay.
+        assert!(hub.begin_channel("tg-s", "telegram"));
+        let h_chan = hub.clone();
+        let chan_ask = tokio::spawn(async move {
+            h_chan
+                .request(Approval {
+                    id: "ap-tg-comp".into(),
+                    session: "tg-s".into(),
+                    tool: "computer__click".into(),
+                    summary: "computer click (500, 500) [left]".into(),
+                    reason: "click".into(),
+                    always_ask: true,
+                    once_only: false,
+                    site: None,
+                    channel: None,
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let chan_st = hub.status(&models).await;
+        assert_eq!(chan_st.pending_approvals.len(), 1);
+        assert_eq!(chan_st.pending_approvals[0].channel.as_deref(), Some("telegram"));
+        assert!(
+            chan_st.desktop_overlay.is_none(),
+            "remote channel approval must not pop up desktop approval overlay: {:?}",
+            chan_st.desktop_overlay
+        );
+        assert!(hub.resolve("ap-tg-comp", Decision::Deny));
+        assert_eq!(chan_ask.await.unwrap(), Decision::Deny);
+        hub.end("tg-s");
     }
 }

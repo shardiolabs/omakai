@@ -61,7 +61,7 @@ impl Fake {
         let sysbin = dir.path().join("sysbin");
         for tool in [
             "sh", "bash", "sleep", "touch", "cat", "echo", "true", "false", "rm", "cp", "mv", "mkdir", "git", "env",
-            "printf", "grep", "sed", "awk", "stty", "head", "tail", "cut", "tr", "wc", "sort",
+            "printf", "grep", "sed", "awk", "stty", "head", "tail", "cut", "tr", "wc", "sort", "ls",
         ] {
             if let Some(real) = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()) {
                 let _ = std::os::unix::fs::symlink(real, sysbin.join(tool));
@@ -210,6 +210,7 @@ fn approval() -> Approval {
         always_ask: false,
         once_only: false,
         site: None,
+        channel: None,
     }
 }
 
@@ -2822,4 +2823,114 @@ fi"#,
     let tmp_dir = fake.dir.path().join("run/tmp");
     let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
     assert!(remaining.is_empty(), "expected temp WAV cleanup after SIGTERM, found: {remaining:?}");
+}
+
+#[test]
+fn voice_async_poll_waits_past_in_progress_json_until_text_arrives() {
+    let fake = Fake::down();
+    let count_file = fake.dir.path().join("read-count");
+
+    fake.stub(
+        "pw-record",
+        r#"wav=""
+for arg in "$@"; do wav="$arg"; done
+printf 'RIFF\0\0\0\0WAVEfmt ' > "$wav"
+"#,
+    );
+    fake.stub(
+        "superwhisper",
+        &format!(
+            r#"if [ "$1" = "transcribe" ] && [ -s "$2" ]; then
+  printf '{{"ok":true,"session_id":9}}\n'
+elif [ "$1" = "read" ]; then
+  n=0
+  [ -f "{0}" ] && n=$(cat "{0}")
+  n=$((n + 1))
+  printf '%s' "$n" > "{0}"
+  if [ "$n" -eq 1 ]; then
+    printf '{{"session_id":9,"status":"processing","text":null}}\n'
+  elif [ "$n" -eq 2 ]; then
+    printf '{{"session_id":9}}\n'
+  else
+    printf '{{"session_id":9,"text":"  ready after polling  "}}\n'
+  fi
+else
+  exit 1
+fi"#,
+            count_file.display()
+        ),
+    );
+
+    let run = fake.run(&["voice", "--json"]);
+    assert_eq!(run.code, 0, "stderr={}", run.stderr);
+    assert_eq!(run.stdout.trim(), r#"{"transcript":"ready after polling"}"#);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "3");
+}
+
+#[test]
+fn voice_sigterm_during_stt_cancels_immediately_kills_child_and_cleans_wav() {
+    let fake = Fake::down();
+    let stt_ready = fake.dir.path().join("stt-ready");
+    let stt_pid_file = fake.dir.path().join("stt-pid");
+
+    fake.stub(
+        "pw-record",
+        r#"wav=""
+for arg in "$@"; do wav="$arg"; done
+printf 'RIFF\0\0\0\0WAVEfmt ' > "$wav"
+"#,
+    );
+    // Stub `superwhisper` that sleeps for 30s so a swallowed SIGTERM would hang for 30s.
+    fake.stub(
+        "superwhisper",
+        &format!(
+            r#"printf '%s\n' "$$" > "{0}"
+printf 'ready\n' > "{1}"
+exec sleep 30
+"#,
+            stt_pid_file.display(),
+            stt_ready.display()
+        ),
+    );
+
+    let child = fake
+        .command(&["voice", "--max-secs", "30", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until `superwhisper` is running.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stt_ready.exists() {
+        assert!(std::time::Instant::now() < deadline, "stub superwhisper never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let sent_at = std::time::Instant::now();
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM during STT");
+
+    let run = Run::from(child.wait_with_output().unwrap());
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "SIGTERM during STT must cancel immediately, took {elapsed:?}"
+    );
+    assert_ne!(run.code, 0, "expected non-zero exit when cancelled during STT");
+    assert!(run.stderr.contains("cancelled"), "stderr={}", run.stderr);
+
+    // Spawned `superwhisper` child must be dead (not left running for 30s).
+    let stt_pid = std::fs::read_to_string(&stt_pid_file).unwrap().trim().to_string();
+    let alive = Command::new("kill").args(["-0", &stt_pid]).status().unwrap().success();
+    assert!(!alive, "expected superwhisper child pid {stt_pid} to be killed on cancel");
+
+    // Temp 0600 WAV file must be removed on unwind.
+    let tmp_dir = fake.dir.path().join("run/tmp");
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
+    assert!(remaining.is_empty(), "expected temp WAV cleanup after STT cancel, found: {remaining:?}");
 }

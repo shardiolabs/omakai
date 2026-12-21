@@ -76,32 +76,41 @@ Scope {
     && secretRequests.length === 0
     && rawMarkers.length > 0
 
-  readonly property bool hasOverlay: Boolean(
-    overlay && (
-      overlay.active === true
-      || hasPointerCoords
-      || rawMarkers.length > 0
-      || (typeof overlay.label === "string" && overlay.label !== "")
-      || (typeof overlay.mode === "string" && overlay.mode !== "" && overlay.mode !== "idle")
-    )
-  )
-  readonly property bool pointerActing: Boolean(
-    overlay && (overlay.active === true || overlay.mode === "acting" || overlay.mode === "glide" || overlay.mode === "click")
-  )
-  readonly property bool isActing: phase === "thinking"
-    || asking
-    || pointerActing
-
-  readonly property var currentApproval: approvals && approvals.length > 0 ? approvals[0] : null
+  readonly property var desktopApprovals: {
+    if (!(approvals instanceof Array)) return []
+    var list = []
+    for (var i = 0; i < approvals.length; i++) {
+      var item = approvals[i]
+      if (!item) continue
+      var isChannel = typeof item.channel === "string" && item.channel !== ""
+      var isComputer = typeof item.tool === "string" && item.tool.indexOf("computer__") === 0
+      if (!isChannel && isComputer) list.push(item)
+    }
+    return list
+  }
+  readonly property var currentApproval: desktopApprovals.length > 0 ? desktopApprovals[0] : null
   readonly property bool hasApproval: currentApproval !== null
   readonly property bool hasPointerApproval: hasApproval && hasPointerCoords
 
-  readonly property bool canStop: phase === "thinking"
-    || phase === "waiting_approval"
-    || asking
-    || isActing
+  readonly property bool hasOverlay: Boolean(
+    overlay && (
+      overlay.mode === "acting"
+      || overlay.mode === "approval"
+      || overlay.mode === "show_me"
+      || overlay.mode === "paused"
+    )
+  )
+  readonly property bool pointerActing: Boolean(overlay && overlay.mode === "acting")
+  // Gate acting strictly on actual desktop/computer activity — never light up
+  // the desktop aura for unrelated background triggers, channel turns, or plain chat.
+  readonly property bool isActing: pointerActing
+
+  readonly property bool canStop: pointerActing
+    || hasApproval
     || voiceListening
     || voiceTranscribing
+    || asking
+    || (capsuleOpen && phase === "thinking")
   readonly property bool showStatusText: voiceListening
     || voiceTranscribing
     || voiceError !== ""
@@ -111,9 +120,8 @@ Scope {
 
   readonly property string visualState: desktopPaused ? "paused"
     : pointerActing ? "acting"
-    : (hasApproval || phase === "waiting_approval") ? "approval"
+    : hasApproval ? "approval"
     : showMarkers ? "showme"
-    : (isActing || hasOverlay) ? "acting"
     : "idle"
   readonly property bool hasGlideTrail: visualState === "acting" && hasPointerCoords && hasFromCoords
 
@@ -127,9 +135,7 @@ Scope {
     : visualState === "showme" ? accentShowMe
     : accentActing
 
-  readonly property int pointerGlideMs: overlay && typeof overlay.duration_ms === "number" && isFinite(overlay.duration_ms)
-    ? Math.max(0, Math.min(1200, Math.round(overlay.duration_ms)))
-    : 160
+  readonly property int pointerGlideMs: 160
 
   property bool inputFocused: false
   property bool askedFromCapsule: false
@@ -214,7 +220,7 @@ Scope {
   function approvalAllowsAlways(item) {
     if (!item) return false
     if (item.site) return true
-    if (item.tool && String(item.tool).indexOf("computer__") === 0) return true
+    if (typeof item.once_only === "boolean") return !item.once_only
     return !item.always_ask
   }
 
@@ -287,7 +293,10 @@ Scope {
 
     visible: !overlayRoot.hideForCapture
       && overlayRoot.overlayAllowed
-      && (overlayRoot.hasOverlay || overlayRoot.isActing || overlayRoot.hasPointerApproval || overlayRoot.desktopPaused)
+      && (overlayRoot.visualState === "acting"
+        || overlayRoot.visualState === "approval"
+        || overlayRoot.visualState === "showme"
+        || overlayRoot.visualState === "paused")
 
     anchors {
       top: true
@@ -409,18 +418,12 @@ Scope {
 
         readonly property real normX: modelData && typeof modelData.x === "number" && isFinite(modelData.x) ? modelData.x : 0
         readonly property real normY: modelData && typeof modelData.y === "number" && isFinite(modelData.y) ? modelData.y : 0
-        readonly property real normW: modelData && typeof modelData.width === "number" && isFinite(modelData.width)
-          ? modelData.width
-          : (modelData && typeof modelData.w === "number" && isFinite(modelData.w) ? modelData.w : 0)
-        readonly property real normH: modelData && typeof modelData.height === "number" && isFinite(modelData.height)
-          ? modelData.height
-          : (modelData && typeof modelData.h === "number" && isFinite(modelData.h) ? modelData.h : 0)
+        readonly property real normW: modelData && typeof modelData.width === "number" && isFinite(modelData.width) ? modelData.width : 0
+        readonly property real normH: modelData && typeof modelData.height === "number" && isFinite(modelData.height) ? modelData.height : 0
         readonly property bool isBox: normW > 0 && normH > 0
         readonly property string badgeText: modelData && modelData.index !== undefined && modelData.index !== null
           ? String(modelData.index)
-          : (modelData && modelData.number !== undefined && modelData.number !== null
-            ? String(modelData.number)
-            : String(index + 1))
+          : String(index + 1)
 
         width: isBox ? Math.max(28, (normW / 1000.0) * visualLayer.width + 8) : 44
         height: isBox ? Math.max(28, (normH / 1000.0) * visualLayer.height + 8) : 44
@@ -461,7 +464,7 @@ Scope {
     Item {
       id: pointerGroup
       visible: overlayRoot.hasPointerCoords
-        && !(overlayRoot.overlay && overlayRoot.overlay.show_pointer === false)
+        && (overlayRoot.pointerActing || overlayRoot.hasPointerApproval || overlayRoot.desktopPaused)
       width: 1
       height: 1
       x: overlayRoot.hasPointerCoords
@@ -657,13 +660,13 @@ Scope {
         if (!overlayRoot.hasApproval) return
         var id = String(overlayRoot.currentApproval.id || "")
         if (id === "") return
-        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Y) {
           overlayRoot.approve(id, "allow")
           event.accepted = true
         } else if (event.key === Qt.Key_A && approvalCard.allowsAlways) {
           overlayRoot.approve(id, "always")
           event.accepted = true
-        } else if (event.key === Qt.Key_Escape) {
+        } else if (event.key === Qt.Key_Escape || event.key === Qt.Key_N) {
           overlayRoot.approve(id, "deny")
           event.accepted = true
         }
@@ -710,9 +713,9 @@ Scope {
             }
 
             PlainText {
-              visible: overlayRoot.approvals.length > 1
+              visible: overlayRoot.desktopApprovals.length > 1
               anchors.verticalCenter: parent.verticalCenter
-              text: "1/" + String(overlayRoot.approvals.length)
+              text: "1/" + String(overlayRoot.desktopApprovals.length)
               color: "#8b949e"
               font.family: "monospace"
               font.pixelSize: 10
@@ -848,8 +851,8 @@ Scope {
         PlainText {
           width: parent.width
           text: approvalCard.allowsAlways
-            ? "Return: Allow · A: Always · Esc: Deny"
-            : "Return: Allow · Esc: Deny"
+            ? "Y / Return: Allow · A: Always · N / Esc: Deny"
+            : "Y / Return: Allow · N / Esc: Deny"
           color: "#6e7a8a"
           font.family: "monospace"
           font.pixelSize: 10
@@ -870,8 +873,6 @@ Scope {
         || overlayRoot.voiceListening
         || overlayRoot.voiceTranscribing
         || overlayRoot.voiceError !== ""
-        || overlayRoot.phase === "thinking"
-        || overlayRoot.phase === "waiting_approval"
         || overlayRoot.desktopPaused
         || overlayRoot.hasOverlay
         || overlayRoot.hasApproval)
@@ -899,11 +900,11 @@ Scope {
         ? WlrKeyboardFocus.OnDemand
         : WlrKeyboardFocus.None)
 
-    // While acting, expose ONLY the Stop button so virtual clicks can never hit
-    // the mode pill or text input.
+    // While acting, expose ONLY the Mic (voice barge-in) and Stop buttons so virtual
+    // clicks can never hit the mode pill or text input, while barge-in stays clickable.
     mask: Region {
       item: (overlayRoot.visualState === "acting" || overlayRoot.pointerActing)
-        ? (stopButton.visible ? stopButton : null)
+        ? actingControls
         : dockContainer
     }
 
@@ -1202,109 +1203,117 @@ Scope {
             }
           }
 
-          // Push-to-talk microphone button (between mode pill and Stop/Resume).
-          Rectangle {
-            id: micButton
+          // Grouped Mic + Stop controls so both stay inside the Wayland input mask
+          // while acting (enabling voice barge-in and emergency stop).
+          Row {
+            id: actingControls
             anchors.verticalCenter: parent.verticalCenter
-            width: 32
-            height: 32
-            radius: 16
-            color: overlayRoot.voiceListening
-              ? "#10B981"
-              : overlayRoot.voiceTranscribing
-                ? Qt.rgba(16 / 255, 185 / 255, 129 / 255, 0.22)
-                : micMouse.containsMouse
-                  ? Qt.rgba(1, 1, 1, 0.13)
-                  : Qt.rgba(1, 1, 1, 0.06)
-            border.width: 1
-            border.color: overlayRoot.voiceListening
-              ? "#6ee7b7"
-              : overlayRoot.voiceTranscribing
-                ? Qt.rgba(52 / 255, 211 / 255, 153 / 255, 0.55)
-                : Qt.rgba(1, 1, 1, 0.16)
+            spacing: 6
 
-            // Soft emerald halo ring while listening.
+            // Push-to-talk microphone button (between mode pill and Stop/Resume).
             Rectangle {
-              id: micHalo
-              visible: overlayRoot.voiceListening
-              anchors.centerIn: parent
-              width: 38
-              height: 38
-              radius: 19
-              color: "transparent"
-              border.width: 2
-              border.color: Qt.rgba(16 / 255, 185 / 255, 129 / 255, 0.55)
+              id: micButton
+              anchors.verticalCenter: parent.verticalCenter
+              width: 32
+              height: 32
+              radius: 16
+              color: overlayRoot.voiceListening
+                ? "#10B981"
+                : overlayRoot.voiceTranscribing
+                  ? Qt.rgba(16 / 255, 185 / 255, 129 / 255, 0.22)
+                  : micMouse.containsMouse
+                    ? Qt.rgba(1, 1, 1, 0.13)
+                    : Qt.rgba(1, 1, 1, 0.06)
+              border.width: 1
+              border.color: overlayRoot.voiceListening
+                ? "#6ee7b7"
+                : overlayRoot.voiceTranscribing
+                  ? Qt.rgba(52 / 255, 211 / 255, 153 / 255, 0.55)
+                  : Qt.rgba(1, 1, 1, 0.16)
 
-              SequentialAnimation {
-                running: overlayRoot.voiceListening
-                loops: Animation.Infinite
-                alwaysRunToEnd: true
+              // Soft emerald halo ring while listening.
+              Rectangle {
+                id: micHalo
+                visible: overlayRoot.voiceListening
+                anchors.centerIn: parent
+                width: 38
+                height: 38
+                radius: 19
+                color: "transparent"
+                border.width: 2
+                border.color: Qt.rgba(16 / 255, 185 / 255, 129 / 255, 0.55)
 
-                ParallelAnimation {
-                  NumberAnimation { target: micHalo; property: "scale"; from: 0.94; to: 1.18; duration: 600; easing.type: Easing.OutQuad }
-                  NumberAnimation { target: micHalo; property: "opacity"; from: 0.85; to: 0.18; duration: 600; easing.type: Easing.OutQuad }
+                SequentialAnimation {
+                  running: overlayRoot.voiceListening
+                  loops: Animation.Infinite
+                  alwaysRunToEnd: true
+
+                  ParallelAnimation {
+                    NumberAnimation { target: micHalo; property: "scale"; from: 0.94; to: 1.18; duration: 600; easing.type: Easing.OutQuad }
+                    NumberAnimation { target: micHalo; property: "opacity"; from: 0.85; to: 0.18; duration: 600; easing.type: Easing.OutQuad }
+                  }
+                  ParallelAnimation {
+                    NumberAnimation { target: micHalo; property: "scale"; from: 1.18; to: 0.94; duration: 600; easing.type: Easing.InOutQuad }
+                    NumberAnimation { target: micHalo; property: "opacity"; from: 0.18; to: 0.85; duration: 600; easing.type: Easing.InOutQuad }
+                  }
                 }
-                ParallelAnimation {
-                  NumberAnimation { target: micHalo; property: "scale"; from: 1.18; to: 0.94; duration: 600; easing.type: Easing.InOutQuad }
-                  NumberAnimation { target: micHalo; property: "opacity"; from: 0.18; to: 0.85; duration: 600; easing.type: Easing.InOutQuad }
-                }
+              }
+
+              Image {
+                anchors.centerIn: parent
+                width: 16
+                height: 16
+                source: overlayRoot.micGlyphSvg(
+                  overlayRoot.voiceListening ? "#052017"
+                    : overlayRoot.voiceTranscribing ? "#6ee7b7"
+                    : "#c9d3df"
+                )
+                sourceSize.width: 32
+                sourceSize.height: 32
+                smooth: true
+              }
+
+              MouseArea {
+                id: micMouse
+                anchors.fill: parent
+                enabled: true
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: overlayRoot.toggleVoice()
               }
             }
 
-            Image {
-              anchors.centerIn: parent
-              width: 16
-              height: 16
-              source: overlayRoot.micGlyphSvg(
-                overlayRoot.voiceListening ? "#052017"
-                  : overlayRoot.voiceTranscribing ? "#6ee7b7"
-                  : "#c9d3df"
-              )
-              sourceSize.width: 32
-              sourceSize.height: 32
-              smooth: true
-            }
+            // Crimson Stop button when thinking, waiting for approval, acting, or recording voice.
+            Rectangle {
+              id: stopButton
+              visible: overlayRoot.canStop
+              anchors.verticalCenter: parent.verticalCenter
+              width: stopLabel.implicitWidth + 22
+              height: 32
+              radius: 16
+              color: stopMouse.containsMouse
+                ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.28)
+                : Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.16)
+              border.width: 1
+              border.color: Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.50)
 
-            MouseArea {
-              id: micMouse
-              anchors.fill: parent
-              enabled: overlayRoot.visualState !== "acting"
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: overlayRoot.toggleVoice()
-            }
-          }
+              PlainText {
+                id: stopLabel
+                anchors.centerIn: parent
+                text: "Stop"
+                color: "#fca5a5"
+                font.family: "monospace"
+                font.pixelSize: 12
+                font.bold: true
+              }
 
-          // Crimson Stop button when thinking, waiting for approval, acting, or recording voice.
-          Rectangle {
-            id: stopButton
-            visible: overlayRoot.canStop
-            anchors.verticalCenter: parent.verticalCenter
-            width: stopLabel.implicitWidth + 22
-            height: 32
-            radius: 16
-            color: stopMouse.containsMouse
-              ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.28)
-              : Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.16)
-            border.width: 1
-            border.color: Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.50)
-
-            PlainText {
-              id: stopLabel
-              anchors.centerIn: parent
-              text: "Stop"
-              color: "#fca5a5"
-              font.family: "monospace"
-              font.pixelSize: 12
-              font.bold: true
-            }
-
-            MouseArea {
-              id: stopMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: overlayRoot.stop()
+              MouseArea {
+                id: stopMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: overlayRoot.stop()
+              }
             }
           }
 

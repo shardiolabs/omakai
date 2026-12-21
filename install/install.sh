@@ -791,6 +791,10 @@ keys_key() {
   printf '%s' "${key// /}" | tr '[:upper:]' '[:lower:]'
 }
 
+keys_equal() {
+  [[ $(keys_modmask "$1") == "$(keys_modmask "$2")" && $(keys_key "$1") == "$(keys_key "$2")" ]]
+}
+
 # Whether something is already bound to these keys. Unknown without a running
 # Hyprland, in which case the binding is added and Hyprland keeps both.
 keys_taken() {
@@ -1034,13 +1038,23 @@ step_keybinding() {
     warn "$KEYS is already bound, so the chat keybinding was not added. Pick other keys with: install.sh --bind \"SUPER + CTRL + ALT + O\""
     with_chat="no"
   fi
-  if [[ $with_stop == "yes" ]] && keys_taken "$STOP_KEYS"; then
-    warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added. Bind a key yourself in $target to: omakai stop"
-    with_stop="no"
+  if [[ $with_stop == "yes" ]]; then
+    if [[ $with_chat == "yes" ]] && keys_equal "$KEYS" "$STOP_KEYS"; then
+      warn "$STOP_KEYS matches your --bind chat keybinding, so the emergency stop keybinding was not added. Bind another key yourself in $target to: omakai stop"
+      with_stop="no"
+    elif keys_taken "$STOP_KEYS"; then
+      warn "$STOP_KEYS is already bound, so the emergency stop keybinding was not added. Bind a key yourself in $target to: omakai stop"
+      with_stop="no"
+    fi
   fi
-  if [[ $with_capsule == "yes" ]] && keys_taken "$CAPSULE_KEYS"; then
-    warn "$CAPSULE_KEYS is already bound, so the capsule keybinding was not added. Bind a key yourself in $target to: omarchy-shell omakai capsule"
-    with_capsule="no"
+  if [[ $with_capsule == "yes" ]]; then
+    if [[ $with_chat == "yes" ]] && keys_equal "$KEYS" "$CAPSULE_KEYS"; then
+      warn "$CAPSULE_KEYS matches your --bind chat keybinding, so the capsule keybinding was not added. Bind another key yourself in $target to: omarchy-shell omakai capsule"
+      with_capsule="no"
+    elif keys_taken "$CAPSULE_KEYS"; then
+      warn "$CAPSULE_KEYS is already bound, so the capsule keybinding was not added. Bind a key yourself in $target to: omarchy-shell omakai capsule"
+      with_capsule="no"
+    fi
   fi
 
   work_dir

@@ -822,16 +822,11 @@ impl Daemon {
         let active_id = self.next_turn_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let turn_cancel = closed.child_token();
         self.active_turns.lock().unwrap_or_else(|p| p.into_inner()).insert(active_id, turn_cancel.clone());
-        struct ActiveTurnGuard<'a> {
-            daemon: &'a Daemon,
-            id: u64,
-        }
-        impl Drop for ActiveTurnGuard<'_> {
-            fn drop(&mut self) {
-                self.daemon.active_turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
-            }
-        }
-        let _active_guard = ActiveTurnGuard { daemon: self, id: active_id };
+        let _active_guard = ActiveTurnGuard {
+            active_turns: &self.active_turns,
+            id: active_id,
+            cancel: turn_cancel.clone(),
+        };
         {
             // Asleep, or stopped: a question is reason enough to load it, and the client sees
             // the steps. Always asked, also with a model running: one that is being put to
@@ -878,24 +873,6 @@ impl Daemon {
         let follow = Follow { origin: origin.clone(), cwd: params.cwd.clone(), space: params.space.clone(), asking: params.asking };
 
         let cancel = turn_cancel.child_token();
-        // Ensure hub busy state, switches, and turns registry are always released even if the
-        // caller's future is dropped mid-turn (e.g. a connection timeout or disconnect).
-        struct TurnCleanup<'a> {
-            daemon: &'a Daemon,
-            cancel: CancellationToken,
-            session: Option<String>,
-        }
-        impl Drop for TurnCleanup<'_> {
-            fn drop(&mut self) {
-                self.cancel.cancel();
-                if let Some(session) = self.session.take() {
-                    self.daemon.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&session);
-                    self.daemon.parts.hub.end(&session);
-                    self.daemon.parts.switches.end_turn(&session);
-                    self.daemon.parts.keeper.touch();
-                }
-            }
-        }
         let mut cleanup = TurnCleanup {
             daemon: self,
             cancel: cancel.clone(),
@@ -962,6 +939,41 @@ impl Daemon {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(e)) => Err(Failure::new("turn_failed", format!("{e:#}"))),
             Err(e) => Err(Failure::new("internal", format!("the turn crashed: {e}"))),
+        }
+    }
+}
+
+/// Removes a turn from `active_turns` and cancels its token if `prompt()` is dropped early
+/// (for example when an HTTP `/t/<token>/api/ask` caller disconnects mid-turn).
+struct ActiveTurnGuard<'a> {
+    active_turns: &'a Mutex<HashMap<u64, CancellationToken>>,
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.active_turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+    }
+}
+
+/// Ensures hub busy state, pending model switches, turns registry, and the spawned `run_turn`
+/// cancellation token are always cleaned up if `prompt()`'s future is dropped mid-turn.
+struct TurnCleanup<'a> {
+    daemon: &'a Daemon,
+    cancel: CancellationToken,
+    session: Option<String>,
+}
+
+impl Drop for TurnCleanup<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(session) = self.session.take() {
+            self.daemon.turns.lock().unwrap_or_else(|p| p.into_inner()).remove(&session);
+            self.daemon.parts.hub.end(&session);
+            self.daemon.parts.switches.end_turn(&session);
+            self.daemon.parts.keeper.touch();
         }
     }
 }
@@ -1220,5 +1232,39 @@ mod tests {
             format!("No skill named '{}'. Run `omakai skill list` to see the installed skills.", crate::ROOT_SKILL)
         );
         assert!(refuse_hidden_skill(&config, "omarchy-themes").is_ok());
+    }
+
+    #[test]
+    fn active_turn_guard_drop_cancels_turn_token_and_removes_entry_without_cancelling_parent() {
+        let closed = CancellationToken::new();
+        let turn_cancel = closed.child_token();
+        let spawned_cancel = turn_cancel.child_token();
+        let active_turns = Mutex::new(HashMap::new());
+        active_turns.lock().unwrap().insert(42, turn_cancel.clone());
+
+        let guard = ActiveTurnGuard {
+            active_turns: &active_turns,
+            id: 42,
+            cancel: turn_cancel.clone(),
+        };
+        assert!(!turn_cancel.is_cancelled());
+        assert!(!spawned_cancel.is_cancelled());
+        assert!(active_turns.lock().unwrap().contains_key(&42));
+
+        drop(guard);
+
+        assert!(turn_cancel.is_cancelled(), "dropping ActiveTurnGuard must cancel turn_cancel");
+        assert!(
+            spawned_cancel.is_cancelled(),
+            "child token passed to spawned run_turn must be cancelled when guard drops"
+        );
+        assert!(
+            !closed.is_cancelled(),
+            "cancelling one turn must not cancel the parent connection token"
+        );
+        assert!(
+            !active_turns.lock().unwrap().contains_key(&42),
+            "dropping ActiveTurnGuard must remove the turn from active_turns"
+        );
     }
 }

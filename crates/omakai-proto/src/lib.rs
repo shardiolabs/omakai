@@ -594,6 +594,10 @@ pub struct DesktopOverlay {
     pub app: Option<String>,
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// Target compositor output/monitor name (e.g. `"DP-1"`, `"HDMI-A-1"`) so multi-monitor
+    /// overlays anchor on the right screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     #[serde(default)]
     pub markers: Vec<OverlayMarker>,
     #[serde(default)]
@@ -625,6 +629,10 @@ pub struct Approval {
     /// conversation until the site is removed (`Call::SiteRemove`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// Name of the async channel (`whatsapp`, `telegram`, …) that owns this approval's turn,
+    /// when it did not originate at the desktop. Omitted for desktop turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 impl Approval {
@@ -1226,13 +1234,17 @@ mod tests {
                 ..DesktopOverlay::default()
             }
         );
+        assert!(
+            serde_json::to_value(&minimal_overlay).unwrap().get("output").is_none(),
+            "output must be omitted when None"
+        );
         let minimal_marker: OverlayMarker = serde_json::from_str(r#"{"index":1,"x":250.5,"y":750.0}"#).unwrap();
         assert_eq!(
             minimal_marker,
             OverlayMarker { index: 1, x: 250.5, y: 750.0, width: None, height: None }
         );
 
-        // Full overlay with markers and coordinates round-trips cleanly inside Status.
+        // Full overlay with markers, coordinates, and monitor output round-trips cleanly inside Status.
         let overlay = DesktopOverlay {
             mode: "approval".into(),
             x: Some(512.0),
@@ -1242,6 +1254,7 @@ mod tests {
             label: Some("Click Save".into()),
             app: Some("firefox".into()),
             approval_id: Some("a42".into()),
+            output: Some("DP-2".into()),
             markers: vec![
                 OverlayMarker { index: 1, x: 100.0, y: 200.0, width: Some(80.0), height: Some(24.0) },
                 OverlayMarker { index: 2, x: 512.0, y: 384.5, width: None, height: None },
@@ -1252,8 +1265,21 @@ mod tests {
         let wire = serde_json::to_value(&with_overlay).unwrap();
         assert_eq!(wire["desktop_overlay"]["mode"], "approval");
         assert_eq!(wire["desktop_overlay"]["approval_id"], "a42");
+        assert_eq!(wire["desktop_overlay"]["output"], "DP-2");
         assert_eq!(wire["desktop_overlay"]["hide_for_capture"], true);
         assert_eq!(wire["desktop_overlay"]["markers"][0]["width"], 80.0);
         assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), with_overlay);
+
+        // `Approval.channel` defaults to None and is omitted on the wire for desktop approvals.
+        let desk_ap: Approval = serde_json::from_str(
+            r#"{"id":"a1","session":"s1","tool":"computer__click","summary":"click","reason":"r"}"#,
+        )
+        .unwrap();
+        assert_eq!(desk_ap.channel, None);
+        assert!(serde_json::to_value(&desk_ap).unwrap().get("channel").is_none());
+        let chan_ap = Approval { channel: Some("telegram".into()), ..desk_ap };
+        let chan_wire = serde_json::to_value(&chan_ap).unwrap();
+        assert_eq!(chan_wire["channel"], "telegram");
+        assert_eq!(serde_json::from_value::<Approval>(chan_wire).unwrap(), chan_ap);
     }
 }
