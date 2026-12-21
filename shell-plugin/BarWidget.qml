@@ -176,9 +176,16 @@ BarWidget {
 
   function brandBarSvg(col) {
     var hex = String(col || "#ffffff")
-    if (hex.length === 9 && hex.charAt(0) === "#") hex = "#" + hex.slice(3)
+    var opacityAttr = ""
+    if (hex.length === 9 && hex.charAt(0) === "#") {
+      var alpha = parseInt(hex.slice(1, 3), 16) / 255
+      hex = "#" + hex.slice(3)
+      if (!isNaN(alpha) && alpha < 1) {
+        opacityAttr = ' fill-opacity="' + (Math.round(alpha * 10000) / 10000) + '"'
+      }
+    }
     var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-      + '<path fill="' + hex + '" fill-rule="evenodd" d="'
+      + '<path fill="' + hex + '"' + opacityAttr + ' fill-rule="evenodd" d="'
       + 'M 2 1 L 12 8 L 22 1 L 20 8 L 23 11 L 21 12 L 23 16 L 18 18 L 20 21 L 12 23 '
       + 'L 4 21 L 6 18 L 1 16 L 3 12 L 1 11 L 4 8 Z '
       + 'M 5 11 L 12 10 L 19 11 L 17 15.5 L 12 18 L 7 15.5 Z '

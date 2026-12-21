@@ -956,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_chat_shows_the_owl_and_in_a_wide_one_the_name_too() {
+    fn a_tall_chat_shows_the_samurai_and_in_a_wide_one_the_name_too() {
         let mut app = App::new(false, None);
         let lines = screen(&mut app, 80, 22);
         // Six rows of half blocks, twelve wide; the status sits beside the middle rows.

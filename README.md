@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="docs/header.svg" width="420" alt="Omakai">
+  <img src="docs/header.svg" width="424" alt="Omakai">
 </p>
 
 **Your local-first desktop assistant for Omarchy.**
@@ -28,7 +28,7 @@ On an Omarchy desktop, as your user:
 curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
 ```
 
-The installer downloads the latest release (or builds from source with `git` and Rust), sets up the `omakaid` user service, installs the Omarchy bar widget and menu entries, and binds `SUPER + ALT + O` to the chat window. Then pick or download a local model with:
+The installer downloads the latest release (or builds from source with `git` and Rust), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget and menu entries, and binds `SUPER + ALT + O` to the chat window. Then pick or download a local model with:
 
 ```bash
 omakai model setup
