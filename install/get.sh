@@ -2,17 +2,23 @@
 
 # Install Omakai with one line:
 #
-#   curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
+#   curl -fsSL https://labs.shardio.ai/omakai/install.sh | bash
 #
 # It fetches the latest release, checks its checksum and runs the install.sh
-# inside it. When there is no release for this machine it builds from source
-# instead, which needs git and cargo. Options after `bash -s --` go to
-# install.sh, for example:
+# inside it. When there is no release for this machine, or the release cannot
+# be downloaded or unpacked, it builds from source instead, which needs git and
+# cargo. Two things stop it instead, and no source build follows either:
+#
+#   - a download that does not match its checksum, which is never unpacked;
+#   - a release whose install.sh has started and failed, which ends with that
+#     exit code.
+#
+# Options after `bash -s --` go to install.sh, for example:
 #
 #   curl -fsSL .../install/get.sh | bash -s -- --no-bind
 #
 # Environment:
-#   OMAKAI_REPO         owner/name on GitHub (default: alvaroinckot/omakai)
+#   OMAKAI_REPO         owner/name on GitHub (default: shardiolabs/omakai)
 #   OMAKAI_VERSION      a release to install, such as 0.1.0 (default: the latest)
 #   OMAKAI_FROM_SOURCE  1 to build from source even when a release exists
 #   OMAKAI_REF          branch or tag to build from source (default: main)
@@ -20,7 +26,7 @@
 
 set -euo pipefail
 
-REPO="${OMAKAI_REPO:-alvaroinckot/omakai}"
+REPO="${OMAKAI_REPO:-shardiolabs/omakai}"
 GIT_URL="${OMAKAI_GIT_URL:-https://github.com/$REPO}"
 REF="${OMAKAI_REF:-main}"
 
@@ -41,28 +47,43 @@ latest_version() {
   esac
 }
 
-from_release() {
+# Download a release, check it and unpack it. On success RELEASE_DIR is the
+# unpacked tree. On failure it returns 1 with the reason in FETCH_WHY, and
+# nothing of the download has been run: that is when a source build is the next
+# thing to try. A download that does not match its checksum is not such a
+# failure: it stops everything here, because a release that is not the one
+# published is a reason to look, not to carry on another way. install.sh is not
+# run here, so that its failure is never taken for a failed download.
+fetch_release() {
   local version="${1#v}" work="$2" name base expected actual
   if [[ ! $version =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
-    [[ -z ${OMAKAI_VERSION:-} ]] && return 1
-    die "invalid Omakai version '$1'; expected a version like 0.2.0"
+    [[ -z ${OMAKAI_VERSION:-} ]] || die "invalid Omakai version '$1'; expected a version like 0.2.0"
+    FETCH_WHY="the latest release has a version that cannot be used ('$1')"
+    return 1
   fi
   have sha256sum || die "installing a release needs sha256sum"
   have tar || die "installing a release needs tar"
   name="omakai-$version-x86_64-linux.tar.gz"
   base="https://github.com/$REPO/releases/download/v$version"
   say "Downloading Omakai $version"
+  FETCH_WHY="could not download release $version of $REPO"
   curl -fL --proto '=https' --tlsv1.2 -o "$work/$name" "$base/$name" || return 1
   curl -fsSL --proto '=https' --tlsv1.2 -o "$work/$name.sha256" "$base/$name.sha256" || return 1
   expected=$(awk '{ print $1; exit }' "$work/$name.sha256")
   actual=$(sha256sum "$work/$name" | awk '{ print $1 }')
-  [[ -n $expected && $expected == "$actual" ]] ||
-    die "the download does not match its checksum; nothing was installed. Try again, or build from source with OMAKAI_FROM_SOURCE=1"
+  if [[ -z $expected || $expected != "$actual" ]]; then
+    die "$name does not match its checksum (expected ${expected:-none}, got $actual), so it was not unpacked and nothing was installed. Try again, or build from source with OMAKAI_FROM_SOURCE=1"
+  fi
   mkdir -p "$work/release"
-  tar -xzf "$work/$name" -C "$work/release"
-  local dir="$work/release/omakai-$version"
-  [[ -x $dir/install/install.sh ]] || die "the release has no install/install.sh; build from source with OMAKAI_FROM_SOURCE=1"
-  bash "$dir/install/install.sh" --from-dir "$dir" "${ARGS[@]}"
+  if ! tar -xzf "$work/$name" -C "$work/release"; then
+    FETCH_WHY="release $version could not be unpacked"
+    return 1
+  fi
+  RELEASE_DIR="$work/release/omakai-$version"
+  if [[ ! -x $RELEASE_DIR/install/install.sh ]]; then
+    FETCH_WHY="release $version has no install/install.sh"
+    return 1
+  fi
 }
 
 from_source() {
@@ -89,14 +110,25 @@ main() {
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
   local work="$WORK" version=""
+  RELEASE_DIR=""
+  FETCH_WHY=""
 
   if [[ ${OMAKAI_FROM_SOURCE:-} != 1 && $(uname -m) == x86_64 ]]; then
     version="${OMAKAI_VERSION:-$(latest_version)}"
   fi
   if [[ -n $version ]]; then
-    from_release "$version" "$work" && return 0
-    [[ -z ${OMAKAI_VERSION:-} ]] || die "could not download release $version of $REPO"
-    say "Could not download release $version; building from source instead."
+    if fetch_release "$version" "$work"; then
+      # The release is here and checked. What its install.sh says is the
+      # answer: a failure is reported with its exit code, not hidden behind a
+      # source build that would run the same steps again.
+      local code=0
+      bash "$RELEASE_DIR/install/install.sh" --from-dir "$RELEASE_DIR" "${ARGS[@]}" || code=$?
+      return "$code"
+    fi
+    # A release asked for by version is that release or nothing.
+    [[ -z ${OMAKAI_VERSION:-} ]] ||
+      die "$FETCH_WHY; nothing was installed. Try again, or build from source with OMAKAI_FROM_SOURCE=1"
+    printf 'omakai: %s; building from source instead.\n' "$FETCH_WHY" >&2
   fi
   from_source "$work"
 }

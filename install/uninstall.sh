@@ -11,6 +11,9 @@
 #   - the marked Omakai blocks leave the Omarchy menu file and the Hyprland
 #     bindings; nothing else in those files is touched
 #   - the user service is stopped and disabled
+#   - what 'omakai sudo setup' put on the machine (the root helper and its
+#     sudoers rules) is removed with 'omakai sudo remove' while omakai is still
+#     there; when that cannot run, the command to remove them by hand is printed
 #   - files install.sh wrote (a --from-dir install's binaries, skills, recipes
 #     and unit) are removed, and any original it kept as <file>.bak is put back
 #
@@ -18,9 +21,9 @@
 # what it was before the install; otherwise it stays, and the script says so.
 # A file that changed since install.sh wrote it is left where it is.
 #
-# Your own Omakai data (~/.config/omakai, sessions, downloaded recipes) is kept
-# unless --purge is given. The omakai-bin package, if installed, is yours to
-# remove: omarchy pkg drop omakai-bin.
+# Your own Omakai data (configuration, sessions, Spaces and their artifacts,
+# downloaded recipes, the llama.cpp build) is kept unless --purge is given. The
+# omakai-bin package, if installed, is yours to remove: omarchy pkg drop omakai-bin.
 
 set -euo pipefail
 
@@ -43,8 +46,18 @@ SHELL_JSON="$HOME/.config/omarchy/shell.json"
 HYPR_LUA="$HOME/.config/hypr/bindings.lua"
 HYPR_CONF="$HOME/.config/hypr/bindings.conf"
 
+# What 'omakai sudo setup' installs as root (crates/omakai-cli/assets/root-setup.sh).
+ROOT_HELPER="/usr/local/lib/omakai/omakai-root"
+ROOT_MARK="/usr/local/lib/omakai/full-update"
+ROOT_RULES=(
+  /etc/sudoers.d/omakai-root
+  /etc/sudoers.d/zz-omakai-update-window
+  /etc/sudoers.d/zz-omakai-all
+)
+
 PURGE="no"
 WORK_DIR=""
+ROOT_LEFT=0
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'uninstall.sh: %s\n' "$*" >&2; }
@@ -284,6 +297,56 @@ step_service() {
   fi
 }
 
+# Whether anything of 'omakai sudo setup' is on the machine. /etc/sudoers.d is
+# often closed to users, so a rule there can go unseen; the helper sits in a
+# directory anyone can read and is installed and removed together with its rule.
+root_setup_present() {
+  local path
+  for path in "$ROOT_HELPER" "${ROOT_RULES[@]}"; do
+    [[ -e $path ]] && return 0
+  done
+  return 1
+}
+
+root_cleanup_command() {
+  printf 'sudo rm -f %s %s %s\n' "${ROOT_RULES[*]}" "$ROOT_HELPER" "$ROOT_MARK"
+}
+
+root_left() {
+  ROOT_LEFT=1
+  warn "$1"
+  warn "They let this user run commands as root without a password. Remove them with:"
+  warn "  $(root_cleanup_command)"
+}
+
+# The root helper and its sudoers rules are removed by 'omakai sudo remove',
+# which needs the omakai binary: this runs before the file step takes it away.
+step_root() {
+  local omakai=""
+  root_setup_present || return 0
+  say "Root helper"
+  if have omakai; then
+    omakai=$(command -v omakai)
+  elif [[ -x $HOME/.local/bin/omakai ]]; then
+    omakai="$HOME/.local/bin/omakai"
+  fi
+  if [[ -z $omakai ]]; then
+    root_left "Omakai's root helper and sudoers rules are still installed, and there is no omakai command to remove them."
+    return 0
+  fi
+  # sudo asks for the password on the terminal. Without one it can only work
+  # where sudo already asks for nothing.
+  if [[ ! -t 0 ]] && ! sudo -n true >/dev/null 2>&1; then
+    root_left "Omakai's root helper and sudoers rules are still installed: there is no terminal for sudo to ask for your password."
+    return 0
+  fi
+  if "$omakai" sudo remove && ! root_setup_present; then
+    say "  done     root helper and sudoers rules removed"
+  else
+    root_left "Omakai's root helper and sudoers rules could not be removed."
+  fi
+}
+
 # Remove what install.sh wrote, unless it changed since, and put originals back.
 step_files() {
   say "Files"
@@ -353,8 +416,11 @@ main() {
     -h | --help)
       say "Usage: uninstall.sh [--purge]"
       say ""
-      say "Undoes install.sh for the current user. --purge also removes your Omakai"
-      say "configuration, sessions and downloaded recipes."
+      say "Undoes install.sh for the current user. What 'omakai sudo setup' installed"
+      say "is removed too, which asks for your password."
+      say ""
+      say "--purge also removes your Omakai data: configuration, sessions, Spaces and"
+      say "their artifacts, downloaded recipes and the llama.cpp build."
       exit 0
       ;;
     *) die "unknown option: $1 (see --help)" ;;
@@ -374,6 +440,7 @@ main() {
   step_keybinding
   step_agents_panel
   step_service
+  step_root
   step_files
   step_purge
 
@@ -401,6 +468,11 @@ main() {
   done
   say ""
   say "Omakai's desktop integration has been removed."
+  if ((ROOT_LEFT)); then
+    # Said last as well, so it is not lost above the other steps.
+    warn "Omakai's root helper and sudoers rules are still on this machine. Remove them with:"
+    warn "  $(root_cleanup_command)"
+  fi
 }
 
 main "$@"
