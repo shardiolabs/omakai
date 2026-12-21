@@ -1348,3 +1348,110 @@ async fn session_only_secrets_end_with_their_session_and_are_bounded() {
     assert!(vault.list_ephemeral("s0").is_empty());
     assert_eq!(vault.list_ephemeral(&format!("s{}", MAX_SESSION_SECRETS + 4)).len(), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_exec_sandbox_wraps_with_bwrap_without_secret_in_argv_and_reports_missing_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new())));
+    let secret = "tok_SandboxedVaultSecret_774411";
+    vault
+        .add(
+            "api",
+            VaultEntry {
+                kind: VaultKind::ApiKey,
+                origin: Some("https://api.example.invalid".into()),
+                username: None,
+                env_var: Some("API_SECRET_KEY".into()),
+                description: "API secret".into(),
+            },
+            secret,
+        )
+        .await
+        .unwrap();
+
+    let args_log = dir.path().join("vault-bwrap.args");
+    let fake_bwrap = dir.path().join("fake-bwrap");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" > "{log}"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    exec "$@"
+  fi
+  shift
+done
+exit 2
+"#,
+        log = args_log.display()
+    );
+    omakai_testkit::write_executable(&fake_bwrap, &script);
+
+    // Default sandbox.unshare_net = false keeps network on for API calls while wrapping with bwrap.
+    let mut config = Config::default();
+    config.vault.enabled = true;
+    config.sandbox.shell = true;
+    config.sandbox.bwrap_binary = Some(fake_bwrap.clone());
+
+    let host = VaultHost::with_vault(&config, vault.clone());
+    let tools = host.tools().await;
+    let exec_tool = tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
+    let ctx = ToolCtx::new("s-sandbox", dir.path().to_path_buf(), CancellationToken::new());
+
+    let cmd = r#"printf 'len=%d leaked=%s\n' "${#API_SECRET_KEY}" "$API_SECRET_KEY""#;
+    let args = json!({"entry": "api", "command": cmd});
+    assert_eq!(exec_tool.risk_in_session(&args, &ctx.session).risk, Risk::Ask);
+    let out = exec_tool.call(args, &ctx).await;
+    assert!(!out.is_error, "unexpected error: {}", out.content);
+    assert!(out.untrusted, "vault__exec output must remain untrusted");
+    assert!(out.content.contains(&format!("len={}", secret.len())), "{}", out.content);
+    assert!(out.content.contains("leaked=[REDACTED:vault:api]"), "{}", out.content);
+    assert!(!out.content.contains(secret), "secret leaked in output: {}", out.content);
+
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged.contains("--die-with-parent"), "{logged}");
+    assert!(logged.contains("--unshare-pid"), "{logged}");
+    assert!(logged.contains("--ro-bind / /"), "{logged}");
+    assert!(logged.contains("--tmpfs /tmp"), "{logged}");
+    assert!(logged.contains("--noprofile --norc -c"), "{logged}");
+    assert!(!logged.contains(" -lc "), "must not invoke login shell: {logged}");
+    assert!(!logged.contains("--unshare-net"), "network stays enabled by default: {logged}");
+    assert!(!logged.contains("--setenv"), "must not pass secret via --setenv: {logged}");
+    assert!(!logged.contains(secret), "secret leaked into bwrap argv: {logged}");
+    let bind_flag = format!("--bind {} {}", dir.path().display(), dir.path().display());
+    assert!(logged.contains(&bind_flag), "{logged}");
+    if std::path::Path::new("/run/user").is_dir() {
+        let bind_pos = logged.find(&bind_flag).unwrap();
+        let mask_pos = logged.find("--tmpfs /run/user").expect("must mask /run/user");
+        assert!(mask_pos > bind_pos, "masks must come AFTER binds: {logged}");
+    }
+
+    // Explicit unshare_net = true is honored by vault__exec too.
+    let mut offline_cfg = config.clone();
+    offline_cfg.sandbox.unshare_net = true;
+    let offline_host = VaultHost::with_vault(&offline_cfg, vault.clone());
+    let offline_tools = offline_host.tools().await;
+    let offline_exec = offline_tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
+    let ping_args = json!({"entry": "api", "command": "echo offline-ok"});
+    assert_eq!(offline_exec.risk_in_session(&ping_args, &ctx.session).risk, Risk::Ask);
+    let offline_out = offline_exec.call(ping_args, &ctx).await;
+    assert!(!offline_out.is_error, "{}", offline_out.content);
+    let logged_offline = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged_offline.contains("--unshare-net"), "{logged_offline}");
+    assert!(!logged_offline.contains(secret), "secret leaked into bwrap argv: {logged_offline}");
+
+    // Missing bwrap binary produces a clear error and never leaks the secret.
+    let mut missing_cfg = config;
+    missing_cfg.sandbox.bwrap_binary = Some(dir.path().join("missing-bwrap"));
+    let missing_host = VaultHost::with_vault(&missing_cfg, vault);
+    let missing_tools = missing_host.tools().await;
+    let missing_exec = missing_tools.iter().find(|t| t.spec().name == "vault__exec").unwrap();
+    let fail_args = json!({"entry": "api", "command": "echo nope"});
+    assert_eq!(missing_exec.risk_in_session(&fail_args, &ctx.session).risk, Risk::Ask);
+    let err = missing_exec.call(fail_args, &ctx).await;
+    assert!(err.is_error, "missing bwrap must fail: {}", err.content);
+    assert!(err.content.contains("bwrap"), "{}", err.content);
+    assert!(!err.content.contains(secret), "{}", err.content);
+}

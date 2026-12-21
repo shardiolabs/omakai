@@ -22,6 +22,7 @@ pub use store::{
 pub use totp::{generate_totp, totp_now, validate_totp_seed};
 
 use async_trait::async_trait;
+use omakai_core::config::SandboxConfig;
 use omakai_core::{Config, SecretRequester, Tool, ToolProvider};
 use std::sync::Arc;
 
@@ -50,8 +51,17 @@ impl VaultHost {
         vault: Arc<Vault>,
         requester: Option<Arc<dyn SecretRequester>>,
     ) -> Arc<Self> {
+        Self::with_vault_requester_and_sandbox(config, vault, requester, config.sandbox.clone())
+    }
+
+    pub fn with_vault_requester_and_sandbox(
+        config: &Config,
+        vault: Arc<Vault>,
+        requester: Option<Arc<dyn SecretRequester>>,
+        sandbox: SandboxConfig,
+    ) -> Arc<Self> {
         let tools = if config.vault.enabled {
-            tools::all_tools(vault, config.vault.clone(), requester)
+            tools::all_tools(vault, config.vault.clone(), sandbox, requester)
         } else {
             vec![]
         };

@@ -7,6 +7,7 @@
 
 pub mod catalog;
 mod desktop;
+pub mod landlock;
 pub mod policy;
 pub mod run;
 mod tools;

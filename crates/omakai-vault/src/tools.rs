@@ -3,7 +3,7 @@
 use crate::redact::redact_secret;
 use crate::store::{Vault, VaultEntry, VaultKind, canonicalize_origin, check_env_var, check_name};
 use async_trait::async_trait;
-use omakai_core::config::VaultConfig;
+use omakai_core::config::{SandboxConfig, VaultConfig};
 use omakai_core::{Risk, RiskDecision, SecretOutcome, SecretRequester, Tool, ToolCtx, ToolOutput, ToolSpec};
 use omakai_proto::{Event, SecretRequest};
 use serde_json::{Value, json};
@@ -21,11 +21,18 @@ pub(crate) const MAX_EXEC_COMMAND_CHARS: usize = 240;
 pub fn all_tools(
     vault: Arc<Vault>,
     config: VaultConfig,
+    sandbox: SandboxConfig,
     requester: Option<Arc<dyn SecretRequester>>,
 ) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = vec![
         Arc::new(VaultListTool { vault: vault.clone() }),
-        Arc::new(VaultExecTool { vault: vault.clone(), config, approved: Mutex::new(HashMap::new()), next_prompt: AtomicU64::new(0) }),
+        Arc::new(VaultExecTool {
+            vault: vault.clone(),
+            config,
+            sandbox,
+            approved: Mutex::new(HashMap::new()),
+            next_prompt: AtomicU64::new(0),
+        }),
     ];
     if let Some(requester) = requester {
         out.push(Arc::new(VaultRequestTool { vault, requester }));
@@ -351,6 +358,7 @@ struct ApprovedMeta {
 struct VaultExecTool {
     vault: Arc<Vault>,
     config: VaultConfig,
+    sandbox: SandboxConfig,
     /// What the latest `risk_in_session` prompt showed, one per session, so `call` refuses
     /// if the resolved entry changed mid-flight. A session's tool calls run one at a time
     /// (ask, then run), so its next prompt replaces a snapshot whose approval was denied.
@@ -503,6 +511,21 @@ impl VaultExecTool {
         let pending = map.remove(session)?;
         (pending.entry == entry && pending.command == command).then_some(pending.meta)
     }
+
+    fn build_command(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        env_var: &str,
+        injected: &str,
+    ) -> std::result::Result<tokio::process::Command, String> {
+        let env = omakai_omarchy::Env::default();
+        let mut cmd = omakai_omarchy::run::bash_command(&env, &self.sandbox, command, Some(cwd))?;
+        // Pass the secret only via the child environment, never in `argv` (`--setenv`):
+        // `wrap_bwrap` does not pass `--clearenv`, so `bwrap` inherits it into the sandbox.
+        cmd.env(env_var, injected);
+        Ok(cmd)
+    }
 }
 
 #[async_trait]
@@ -589,15 +612,24 @@ impl Tool for VaultExecTool {
             ));
         }
 
-        let mut cmd = tokio::process::Command::new("bash");
-        cmd.args(["-lc", &valid.command]).current_dir(&ctx.cwd).env(&resolved.env_var, &resolved.injected);
+        let cmd = match self.build_command(&valid.command, &ctx.cwd, &resolved.env_var, &resolved.injected) {
+            Ok(cmd) => cmd,
+            Err(why) => return ToolOutput::error(why),
+        };
 
         let timeout = Duration::from_secs(self.config.timeout_secs.clamp(5, 300));
         let output_cap = self.config.output_bytes.max(512);
         // Capture extra bytes before redaction so a secret is scrubbed before final capping.
         let capture_cap = output_cap.saturating_mul(4).clamp(16_384, 262_144);
 
-        let finished = omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await;
+        let finished = if self.sandbox.write_guard && !self.sandbox.shell {
+            let scope = omakai_omarchy::landlock::WriteScope::Scoped {
+                rw_paths: self.sandbox.rw_paths.clone(),
+            };
+            omakai_omarchy::run::run_with_write_guard(cmd, timeout, capture_cap, &ctx.cancel, &scope).await
+        } else {
+            omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await
+        };
         let (text, is_error) = finished.into_text();
         let mut scrubbed = text;
         for secret in &resolved.redact {
@@ -706,6 +738,7 @@ mod tests {
         let tool = VaultExecTool {
             vault,
             config: VaultConfig::default(),
+            sandbox: SandboxConfig::default(),
             approved: Mutex::new(HashMap::new()),
             next_prompt: AtomicU64::new(0),
         };
@@ -733,5 +766,60 @@ mod tests {
         assert!(tool.take_approved("s0", "gh", "echo ok").is_none());
         assert!(tool.take_approved("s10", "gh", "echo ok").is_some());
         assert!(tool.take_approved(&format!("s{}", MAX_PENDING_EXEC + 9), "gh", "echo ok").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_command_uses_nonlogin_bash_routes_through_bwrap_and_keeps_secret_out_of_argv() {
+        use crate::store::MemorySecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(dir.path().join("vault.toml"), Arc::new(MemorySecretStore::new())));
+        let fake_bwrap = dir.path().join("fake-bwrap");
+        omakai_testkit::write_executable(&fake_bwrap, "#!/bin/sh\nexit 0\n");
+
+        let secret = "tok_SuperSecretNeverInArgv_9911";
+
+        // Unsandboxed: non-login bash, BASH_ENV removed, secret only in env.
+        let plain = VaultExecTool {
+            vault: vault.clone(),
+            config: VaultConfig::default(),
+            sandbox: SandboxConfig::default(),
+            approved: Mutex::new(HashMap::new()),
+            next_prompt: AtomicU64::new(0),
+        };
+        let cmd = plain.build_command("echo ok", dir.path(), "DEMO_TOKEN", secret).unwrap();
+        let std_cmd = cmd.as_std();
+        let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--noprofile", "--norc", "-c", "echo ok"]);
+        assert!(!args.iter().any(|a| a.contains(secret)), "secret leaked into argv: {args:?}");
+        assert!(std_cmd.get_envs().any(|(k, v)| k == "BASH_ENV" && v.is_none()));
+        assert!(std_cmd.get_envs().any(|(k, v)| k == "DEMO_TOKEN" && v == Some(std::ffi::OsStr::new(secret))));
+
+        // Sandboxed: routed through wrap_bwrap, network preserved by default, secret never in argv.
+        let sandbox = SandboxConfig {
+            shell: true,
+            bwrap_binary: Some(fake_bwrap.clone()),
+            ..Default::default()
+        };
+        let boxed = VaultExecTool {
+            vault,
+            config: VaultConfig::default(),
+            sandbox,
+            approved: Mutex::new(HashMap::new()),
+            next_prompt: AtomicU64::new(0),
+        };
+        let cmd = boxed.build_command("echo boxed", dir.path(), "DEMO_TOKEN", secret).unwrap();
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), fake_bwrap.as_os_str());
+        let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--die-with-parent"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--ro-bind"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--unshare-net"), "network stays on unless configured: {args:?}");
+        assert!(!args.iter().any(|a| a == "--setenv"), "must not pass secret via --setenv: {args:?}");
+        assert!(!args.iter().any(|a| a.contains(secret)), "secret leaked into bwrap argv: {args:?}");
+        let sep = args.iter().position(|a| a == "--").expect("bwrap separator `--`");
+        assert_eq!(&args[sep + 2..], ["--noprofile", "--norc", "-c", "echo boxed"]);
+        assert!(std_cmd.get_envs().any(|(k, v)| k == "BASH_ENV" && v.is_none()));
+        assert!(std_cmd.get_envs().any(|(k, v)| k == "DEMO_TOKEN" && v == Some(std::ffi::OsStr::new(secret))));
     }
 }

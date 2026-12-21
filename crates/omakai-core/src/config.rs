@@ -387,14 +387,21 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
-    /// Run `shell` tool commands inside Linux `bwrap` (bubblewrap): read-only `/`, private
-    /// `/tmp`, and writable `cwd` plus `rw_paths`. Off by default.
+    /// Run `shell` and `vault__exec` tool commands inside Linux `bwrap` (bubblewrap): read-only
+    /// `/`, private `/tmp`, and writable `cwd` plus `rw_paths`. Off by default.
     pub shell: bool,
-    /// Extra directories mounted read-write inside the `shell` sandbox.
+    /// Enforce a zero-root Linux Landlock ABI 3+ filesystem write guard on non-root `shell`
+    /// and `vault__exec` commands when `bwrap` (`shell = true`) is not active. `ReadOnly`
+    /// shell calls may write only to `/dev/null` and `/dev/shm`; other calls may write only
+    /// to non-home `cwd`, `/tmp`, `/var/tmp`, `/dev/null`, `/dev/shm`, and `rw_paths`.
+    /// Fails closed on non-Linux or kernels below Landlock ABI 3. Off by default.
+    #[serde(default)]
+    pub write_guard: bool,
+    /// Extra directories mounted read-write inside the shell sandbox (or allowed by `write_guard`).
     pub rw_paths: Vec<PathBuf>,
-    /// Extra directories mounted read-only inside the `shell` sandbox.
+    /// Extra directories mounted read-only inside the shell sandbox.
     pub ro_paths: Vec<PathBuf>,
-    /// Drop network access (`--unshare-net`) inside the `shell` sandbox.
+    /// Drop network access (`--unshare-net`) inside the shell sandbox.
     pub unshare_net: bool,
     /// Override path to the `bwrap` binary (defaults to searching `PATH`).
     pub bwrap_binary: Option<PathBuf>,
@@ -872,5 +879,27 @@ model = "c"
         assert!(c.voice.tts.enabled);
         assert_eq!(c.voice.tts.api_key_file, Some(PathBuf::from("~/.config/omakai/fish.key")));
         assert!(!c.voice.tts.reply_on_voice);
+    }
+
+    #[test]
+    fn sandbox_write_guard_defaults_false_and_parses() {
+        let def = Config::default();
+        assert!(!def.sandbox.shell);
+        assert!(!def.sandbox.write_guard);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+
+        // Existing [sandbox] config without write_guard still loads cleanly.
+        std::fs::write(&p, "[sandbox]\nshell = false\nrw_paths = [\"/tmp\"]\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(!c.sandbox.write_guard);
+        assert_eq!(c.sandbox.rw_paths, [PathBuf::from("/tmp")]);
+
+        std::fs::write(&p, "[sandbox]\nwrite_guard = true\nrw_paths = [\"/var/tmp\"]\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.sandbox.write_guard);
+        assert!(!c.sandbox.shell);
+        assert_eq!(c.sandbox.rw_paths, [PathBuf::from("/var/tmp")]);
     }
 }

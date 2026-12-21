@@ -739,21 +739,23 @@ impl Tool for ShellTool {
         {
             return self.run_as_root(&action, ctx).await;
         }
-        let bash = self.env.find("bash").unwrap_or_else(|| "/bin/bash".into());
-        let cmd = if self.sandbox.shell {
-            match run::wrap_bwrap(&self.env, &self.sandbox, &bash, &["-lc", command], cwd_of(ctx)) {
-                Ok(cmd) => cmd,
-                Err(why) => return ToolOutput::error(why),
-            }
-        } else {
-            let mut cmd = self.env.command(&bash);
-            cmd.arg("-lc").arg(command);
-            if let Some(cwd) = cwd_of(ctx) {
-                cmd.current_dir(cwd);
-            }
-            cmd
+        let cmd = match run::bash_command(&self.env, &self.sandbox, command, cwd_of(ctx)) {
+            Ok(cmd) => cmd,
+            Err(why) => return ToolOutput::error(why),
         };
-        let mut out = finish(run::run(cmd, self.timeout, self.cap, &ctx.cancel).await);
+        // Enforce the Landlock write guard for non-root shell commands when configured and
+        // `bwrap` (`sandbox.shell = true`) is not already providing mount-namespace isolation.
+        let finished = if self.sandbox.write_guard && !self.sandbox.shell {
+            let scope = if verdict.risk == Risk::ReadOnly || ctx.read_only {
+                crate::landlock::WriteScope::ReadOnly
+            } else {
+                crate::landlock::WriteScope::Scoped { rw_paths: self.sandbox.rw_paths.clone() }
+            };
+            run::run_with_write_guard(cmd, self.timeout, self.cap, &ctx.cancel, &scope).await
+        } else {
+            run::run(cmd, self.timeout, self.cap, &ctx.cancel).await
+        };
+        let mut out = finish(finished);
         if names_root && out.is_error && out.content.contains("no new privileges") {
             out.content.push_str("\nsudo works here only where it is the command itself. Write `sudo` in front of the command it should run, not inside another program's arguments.");
         }

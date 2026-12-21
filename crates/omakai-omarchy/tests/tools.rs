@@ -797,6 +797,8 @@ exit 2
     assert!(logged.contains("--ro-bind / /"), "{logged}");
     assert!(logged.contains("--tmpfs /tmp"), "{logged}");
     assert!(logged.contains("--unshare-net"), "{logged}");
+    assert!(logged.contains("--noprofile --norc -c echo sandboxed-ok"), "{logged}");
+    assert!(!logged.contains(" -lc "), "must not invoke login shell: {logged}");
     let bind_flag = format!("--bind {} {}", machine.dir.path().display(), machine.dir.path().display());
     assert!(logged.contains(&bind_flag), "{logged}");
     if std::path::Path::new("/run/user").is_dir() {
@@ -1351,4 +1353,83 @@ async fn shell_tool_risk_marks_omakai_self_control_as_always_ask() {
     assert_eq!(normal.risk, Risk::Ask);
     assert!(!normal.always_ask);
     assert!(normal.auto_judgeable);
+}
+
+#[tokio::test]
+async fn shell_write_guard_enforces_scopes_and_exempts_sudo() {
+    let machine = Machine::new();
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let allowed_cwd = tempfile::tempdir_in(&exe_dir).unwrap();
+    let outside = tempfile::tempdir_in(&exe_dir).unwrap();
+    let extra_rw = tempfile::tempdir_in(&exe_dir).unwrap();
+
+    // Stub `sudo` that simply runs its arguments so we can verify sudo is never Landlocked.
+    machine.stub("sudo", "#!/bin/sh\nexec \"$@\"\n");
+
+    let mut config = Config::default();
+    config.sandbox.write_guard = true;
+    config.sandbox.rw_paths = vec![extra_rw.path().to_path_buf()];
+    config.sudo.enabled = true;
+    config.sudo.all = true;
+    let shell = core_tools_with(&config, machine.options()).await.remove(2);
+
+    let ctx = ToolCtx::new("s-ll", allowed_cwd.path().to_path_buf(), CancellationToken::new());
+
+    if omakai_omarchy::landlock::landlock_abi().is_none_or(|abi| abi < omakai_omarchy::landlock::MIN_ABI) {
+        // Unsupported kernel or non-Linux: must fail closed with an actionable error.
+        let out = shell.call(json!({ "command": "echo hi" }), &ctx).await;
+        assert!(out.is_error, "expected fail-closed error, got: {}", out.content);
+        assert!(out.content.contains("write_guard = false"), "{}", out.content);
+        return;
+    }
+
+    // Allowed writes: cwd and explicit rw_paths succeed.
+    let ok = shell
+        .call(
+            json!({
+                "command": format!(
+                    "printf 'ok-cwd' > local.txt && printf 'ok-rw' > '{}'",
+                    extra_rw.path().join("rw.txt").display()
+                )
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!ok.is_error, "{}", ok.content);
+    assert_eq!(std::fs::read_to_string(allowed_cwd.path().join("local.txt")).unwrap(), "ok-cwd");
+    assert_eq!(std::fs::read_to_string(extra_rw.path().join("rw.txt")).unwrap(), "ok-rw");
+
+    // Outside directory write is blocked by Landlock.
+    let blocked = outside.path().join("blocked.txt");
+    let deny = shell
+        .call(json!({ "command": format!("echo nope > '{}'", blocked.display()) }), &ctx)
+        .await;
+    assert!(deny.is_error, "expected outside write to fail: {}", deny.content);
+    assert!(!blocked.exists());
+
+    // Read-only context enforces WriteScope::ReadOnly (blocks cwd writes too, allows /dev/null).
+    let mut ro_ctx = ToolCtx::new("s-ll-ro", allowed_cwd.path().to_path_buf(), CancellationToken::new());
+    ro_ctx.read_only = true;
+    let ro_ok = shell.call(json!({ "command": "echo ok > /dev/null && printf 'ro-ok'" }), &ro_ctx).await;
+    assert!(!ro_ok.is_error && ro_ok.content == "ro-ok", "{}", ro_ok.content);
+    let ro_blocked = allowed_cwd.path().join("ro-blocked.txt");
+    let ro_deny = shell
+        .call(json!({ "command": format!("echo nope > '{}'", ro_blocked.display()) }), &ro_ctx)
+        .await;
+    assert!(ro_deny.is_error, "expected ReadOnly write to cwd to fail: {}", ro_deny.content);
+    assert!(!ro_blocked.exists());
+
+    // `[sudo]` path (`run_with_sudo`) is NEVER restricted by Landlock.
+    let sudo_bin = machine.bin().join("sudo");
+    let sudo_file = outside.path().join("from-sudo.txt");
+    let sudo_out = shell
+        .call(
+            json!({
+                "command": format!("{} sh -c 'printf sudo-ok > \"{}\"'", sudo_bin.display(), sudo_file.display())
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!sudo_out.is_error, "sudo must not be Landlocked: {}", sudo_out.content);
+    assert_eq!(std::fs::read_to_string(&sudo_file).unwrap(), "sudo-ok");
 }
