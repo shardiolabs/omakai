@@ -525,6 +525,24 @@ pub struct ComputerConfig {
     pub pointer_speed: Option<PointerSpeed>,
     /// Maximum screenshot width in pixels sent to the vision model (default: 1024).
     pub max_width: u32,
+    /// Serve a live desktop + voice page (`/d/<token>`) to channels over Tailscale HTTPS.
+    pub remote_view: bool,
+    /// Optional OpenAI-compatible `/v1` TTS base URL (e.g. a local `fishaudio/s2-pro` endpoint)
+    /// used by `/d/<token>/voice` to synthesize neural spoken replies. Empty falls back to browser speech.
+    pub tts_url: String,
+    /// TTS model name sent to `{tts_url}/audio/speech` (default: `fishaudio/s2-pro`).
+    pub tts_model: String,
+    /// Optional voice identifier sent to `{tts_url}/audio/speech`.
+    pub tts_voice: String,
+    /// Optional environment variable holding the Bearer API key for `tts_url`.
+    pub tts_api_key_env: String,
+    /// Optional private file path holding the Bearer API key for `tts_url` (e.g. a CapyCTL key file).
+    pub tts_api_key_file: String,
+    /// Optional reference audio file path (WAV/MP3) or data URI for zero-shot voice cloning
+    /// (such as Fish Audio `s2-pro`, which otherwise picks a random voice per request).
+    pub tts_ref_audio: String,
+    /// Transcript of `tts_ref_audio`, required by Fish Audio `s2-pro` when `tts_ref_audio` is set.
+    pub tts_ref_text: String,
 }
 
 impl ComputerConfig {
@@ -546,6 +564,14 @@ impl Default for ComputerConfig {
             humanized: false,
             pointer_speed: None,
             max_width: 1024,
+            remote_view: false,
+            tts_url: String::new(),
+            tts_model: "fishaudio/s2-pro".into(),
+            tts_voice: String::new(),
+            tts_api_key_env: String::new(),
+            tts_api_key_file: String::new(),
+            tts_ref_audio: String::new(),
+            tts_ref_text: String::new(),
         }
     }
 }
@@ -734,5 +760,35 @@ model = "c"
         std::fs::write(&p, "[browser]\nhumanized = true\n").unwrap();
         let c = Config::load_from(&p).unwrap();
         assert!(c.browser.humanized);
+    }
+
+    #[test]
+    fn computer_remote_view_and_tts_defaults_and_parses() {
+        let def = Config::default();
+        assert!(!def.computer.remote_view);
+        assert!(def.computer.tts_url.is_empty());
+        assert_eq!(def.computer.tts_model, "fishaudio/s2-pro");
+        assert!(def.computer.tts_voice.is_empty());
+        assert!(def.computer.tts_api_key_env.is_empty());
+        assert!(def.computer.tts_api_key_file.is_empty());
+        assert!(def.computer.tts_ref_audio.is_empty());
+        assert!(def.computer.tts_ref_text.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[computer]\nremote_view = true\ntts_url = \"http://127.0.0.1:8443/v1\"\ntts_model = \"fishaudio/s2-pro\"\ntts_voice = \"nova\"\ntts_api_key_env = \"TTS_KEY\"\ntts_api_key_file = \"~/.config/omakai/tts.key\"\ntts_ref_audio = \"/tmp/ref.wav\"\ntts_ref_text = \"Hello world\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert!(c.computer.remote_view);
+        assert_eq!(c.computer.tts_url, "http://127.0.0.1:8443/v1");
+        assert_eq!(c.computer.tts_model, "fishaudio/s2-pro");
+        assert_eq!(c.computer.tts_voice, "nova");
+        assert_eq!(c.computer.tts_api_key_env, "TTS_KEY");
+        assert_eq!(c.computer.tts_api_key_file, "~/.config/omakai/tts.key");
+        assert_eq!(c.computer.tts_ref_audio, "/tmp/ref.wav");
+        assert_eq!(c.computer.tts_ref_text, "Hello world");
     }
 }

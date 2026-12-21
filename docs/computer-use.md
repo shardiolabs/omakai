@@ -72,3 +72,26 @@ When `[computer] enabled = true`, the Quickshell bar plugin renders a click-thro
 - **Pointer-anchored approvals:** pending `computer__*` approvals open an interactive card near the target with **Allow**, **Always**, and **Deny** buttons (and `y`, `a`, `n` shortcuts).
 - **Floating capsule (`SUPER + SHIFT + ALT + O`):** toggles the bottom-center capsule (`omarchy-shell omakai capsule`) with text input, a push-to-talk **Mic** button (`omakai voice --json`), an approval-mode selector (locked while acting), **Stop** / **Resume** controls, and a **"Do it for me"** button when "Show me" rings are visible.
 - **Paused aura:** a 3 px crimson border marks the screen while desktop control is paused or emergency-stopped.
+
+## Live desktop and voice page (`/screen`)
+
+To watch and guide your Wayland desktop from Telegram (as a native Mini App) or WhatsApp (as a clickable HTTPS link), enable `remote_view` alongside Tailscale Serve (`omakaid --tailscale`):
+
+```toml
+[computer]
+enabled = true
+remote_view = true
+# Optional: Fish Audio S2-Pro (or any OpenAI-compatible /v1/audio/speech endpoint) for neural voice replies
+tts_url = "http://127.0.0.1:18440/v1"
+tts_model = "fishaudio/s2-pro"
+```
+
+Send `/screen` in Telegram or WhatsApp (or let a `computer__*` tool run in that chat, which sends the button automatically) to receive a scoped HTTPS link (`/d/<token>`):
+
+- **Live stream:** polls JPEG frames via `grim` only while the page is open.
+- **Take control:** pauses agent-driven `computer__*` mutations and lets you tap, scroll, type, or send keys directly to the desktop (disabled on read-only channels, dry-run mode, or while another session has a pending approval/secret; automatically released after inactivity).
+- **Inline approvals:** shows pending approval prompts scoped to that channel right on the viewer with one-tap Allow, Always (when permitted), and Deny buttons.
+- **Hands-free voice and talk-back:** tap **Talk** once to enable continuous hands-free listening (client-side Web Audio VAD auto-sends each spoken utterance after a brief pause to `POST /d/<token>/voice` for local `superwhisper` transcription). Toggle **Voice: On/Off** in the header for spoken replies (neural TTS when `tts_url` is configured, or browser speech synthesis) with automatic echo gating while Omakai speaks.
+- **Approval mode selector:** both the live desktop (`/d/<token>`) and live browser (`/s/<token>`) headers include an interactive **Ask / Auto / Yolo** selector (or a locked **Read-only** badge on read-only channels) that updates only that channel's mode in-place without mutating the desktop mode or touching `config.toml`.
+- **Slash commands:** `/mode [ask|auto|yolo]` inspects or switches that channel's approval mode directly (without editing `config.toml`; read-only channels stay read-only), and `/clear` or `/new` starts a fresh conversation when no turn is active.
+- **Stop:** activates desktop emergency stop (pausing desktop automation, cancelling active turns, and blocking remote desktop input until resumed) and revokes the link.

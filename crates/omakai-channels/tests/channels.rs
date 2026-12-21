@@ -101,6 +101,10 @@ struct Daemon {
     artifact_base_url: Mutex<Option<String>>,
     /// The channels whose artifact links the runner ended.
     revoked_artifact_links: Mutex<Vec<String>>,
+    /// Optional live desktop URL returned by `Host::desktop_view_url`.
+    desktop_url: Mutex<Option<String>>,
+    /// The channels whose desktop links the runner ended.
+    revoked_desktop_links: Mutex<Vec<String>>,
     /// The sessions the runner said were over.
     forgotten_sessions: Mutex<Vec<String>>,
     /// What follows the next turn, as after one that asked for a model switch.
@@ -119,6 +123,11 @@ impl Host for Daemon {
         }
         if params.text == "fail" {
             return Err("No model is running. Start one with: omakai model".into());
+        }
+        if params.text == "computer" {
+            let _ = events.send(Event::ToolStarted { call_id: "c1".into(), tool: "computer__screenshot".into(), summary: "screenshot".into(), agent: None }).await;
+            let _ = events.send(Event::ToolFinished { call_id: "c1".into(), ok: true, preview: "ok".into(), agent: None }).await;
+            return Ok(Reply::Turn { session, text: "took screenshot".into(), stopped: StopReason::Done });
         }
         // "browse": the agent opens a page, reads it, clicks at once, then a click fails.
         if params.text.starts_with("browse") {
@@ -315,6 +324,16 @@ impl Host for Daemon {
 
     fn revoke_artifact_links(&self, channel: &str) {
         self.revoked_artifact_links.lock().unwrap().push(channel.to_string());
+    }
+
+    fn desktop_view_url(&self, _channel: &str, may_control: bool) -> Option<String> {
+        let base = self.desktop_url.lock().unwrap().clone()?;
+        let suffix = if may_control { "ctrl" } else { "ro" };
+        Some(format!("{base}/d/{suffix}"))
+    }
+
+    fn revoke_desktop_links(&self, channel: &str) {
+        self.revoked_desktop_links.lock().unwrap().push(channel.to_string());
     }
 
     fn session_ended(&self, session: &str) {
@@ -2222,7 +2241,6 @@ async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
     s.say("/mode bogus");
     assert!(s.next().await.contains("Unknown mode"));
     assert_eq!(saved.load(Ordering::SeqCst), 3);
-
     // `/clear` resets the conversation just like `/new`.
     s.say("/clear");
     assert_eq!(s.next().await, "Started a new conversation.");
@@ -3029,5 +3047,38 @@ async fn idle_image_with_command_or_menu_digit_caption_starts_turn_instead_of_co
     assert_eq!(prompts.len(), 4);
     assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["new", "/mode", "1", ""]);
     assert!(prompts.iter().all(|p| p.images.len() == 1));
+    s.stop.cancel();
+}
+
+#[tokio::test]
+async fn screen_command_and_computer_tools_send_and_revoke_live_desktop_link() {
+    let mut s = start(false);
+
+    // When disabled, /screen explains how to enable remote_view without invoking the model.
+    s.say("/screen");
+    let off = format!("{} {}", s.next().await, s.next().await);
+    assert!(off.contains("remote_view = true") && off.contains("omakaid --tailscale"), "{off}");
+    assert!(s.daemon.prompts.lock().unwrap().is_empty());
+
+    // When enabled, a computer__* tool auto-sends the Open live desktop menu once,
+    // and idle `stop` or `/clear` revokes it.
+    *s.daemon.desktop_url.lock().unwrap() = Some("https://box.tail.ts.net:8443".into());
+    s.say("computer");
+    let link_msg = s.next().await;
+    assert!(link_msg.contains("Open live desktop") && link_msg.contains("https://box.tail.ts.net:8443/d/ctrl"), "{link_msg}");
+    let reply = s.next().await;
+    assert_eq!(reply, "took screenshot");
+
+    s.say("stop");
+    assert_eq!(s.next().await, "Closed the live desktop view.");
+    assert!(!s.daemon.revoked_desktop_links.lock().unwrap().is_empty());
+
+    // /clear starts a new conversation and revokes any active desktop links.
+    s.say("/screen");
+    let manual = s.next().await;
+    assert!(manual.contains("https://box.tail.ts.net:8443/d/ctrl"), "{manual}");
+    s.say("/clear");
+    assert_eq!(s.next().await, "Started a new conversation.");
+    assert!(s.daemon.revoked_desktop_links.lock().unwrap().len() >= 2);
     s.stop.cancel();
 }

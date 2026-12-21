@@ -349,7 +349,6 @@ impl Hub {
             });
         }
     }
-
     pub fn desktop_control_state(&self) -> DesktopControlState {
         self.lock().desktop_control.clone()
     }
@@ -497,6 +496,33 @@ impl Hub {
         inner.channel_sessions.remove(session);
         drop(inner);
         self.touch();
+    }
+
+    /// True while any turn belonging to `channel` is currently running.
+    pub fn has_active_turn_for_channel(&self, channel: &str) -> bool {
+        self.lock().channel_sessions.values().any(|ch| ch == channel)
+    }
+
+    /// True when ANY pending approval or secret prompt belongs to a session OTHER than `owner`
+    /// (including local desktop turns, triggers, or another channel). Used to lock remote
+    /// `/d/<token>/input` against cross-session UI approval hijacking.
+    pub fn has_other_pending_approval_or_secret(&self, owner: &str) -> bool {
+        let inner = self.lock();
+        let other_approval = inner.pending.values().any(|p| {
+            let ch = inner
+                .channel_sessions
+                .get(&p.approval.session)
+                .map(String::as_str)
+                .or(p.approval.channel.as_deref());
+            owner.is_empty() || ch != Some(owner)
+        });
+        if other_approval {
+            return true;
+        }
+        inner.pending_secrets.values().any(|s| {
+            let ch = inner.channel_sessions.get(&s.request.session).map(String::as_str);
+            owner.is_empty() || ch != Some(owner)
+        })
     }
 
     /// Pending approvals belonging to active turns of `channel` only (fails closed for other

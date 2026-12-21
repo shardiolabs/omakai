@@ -1519,3 +1519,72 @@ async fn pointer_guard_blocks_visible_omakai_window_on_secondary_monitor_and_spe
     assert_eq!(click_special.content, OWN_WINDOW_ERROR_MSG);
     assert!(backend.actions.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn remote_dispatch_enforces_dry_run_own_overlay_and_own_window_guards() {
+    // 1. dry_run blocks every mutating remote dispatch method.
+    let dry_backend = Arc::new(FakeBackend::default());
+    let dry_host = ComputerHost::with_backend(
+        ComputerConfig { enabled: true, dry_run: true, ..Default::default() },
+        dry_backend.clone(),
+    );
+    assert!(dry_host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.is_err());
+    assert!(dry_host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None).await.is_err());
+    assert!(dry_host.dispatch_type("hello").await.is_err());
+    assert!(dry_host.dispatch_key("Return").await.is_err());
+    assert!(dry_backend.actions.lock().unwrap().is_empty());
+
+    // 2. Own overlay rects block remote click & scroll while normal targets succeed.
+    let backend = Arc::new(FakeBackend::default());
+    *backend.own_overlays.lock().unwrap() = vec![OverlayRect { x: 500, y: 300, width: 320, height: 220 }];
+    let host = ComputerHost::with_backend(
+        ComputerConfig { enabled: true, dry_run: false, ..Default::default() },
+        backend.clone(),
+    );
+    // (500, 500) on 1280x800 -> (640, 400), inside overlay rect (500..820, 300..520).
+    let err = host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.unwrap_err();
+    assert!(err.to_string().contains(OWN_OVERLAY_ERROR_MSG), "{err:#}");
+    let err = host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None).await.unwrap_err();
+    assert!(err.to_string().contains(OWN_OVERLAY_ERROR_MSG), "{err:#}");
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // Outside overlay rect succeeds.
+    host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None).await.unwrap();
+    assert_eq!(backend.actions.lock().unwrap().len(), 1);
+
+    // 3. Active Omakai window blocks remote click, scroll, type, and key.
+    backend.actions.lock().unwrap().clear();
+    *backend.own_overlays.lock().unwrap() = Vec::new();
+    let omakai_win = WindowInfo {
+        address: "0x9999".into(),
+        class: "org.omakai.chat".into(),
+        title: "Omakai".into(),
+        workspace: "1".into(),
+        x: 100,
+        y: 100,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![MonitorInfo {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: String::new(),
+        }],
+        active_window: Some(omakai_win.clone()),
+        windows: vec![omakai_win],
+    });
+    assert!(host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_scroll(100.0, 100.0, 0.0, 40.0, None).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_type("secret").await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_key("Return").await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(backend.actions.lock().unwrap().is_empty());
+}

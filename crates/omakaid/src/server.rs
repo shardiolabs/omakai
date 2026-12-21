@@ -241,6 +241,16 @@ impl omakai_channels::Host for ChannelHost {
         }
     }
 
+    fn desktop_view_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        self.0.upgrade()?.parts.browser.desktop_view_url(channel, may_control)
+    }
+
+    fn revoke_desktop_links(&self, channel: &str) {
+        if let Some(daemon) = self.0.upgrade() {
+            daemon.parts.browser.revoke_desktop_links(channel);
+        }
+    }
+
     fn session_ended(&self, session: &str) {
         if let Some(daemon) = self.0.upgrade() {
             daemon.parts.vault.end_session(session);
@@ -680,6 +690,41 @@ impl Daemon {
         }
     }
 
+    /// Handle `/mode [ask|auto|yolo]` from web views (`/d/<token>` and `/t/<token>`) without an
+    /// LLM round-trip and without editing `config.toml`.
+    fn handle_web_mode_command(&self, channel: Option<&str>, may_control: bool, wanted: Option<&str>) -> String {
+        if !may_control {
+            let ch = channel.unwrap_or("channel");
+            return format!(
+                "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+            );
+        }
+        let describe = |m: omakai_proto::ApprovalMode| match m {
+            omakai_proto::ApprovalMode::Ask => "ask (asks before changes)",
+            omakai_proto::ApprovalMode::Auto => "auto (a decision model decides when to ask)",
+            omakai_proto::ApprovalMode::Yolo => "yolo (nothing is asked)",
+        };
+        let Some(raw) = wanted else {
+            let current = match channel {
+                Some(ch) => {
+                    let s = self.web_approval_mode(ch, true);
+                    if s == "read-only" {
+                        return format!(
+                            "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                        );
+                    }
+                    omakai_proto::ApprovalMode::parse(&s).unwrap_or(omakai_proto::ApprovalMode::Ask)
+                }
+                None => self.parts.hub.approval_mode(),
+            };
+            return format!("Mode: {}. Send /mode ask, /mode auto, or /mode yolo to change it.", describe(current));
+        };
+        match self.set_web_approval_mode(channel, may_control, raw) {
+            Ok(next) => format!("Mode set to {}.", describe(next)),
+            Err(e) => e,
+        }
+    }
+
     /// Run a desktop turn initiated from the loopback Artifact Preview Panel (`POST /t/<token>/api/ask`).
     pub async fn prompt_from_web(
         self: &Arc<Self>,
@@ -690,11 +735,19 @@ impl Daemon {
         if images.iter().any(|img| img.path.is_some()) {
             return Err("image uploads must use inline base64 data".into());
         }
+        if images.is_empty() {
+            let mut parts = text.split_whitespace();
+            if let Some(cmd) = parts.next()
+                && cmd.eq_ignore_ascii_case("/mode")
+            {
+                return Ok((String::new(), self.handle_web_mode_command(None, true, parts.next())));
+            }
+        }
         let params = omakai_proto::PromptParams {
             session: None,
             text,
             images,
-            cwd: std::env::var("HOME").ok(),
+            cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
             space,
             unattended: None,
             asking: None,
@@ -712,7 +765,7 @@ impl Daemon {
         }
     }
 
-    /// Current effective approval mode string for `/s/<token>`.
+    /// Current effective approval mode string for `/s/<token>` or `/d/<token>`.
     /// For a channel, reports that channel's own disk/live mode (returning `"read-only"` if
     /// locked down) without conflating it with the global desktop `Hub` mode.
     pub fn web_approval_mode(&self, channel: &str, may_control: bool) -> String {
@@ -734,12 +787,12 @@ impl Daemon {
         self.parts.hub.approval_mode().as_str().into()
     }
 
-    /// Switch approval mode (`ask`, `auto`, or `yolo`) from `/s/<token>` without editing
-    /// `config.toml`.
+    /// Switch approval mode (`ask`, `auto`, or `yolo`) from `/s/<token>` or `/d/<token>` without
+    /// editing `config.toml`.
     /// - When `channel` is `Some(ch)`: validates `channels/<ch>.toml` first (rejecting if
     ///   `read_only`), updates ONLY that channel's file and live runner in-place (never
     ///   mutating the global desktop `Hub` mode, never restarting the channel runner, never
-    ///   aborting active turns or killing `/s/<token>`).
+    ///   aborting active turns or killing `/s/<token>` or `/d/<token>`).
     /// - When `channel` is `None` (desktop): updates global `Hub` approval mode.
     pub fn set_web_approval_mode(
         &self,
@@ -782,6 +835,135 @@ impl Daemon {
                     .set_mode(next)
                     .map_err(|e| format!("Could not save approval mode: {e}"))?;
                 Ok(next)
+            }
+        }
+    }
+
+    /// Run (or steer) a channel turn initiated from the authenticated `/d/<token>` live
+    /// desktop + voice page. Read-only channels (`may_control == false`) remain read-only.
+    pub async fn prompt_from_desktop_view(
+        self: &Arc<Self>,
+        channel: &str,
+        may_control: bool,
+        text: String,
+        cancel: CancellationToken,
+    ) -> Result<(String, bool), String> {
+        let origin = Origin::Channel(channel.to_string());
+        let session_path = omakai_proto::paths::state_dir().join("channels").join(format!("{channel}.session"));
+
+        // Handle `/mode [ask|auto|yolo]` and `/clear` / `/new` directly in the live desktop web
+        // view just like Telegram and WhatsApp (no model round-trip, never touches config.toml).
+        let mut parts = text.split_whitespace();
+        if let Some(cmd) = parts.next() {
+            if cmd.eq_ignore_ascii_case("/mode") {
+                return Ok((self.handle_web_mode_command(Some(channel), may_control, parts.next()), true));
+            }
+            if (cmd.eq_ignore_ascii_case("/clear") || cmd.eq_ignore_ascii_case("/new")) && parts.next().is_none() {
+                if self.parts.hub.has_active_turn_for_channel(channel) {
+                    return Err("Cannot clear the conversation while a turn is running. Wait for it to finish or stop it first.".into());
+                }
+                let old_session = std::fs::read_to_string(&session_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let _ = std::fs::remove_file(&session_path);
+                if let Some(old_sid) = old_session {
+                    self.parts.vault.end_session(&old_sid);
+                }
+                self.parts.browser.live_session_ended(channel);
+                self.parts.browser.revoke_artifact_links(channel);
+                return Ok(("Started a new conversation.".into(), true));
+            }
+        }
+
+        let existing = std::fs::read_to_string(&session_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref sid) = existing {
+            match self.parts.agent.steer(sid, &origin, text.clone()) {
+                Steer::Taken => return Ok(("Sent to the active turn.".into(), true)),
+                Steer::Full => return Err("Too many messages are queued for the active turn; wait a moment.".into()),
+                Steer::NoTurn => {}
+            }
+        }
+
+        let asking = Some(if may_control {
+            match self.web_approval_mode(channel, true).as_str() {
+                "read-only" => omakai_proto::Asking::ReadOnly,
+                "auto" => omakai_proto::Asking::Auto,
+                "yolo" => omakai_proto::Asking::Never,
+                _ => omakai_proto::Asking::Ask,
+            }
+        } else {
+            omakai_proto::Asking::ReadOnly
+        });
+
+        let turn_cancel = self.shutdown_token.child_token();
+        if cancel.is_cancelled() {
+            turn_cancel.cancel();
+        } else {
+            let dst = turn_cancel.clone();
+            let src = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = src.cancelled() => dst.cancel(),
+                    _ = dst.cancelled() => {}
+                }
+            });
+        }
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel_bridge_cleanup = CancelOnDrop(turn_cancel.clone());
+
+        let mut attempts = 0u8;
+        loop {
+            if turn_cancel.is_cancelled() {
+                return Err("The turn was cancelled.".into());
+            }
+            let params = omakai_proto::PromptParams {
+                session: existing.clone(),
+                text: text.clone(),
+                images: Vec::new(),
+                cwd: Some(omakai_proto::paths::home_dir().display().to_string()),
+                space: None,
+                unattended: None,
+                asking,
+            };
+            let (tx, mut rx) = mpsc::channel::<Frame>(256);
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let reply = self.prompt(0, origin.clone(), params, &tx, turn_cancel.clone(), false).await;
+            drop(tx);
+            let _ = drain.await;
+            match reply {
+                Ok(Reply::Turn { session, text, .. }) => {
+                    let _ = std::fs::create_dir_all(omakai_proto::paths::state_dir().join("channels"));
+                    let _ = std::fs::write(&session_path, &session);
+                    return Ok((text, false));
+                }
+                Ok(_) => return Err("unexpected daemon reply".into()),
+                Err(f) if f.code == "busy" && attempts < 15 => {
+                    attempts += 1;
+                    if let Some(ref sid) = existing {
+                        match self.parts.agent.steer(sid, &origin, text.clone()) {
+                            Steer::Taken => return Ok(("Sent to the active turn.".into(), true)),
+                            Steer::Full => {
+                                return Err("Too many messages are queued for the active turn; wait a moment.".into());
+                            }
+                            Steer::NoTurn => {}
+                        }
+                    }
+                    tokio::select! {
+                        _ = turn_cancel.cancelled() => return Err("The turn was cancelled.".into()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+                    }
+                }
+                Err(f) => return Err(f.message),
             }
         }
     }

@@ -996,6 +996,7 @@ impl ComputerHost {
     }
 
     /// Dispatch a direct human-initiated click (e.g. from the live desktop takeover page).
+    /// Enforces `dry_run`, own-window pointer target protection, and own-overlay bounds protection.
     pub async fn dispatch_click(
         &self,
         x_norm: f64,
@@ -1004,15 +1005,27 @@ impl ComputerHost {
         double: bool,
         monitor: Option<&str>,
     ) -> Result<()> {
+        if self.dry_run() {
+            bail!("Desktop input is disabled while computer.dry_run is enabled.");
+        }
         let state = self.inner.backend.desktop_state().await?;
         self.record_window(&state);
         self.clear_virtual_cursor();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
+        let lx = min_x + pt.x as f64;
+        let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.check_own_pointer_targets(&[(lx, ly)], &state) {
+            bail!("{}", refused.content);
+        }
+        if let Some(refused) = self.check_own_overlay_targets(&[(lx, ly)]).await {
+            bail!("{}", refused.content);
+        }
         self.inner.backend.pointer_click(pt, (min_x, min_y), button, double, StopToken::never()).await
     }
 
     /// Dispatch a direct human-initiated scroll (e.g. from the live desktop takeover page).
+    /// Enforces `dry_run`, own-window pointer target protection, and own-overlay bounds protection.
     pub async fn dispatch_scroll(
         &self,
         x_norm: f64,
@@ -1021,23 +1034,52 @@ impl ComputerHost {
         dy: f64,
         monitor: Option<&str>,
     ) -> Result<()> {
+        if self.dry_run() {
+            bail!("Desktop input is disabled while computer.dry_run is enabled.");
+        }
         let state = self.inner.backend.desktop_state().await?;
         self.record_window(&state);
         self.clear_virtual_cursor();
         let (min_x, min_y, _, _) = desktop_bounds(&state.monitors);
         let (pt, _) = normalized_to_abs(x_norm, y_norm, &state.monitors, monitor)?;
+        let lx = min_x + pt.x as f64;
+        let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.check_own_pointer_targets(&[(lx, ly)], &state) {
+            bail!("{}", refused.content);
+        }
+        if let Some(refused) = self.check_own_overlay_targets(&[(lx, ly)]).await {
+            bail!("{}", refused.content);
+        }
         self.inner.backend.pointer_scroll(pt, (min_x, min_y), dx, dy, StopToken::never()).await
     }
 
     /// Dispatch direct human-initiated text typing (e.g. from the live desktop takeover page).
+    /// Enforces `dry_run` and own-active-window protection.
     pub async fn dispatch_type(&self, text: &str) -> Result<()> {
+        if self.dry_run() {
+            bail!("Desktop input is disabled while computer.dry_run is enabled.");
+        }
         validate_type_text(text)?;
+        let state = self.inner.backend.desktop_state().await?;
+        self.record_window(&state);
+        if let Some(refused) = self.check_own_active_window(&state) {
+            bail!("{}", refused.content);
+        }
         self.inner.backend.send_text(text, StopToken::never()).await
     }
 
     /// Dispatch a direct human-initiated key combo (e.g. from the live desktop takeover page).
+    /// Enforces `dry_run` and own-active-window protection.
     pub async fn dispatch_key(&self, raw_combo: &str) -> Result<()> {
+        if self.dry_run() {
+            bail!("Desktop input is disabled while computer.dry_run is enabled.");
+        }
         let combo = parse_key_combo(raw_combo)?;
+        let state = self.inner.backend.desktop_state().await?;
+        self.record_window(&state);
+        if let Some(refused) = self.check_own_active_window(&state) {
+            bail!("{}", refused.content);
+        }
         self.inner.backend.send_key(&combo, StopToken::never()).await
     }
 

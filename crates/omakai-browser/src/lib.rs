@@ -12,7 +12,10 @@ mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
-pub use live::{ApprovalProvider, ArtifactFile, ArtifactProvider, LiveApproval, ModeProvider, SecretHandler, SecretSubmission};
+pub use live::{
+    ApprovalProvider, ArtifactFile, ArtifactProvider, DesktopApproval, DesktopProvider,
+    DesktopVoiceReply, LiveApproval, ModeProvider, SecretHandler, SecretSubmission,
+};
 pub use preview::Preview;
 
 use async_trait::async_trait;
@@ -61,6 +64,8 @@ pub struct BrowserHost {
     vault_enabled: bool,
     /// `[spaces] remote_view`: the owner turned on serving artifacts to channels.
     remote_view: bool,
+    /// `[computer] enabled && remote_view`: the owner turned on serving the live desktop to channels.
+    desktop_remote_view: bool,
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
     live: Option<Arc<LiveServer>>,
@@ -89,7 +94,8 @@ impl BrowserHost {
         let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
         let tools = if config.browser.enabled { tools::all_tools(cdp.clone(), logins) } else { vec![] };
-        let live = if config.browser.enabled || config.vault.enabled || config.spaces.remote_view {
+        let desktop_remote_view = config.computer.enabled && config.computer.remote_view;
+        let live = if config.browser.enabled || config.vault.enabled || config.spaces.remote_view || desktop_remote_view {
             LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone())
         } else {
             None
@@ -98,6 +104,7 @@ impl BrowserHost {
             enabled: config.browser.enabled,
             vault_enabled: config.vault.enabled,
             remote_view: config.spaces.remote_view,
+            desktop_remote_view,
             cdp,
             tools,
             live,
@@ -217,6 +224,29 @@ impl BrowserHost {
     pub fn revoke_artifact_links(&self, channel: &str) {
         if let Some(live) = &self.live {
             live.revoke_artifact_links(channel);
+        }
+    }
+
+    /// Register the Wayland desktop provider for `/d/<token>`.
+    pub fn set_desktop_provider(&self, provider: Arc<dyn DesktopProvider>) {
+        if let Some(live) = &self.live {
+            live.set_desktop_provider(provider);
+        }
+    }
+
+    /// Mint (or reuse) a scoped HTTPS live desktop + voice link (`/d/<token>`) for `channel`.
+    /// Returns `None` unless `[computer] enabled = true` and `remote_view = true`.
+    pub fn desktop_view_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        if !self.desktop_remote_view {
+            return None;
+        }
+        self.live.as_ref()?.desktop_view_url(channel, may_control)
+    }
+
+    /// End every live desktop viewer link made for `channel`.
+    pub fn revoke_desktop_links(&self, channel: &str) {
+        if let Some(live) = &self.live {
+            live.revoke_desktop_links(channel);
         }
     }
 

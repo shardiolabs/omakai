@@ -1977,6 +1977,7 @@ dependencies = [
  "omakai-spaces",
  "omakai-testkit",
  "omakai-vault",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

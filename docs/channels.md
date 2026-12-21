@@ -47,6 +47,7 @@ These work for every kind of channel:
 | `/new` or `/clear` | Starts a fresh conversation |
 | `/mode` | Shows how this channel asks. On a writable channel, `/mode ask`, `/mode auto`, or `/mode yolo` switches its approval mode and starts a fresh conversation (without editing `config.toml`). A `read-only` channel cannot be changed from chat; use `omakai channel approvals <name> <mode>` on the computer |
 | `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
+| `/screen` | Sends a scoped HTTPS live desktop and voice link (`/d/<token>`) when `[computer] enabled` and `remote_view` are on; see [below](#live-desktop-and-voice-screen) |
 
 A conversation left alone for four hours starts fresh by itself. Text messages, images (PNG, JPEG, WebP, or GIF under 10 MiB, with an optional caption; forwarded to a vision-capable model and treated as untrusted input so approvals stay protected), and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
 
@@ -180,3 +181,12 @@ After editing it by hand, run `omakai skill reload`, which re-reads channels too
 What Omakai remembers about a channel's conversation (where reading stopped, the current session) is in `~/.local/state/omakai/channels/`. `omakai channel remove` deletes it with the file and the key.
 
 A channel's sessions are kept apart from the desktop's: `omakai sessions` and `omakai -c` leave them out. `omakai sessions --all` lists them as `channel:<name>`, and `omakai --resume <id>` opens one.
+
+## Live desktop and voice (`/screen`)
+
+When `[computer] enabled = true` and `[computer] remote_view = true` are set in `~/.config/omakai/config.toml` and `omakaid` is running with `--tailscale` (or `[browser] live_public_url`), sending `/screen` in Telegram or WhatsApp replies with a scoped HTTPS link (`/d/<token>`). A turn that runs a `computer__*` tool also sends the link automatically once per conversation:
+
+- Telegram opens it as a native Mini App (`web_app` button); WhatsApp sends a clickable HTTPS link.
+- The page uses the same Tailscale login check and token expiry as the browser live view, and is revoked on `/new`, `/clear`, `stop`, or channel shutdown.
+- Approvals shown on `/d/<token>` are scoped strictly to that channel; desktop and other channels' approvals are hidden and cannot be answered there.
+- Read-only channels get a watch-only link: they cannot take control, send desktop input, switch approval mode, or answer approvals.
