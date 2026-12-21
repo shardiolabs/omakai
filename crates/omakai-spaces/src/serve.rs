@@ -592,75 +592,97 @@ pub async fn request_launch_ticket(base_url: &str, space: &str, file: &str) -> R
     Ok(resp.url)
 }
 
-enum ReadOutcome {
+enum HeaderReadOutcome {
     Empty,
-    Ok { head: String, body: Vec<u8> },
+    Ok { head: String, initial_body: Vec<u8> },
     TooLarge,
+    Malformed,
+    Timeout,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 8192];
-    let mut deadline = Instant::now() + Duration::from_secs(3);
-    let mut max_bytes = MAX_REQ_BYTES;
-    let mut header_end: Option<usize> = None;
-    let mut expected_total: Option<usize> = None;
+enum BodyReadOutcome {
+    Ok(Vec<u8>),
+    Incomplete,
+    Timeout,
+}
 
-    while buf.len() < max_bytes {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut chunk)).await else { break };
-        if n == 0 {
-            break;
+/// Read only the HTTP request line and headers (bounded strictly to `MAX_REQ_BYTES`)
+/// so Host, token, and Origin checks run BEFORE buffering any request body.
+async fn read_http_headers(stream: &mut TcpStream) -> HeaderReadOutcome {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(3);
+
+    loop {
+        if let Some(hdr_end) = find_header_end(&buf) {
+            let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+            let initial_body = buf.split_off(hdr_end);
+            return HeaderReadOutcome::Ok { head, initial_body };
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if header_end.is_none()
-            && let Some(hdr_end) = find_header_end(&buf)
-        {
-            header_end = Some(hdr_end);
-            let head = String::from_utf8_lossy(&buf[..hdr_end]);
-            let first = head.lines().next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-            if method == "POST" && target.ends_with("/api/ask") {
-                max_bytes = MAX_ASK_REQ_BYTES;
-                deadline = Instant::now() + Duration::from_secs(15);
-            } else if method == "POST" && target.ends_with("/api/transcribe") {
-                max_bytes = hdr_end.saturating_add(omakai_core::voice::MAX_AUDIO_BYTES);
-                deadline = Instant::now() + Duration::from_secs(15);
+        if buf.len() >= MAX_REQ_BYTES {
+            return HeaderReadOutcome::TooLarge;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Timeout };
+        };
+        let to_read = (MAX_REQ_BYTES - buf.len()).min(chunk.len());
+        match tokio::time::timeout(rem, stream.read(&mut chunk[..to_read])).await {
+            Ok(Ok(0)) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Malformed };
             }
-            if let Some(content_len) = parse_content_length(&buf[..hdr_end]) {
-                if hdr_end.saturating_add(content_len) > max_bytes {
-                    return ReadOutcome::TooLarge;
-                }
-                expected_total = Some(hdr_end + content_len);
-            } else if !has_transfer_encoding(&buf[..hdr_end]) {
-                expected_total = Some(hdr_end);
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Malformed };
+            }
+            Err(_) => {
+                return if buf.is_empty() { HeaderReadOutcome::Empty } else { HeaderReadOutcome::Timeout };
             }
         }
-        if let Some(total) = expected_total
-            && buf.len() >= total
-        {
-            buf.truncate(total);
-            break;
-        }
-        if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
-            return ReadOutcome::TooLarge;
+    }
+}
+
+/// Read the exact `content_len` bytes of an already-authenticated POST body.
+/// Rejects premature client EOF (`Incomplete`) and stalled uploads (`Timeout`) — never
+/// returns `Ok` with truncated bytes.
+async fn read_http_body(
+    stream: &mut TcpStream,
+    mut body: Vec<u8>,
+    content_len: usize,
+    timeout: Duration,
+) -> BodyReadOutcome {
+    if content_len == 0 {
+        body.clear();
+        return BodyReadOutcome::Ok(body);
+    }
+    if body.len() >= content_len {
+        body.truncate(content_len);
+        return BodyReadOutcome::Ok(body);
+    }
+    body.reserve(content_len - body.len());
+    let deadline = Instant::now() + timeout;
+    let mut chunk = [0u8; 16 * 1024];
+    while body.len() < content_len {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return BodyReadOutcome::Timeout;
+        };
+        let need = (content_len - body.len()).min(chunk.len());
+        match tokio::time::timeout(rem, stream.read(&mut chunk[..need])).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return BodyReadOutcome::Incomplete,
+            Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => return BodyReadOutcome::Timeout,
         }
     }
-    if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
-        return ReadOutcome::TooLarge;
-    }
-    if buf.is_empty() {
-        return ReadOutcome::Empty;
-    }
-    match header_end {
-        Some(end) => {
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-            let body = buf.split_off(end);
-            ReadOutcome::Ok { head, body }
+    BodyReadOutcome::Ok(body)
+}
+
+/// Wait until the HTTP peer closes the connection (e.g. browser tab closed mid-`/api/ask`).
+async fn wait_client_disconnect(stream: &mut TcpStream) {
+    let mut probe = [0u8; 64];
+    loop {
+        match stream.read(&mut probe).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
         }
-        None => ReadOutcome::Ok { head: String::from_utf8_lossy(&buf).into_owned(), body: Vec::new() },
     }
 }
 
@@ -668,20 +690,25 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_content_length(headers: &[u8]) -> Option<usize> {
+/// Parse `Content-Length` strictly: rejects non-numeric values or conflicting duplicate headers.
+fn parse_content_length(headers: &[u8]) -> std::result::Result<usize, ()> {
     let text = String::from_utf8_lossy(headers);
+    let mut found: Option<usize> = None;
     for line in text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
         {
             let trimmed = v.trim();
-            if trimmed.is_empty() {
-                continue;
+            let parsed = trimmed.parse::<usize>().map_err(|_| ())?;
+            if let Some(prev) = found
+                && prev != parsed
+            {
+                return Err(());
             }
-            return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
+            found = Some(parsed);
         }
     }
-    None
+    Ok(found.unwrap_or(0))
 }
 
 fn has_transfer_encoding(headers: &[u8]) -> bool {
@@ -690,6 +717,18 @@ fn has_transfer_encoding(headers: &[u8]) -> bool {
         line.split_once(':')
             .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && !v.trim().is_empty())
     })
+}
+
+fn post_body_limit(rel: &str) -> Option<(usize, Duration)> {
+    match rel {
+        "api/transcribe" => Some((omakai_core::voice::MAX_AUDIO_BYTES, Duration::from_secs(15))),
+        "api/ask" => Some((MAX_ASK_REQ_BYTES, Duration::from_secs(15))),
+        "api/ticket" | "api/panel/toggle" | "api/panel/close" | "api/panel/closed" => {
+            Some((MAX_REQ_BYTES, Duration::from_secs(3)))
+        }
+        _ if rel.starts_with("api/edit/") => Some((MAX_REQ_BYTES, Duration::from_secs(3))),
+        _ => None,
+    }
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -704,9 +743,9 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 }
 
 async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<()> {
-    let (req, body_bytes) = match read_http_request(&mut stream).await {
-        ReadOutcome::Empty => return Ok(()),
-        ReadOutcome::TooLarge => {
+    let (req, initial_body) = match read_http_headers(&mut stream).await {
+        HeaderReadOutcome::Empty => return Ok(()),
+        HeaderReadOutcome::TooLarge => {
             write_response(
                 &mut stream,
                 "413 Payload Too Large",
@@ -717,7 +756,29 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
             .await?;
             return Ok(());
         }
-        ReadOutcome::Ok { head, body } => (head, body),
+        HeaderReadOutcome::Malformed => {
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"malformed HTTP request"}"#,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        HeaderReadOutcome::Timeout => {
+            write_response(
+                &mut stream,
+                "408 Request Timeout",
+                "application/json; charset=utf-8",
+                br#"{"error":"request timed out"}"#,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        HeaderReadOutcome::Ok { head, initial_body } => (head, initial_body),
     };
     let Some(first_line) = req.lines().next() else {
         write_response(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad request", false).await?;
@@ -801,7 +862,7 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
                     inner,
                     query,
                     &req,
-                    &body_bytes,
+                    initial_body,
                 )
                 .await;
             }
@@ -915,12 +976,73 @@ async fn handle_post(
     rel: &str,
     query: &str,
     raw_req: &str,
-    body_bytes: &[u8],
+    initial_body: Vec<u8>,
 ) -> Result<()> {
-    // Reject cross-origin POSTs and unauthenticated Origin-less POSTs.
+    // Reject cross-origin POSTs and unauthenticated Origin-less POSTs BEFORE reading any body.
     if !is_allowed_post_origin(raw_req, port, token) {
         return write_response(stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden origin", false).await;
     }
+
+    let Some((max_body_bytes, body_timeout)) = post_body_limit(rel) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+    };
+
+    if has_transfer_encoding(raw_req.as_bytes()) {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"chunked transfer encoding is not supported"}"#,
+            false,
+        )
+        .await;
+    }
+
+    let Ok(content_len) = parse_content_length(raw_req.as_bytes()) else {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"invalid Content-Length header"}"#,
+            false,
+        )
+        .await;
+    };
+
+    if content_len > max_body_bytes || initial_body.len() > max_body_bytes {
+        return write_response(
+            stream,
+            "413 Payload Too Large",
+            "application/json; charset=utf-8",
+            br#"{"error":"payload too large"}"#,
+            false,
+        )
+        .await;
+    }
+
+    let body_bytes = match read_http_body(stream, initial_body, content_len, body_timeout).await {
+        BodyReadOutcome::Ok(bytes) => bytes,
+        BodyReadOutcome::Incomplete => {
+            return write_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"error":"incomplete request body"}"#,
+                false,
+            )
+            .await;
+        }
+        BodyReadOutcome::Timeout => {
+            return write_response(
+                stream,
+                "408 Request Timeout",
+                "application/json; charset=utf-8",
+                br#"{"error":"request body timed out"}"#,
+                false,
+            )
+            .await;
+        }
+    };
 
     if rel == "api/transcribe" {
         if body_bytes.is_empty() {
@@ -930,7 +1052,7 @@ async fn handle_post(
         let mime = header_value(raw_req, "content-type");
         let filename = query_param(query, "filename");
         let ext = omakai_core::voice::ext_from_mime_or_path(mime.as_deref(), filename.as_deref());
-        return match omakai_core::voice::transcribe_bytes(transcriber, body_bytes, ext).await {
+        return match omakai_core::voice::transcribe_bytes(transcriber, &body_bytes, ext).await {
             Ok(text) => {
                 let resp = serde_json::to_vec(&serde_json::json!({ "text": text }))?;
                 write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await
@@ -942,7 +1064,7 @@ async fn handle_post(
         };
     }
 
-    let body = String::from_utf8_lossy(body_bytes);
+    let body = String::from_utf8_lossy(&body_bytes);
 
     if rel == "api/ask" {
         let req_body: WebAskBody = match serde_json::from_str(body.trim()) {
@@ -992,7 +1114,18 @@ async fn handle_post(
             )
             .await;
         };
-        match handler(space, req_body.session, req_body.text, req_body.images).await {
+        // Watch the HTTP socket for peer disconnect while the daemon turn runs; dropping
+        // `ask_fut` triggers `ActiveTurnGuard`/`TurnCleanup` so a closed browser tab cancels
+        // the turn immediately instead of leaking it in the background.
+        let ask_fut = handler(space, req_body.session, req_body.text, req_body.images);
+        let outcome = tokio::select! {
+            res = ask_fut => Some(res),
+            _ = wait_client_disconnect(stream) => None,
+        };
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        match outcome {
             Ok((session, text)) => {
                 let resp = serde_json::to_vec(&serde_json::json!({ "session": session, "text": text }))?;
                 return write_response(stream, "200 OK", "application/json; charset=utf-8", &resp, false).await;

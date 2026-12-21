@@ -255,45 +255,60 @@ impl WhatsApp {
     /// Look up a WhatsApp media id (`GET /{id}`) and download its bytes with the Bearer token
     /// only when the returned URL matches `base_url` or an HTTPS Meta media host.
     async fn fetch_audio(&self, audio: &Audio) -> Result<(Vec<u8>, &'static str), String> {
-        if audio.id.is_empty() || !audio.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        if audio.id.is_empty()
+            || audio.id == "."
+            || audio.id == ".."
+            || audio.id.contains("..")
+            || !audio.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
             return Err("WhatsApp returned an invalid media id for the voice note.".into());
         }
         let meta_resp = self
-            .http
+            .media_http
             .get(format!("{}/{}", self.base_url, audio.id))
             .bearer_auth(&self.key)
-            .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| format!("could not look up WhatsApp voice note: {e}"))?;
+            .map_err(|e| {
+                tracing::warn!("could not look up WhatsApp voice note: {e}");
+                "Could not download that voice note from WhatsApp. Try again or send text instead.".to_string()
+            })?;
         if !meta_resp.status().is_success() {
-            return Err(format!("WhatsApp refused voice note lookup ({})", meta_resp.status()));
+            tracing::warn!(status = %meta_resp.status(), "WhatsApp refused voice note lookup");
+            return Err("Could not download that voice note from WhatsApp. Try again or send text instead.".into());
         }
-        let meta: Value = meta_resp
-            .json()
-            .await
-            .map_err(|e| format!("could not read WhatsApp media info: {e}"))?;
+        let meta: Value = meta_resp.json().await.map_err(|e| {
+            tracing::warn!("could not read WhatsApp media info for voice note: {e}");
+            "Could not download that voice note from WhatsApp. Try again or send text instead.".to_string()
+        })?;
         let Some(media_url) = meta["url"].as_str().filter(|s| !s.is_empty()) else {
             return Err("WhatsApp returned no download URL for the voice note.".into());
         };
         if !voice::allowed_media_download_url(media_url, &self.base_url) {
             return Err("Refused to download WhatsApp voice note from an unexpected host.".into());
         }
-        let no_redir = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("could not build download client: {e}"))?;
-        let dl = no_redir
+        let dl = self
+            .media_http
             .get(media_url)
             .bearer_auth(&self.key)
             .send()
             .await
-            .map_err(|e| format!("could not download WhatsApp voice note: {e}"))?;
+            .map_err(|e| {
+                tracing::warn!("could not download WhatsApp voice note: {e}");
+                "Could not download that voice note from WhatsApp. Try again or send text instead.".to_string()
+            })?;
         if !dl.status().is_success() {
-            return Err(format!("WhatsApp refused voice note download ({})", dl.status()));
+            tracing::warn!(status = %dl.status(), "WhatsApp refused voice note download");
+            return Err("Could not download that voice note from WhatsApp. Try again or send text instead.".into());
         }
-        let bytes = voice::read_bounded_bytes(dl).await?;
+        let bytes = voice::read_bounded_bytes(dl).await.map_err(|why| {
+            tracing::warn!("could not read WhatsApp voice note body: {why}");
+            if why.contains("larger than") || why.contains("empty") {
+                why
+            } else {
+                "Could not download that voice note from WhatsApp. Try again or send text instead.".to_string()
+            }
+        })?;
         let mime = audio.mime_type.as_deref().or_else(|| meta["mime_type"].as_str());
         let ext = voice::ext_from_mime_or_path(mime, None);
         Ok((bytes, ext))
@@ -564,6 +579,7 @@ impl Channel for WhatsApp {
                             pending.push(PendingInbound::Ready(Inbound {
                                 text: String::new(),
                                 images: Vec::new(),
+                                tainted: false,
                                 approval_reply: Some((approval_id, decision)),
                                 menu_command: None,
                             }));
@@ -596,7 +612,7 @@ impl Channel for WhatsApp {
                 },
                 PendingInbound::Audio(audio) => match self.fetch_audio(&audio).await {
                     Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
-                        Ok(transcript) => out.push(Inbound::text(voice::format_voice_inbound(&transcript, None))),
+                        Ok(transcript) => out.push(Inbound::voice(voice::format_voice_inbound(&transcript, None))),
                         Err(why) => {
                             let _ = self.send(&why).await;
                         }

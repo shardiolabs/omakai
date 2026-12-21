@@ -615,6 +615,23 @@ impl Hub {
                 && approval.tool.starts_with("computer__"))
     }
 
+    /// Whether an approval raised during a non-interactive web request (`POST /t/<token>/api/ask`)
+    /// has a realistic way to be answered by the desktop user:
+    /// - an interactive `Call::Subscribe` watcher (e.g. bar widget / overlay) is attached, OR
+    /// - desktop notifications are enabled AND the approval is not `always_ask` (a toast can
+    ///   never allow an `always_ask` action).
+    pub fn can_answer_web_approval(&self, approval: &Approval) -> bool {
+        if self.changed.receiver_count() > 0 {
+            return true;
+        }
+        self.notify && !approval.always_ask
+    }
+
+    /// Configured desktop approval timeout, if bounded.
+    pub fn approval_timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     pub async fn status(&self, models: &dyn ModelManager) -> Status {
         let model = models.active().await;
         let model_running = model.is_some();

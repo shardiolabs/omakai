@@ -935,7 +935,7 @@ async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
         assert_eq!(json["error"], "payload too large");
     }
 
-    // Chunked request reaching >= MAX_REQ_BYTES (16 KiB) also returns 413 JSON cleanly.
+    // Chunked Transfer-Encoding is rejected cleanly with 400 JSON before buffering any body.
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
@@ -945,17 +945,15 @@ async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
             srv.addr(),
             srv.token()
         );
-        let mut payload = head.into_bytes();
-        payload.resize(16 * 1024, b'B');
-        s.write_all(&payload).await.unwrap();
+        s.write_all(head.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).await.unwrap();
         let resp = String::from_utf8_lossy(&raw);
-        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
         assert!(resp.contains("application/json"), "{resp}");
         let (_, body) = resp.split_once("\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(json["error"], "payload too large");
+        assert!(json["error"].as_str().unwrap_or("").contains("chunked"), "{json}");
     }
 
     // Viewer shell includes the client-side 10 MiB guard and safe non-JSON error handling.
@@ -1038,4 +1036,152 @@ async fn web_api_transcribes_voice_notes_and_answers_prompts_with_origin_checks(
     .await;
     assert!(asked.starts_with("HTTP/1.1 200 OK"), "{asked}");
     assert!(asked.contains(r#""session":"s-web-1""#) && asked.contains("Echo: [Voice note] show disk usage"), "{asked}");
+}
+
+#[tokio::test]
+async fn http_auth_checked_before_body_and_truncated_or_chunked_bodies_rejected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("transcriber-called");
+    let bin = dir.path().join("fake-superwhisper");
+    omakai_testkit::write_executable(
+        &bin,
+        &format!("#!/bin/sh\ntouch '{}'\necho '{{\"text\":\"should not run\"}}'\n", marker.display()),
+    );
+    let server = ArtifactServer::start_spaces_with_transcriber(dir.path().join("spaces"), 0, Some(bin))
+        .await
+        .unwrap();
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    // (a) Unauthenticated POST to /t/bad/api/transcribe with huge Content-Length is rejected
+    // immediately from headers alone, without sending or buffering the 10 MiB body.
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /t/bad-token/api/transcribe HTTP/1.1\r\nHost: {addr}\r\nContent-Type: audio/ogg\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(headers.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("must reject unauthenticated POST before reading body")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden"), "{text}");
+    }
+
+    // (b) Wrong-Origin POST to /t/<valid>/api/transcribe with huge Content-Length is also
+    // rejected immediately from headers alone, without waiting for the body.
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /t/{token}/api/transcribe HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: audio/ogg\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(headers.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("must reject wrong-Origin POST before reading body")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden"), "{text}");
+    }
+
+    // (c) Truncated body (Content-Length: 1000, only 100 bytes sent before EOF) is rejected
+    // with 400 Bad Request and NEVER transcribed.
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /t/{token}/api/transcribe?filename=note.ogg HTTP/1.1\r\nHost: {addr}\r\nX-Omakai-Token: {token}\r\nContent-Type: audio/ogg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(headers.as_bytes()).await.unwrap();
+        s.write_all(&[b'x'; 100]).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("must reject truncated body promptly")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
+        assert!(text.contains("incomplete request body"), "{text}");
+    }
+
+    // (d) Chunked Transfer-Encoding on /api/transcribe is rejected with 400 and never transcribed.
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /t/{token}/api/transcribe HTTP/1.1\r\nHost: {addr}\r\nX-Omakai-Token: {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nOggS\r\n0\r\n\r\n"
+        );
+        s.write_all(headers.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("must reject chunked body promptly")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
+        assert!(text.contains("chunked"), "{text}");
+    }
+
+    assert!(!marker.exists(), "transcriber must never have been invoked on rejected requests");
+}
+
+#[tokio::test]
+async fn api_ask_client_disconnect_cancels_in_flight_handler_future() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let srv = ArtifactServer::start_spaces(tmp.path().join("spaces"), 0).await.unwrap();
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let drop_notify = Arc::new(Notify::new());
+
+    let started_h = started.clone();
+    let dropped_h = dropped.clone();
+    let drop_notify_h = drop_notify.clone();
+    srv.set_ask_handler(Arc::new(move |_space, _session, _text, _images| {
+        let started_h = started_h.clone();
+        let dropped_h = dropped_h.clone();
+        let drop_notify_h = drop_notify_h.clone();
+        Box::pin(async move {
+            struct Guard(Arc<AtomicBool>, Arc<Notify>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                    self.1.notify_waiters();
+                }
+            }
+            let _guard = Guard(dropped_h, drop_notify_h);
+            started_h.notify_waiters();
+            std::future::pending::<std::result::Result<(String, String), String>>().await
+        })
+    }));
+
+    let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
+    let body = r#"{"text":"long running ask"}"#;
+    let req = format!(
+        "POST /t/{}/api/ask HTTP/1.1\r\nHost: {}\r\nX-Omakai-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        srv.token(),
+        srv.addr(),
+        srv.token(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("ask handler should start");
+
+    // Simulate closing the browser tab.
+    drop(s);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), drop_notify.notified())
+        .await
+        .expect("ask handler future must be dropped on HTTP client disconnect");
+    assert!(dropped.load(Ordering::SeqCst));
 }

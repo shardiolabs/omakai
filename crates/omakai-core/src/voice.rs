@@ -90,6 +90,7 @@ pub fn strip_voice_prefix(text: &str) -> Option<&str> {
 
 /// If a spoken voice transcript is a standalone control word (e.g. `"Yes."`, `"No!"`, `"Stop."`),
 /// return the canonical lowercase control word so channels can route approvals and stops naturally.
+/// Spoken `"always"` is intentionally excluded so a voice note can never grant session-wide approval.
 pub fn parse_voice_control(transcript: &str) -> Option<&'static str> {
     let cleaned = transcript
         .trim()
@@ -98,7 +99,6 @@ pub fn parse_voice_control(transcript: &str) -> Option<&'static str> {
         .to_ascii_lowercase();
     match cleaned.as_str() {
         "yes" | "yeah" | "yep" | "approve" | "allow" | "ok" | "okay" => Some("yes"),
-        "always" => Some("always"),
         "no" | "nope" | "deny" | "reject" => Some("no"),
         "stop" | "cancel" => Some("stop"),
         _ => None,
@@ -108,7 +108,7 @@ pub fn parse_voice_control(transcript: &str) -> Option<&'static str> {
 /// Normalize a user-supplied local audio path (handling quotes, `file://` URLs, and `~/`).
 pub fn normalize_audio_path(raw: &str) -> Option<PathBuf> {
     let mut s = raw.trim();
-    if s.is_empty() || s.contains('\n') || s.contains('\0') {
+    if s.is_empty() || s.contains('\n') || s.contains('\r') || s.contains('\0') {
         return None;
     }
     if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
@@ -118,6 +118,9 @@ pub fn normalize_audio_path(raw: &str) -> Option<PathBuf> {
     }
     let unescaped = if let Some(uri_path) = s.strip_prefix("file://") {
         let path_part = uri_path.strip_prefix("localhost").unwrap_or(uri_path);
+        if !path_part.starts_with('/') {
+            return None;
+        }
         percent_decode(path_part)
     } else {
         s.replace("\\ ", " ")
@@ -133,13 +136,41 @@ pub fn normalize_audio_path(raw: &str) -> Option<PathBuf> {
 /// Detect whether `raw` is a standalone path (dragged/dropped or pasted) pointing to an existing
 /// regular local audio file.
 pub fn detect_audio_path(raw: &str) -> Option<PathBuf> {
-    let path = normalize_audio_path(raw)?;
+    detect_audio_path_in(raw, None)
+}
+
+/// Detect whether `raw` is a standalone path pointing to an existing regular local audio file,
+/// resolving relative paths against `base_dir` when provided.
+pub fn detect_audio_path_in(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(trimmed);
+    let looks_like_path = unquoted.starts_with('/')
+        || unquoted.starts_with("./")
+        || unquoted.starts_with("../")
+        || unquoted.starts_with("~/")
+        || unquoted.starts_with("file://");
+    if !looks_like_path {
+        return None;
+    }
+    let mut path = normalize_audio_path(trimmed)?;
+    if path.is_relative()
+        && let Some(dir) = base_dir
+    {
+        path = dir.join(path);
+    }
     let ext = path.extension().and_then(|e| e.to_str())?;
     if !is_audio_extension(ext) {
         return None;
     }
     let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_AUDIO_BYTES as u64 {
         return None;
     }
     Some(path)
@@ -185,15 +216,32 @@ pub async fn transcribe_bytes(bin: Option<&Path>, bytes: &[u8], ext: &str) -> Re
     run_transcriber(bin, &path).await
 }
 
-/// Decode a standard base64 string into bytes, rejecting payloads above `max_bytes`.
+fn strip_audio_data_url_prefix(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((meta, payload)) = rest.split_once(',')
+        && meta.to_ascii_lowercase().ends_with(";base64")
+    {
+        return payload;
+    }
+    trimmed
+}
+
+/// Decode a standard base64 string (with optional `data:audio/...;base64,` prefix) into bytes,
+/// rejecting payloads above `max_bytes` and any trailing non-whitespace bytes after padding.
 pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(max_bytes));
+    let payload = strip_audio_data_url_prefix(input);
+    let mut out = Vec::with_capacity((payload.len() / 4).saturating_mul(3).min(max_bytes));
     let mut quad = [0u8; 4];
     let mut qlen = 0usize;
     let mut pad = 0usize;
-    for b in input.bytes() {
+    let mut ended = false;
+    for b in payload.bytes() {
         if b.is_ascii_whitespace() {
             continue;
+        }
+        if ended {
+            return Err("invalid base64 audio payload".into());
         }
         if b == b'=' {
             pad += 1;
@@ -237,7 +285,7 @@ pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, S
             }
             qlen = 0;
             if pad > 0 {
-                break;
+                ended = true;
             }
         }
     }
@@ -248,9 +296,19 @@ pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, S
 }
 
 async fn run_transcriber(bin: Option<&Path>, path: &Path) -> Result<String, String> {
-    // Serialize calls so concurrent voice notes do not race on `superwhisper read`.
-    let _lock = TRANSCRIBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-    let deadline = tokio::time::Instant::now() + TRANSCRIBE_TIMEOUT;
+    run_transcriber_with_timeout(bin, path, TRANSCRIBE_TIMEOUT).await
+}
+
+async fn run_transcriber_with_timeout(bin: Option<&Path>, path: &Path, timeout: Duration) -> Result<String, String> {
+    // Compute the deadline BEFORE acquiring the global lock so concurrent callers
+    // respect their own timeout instead of queuing for N * timeout.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _lock = tokio::time::timeout_at(
+        deadline,
+        TRANSCRIBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock(),
+    )
+    .await
+    .map_err(|_| "Voice note transcription timed out waiting for an earlier transcription to finish.".to_string())?;
 
     let program = bin.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("superwhisper"));
     let output = run_cmd_until(&program, &[OsStr::new("transcribe"), path.as_os_str()], deadline).await?;
@@ -343,20 +401,28 @@ fn parse_read_stdout(raw: &str, expected_session_id: u64) -> Result<Option<Strin
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Ok(None);
     };
-    if v.get("session_id").and_then(|n| n.as_u64()) != Some(expected_session_id) {
+    let Some(sid) = v.get("session_id").and_then(|n| n.as_u64()) else {
+        return Ok(None);
+    };
+    if sid > expected_session_id {
+        return Err("Voice note transcription was superseded by a newer superwhisper session. Try again.".into());
+    }
+    if sid < expected_session_id {
         return Ok(None);
     }
     if v.get("error").and_then(|e| e.as_str()).is_some_and(|e| !e.trim().is_empty()) {
         return Err("Voice note could not be transcribed. Try again or send text instead.".into());
     }
-    let text = v
+    let Some(text) = v
         .get("text")
         .or_else(|| v.get("raw"))
         .or_else(|| v.get("transcript"))
         .and_then(|s| s.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    Ok(Some(text))
+    else {
+        // Matching session_id is still in progress (text/raw/transcript absent or null).
+        return Ok(None);
+    };
+    Ok(Some(text.trim().to_string()))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -415,12 +481,13 @@ mod tests {
         assert_eq!(parse_voice_control("Yes!"), Some("yes"));
         assert_eq!(parse_voice_control("  No. "), Some("no"));
         assert_eq!(parse_voice_control("Stop."), Some("stop"));
-        assert_eq!(parse_voice_control("Always"), Some("always"));
+        // Spoken "always" must NEVER map to a control word / session-wide approval.
+        assert_eq!(parse_voice_control("Always"), None);
         assert_eq!(parse_voice_control("What is my status?"), None);
     }
 
     #[test]
-    fn detect_audio_path_handles_quotes_file_urls_and_non_audio() {
+    fn detect_audio_path_handles_quotes_file_urls_relative_cwd_and_non_audio() {
         let dir = tempfile::tempdir().unwrap();
         let ogg = dir.path().join("my note.ogg");
         let txt = dir.path().join("readme.txt");
@@ -429,26 +496,40 @@ mod tests {
 
         assert_eq!(detect_audio_path(&format!("'{}'", ogg.display())), Some(ogg.clone()));
         assert_eq!(detect_audio_path(&format!("file://{}", ogg.display().to_string().replace(' ', "%20"))), Some(ogg.clone()));
+        assert_eq!(detect_audio_path_in("./my note.ogg", Some(dir.path())), Some(dir.path().join("./my note.ogg")));
+        assert_eq!(detect_audio_path_in("my note.ogg", Some(dir.path())), None);
         assert_eq!(detect_audio_path(&txt.display().to_string()), None);
         assert_eq!(detect_audio_path("check /etc/hosts please"), None);
     }
 
     #[test]
-    fn base64_decoder_round_trips_and_enforces_bound() {
+    fn base64_decoder_round_trips_strips_data_url_and_rejects_trailing_garbage() {
         assert_eq!(decode_base64_bounded("T2dnUw==", 16).unwrap(), b"OggS");
+        assert_eq!(decode_base64_bounded("T2dnUw== \r\n ", 16).unwrap(), b"OggS");
+        assert_eq!(
+            decode_base64_bounded("data:audio/ogg;codecs=opus;base64,T2dnUw==", 16).unwrap(),
+            b"OggS"
+        );
+        assert!(decode_base64_bounded("T2dnUw==GARBAGE", 16).is_err());
+        assert!(decode_base64_bounded("T2dnUw====", 16).is_err());
         assert!(decode_base64_bounded("T2dnUw==", 2).is_err());
         assert!(decode_base64_bounded("!!!", 16).is_err());
     }
 
     #[test]
-    fn parse_transcribe_and_read_handle_sync_and_async_outputs() {
+    fn parse_transcribe_and_read_handle_sync_async_in_progress_and_newer_session() {
         assert_eq!(parse_transcribe_stdout("  hello world \n").unwrap(), TranscribeReply::Text("hello world".into()));
         assert_eq!(parse_transcribe_stdout(r#"{"text": "check disk usage"}"#).unwrap(), TranscribeReply::Text("check disk usage".into()));
         assert_eq!(parse_transcribe_stdout(r#"{"ok":true,"session_id":42}"#).unwrap(), TranscribeReply::Session(42));
         assert!(parse_transcribe_stdout(r#"{"error":"missing file"}"#).is_err());
         assert_eq!(parse_read_stdout("null", 42).unwrap(), None);
         assert_eq!(parse_read_stdout(r#"{"session_id":41,"text":"old"}"#, 42).unwrap(), None);
+        // Matching session_id with null or absent text stays in progress (Ok(None)).
+        assert_eq!(parse_read_stdout(r#"{"session_id":42,"text":null}"#, 42).unwrap(), None);
+        assert_eq!(parse_read_stdout(r#"{"session_id":42}"#, 42).unwrap(), None);
         assert_eq!(parse_read_stdout(r#"{"session_id":42,"text":"what is my status?"}"#, 42).unwrap(), Some("what is my status?".into()));
+        // Newer session_id (> expected) aborts immediately with an error.
+        assert!(parse_read_stdout(r#"{"session_id":43,"text":"other"}"#, 42).is_err());
     }
 
     #[tokio::test]
@@ -457,12 +538,41 @@ mod tests {
         let state = dir.path().join("polls");
         let bin = dir.path().join("superwhisper");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ]; then\n  [ -s \"$2\" ] || exit 2\n  echo '{{\"ok\":true,\"session_id\":7}}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  if [ ! -f \"{}\" ]; then\n    touch \"{}\"\n    echo 'null'\n  else\n    echo '{{\"session_id\":7,\"text\":\"check my calendar\"}}'\n  fi\n  exit 0\nfi\nexit 1\n",
+            "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ]; then\n  [ -s \"$2\" ] || exit 2\n  echo '{{\"ok\":true,\"session_id\":7}}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  if [ ! -f \"{}\" ]; then\n    touch \"{}\"\n    echo '{{\"session_id\":7,\"text\":null}}'\n  else\n    echo '{{\"session_id\":7,\"text\":\"check my calendar\"}}'\n  fi\n  exit 0\nfi\nexit 1\n",
             state.display(),
             state.display()
         );
         omakai_testkit::write_executable(&bin, &script);
         let text = transcribe_bytes(Some(&bin), b"OggSfakeopus", "ogg").await.unwrap();
         assert_eq!(text, "check my calendar");
+    }
+
+    #[tokio::test]
+    async fn poll_superwhisper_read_fast_fails_when_newer_session_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("superwhisper");
+        let script = "#!/bin/sh\nif [ \"$1\" = \"transcribe\" ]; then\n  echo '{\"ok\":true,\"session_id\":7}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  echo '{\"session_id\":8,\"text\":\"some other process\"}'\n  exit 0\nfi\nexit 1\n";
+        omakai_testkit::write_executable(&bin, script);
+        let started = std::time::Instant::now();
+        let err = transcribe_bytes(Some(&bin), b"OggSfakeopus", "ogg").await.unwrap_err();
+        assert!(err.contains("superseded"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "should fail immediately, took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn pre_lock_deadline_aborts_waiter_instead_of_queuing_unboundedly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ogg = dir.path().join("note.ogg");
+        std::fs::write(&ogg, b"OggSfake").unwrap();
+        let bin = dir.path().join("superwhisper");
+        omakai_testkit::write_executable(&bin, "#!/bin/sh\necho ok\n");
+
+        // Hold the global lock so a second caller must wait.
+        let held = TRANSCRIBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let started = std::time::Instant::now();
+        let err = run_transcriber_with_timeout(Some(&bin), &ogg, Duration::from_millis(120)).await.unwrap_err();
+        drop(held);
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "waiter did not honor pre-lock deadline: {:?}", started.elapsed());
     }
 }

@@ -1039,7 +1039,7 @@ impl App {
             self.input.clear();
             return self.send_image_turn(dropped_path, String::new());
         }
-        if let Some(audio) = omakai_core::voice::detect_audio_path(&text) {
+        if let Some(audio) = omakai_core::voice::detect_audio_path_in(&text, base_dir) {
             self.input.clear();
             return self.start_transcribe(audio.display().to_string(), None);
         }
@@ -1047,9 +1047,20 @@ impl App {
     }
 
     fn start_transcribe(&mut self, path: String, caption: Option<String>) -> Vec<Request> {
+        let resolved = match omakai_core::voice::normalize_audio_path(&path) {
+            Some(mut p) => {
+                if p.is_relative()
+                    && let Some(base) = self.cwd.as_deref().filter(|c| !c.is_empty())
+                {
+                    p = std::path::Path::new(base).join(p);
+                }
+                p.display().to_string()
+            }
+            None => path,
+        };
         self.scroll = 0;
         self.notice("Transcribing voice note...");
-        let req = self.request(Call::Transcribe(omakai_proto::TranscribeParams { path: Some(path), ..Default::default() }));
+        let req = self.request(Call::Transcribe(omakai_proto::TranscribeParams { path: Some(resolved), ..Default::default() }));
         self.transcribe_reqs.insert(req.id, caption);
         vec![req]
     }

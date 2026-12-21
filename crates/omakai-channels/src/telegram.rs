@@ -99,35 +99,42 @@ impl Telegram {
             .json(&json!({ "file_id": audio.file_id }))
             .send()
             .await
-            .map_err(|e| format!("could not reach Telegram for voice note: {}", sanitize_err(&e, &self.token)))?;
+            .map_err(|e| {
+                tracing::warn!("could not reach Telegram getFile for voice note: {}", sanitize_err(&e, &self.token));
+                "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+            })?;
         if !resp.status().is_success() {
-            return Err(format!("Telegram refused voice note lookup ({})", resp.status()));
+            tracing::warn!(status = %resp.status(), "Telegram refused voice note lookup");
+            return Err("Could not download that voice note from Telegram. Try again or send text instead.".into());
         }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("could not read Telegram file info: {}", sanitize_err(&e, &self.token)))?;
-        let Some(file_path) = body.pointer("/result/file_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-            return Err("Telegram returned no file path for the voice note.".into());
-        };
-        if file_path.starts_with('/') || file_path.contains("..") {
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            tracing::warn!("could not read Telegram file info for voice note: {}", sanitize_err(&e, &self.token));
+            "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+        })?;
+        let Some(file_path) = body
+            .pointer("/result/file_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_safe_telegram_file_path(s))
+        else {
             return Err("Telegram returned an invalid file path for the voice note.".into());
-        }
-        let no_redir = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("could not build download client: {e}"))?;
+        };
         let download_url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
-        let dl = no_redir
-            .get(download_url)
-            .send()
-            .await
-            .map_err(|e| format!("could not download voice note: {}", sanitize_err(&e, &self.token)))?;
+        let dl = self.media_http.get(download_url).send().await.map_err(|e| {
+            tracing::warn!("could not download Telegram voice note: {}", sanitize_err(&e, &self.token));
+            "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+        })?;
         if !dl.status().is_success() {
-            return Err(format!("Telegram refused voice note download ({})", dl.status()));
+            tracing::warn!(status = %dl.status(), "Telegram refused voice note download");
+            return Err("Could not download that voice note from Telegram. Try again or send text instead.".into());
         }
-        let bytes = voice::read_bounded_bytes(dl).await?;
+        let bytes = voice::read_bounded_bytes(dl).await.map_err(|why| {
+            tracing::warn!("could not read Telegram voice note body: {why}");
+            if why.contains("larger than") || why.contains("empty") {
+                why
+            } else {
+                "Could not download that voice note from Telegram. Try again or send text instead.".to_string()
+            }
+        })?;
         let ext = voice::ext_from_mime_or_path(audio.mime_type.as_deref(), Some(file_path));
         Ok((bytes, ext))
     }
@@ -497,7 +504,7 @@ impl Channel for Telegram {
                 } else if let Some(audio) = msg.voice.or(msg.audio) {
                     match self.fetch_voice(&audio).await {
                         Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
-                            Ok(transcript) => inbound.push(Inbound::text(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
+                            Ok(transcript) => inbound.push(Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
                             Err(why) => {
                                 let _ = self.send(&why).await;
                             }
@@ -521,6 +528,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        tainted: false,
                         approval_reply: Some(parsed),
                         menu_command: None,
                     });
@@ -528,6 +536,7 @@ impl Channel for Telegram {
                     inbound.push(Inbound {
                         text: String::new(),
                         images: Vec::new(),
+                        tainted: false,
                         approval_reply: None,
                         menu_command: Some(cmd),
                     });
