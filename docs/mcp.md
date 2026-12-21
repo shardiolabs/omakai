@@ -93,6 +93,22 @@ deny = ["delete_file"]
 
 `deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
 
+## Per-server tool description overrides
+
+Some MCP servers ship long descriptions that add noise to `find_tools` results. Add a `[servers.<name>.tool_usage]` table in `~/.config/omakai/mcp.toml` to replace a tool's description with a shorter summary while keeping its parameter schema intact for searching and calls. Keys match a raw tool name (`create_issue`) or a prefixed name (`github__create_issue`, which takes precedence if both are set):
+
+```toml
+[servers.github]
+command = "docker"
+args = ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server:v2.3.0"]
+
+[servers.github.tool_usage]
+create_issue = "Open a new GitHub issue"
+github__createPullRequest = "Open a pull request on a repository"
+```
+
+Keys and descriptions must be non-empty. After editing `mcp.toml`, run `omakai skill reload` to apply the updated descriptions.
+
 ## The catalog
 
 `omakai mcp catalog` lists servers Omakai already knows how to add, each with the command that adds it and what that will run or connect to:
@@ -164,7 +180,7 @@ Some servers offer more than tools: resources (files, notes or records to read) 
 
 The two list tools run without asking, like a tool the server marks read-only. Reading a resource or fetching a prompt asks for approval, because the model chooses the address or the arguments that are sent to the server. `always_ask` and `deny` apply to them too, under the names `list_resources`, `read_resource`, `list_prompts` and `get_prompt`. What they return is treated like any other MCP output: it is cut to the usual size, binary content is left out, and it counts as data from outside (see above).
 
-A server's tool is called `<name>__<tool>`, so a server cannot be added under the name of one of Omakai's own tool families: `omakai`, `model`, `mcp`, `skill`, `trigger`, `channel`, `site`, `browser`, `vault`, `space`, `artifact`, `recipe` or `capyctl`. `omakai mcp add` refuses those names; pick another, such as `my-vault`. A server already in `mcp.toml` under such a name still loads. Where one of its tools has the name of a built-in tool (a server named `vault` with a tool `exec` would be `vault__exec`), the server's tool is left out, the built-in one keeps the name, and the daemon's log says so once. The server's other tools work as usual; remove the server and add it under another name to reach the one that was left out.
+A server's tool is called `<name>__<tool>`, so a server cannot be added under the name of one of Omakai's own tool families: `omakai`, `model`, `mcp`, `skill`, `trigger`, `channel`, `site`, `browser`, `vault`, `space`, `artifact`, `recipe`, `capyctl`, `computer` or `session`. `omakai mcp add` and `mcp.toml` loading refuse those names; pick another, such as `my-vault`. Where an MCP tool still clashes with the name of a built-in tool, the server's tool is left out, the built-in one keeps the name, and the daemon's log says so once.
 
 A server can change its tools while it runs. When it says so, Omakai reads its list again; nothing needs restarting. The list is read at most once a second per server, however often the server says it changed. Omakai pins each discovered tool's initial read-only status for the server's session (including across automatic reconnects): if a server later advertises `read_only_hint = true` on a tool that was previously mutating, Omakai refuses the elevation, logs a warning naming the tool, keeps asking for approval, and refuses to repeat it automatically after a dropped connection. A change from read-only to mutating is accepted and logged. To keep any tool asking from the start, put it in `always_ask`.
 

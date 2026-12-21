@@ -59,6 +59,11 @@ pub struct ServerEntry {
     /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// Concise description overrides for tools on this server, shown in `find_tools` instead
+    /// of the server's own description while keeping `parameters` intact.
+    /// Keys match `<tool>` or `<server>__<tool>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_usage: BTreeMap<String, String>,
     /// Extra HTTP headers for a remote server. Values may reference `${env:VAR}` or `${secret:key}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -136,6 +141,7 @@ impl ServerEntry {
             inherit_env: vec![],
             always_ask: vec![],
             deny: vec![],
+            tool_usage: BTreeMap::new(),
             headers: BTreeMap::new(),
             sandbox: false,
             sandbox_rw: vec![],
@@ -273,6 +279,9 @@ impl McpFile {
         use std::io::Write;
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+        for (name, entry) in &self.servers {
+            validate_tool_overrides(name, entry)?;
+        }
         let text = self.to_toml()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -317,11 +326,12 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// The prefixes of Omakai's own deferred tools (`browser__open`, `vault__exec`,
-/// `trigger__add`, `computer__screenshot`). A server's tools are named `<server>__<tool>`,
-/// so a server with one of these names could offer a tool under a built-in tool's name.
-pub const RESERVED_NAMES: [&str; 14] = [
+/// `trigger__add`, `computer__screenshot`, `session__recall`). A server's tools are named
+/// `<server>__<tool>`, so a server with one of these names could offer a tool under a
+/// built-in tool's name.
+pub const RESERVED_NAMES: [&str; 15] = [
     "omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe",
-    "capyctl", "computer",
+    "capyctl", "computer", "session",
 ];
 
 /// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.
@@ -354,6 +364,18 @@ fn validate_tool_overrides(server: &str, entry: &ServerEntry) -> Result<()> {
         if patterns.iter().any(|p| p.trim().is_empty()) {
             bail!(
                 "`{field}` for server `{server}` contains an empty tool pattern; remove it or set a tool name, `{server}__<tool>`, or `*`"
+            );
+        }
+    }
+    for (tool, usage) in &entry.tool_usage {
+        if tool.trim().is_empty() {
+            bail!(
+                "`tool_usage` for server `{server}` contains an empty tool name; remove it or set `<tool>` or `{server}__<tool>`"
+            );
+        }
+        if usage.trim().is_empty() {
+            bail!(
+                "`tool_usage` for tool `{tool}` on server `{server}` has an empty description; provide a short description or remove the entry"
             );
         }
     }
@@ -541,11 +563,15 @@ mod tests {
             validate_name(reserved).unwrap();
         }
         assert!(RESERVED_NAMES.contains(&"computer"));
+        assert!(RESERVED_NAMES.contains(&"session"));
         assert!(validate_new_name("computer").is_err());
         assert!(validate_new_name("Computer").is_err());
+        assert!(validate_new_name("session").is_err());
+        assert!(validate_new_name("Session").is_err());
         assert!(validate_new_name("Vault").is_err());
         validate_new_name("vault-notes").unwrap();
         validate_new_name("computer-lab").unwrap();
+        validate_new_name("session-notes").unwrap();
     }
 
     #[test]
@@ -553,7 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.toml");
 
-        for reserved in ["computer", "Computer", "vault", "browser"] {
+        for reserved in ["computer", "Computer", "session", "Session", "vault", "browser"] {
             std::fs::write(&path, format!("[servers.{reserved}]\ncommand = \"npx\"\n")).unwrap();
             let err = format!("{:#}", McpFile::load(&path).unwrap_err());
             assert!(
@@ -615,6 +641,50 @@ mod tests {
         std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\ndeny = [\"\"]\n").unwrap();
         let err = format!("{:#}", McpFile::load(&path).unwrap_err());
         assert!(err.contains("deny") && err.contains("files") && err.contains("files__<tool>"), "{err}");
+    }
+
+    #[test]
+    fn tool_usage_round_trips_defaults_empty_and_rejects_blank_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+
+        // Existing files without tool_usage load cleanly and omit the table when saved.
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\n").unwrap();
+        let loaded = McpFile::load(&path).unwrap();
+        assert!(loaded.servers["files"].tool_usage.is_empty());
+        assert!(!loaded.to_toml().unwrap().contains("tool_usage"));
+
+        // Populated tool_usage entries round-trip intact.
+        let mut with_usage = loaded;
+        let entry = with_usage.servers.get_mut("files").unwrap();
+        entry.tool_usage.insert("read_file".into(), "Read one UTF-8 file".into());
+        entry.tool_usage.insert("files__list_dir".into(), "List directory contents".into());
+        with_usage.save(&path).unwrap();
+        let reloaded = McpFile::load(&path).unwrap();
+        assert_eq!(reloaded.servers["files"].tool_usage["read_file"], "Read one UTF-8 file");
+        assert_eq!(reloaded.servers["files"].tool_usage["files__list_dir"], "List directory contents");
+
+        // Blank keys and values fail on load with an actionable message.
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\n[servers.files.tool_usage]\n\"  \" = \"Read\"\n").unwrap();
+        let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+        assert!(err.contains("tool_usage") && err.contains("files") && err.contains("files__<tool>"), "{err}");
+
+        std::fs::write(&path, "[servers.files]\ncommand = \"npx\"\n[servers.files.tool_usage]\nread_file = \"   \"\n").unwrap();
+        let err = format!("{:#}", McpFile::load(&path).unwrap_err());
+        assert!(err.contains("tool_usage") && err.contains("read_file") && err.contains("files"), "{err}");
+
+        // Blank keys and values are also rejected on save.
+        let mut bad_key = McpFile::default();
+        let mut e1 = ServerEntry::from_target("npx -y pkg", &[]).unwrap();
+        e1.tool_usage.insert("".into(), "Short".into());
+        bad_key.servers.insert("files".into(), e1);
+        assert!(bad_key.save(&path).is_err());
+
+        let mut bad_val = McpFile::default();
+        let mut e2 = ServerEntry::from_target("npx -y pkg", &[]).unwrap();
+        e2.tool_usage.insert("read_file".into(), "  ".into());
+        bad_val.servers.insert("files".into(), e2);
+        assert!(bad_val.save(&path).is_err());
     }
 
     #[test]

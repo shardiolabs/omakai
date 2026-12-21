@@ -627,3 +627,36 @@ async fn stdio_env_expands_secrets_and_preserves_literal_braces() {
 
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn tool_usage_overrides_spec_description_while_keeping_parameters() {
+    let toml = format!(
+        r#"[servers.test]
+command = {:?}
+
+[servers.test.tool_usage]
+echo = "Echo text back concisely"
+test__write_note = "Save a short note"
+"#,
+        server_bin()
+    );
+    let fx = Fixture::new(&toml);
+    let host = fx.start(&Config::default()).await;
+
+    let echo = tool(&host, "test__echo").await.spec();
+    assert_eq!(echo.description, "Echo text back concisely");
+    assert_eq!(echo.parameters["type"], "object");
+    assert!(echo.parameters["properties"]["text"].is_object(), "{}", echo.parameters);
+
+    let note = tool(&host, "test__write_note").await.spec();
+    assert_eq!(note.description, "Save a short note");
+    assert_eq!(note.parameters["type"], "object");
+    assert!(note.parameters["properties"]["text"].is_object(), "{}", note.parameters);
+
+    // Unlisted tools keep the server's original description.
+    let two_parts = tool(&host, "test__two_parts").await.spec();
+    assert_ne!(two_parts.description, "Echo text back concisely");
+    assert!(!two_parts.description.is_empty());
+
+    host.shutdown().await;
+}

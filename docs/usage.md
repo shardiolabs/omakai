@@ -197,6 +197,8 @@ $ omakai sessions --all
 
 The columns are the id, how long ago it was used, its turns, where it came from (`desktop`, `channel:<name>`, `trigger`, or `agent:<id>` for a [sub-agent](sub-agents.md) of session `<id>`) and its first line. `omakai sessions --json` prints one object per line, with the same value under `origin`. A session keeps its origin for good; continuing it from somewhere else does not change it. Sessions from a version that kept no origin read as `desktop`, except the conversation each channel was in when Omakai was updated, which is given to that channel.
 
+When a long conversation compacts earlier turns to stay inside the model's context window, those earlier messages remain in the local SQLite database. The assistant can look back into the current session's dropped turns through the deferred read-only tool `session__recall` (found via `find_tools` and run via `call_tool`). It is scoped strictly to the active session, supports keyword filtering (`query`) and pagination (`before_seq`, `offset`, `limit`), omits raw image payloads and `vault__*` calls/outputs, and marks recalled text untrusted so old tool outputs never bypass approval safeguards.
+
 ## When something is wrong
 
 ```
