@@ -441,9 +441,13 @@ impl Channel for WhatsApp {
         let body: Value = serde_json::from_str(&text).map_err(|e| ChannelError::Temporary(format!("WhatsApp sent something unreadable: {e}")))?;
         let batch = parse_updates(&body);
 
-        let mut out = Vec::new();
+        enum PendingInbound {
+            Ready(Inbound),
+            Image(MediaRef),
+        }
+
+        let mut pending: Vec<PendingInbound> = Vec::new();
         let mut unreadable = false;
-        let mut pending_images: Vec<MediaRef> = Vec::new();
         let cursor = {
             let mut state = self.state.lock().await;
             for message in batch.messages {
@@ -457,10 +461,10 @@ impl Channel for WhatsApp {
                 state.cursor.user = Some(message.from);
                 if let Some(text) = message.text {
                     state.last_message = Some(message.id);
-                    out.push(Inbound::text(text));
+                    pending.push(PendingInbound::Ready(Inbound::text(text)));
                 } else if let Some(image) = message.image {
                     state.last_message = Some(message.id);
-                    pending_images.push(image);
+                    pending.push(PendingInbound::Image(image));
                 } else if let Some(reaction) = message.reaction {
                     if state.last_message.is_none() {
                         state.last_message = Some(message.id);
@@ -476,15 +480,15 @@ impl Channel for WhatsApp {
                         .cloned()
                     {
                         if let Some(decision) = reaction_decision(emoji) {
-                            out.push(Inbound {
+                            pending.push(PendingInbound::Ready(Inbound {
                                 text: String::new(),
                                 images: Vec::new(),
                                 approval_reply: Some((approval_id, decision)),
                                 menu_command: None,
-                            });
+                            }));
                         }
                     } else {
-                        out.push(Inbound::text(format!("[Reacted {emoji}]")));
+                        pending.push(PendingInbound::Ready(Inbound::text(format!("[Reacted {emoji}]"))));
                     }
                 } else {
                     state.last_message = Some(message.id);
@@ -497,14 +501,18 @@ impl Channel for WhatsApp {
             state.cursor.clone()
         };
         self.save(&cursor);
+        let mut out = Vec::with_capacity(pending.len());
         let mut image_failed = false;
-        for media in pending_images {
-            match self.download_image(&media.id).await {
-                Ok(image) => out.push(Inbound::with_images(media.caption.unwrap_or_default(), vec![image])),
-                Err(why) => {
-                    tracing::warn!("could not download WhatsApp image: {why}");
-                    image_failed = true;
-                }
+        for item in pending {
+            match item {
+                PendingInbound::Ready(inbound) => out.push(inbound),
+                PendingInbound::Image(media) => match self.download_image(&media.id).await {
+                    Ok(image) => out.push(Inbound::with_images(media.caption.unwrap_or_default(), vec![image])),
+                    Err(why) => {
+                        tracing::warn!("could not download WhatsApp image: {why}");
+                        image_failed = true;
+                    }
+                },
             }
         }
         if image_failed {

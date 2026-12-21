@@ -476,7 +476,7 @@ impl Runner {
         // not at all: a number sent later is an ordinary message again.
         let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
-        if matches!(word, "/new" | "new") {
+        if images.is_empty() && matches!(word, "/new" | "new") {
             self.host.revoke_artifact_links(&self.name);
             self.forget_session();
             if self.previews {
@@ -488,12 +488,14 @@ impl Runner {
         }
 
         let mut parts = text.split_whitespace();
-        if parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
+        if images.is_empty() && parts.next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/mode")) {
             let _ = self.say(&self.mode_command(parts.next(), conv)).await;
             return;
         }
 
-        if let Some(menu) = menu
+        if images.is_empty()
+            && let Some(menu) = menu
+            && !text.is_empty()
             && text.bytes().all(|b| b.is_ascii_digit())
         {
             match text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| menu.choices.get(i)) {
@@ -510,14 +512,16 @@ impl Runner {
             return;
         }
 
-        if let Some(arg) = parse_spaces_command(text) {
+        if images.is_empty()
+            && let Some(arg) = parse_spaces_command(text)
+        {
             self.handle_spaces_command(arg, &mut conv.pending_menu).await;
             return;
         }
 
         // Nothing runs, so `stop` can only mean the live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
-        if self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
+        if images.is_empty() && self.previews && conv.live_link_sent && matches!(word, "stop" | "cancel" | "/stop") {
             self.host.browser_session_ended(&self.name);
             conv.live_link_sent = false;
             let _ = self.say("Closed the live browser view.").await;
@@ -832,7 +836,7 @@ impl Runner {
                         let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
                         if matches!(w_clean, "stop" | "cancel" | "/stop") {
                             cancelled = true;
-                        } else if is_queued_command(trimmed, w_clean) {
+                        } else if stale.images.is_empty() && is_queued_command(trimmed, w_clean) {
                             if self.has_room(conv.queued_commands.len()).await {
                                 conv.queued_commands.push_back(QueuedItem::text(trimmed));
                             }

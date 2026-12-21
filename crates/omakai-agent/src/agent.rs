@@ -351,7 +351,8 @@ impl Agent {
             Vec::new()
         } else {
             let raw = params.images.clone();
-            tokio::task::spawn_blocking(move || omakai_core::image::resolve_image_inputs(&raw))
+            let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
+            tokio::task::spawn_blocking(move || omakai_core::image::resolve_image_inputs_in(&raw, base_dir.as_deref()))
                 .await
                 .context("image validation task failed")??
         };

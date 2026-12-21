@@ -897,4 +897,82 @@ async fn preview_panel_api_ask_accepts_base64_image_and_rejects_server_paths() {
     .to_string();
     let resp = post(srv.addr(), srv.token(), &bad_body).await;
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+
+    // Oversized Content-Length on /api/ask returns 413 with a JSON error payload.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
+        let req = format!(
+            "POST /t/{}/api/ask HTTP/1.1\r\nHost: {}\r\nX-Omakai-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n{{}}",
+            srv.token(),
+            srv.addr(),
+            srv.token()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+        assert!(resp.contains("application/json"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["error"], "payload too large");
+    }
+
+    // Headerless request reaching >= MAX_REQ_BYTES (16 KiB) also returns 413 JSON cleanly.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
+        let junk = vec![b'A'; 16 * 1024];
+        s.write_all(&junk).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+        assert!(resp.contains("application/json"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["error"], "payload too large");
+    }
+
+    // Chunked request reaching >= MAX_REQ_BYTES (16 KiB) also returns 413 JSON cleanly.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
+        let head = format!(
+            "POST /t/{}/api/panel/close HTTP/1.1\r\nHost: {}\r\nX-Omakai-Token: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            srv.token(),
+            srv.addr(),
+            srv.token()
+        );
+        let mut payload = head.into_bytes();
+        payload.resize(16 * 1024, b'B');
+        s.write_all(&payload).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+        assert!(resp.contains("application/json"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["error"], "payload too large");
+    }
+
+    // Viewer shell includes the client-side 10 MiB guard and safe non-JSON error handling.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(srv.addr()).await.unwrap();
+        let req = format!(
+            "GET /t/{}/view/demo/index.html HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            srv.token(),
+            srv.addr()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let html = String::from_utf8_lossy(&raw);
+        assert!(html.contains("MAX_IMAGE_BYTES = 10 * 1024 * 1024"), "missing 10 MiB guard");
+        assert!(html.contains("file.size > MAX_IMAGE_BYTES"), "missing file.size check");
+        assert!(html.contains("await res.text()"), "missing safe text-then-JSON error parsing");
+    }
 }

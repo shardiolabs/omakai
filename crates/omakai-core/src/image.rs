@@ -82,6 +82,12 @@ pub fn load_image_file(path: &Path) -> Result<ImagePart> {
 /// Resolve a wire [`ImageInput`] (either inline base64 or a local file path) into a
 /// validated [`ImagePart`].
 pub fn resolve_image_input(input: &ImageInput) -> Result<ImagePart> {
+    resolve_image_input_in(input, None)
+}
+
+/// Resolve a wire [`ImageInput`] into a validated [`ImagePart`], resolving relative
+/// local file paths against `base_dir` when provided.
+pub fn resolve_image_input_in(input: &ImageInput, base_dir: Option<&Path>) -> Result<ImagePart> {
     if let Some(b64) = input.data_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let payload = strip_data_url_prefix(b64);
         let bytes = decode_base64_bounded(payload, MAX_IMAGE_BYTES)
@@ -89,8 +95,13 @@ pub fn resolve_image_input(input: &ImageInput) -> Result<ImagePart> {
         return load_image_bytes(&bytes);
     }
     if let Some(raw_path) = input.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let path = normalize_image_path(raw_path)
+        let mut path = normalize_image_path(raw_path)
             .ok_or_else(|| anyhow!("Invalid image path `{raw_path}`."))?;
+        if path.is_relative()
+            && let Some(dir) = base_dir
+        {
+            path = dir.join(path);
+        }
         return load_image_file(&path);
     }
     bail!("Image attachment is missing both `path` and `data_base64`.");
@@ -98,10 +109,16 @@ pub fn resolve_image_input(input: &ImageInput) -> Result<ImagePart> {
 
 /// Resolve up to [`MAX_IMAGES_PER_TURN`] image inputs.
 pub fn resolve_image_inputs(inputs: &[ImageInput]) -> Result<Vec<ImagePart>> {
+    resolve_image_inputs_in(inputs, None)
+}
+
+/// Resolve up to [`MAX_IMAGES_PER_TURN`] image inputs, resolving relative file paths
+/// against `base_dir` when provided.
+pub fn resolve_image_inputs_in(inputs: &[ImageInput], base_dir: Option<&Path>) -> Result<Vec<ImagePart>> {
     if inputs.len() > MAX_IMAGES_PER_TURN {
         bail!("Too many images attached ({}; limit is {MAX_IMAGES_PER_TURN} per turn).", inputs.len());
     }
-    inputs.iter().map(resolve_image_input).collect()
+    inputs.iter().map(|input| resolve_image_input_in(input, base_dir)).collect()
 }
 
 /// Normalize a user-supplied or drag-and-dropped local path string: strips surrounding
@@ -133,6 +150,12 @@ pub fn normalize_image_path(raw: &str) -> Option<PathBuf> {
 /// Detect whether `input` is a standalone dropped/pasted path to an existing local image
 /// file with a recognised image extension and valid magic bytes.
 pub fn detect_image_path(input: &str) -> Option<PathBuf> {
+    detect_image_path_in(input, None)
+}
+
+/// Detect whether `input` is a standalone dropped/pasted path to an existing local image
+/// file, resolving relative paths against `base_dir` when provided.
+pub fn detect_image_path_in(input: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
@@ -150,7 +173,12 @@ pub fn detect_image_path(input: &str) -> Option<PathBuf> {
     if !looks_like_path {
         return None;
     }
-    let path = normalize_image_path(trimmed)?;
+    let mut path = normalize_image_path(trimmed)?;
+    if path.is_relative()
+        && let Some(dir) = base_dir
+    {
+        path = dir.join(path);
+    }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return None;
@@ -382,5 +410,15 @@ mod tests {
         std::fs::write(&fake, b"<svg/>").unwrap();
         assert_eq!(detect_image_path(&fake.to_string_lossy()), None);
         assert!(load_image_file(&fake).is_err());
+
+        // Relative paths resolve against `base_dir` rather than process cwd.
+        assert_eq!(detect_image_path_in("./shot 1.png", Some(dir.path())), Some(dir.path().join("./shot 1.png")));
+        let resolved = resolve_image_inputs_in(
+            &[ImageInput { path: Some("shot 1.png".into()), data_base64: None, mime: None }],
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].mime, "image/png");
     }
 }

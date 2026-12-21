@@ -89,7 +89,7 @@ impl omakai_channels::Host for ChannelHost {
             }
         });
         // Only this call, made inside the daemon by a channel's own loop, names a channel.
-        let result = daemon.prompt(0, Origin::Channel(channel.to_string()), params, &out, cancel).await;
+        let result = daemon.prompt(0, Origin::Channel(channel.to_string()), params, &out, cancel, false).await;
         drop(out);
         let _ = forward.await;
         result.map_err(|f| f.message)
@@ -406,7 +406,8 @@ impl Daemon {
                 // is there to approve. That flag only restricts the client that sets it, and
                 // nothing a client sends can make its session a channel's.
                 let origin = if params.unattended.is_some() { Origin::Trigger } else { Origin::Desktop };
-                self.prompt(id, origin, params, out, closed).await
+                let allow_path_autodetect = matches!(origin, Origin::Desktop);
+                self.prompt(id, origin, params, out, closed, allow_path_autodetect).await
             }
 
             Call::Approve { approval_id, decision } => {
@@ -637,6 +638,9 @@ impl Daemon {
         text: String,
         images: Vec<omakai_proto::ImageInput>,
     ) -> Result<(String, String), String> {
+        if images.iter().any(|img| img.path.is_some()) {
+            return Err("image uploads must use inline base64 data".into());
+        }
         let params = omakai_proto::PromptParams {
             session: None,
             text,
@@ -649,7 +653,7 @@ impl Daemon {
         let (tx, mut rx) = mpsc::channel::<Frame>(256);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let cancel = self.shutdown_token.child_token();
-        let reply = self.prompt(0, Origin::Desktop, params, &tx, cancel).await;
+        let reply = self.prompt(0, Origin::Desktop, params, &tx, cancel, false).await;
         drop(tx);
         let _ = drain.await;
         match reply {
@@ -668,13 +672,19 @@ impl Daemon {
         mut params: omakai_proto::PromptParams,
         out: &mpsc::Sender<Frame>,
         closed: CancellationToken,
+        allow_path_autodetect: bool,
     ) -> Result<Reply, Failure> {
-        // If an interactive caller dropped a standalone local image path (e.g. `/tmp/shot.png`
-        // or `file:///...`) without explicit `--image` attachments, attach it automatically.
-        if params.images.is_empty() && params.unattended.is_none() {
+        // Only direct Unix-socket desktop `Call::Prompt` turns may auto-attach a dropped
+        // standalone local image path (e.g. `/tmp/shot.png`, `./shot.png`, or `file:///...`).
+        // Remote channels, unattended triggers, and Web Preview (`api/ask`) must never read
+        // arbitrary host files from prompt text.
+        if allow_path_autodetect && matches!(origin, Origin::Desktop) && params.images.is_empty() && params.unattended.is_none() {
             let candidate = params.text.clone();
-            if let Ok(Some(path)) =
-                tokio::task::spawn_blocking(move || omakai_core::image::detect_image_path(&candidate)).await
+            let base_dir = params.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
+            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                omakai_core::image::detect_image_path_in(&candidate, base_dir.as_deref())
+            })
+            .await
             {
                 params.images.push(omakai_proto::ImageInput {
                     path: Some(path.display().to_string()),
@@ -892,7 +902,7 @@ impl Daemon {
             };
             let (out, mut frames) = mpsc::channel::<Frame>(256);
             let drain = tokio::spawn(async move { while frames.recv().await.is_some() {} });
-            let result = self.prompt(0, Origin::Desktop, params, &out, self.shutdown_token.child_token()).await;
+            let result = self.prompt(0, Origin::Desktop, params, &out, self.shutdown_token.child_token(), false).await;
             drop(out);
             let _ = drain.await;
             if let Err(failure) = result {

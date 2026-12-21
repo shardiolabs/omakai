@@ -2452,3 +2452,45 @@ async fn attached_image_reaches_model_and_channel_image_taints_session() {
     // Channel image marks the session tainted so auto/yolo cannot bypass asking.
     assert!(h.store.session(&session).unwrap().unwrap().tainted);
 }
+
+#[tokio::test]
+async fn relative_image_input_path_resolves_against_params_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+    std::fs::write(dir.path().join("shot.png"), png).unwrap();
+    let b64 = omakai_core::image::encode_base64(&png);
+
+    let h = harness(Opts::default());
+    h.model.push(vec![Step::Say("Loaded from client cwd.")]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let Reply::Turn { text, .. } = h
+        .agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "check".into(),
+                images: vec![omakai_core::proto::ImageInput {
+                    path: Some("./shot.png".into()),
+                    data_base64: None,
+                    mime: None,
+                }],
+                cwd: Some(dir.path().display().to_string()),
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not a turn");
+    };
+    assert_eq!(text, "Loaded from client cwd.");
+    let reqs = h.model.requests();
+    let user_msg = reqs[0].messages.iter().find(|m| m.role == omakai_core::Role::User).unwrap();
+    assert_eq!(user_msg.images.len(), 1);
+    assert_eq!(user_msg.images[0].mime, "image/png");
+    assert_eq!(user_msg.images[0].data_base64, b64);
+}

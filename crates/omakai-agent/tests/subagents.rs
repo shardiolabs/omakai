@@ -260,7 +260,7 @@ struct Turn {
 }
 
 fn params(text: &str) -> PromptParams {
-    PromptParams { session: None, text: text.into(), cwd: Some("/tmp".into()), space: None, unattended: None, asking: None }
+    PromptParams { session: None, text: text.into(), images: Vec::new(), cwd: Some("/tmp".into()), space: None, unattended: None, asking: None }
 }
 
 impl H {

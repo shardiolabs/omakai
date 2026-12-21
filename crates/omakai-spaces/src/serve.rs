@@ -599,19 +599,25 @@ async fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
                 max_bytes = MAX_ASK_REQ_BYTES;
                 deadline = Instant::now() + Duration::from_secs(15);
             }
-            let content_len = parse_content_length(&buf[..hdr_end]);
-            if hdr_end.saturating_add(content_len) > max_bytes {
-                return ReadOutcome::TooLarge;
+            if let Some(content_len) = parse_content_length(&buf[..hdr_end]) {
+                if hdr_end.saturating_add(content_len) > max_bytes {
+                    return ReadOutcome::TooLarge;
+                }
+                expected_total = Some(hdr_end + content_len);
+            } else if !has_transfer_encoding(&buf[..hdr_end]) {
+                expected_total = Some(hdr_end);
             }
-            expected_total = Some(hdr_end + content_len);
         }
         if let Some(total) = expected_total
             && buf.len() >= total
         {
             break;
         }
+        if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
+            return ReadOutcome::TooLarge;
+        }
     }
-    if buf.len() > max_bytes {
+    if buf.len() > max_bytes || (expected_total.is_none() && buf.len() >= max_bytes) {
         return ReadOutcome::TooLarge;
     }
     ReadOutcome::Ok(buf)
@@ -621,17 +627,28 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_content_length(headers: &[u8]) -> usize {
+fn parse_content_length(headers: &[u8]) -> Option<usize> {
     let text = String::from_utf8_lossy(headers);
     for line in text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-            && let Ok(n) = v.trim().parse::<usize>()
+            && k.trim().eq_ignore_ascii_case("content-length")
         {
-            return n;
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
         }
     }
-    0
+    None
+}
+
+fn has_transfer_encoding(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers);
+    text.lines().skip(1).any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && !v.trim().is_empty())
+    })
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -649,8 +666,14 @@ async fn handle_connection(mut stream: TcpStream, mode: &ServerRoot) -> Result<(
     let buf = match read_http_request(&mut stream).await {
         ReadOutcome::Ok(buf) => buf,
         ReadOutcome::TooLarge => {
-            write_response(&mut stream, "413 Payload Too Large", "text/plain; charset=utf-8", b"payload too large", false)
-                .await?;
+            write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json; charset=utf-8",
+                br#"{"error":"payload too large"}"#,
+                false,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -1711,12 +1734,21 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
   const imgClearBtn = document.getElementById('img-clear-btn');
   const imgReply = document.getElementById('img-reply');
 
+  const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
   function openImageBar() {{
     imgBar.classList.add('open');
     imgToggleBtn.classList.add('active');
   }}
   function loadImageFile(file) {{
     if (!file) return;
+    if (file.size > MAX_IMAGE_BYTES) {{
+      openImageBar();
+      imgReply.classList.add('err');
+      imgReply.style.display = 'block';
+      imgReply.textContent = `Image is too large (${{(file.size / (1024 * 1024)).toFixed(1)}} MiB; limit is 10 MiB).`;
+      imgFileInput.value = '';
+      return;
+    }}
     const reader = new FileReader();
     reader.onload = () => {{
       const dataUrl = String(reader.result || '');
@@ -1725,6 +1757,11 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
       imgThumb.style.display = 'inline-block';
       imgName.textContent = pendingImage.name;
       imgClearBtn.style.display = 'inline-block';
+      if (imgReply.classList.contains('err')) {{
+        imgReply.classList.remove('err');
+        imgReply.style.display = 'none';
+        imgReply.textContent = '';
+      }}
       openImageBar();
       imgPrompt.focus();
     }};
@@ -1756,12 +1793,16 @@ fn render_viewer_shell(space: &str, initial_file: &str, panel_id: u64, token: &s
         headers: {{ 'Content-Type': 'application/json', 'X-Omakai-Token': API_TOKEN }},
         body: JSON.stringify(payload),
       }});
-      const data = await res.json();
+      const raw = await res.text();
+      let data = null;
+      try {{
+        data = raw ? JSON.parse(raw) : null;
+      }} catch (_) {{}}
       if (!res.ok) {{
         imgReply.classList.add('err');
-        imgReply.textContent = data.error || `Request failed (${{res.status}})`;
+        imgReply.textContent = (data && data.error) || raw.trim() || `Request failed (${{res.status}})`;
       }} else {{
-        imgReply.textContent = data.text || 'Done.';
+        imgReply.textContent = (data && data.text) || 'Done.';
       }}
     }} catch (e) {{
       imgReply.classList.add('err');

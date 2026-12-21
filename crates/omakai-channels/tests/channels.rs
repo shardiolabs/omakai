@@ -2932,3 +2932,108 @@ async fn whatsapp_downloads_image_and_rejects_untrusted_media_host() {
     assert_eq!(got[0].images[0].mime.as_deref(), Some("image/jpeg"));
     assert_eq!(got[0].images[0].data_base64.as_deref(), Some(omakai_core::image::encode_base64(jpeg_bytes).as_str()));
 }
+
+#[tokio::test]
+async fn whatsapp_batch_preserves_order_between_images_and_text_commands() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let jpeg_bytes: &'static [u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let base_srv = base_url.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else { continue };
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+
+            if path.starts_with("/updates") {
+                let body = serde_json::json!({
+                    "entry": [{
+                        "changes": [{
+                            "value": {
+                                "messages": [
+                                    { "id": "w1", "from": "u1", "type": "image", "image": { "id": "media_first", "caption": "first" } },
+                                    { "id": "w2", "from": "u1", "type": "text", "text": { "body": "/new" } },
+                                    { "id": "w3", "from": "u1", "type": "text", "text": { "body": "after" } }
+                                ]
+                            }
+                        }]
+                    }],
+                    "next_offset": 9
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/media_first" {
+                let body = serde_json::json!({ "url": format!("{base_srv}/dl/first.jpg") }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if path == "/dl/first.jpg" {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg_bytes.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(jpeg_bytes).await;
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let wa = omakai_channels::whatsapp::WhatsApp::new("wa-key".into(), &base_url, dir.path().join("wa.cursor"));
+    let got = wa.receive().await.unwrap();
+    srv.abort();
+
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].text, "first");
+    assert_eq!(got[0].images.len(), 1);
+    assert_eq!(got[1].text, "/new");
+    assert!(got[1].images.is_empty());
+    assert_eq!(got[2].text, "after");
+    assert!(got[2].images.is_empty());
+}
+
+#[tokio::test]
+async fn idle_image_with_command_or_menu_digit_caption_starts_turn_instead_of_command() {
+    let mut s = start(false);
+    one_space(&s);
+    let sample_img = || omakai_proto::ImageInput {
+        path: None,
+        data_base64: Some(omakai_core::image::encode_base64(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0D")),
+        mime: Some("image/png".into()),
+    };
+
+    // Photo captioned "new" must NOT reset the conversation; it must run as a turn with the image.
+    s.write.send(Ok(Inbound::with_images("new", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: new");
+
+    // Photo captioned "/mode" must NOT run /mode; it must run as a turn with the image.
+    s.write.send(Ok(Inbound::with_images("/mode", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: /mode");
+
+    // Open a numbered /spaces menu, then send a photo captioned "1" — must run as a turn, not select menu item 1.
+    s.say("/spaces");
+    let menu = s.next().await;
+    assert!(menu.contains("1. research (1 artifact)"), "{menu}");
+    s.write.send(Ok(Inbound::with_images("1", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo: 1");
+
+    // Open the menu again, then send an uncaptioned photo — must run as a turn, not fail digit parsing.
+    s.say("/spaces");
+    let menu2 = s.next().await;
+    assert!(menu2.contains("1. research (1 artifact)"), "{menu2}");
+    s.write.send(Ok(Inbound::with_images("", vec![sample_img()]))).unwrap();
+    assert_eq!(s.next().await, "echo:");
+
+    let prompts = s.daemon.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["new", "/mode", "1", ""]);
+    assert!(prompts.iter().all(|p| p.images.len() == 1));
+    s.stop.cancel();
+}

@@ -1016,7 +1016,8 @@ impl App {
                 return vec![];
             }
         }
-        if let Some(dropped_path) = omakai_core::image::detect_image_path(&text) {
+        let base_dir = self.cwd.as_deref().filter(|c| !c.is_empty()).map(std::path::Path::new);
+        if let Some(dropped_path) = omakai_core::image::detect_image_path_in(&text, base_dir) {
             if self.busy() || self.waiting_cli {
                 let queued = format!("/image {}", dropped_path.display());
                 self.queue(queued, "Queued image for when this turn finishes.".into());
@@ -3481,5 +3482,15 @@ mod tests {
         assert_eq!(p2.images.len(), 1);
         assert_eq!(p2.images[0].path.as_deref(), Some(img_path.to_string_lossy().as_ref()));
         assert!(matches!(app2.entries.last(), Some(Entry::User(u)) if u == "[Image: shot.png]"));
+
+        // Dropping a relative path resolves against the TUI's `cwd`, not process cwd.
+        let mut app3 = App::new(false, None);
+        app3.cwd = Some(dir.path().display().to_string());
+        let sent3 = type_text(&mut app3, "./shot.png");
+        assert_eq!(sent3.len(), 1);
+        let Call::Prompt(p3) = &sent3[0].call else { panic!("expected prompt") };
+        assert_eq!(p3.text, "");
+        assert_eq!(p3.images.len(), 1);
+        assert_eq!(p3.images[0].path.as_deref(), Some(dir.path().join("./shot.png").to_string_lossy().as_ref()));
     }
 }

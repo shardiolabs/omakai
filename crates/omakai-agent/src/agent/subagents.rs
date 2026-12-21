@@ -343,6 +343,7 @@ impl Agent {
         let params = PromptParams {
             session: Some(session.id.clone()),
             text: first_message(task, context),
+            images: Vec::new(),
             cwd: Some(parent.cwd.to_string_lossy().into_owned()),
             space: parent.space.clone(),
             unattended: parent.unattended.cloned(),
