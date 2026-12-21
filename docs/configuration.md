@@ -107,6 +107,7 @@ binary = ""                    # auto-detect Chromium/Chrome/Brave/Vivaldi on PA
 auto_launch = false            # set true to start a dedicated isolated Chromium
 attach_existing = false        # set true to attach to an already-running browser Omakai did not launch
 headless = false
+humanized = false              # set true for curved pointer glide, character-by-character typing, and interactive homepage search
 allow_remote = false           # keep CDP loopback-only by default
 timeout_secs = 20
 output_bytes = 16000           # max bytes returned by one browser tool call

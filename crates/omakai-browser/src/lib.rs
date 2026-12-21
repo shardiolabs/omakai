@@ -12,7 +12,7 @@ mod tools;
 mod ws;
 
 pub use cdp::{find_browser_binary, validate_navigation_url};
-pub use live::{ArtifactFile, ArtifactProvider, SecretHandler, SecretSubmission};
+pub use live::{ApprovalProvider, ArtifactFile, ArtifactProvider, LiveApproval, ModeProvider, SecretHandler, SecretSubmission};
 pub use preview::Preview;
 
 use async_trait::async_trait;
@@ -224,6 +224,20 @@ impl BrowserHost {
     pub fn set_live_activity(&self, status: &str) {
         if let Some(live) = &self.live {
             live.set_activity(status);
+        }
+    }
+
+    /// Register the approval-mode provider for `/s/<token>`.
+    pub fn set_mode_provider(&self, provider: Arc<dyn ModeProvider>) {
+        if let Some(live) = &self.live {
+            live.set_mode_provider(provider);
+        }
+    }
+
+    /// Register the owner-scoped approval provider for `/s/<token>`.
+    pub fn set_approval_provider(&self, provider: Arc<dyn ApprovalProvider>) {
+        if let Some(live) = &self.live {
+            live.set_approval_provider(provider);
         }
     }
 

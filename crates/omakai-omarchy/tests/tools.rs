@@ -563,6 +563,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "this Omarchy command can change the desktop or system".into(),
         always_ask: false,
+        once_only: false,
         site: None,
     }
 }
@@ -602,6 +603,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
         ),
         reason: "it runs a command with a secret injected from your vault".into(),
         always_ask: true,
+        once_only: true,
         site: None,
     };
     for (label, want) in [("Allow", None), ("Allow for session", None), ("Deny", Some(Decision::Deny))] {
@@ -626,7 +628,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
     let machine = Machine::new();
     machine.stub("omarchy-notification-send", NOTIFY_STUB);
     std::fs::write(machine.bin().join("click"), "Allow").unwrap();
-    let browser = Approval { tool: "browser__click".into(), always_ask: true, ..approval() };
+    let browser = Approval { tool: "browser__click".into(), always_ask: true, once_only: true, ..approval() };
     assert_eq!(omakai_omarchy::notify_approval_with(&browser, &machine.options(), Duration::from_millis(600)).await, None);
     let log = std::fs::read_to_string(machine.bin().join("notify.log")).unwrap();
     assert_eq!(log.lines().filter(|line| *line == "--action").count(), 1, "{log}");
@@ -1331,4 +1333,20 @@ async fn a_stopped_root_command_says_it_may_still_be_running() {
     assert!(out.is_error && out.content.contains("may still be running") && out.content.contains("Do not start it again"), "{}", out.content);
     assert!(shell.reports_after_stop(), "the loop must wait for these words");
     assert!(!machine.tools().await[2].reports_after_stop(), "with root off a stopped command is simply dropped");
+}
+
+#[tokio::test]
+async fn shell_tool_risk_marks_omakai_self_control_as_always_ask() {
+    let machine = Machine::new();
+    let shell = &machine.tools().await[2];
+    for cmd in ["omakai mode yolo", "omakai approve a1", "omakai yolo on", "bash -c 'omakai mode auto'"] {
+        let decision = shell.risk(&json!({ "command": cmd }));
+        assert_eq!(decision.risk, Risk::Ask, "{cmd}");
+        assert!(decision.always_ask, "ShellTool::risk must mark always_ask: {cmd}");
+        assert!(!decision.auto_judgeable, "ShellTool::risk must not auto-judge: {cmd}");
+    }
+    let normal = shell.risk(&json!({ "command": "mkdir -p /tmp/hello_world" }));
+    assert_eq!(normal.risk, Risk::Ask);
+    assert!(!normal.always_ask);
+    assert!(normal.auto_judgeable);
 }

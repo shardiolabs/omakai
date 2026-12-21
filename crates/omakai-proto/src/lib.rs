@@ -550,14 +550,29 @@ pub struct Approval {
     pub summary: String,
     /// Why approval is needed.
     pub reason: String,
-    /// Asked even while yolo is on (a turn from a channel set to ask).
+    /// Asked even while desktop yolo is on (a turn from a channel set to ask, a site
+    /// approval, or a `force_ask` / `hard_ask` action). Guards `Hub::request` and desktop
+    /// toasts so desktop yolo or truncated toasts cannot auto-allow it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
+    /// True only when "Always" (`Decision::AllowSession`) is genuinely prohibited (e.g.
+    /// `always_ask` tools like `vault__exec`, `names_omakai`, tainted non-site calls, or
+    /// `hard_ask` computer actions). False for ordinary channel approvals and site approvals,
+    /// even when `always_ask` is set for the desktop-yolo/toast guard.
+    #[serde(default)]
+    pub once_only: bool,
     /// Set when the question is about a whole web site: allowing covers the agent's later
     /// steps inside it for this request, and `Decision::AllowSession` covers them in every
     /// conversation until the site is removed (`Call::SiteRemove`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+}
+
+impl Approval {
+    /// Whether this approval offers and accepts "Always" (`Decision::AllowSession`).
+    pub fn allows_always(&self) -> bool {
+        self.site.is_some() || !self.once_only
+    }
 }
 
 /// A running tool needs a credential from the user (password, API key, or token).

@@ -180,6 +180,7 @@ pub(crate) struct ExpectedRef<'a> {
 
 /// Target check embedded atomically in `click_js` / `type_js`: either a full cached `ref`
 /// fingerprint or the exact page URL approved for a selector call.
+#[derive(Clone, Copy)]
 pub(crate) enum ExpectedTarget<'a> {
     Ref(ExpectedRef<'a>),
     Url(&'a str),
@@ -242,6 +243,184 @@ fn verify_target_js(expected: Option<ExpectedTarget<'_>>) -> String {
     }
 }
 
+/// Smoothly scroll the verified target element into view and animate a human-like virtual pointer
+/// along a curved cubic Bézier trajectory (minimum-jerk velocity profile) before `click_js` or
+/// `type_js` acts. Uses only DOM element creation (`createElementNS`, no `innerHTML`) so strict
+/// Trusted Types CSPs never reject it, and never reads `el.value`.
+pub(crate) fn glide_pointer_js(
+    ref_id: Option<u64>,
+    selector: Option<&str>,
+    expected: Option<ExpectedTarget<'_>>,
+    click_ripple: bool,
+) -> String {
+    let target = target_expr(ref_id, selector);
+    let verify = verify_target_js(expected);
+    let ripple = if click_ripple { "true" } else { "false" };
+    format!(
+        r##"(async () => {{
+  if (typeof requestAnimationFrame !== "function" || typeof document === "undefined" || !document.documentElement) {{
+    return {{ ok: false, skipped: true }};
+  }}
+  const el = {target};
+  if (!el) return {{ ok: false }};{verify}
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+
+  const vw = Math.max(window.innerWidth || 800, 1);
+  const vh = Math.max(window.innerHeight || 600, 1);
+  let rect = el.getBoundingClientRect();
+  if (rect.width <= 0 && rect.height <= 0) return {{ ok: false }};
+
+  // Smoothly scroll into the middle of the viewport when the element sits near or past an edge.
+  if (rect.top < 56 || rect.bottom > vh - 56 || rect.left < 24 || rect.right > vw - 24) {{
+    try {{
+      el.scrollIntoView({{ behavior: "smooth", block: "center", inline: "center" }});
+    }} catch (_) {{
+      el.scrollIntoView({{ block: "center", inline: "center" }});
+    }}
+    const scrollDeadline = performance.now() + 460;
+    let prevTop = rect.top;
+    let stable = 0;
+    while (performance.now() < scrollDeadline && stable < 3) {{
+      await nextFrame();
+      rect = el.getBoundingClientRect();
+      if (Math.abs(rect.top - prevTop) < 0.75) stable++;
+      else stable = 0;
+      prevTop = rect.top;
+    }}
+  }}
+
+  rect = el.getBoundingClientRect();
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const seedBase = Math.abs(Math.round(rect.left * 31 + rect.top * 17 + rect.width * 7));
+  const frac1 = ((seedBase * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const frac2 = (((seedBase ^ 0x5bd1e995) * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const aimX = (frac1 - 0.5) * Math.min(rect.width * 0.24, 18);
+  const aimY = (frac2 - 0.5) * Math.min(rect.height * 0.24, 8);
+  const tx = clamp(rect.left + rect.width * 0.5 + aimX, 6, vw - 6);
+  const ty = clamp(rect.top + rect.height * 0.5 + aimY, 6, vh - 6);
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const HOST_ID = "__omakai_virtual_pointer";
+  let host = document.getElementById(HOST_ID);
+  if (!host) {{
+    host = document.createElement("div");
+    host.id = HOST_ID;
+    host.setAttribute("aria-hidden", "true");
+    host.style.cssText =
+      "position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;" +
+      "z-index:2147483647;will-change:transform,opacity;transition:opacity 220ms ease;" +
+      "filter:drop-shadow(0 2px 4px rgba(0,0,0,0.45));";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "26");
+    svg.setAttribute("height", "26");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M2.5 1.5 L2.5 19.5 L7.2 15.2 L10.6 22.0 L13.4 20.6 L10.0 13.8 L16.2 13.8 Z");
+    path.setAttribute("fill", "#11131a");
+    path.setAttribute("stroke", "#ffffff");
+    path.setAttribute("stroke-width", "1.7");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    host.appendChild(svg);
+    document.documentElement.appendChild(host);
+  }}
+  const prevX = host.dataset.x !== undefined ? Number(host.dataset.x) : NaN;
+  const prevY = host.dataset.y !== undefined ? Number(host.dataset.y) : NaN;
+  let sx;
+  let sy;
+  if (Number.isFinite(prevX) && Number.isFinite(prevY)) {{
+    sx = clamp(prevX, 6, vw - 6);
+    sy = clamp(prevY, 6, vh - 6);
+  }} else {{
+    sx = tx > vw * 0.45 ? vw * 0.18 : vw * 0.82;
+    sy = ty > vh * 0.45 ? vh * 0.22 : vh * 0.78;
+  }}
+  const myGen = String((Number(host.dataset.fadeGen) || 0) + 1);
+  host.dataset.fadeGen = myGen;
+  host.style.opacity = "1";
+
+  const dx = tx - sx;
+  const dy = ty - sy;
+  const dist = Math.hypot(dx, dy);
+  const setPos = (x, y, scale) => {{
+    host.dataset.x = String(x);
+    host.dataset.y = String(y);
+    host.style.transform = "translate3d(" + (x - 2).toFixed(2) + "px," + (y - 1).toFixed(2) + "px,0) scale(" + scale + ")";
+  }};
+  setPos(sx, sy, 1);
+
+  if (dist >= 3) {{
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const sign = frac1 >= 0.5 ? 1 : -1;
+    const bow1 = Math.min(92, dist * (0.09 + 0.08 * frac2)) * sign;
+    const bow2 = Math.min(46, dist * (0.02 + 0.04 * frac1)) * -sign;
+    const c1x = sx + dx * 0.28 + nx * bow1;
+    const c1y = sy + dy * 0.28 + ny * bow1;
+    const c2x = sx + dx * 0.72 + nx * bow2;
+    const c2y = sy + dy * 0.72 + ny * bow2;
+
+    // Fitts's-law duration with minimum-jerk velocity profile (zero velocity & acceleration at ends).
+    const dur = Math.min(760, Math.max(290, 210 + Math.sqrt(dist) * 19));
+    const start = performance.now();
+    let hovered = false;
+    while (true) {{
+      await nextFrame();
+      const t = Math.min(1, (performance.now() - start) / dur);
+      const u = t * t * t * (10 + t * (-15 + 6 * t));
+      const inv = 1 - u;
+      const sway = 0.85 * Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI);
+      const px = inv * inv * inv * sx + 3 * inv * inv * u * c1x + 3 * inv * u * u * c2x + u * u * u * tx + nx * sway;
+      const py = inv * inv * inv * sy + 3 * inv * inv * u * c1y + 3 * inv * u * u * c2y + u * u * u * ty + ny * sway;
+      setPos(px, py, 1);
+      if (!hovered && t > 0.78 && px >= rect.left && px <= rect.right && py >= rect.top && py <= rect.bottom) {{
+        hovered = true;
+        try {{
+          el.dispatchEvent(new MouseEvent("mouseover", {{ bubbles: true, clientX: px, clientY: py }}));
+          el.dispatchEvent(new MouseEvent("mouseenter", {{ bubbles: false, clientX: px, clientY: py }}));
+        }} catch (_) {{}}
+      }}
+      if (t >= 1) break;
+    }}
+  }}
+
+  setPos(tx, ty, 1);
+
+  // Human landing settle pause before pressing.
+  await sleep(75);
+
+  if ({ripple}) {{
+    setPos(tx, ty, 0.86);
+    const ring = document.createElement("div");
+    ring.setAttribute("aria-hidden", "true");
+    ring.style.cssText =
+      "position:fixed;left:" + tx.toFixed(1) + "px;top:" + ty.toFixed(1) + "px;" +
+      "width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:9999px;" +
+      "border:2px solid rgba(110,195,255,0.92);pointer-events:none;z-index:2147483646;" +
+      "transform:scale(0.6);opacity:0.95;transition:transform 260ms ease-out,opacity 260ms ease-out;";
+    document.documentElement.appendChild(ring);
+    await nextFrame();
+    ring.style.transform = "scale(3.1)";
+    ring.style.opacity = "0";
+    await sleep(90);
+    setPos(tx, ty, 1);
+    await sleep(45);
+    setTimeout(() => {{ try {{ ring.remove(); }} catch (_) {{}} }}, 260);
+  }}
+
+  setTimeout(() => {{
+    try {{
+      if (host.dataset.fadeGen === myGen) host.style.opacity = "0";
+    }} catch (_) {{}}
+  }}, 950);
+
+  return {{ ok: true, x: tx, y: ty }};
+}})()"##
+    )
+}
+
 /// Resolve an element by numeric `ref` or CSS selector, verify it matches the approved
 /// snapshot ref or page URL when `expected` is provided, scroll into view, and click it.
 pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Option<ExpectedTarget<'_>>) -> String {
@@ -270,6 +449,281 @@ pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Op
   ).replace(/\s+/g, " ").trim().slice(0, 100);
   return {{ ok: true, tag: clickedTag, label, url: String(location.href || "") }};
 }})()"#
+    )
+}
+
+/// Human-like search interaction on a search-engine homepage (used only when
+/// `[browser] humanized = true`): glides the virtual pointer to the search input, clicks to
+/// focus it, types `query` character-by-character with natural cadence so live autocomplete
+/// reacts, pauses briefly, and submits the same-origin form.
+pub(crate) fn humanized_search_js(selector: &str, query: &str) -> String {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+    let query_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r##"(async () => {{
+  if (typeof requestAnimationFrame !== "function" || typeof document === "undefined" || !document.documentElement) {{
+    return {{ ok: false, skipped: true }};
+  }}
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+
+  const findBox = () => Array.from(document.querySelectorAll({sel_json})).find((n) => {{
+    const r = n.getBoundingClientRect();
+    const st = window.getComputedStyle ? getComputedStyle(n) : null;
+    if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+    return r.width > 20 && r.height > 12;
+  }});
+  let el = findBox();
+  const waitDeadline = performance.now() + 1200;
+  while (!el && performance.now() < waitDeadline) {{
+    await sleep(80);
+    el = findBox();
+  }}
+  if (!el) return {{ ok: false, error: "search input not found" }};
+  const tag = el.tagName.toLowerCase();
+  const kind = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+  if (kind === "password" || kind === "file") return {{ ok: false, error: "guarded input" }};
+  const form = el.form || (typeof el.closest === "function" ? el.closest("form") : null);
+  if (form) {{
+    const rawAct = Element.prototype.getAttribute.call(form, "action") || "";
+    try {{
+      const dest = new URL(rawAct || location.href, location.href);
+      if (dest.origin !== location.origin) return {{ ok: false, error: "cross-origin form" }};
+    }} catch (_) {{
+      return {{ ok: false, error: "invalid form action" }};
+    }}
+  }}
+
+  const vw = Math.max(window.innerWidth || 800, 1);
+  const vh = Math.max(window.innerHeight || 600, 1);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const rect = el.getBoundingClientRect();
+  const tx = clamp(rect.left + Math.min(rect.width * 0.35, 110), 8, vw - 8);
+  const ty = clamp(rect.top + rect.height * 0.5, 8, vh - 8);
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const HOST_ID = "__omakai_virtual_pointer";
+  let host = document.getElementById(HOST_ID);
+  if (!host) {{
+    host = document.createElement("div");
+    host.id = HOST_ID;
+    host.setAttribute("aria-hidden", "true");
+    host.style.cssText =
+      "position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;" +
+      "z-index:2147483647;will-change:transform,opacity;transition:opacity 220ms ease;" +
+      "filter:drop-shadow(0 2px 4px rgba(0,0,0,0.45));";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "26");
+    svg.setAttribute("height", "26");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M2.5 1.5 L2.5 19.5 L7.2 15.2 L10.6 22.0 L13.4 20.6 L10.0 13.8 L16.2 13.8 Z");
+    path.setAttribute("fill", "#11131a");
+    path.setAttribute("stroke", "#ffffff");
+    path.setAttribute("stroke-width", "1.7");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    host.appendChild(svg);
+    document.documentElement.appendChild(host);
+  }}
+  const prevX = host.dataset.x !== undefined ? Number(host.dataset.x) : NaN;
+  const prevY = host.dataset.y !== undefined ? Number(host.dataset.y) : NaN;
+  const sx = Number.isFinite(prevX) ? clamp(prevX, 8, vw - 8) : vw * 0.22;
+  const sy = Number.isFinite(prevY) ? clamp(prevY, 8, vh - 8) : vh * 0.72;
+  const myGen = String((Number(host.dataset.fadeGen) || 0) + 1);
+  host.dataset.fadeGen = myGen;
+  host.style.opacity = "1";
+
+  const setPos = (x, y, scale) => {{
+    host.dataset.x = String(x);
+    host.dataset.y = String(y);
+    host.style.transform = "translate3d(" + (x - 2).toFixed(2) + "px," + (y - 1).toFixed(2) + "px,0) scale(" + scale + ")";
+  }};
+  setPos(sx, sy, 1);
+
+  const dx = tx - sx;
+  const dy = ty - sy;
+  const dist = Math.hypot(dx, dy);
+  if (dist >= 3) {{
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const bow1 = Math.min(82, dist * 0.13);
+    const bow2 = Math.min(36, dist * 0.04);
+    const c1x = sx + dx * 0.28 + nx * bow1;
+    const c1y = sy + dy * 0.28 + ny * bow1;
+    const c2x = sx + dx * 0.72 + nx * bow2;
+    const c2y = sy + dy * 0.72 + ny * bow2;
+    const dur = Math.min(680, Math.max(300, 220 + Math.sqrt(dist) * 18));
+    const start = performance.now();
+    while (true) {{
+      await nextFrame();
+      const t = Math.min(1, (performance.now() - start) / dur);
+      const u = t * t * t * (10 + t * (-15 + 6 * t));
+      const inv = 1 - u;
+      const sway = 0.8 * Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI);
+      const px = inv * inv * inv * sx + 3 * inv * inv * u * c1x + 3 * inv * u * u * c2x + u * u * u * tx + nx * sway;
+      const py = inv * inv * inv * sy + 3 * inv * inv * u * c1y + 3 * inv * u * u * c2y + u * u * u * ty + ny * sway;
+      setPos(px, py, 1);
+      if (t >= 1) break;
+    }}
+  }}
+  setPos(tx, ty, 1);
+  await sleep(65);
+
+  // Click into the search box with press scale + ripple.
+  setPos(tx, ty, 0.86);
+  const ring = document.createElement("div");
+  ring.setAttribute("aria-hidden", "true");
+  ring.style.cssText =
+    "position:fixed;left:" + tx.toFixed(1) + "px;top:" + ty.toFixed(1) + "px;" +
+    "width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:9999px;" +
+    "border:2px solid rgba(110,195,255,0.92);pointer-events:none;z-index:2147483646;" +
+    "transform:scale(0.6);opacity:0.95;transition:transform 260ms ease-out,opacity 260ms ease-out;";
+  document.documentElement.appendChild(ring);
+  await nextFrame();
+  ring.style.transform = "scale(3.0)";
+  ring.style.opacity = "0";
+  await sleep(80);
+  setPos(tx, ty, 1);
+  if (typeof el.focus === "function") el.focus();
+  if (typeof el.click === "function") el.click();
+  setTimeout(() => {{ try {{ ring.remove(); }} catch (_) {{}} }}, 260);
+  await sleep(110);
+
+  // Type query character-by-character with human cadence.
+  const query = {query_json};
+  const proto = Object.getPrototypeOf(el);
+  const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+  const setVal = (v) => {{
+    if (desc && desc.set) desc.set.call(el, v);
+    else el.value = v;
+  }};
+  let typed = "";
+  const chars = Array.from(query);
+  for (let i = 0; i < chars.length; i++) {{
+    const ch = chars[i];
+    typed += ch;
+    el.dispatchEvent(new KeyboardEvent("keydown", {{ key: ch, bubbles: true }}));
+    setVal(typed);
+    try {{
+      el.dispatchEvent(new InputEvent("input", {{ data: ch, inputType: "insertText", bubbles: true }}));
+    }} catch (_) {{
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
+    el.dispatchEvent(new KeyboardEvent("keyup", {{ key: ch, bubbles: true }}));
+    const jitter = ((i * 37 + ch.charCodeAt(0) * 13) % 34);
+    const base = ch === " " ? 82 : 44;
+    await sleep(base + jitter);
+  }}
+
+  // Brief natural pause before submitting so the query and autocomplete are readable.
+  await sleep(280);
+  let submitted = false;
+  if (form && typeof HTMLFormElement !== "undefined" && typeof HTMLFormElement.prototype.requestSubmit === "function") {{
+    try {{
+      HTMLFormElement.prototype.requestSubmit.call(form);
+      submitted = true;
+    }} catch (_) {{}}
+  }}
+  if (!submitted) {{
+    el.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }}));
+    el.dispatchEvent(new KeyboardEvent("keyup", {{ key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }}));
+    if (form && typeof HTMLFormElement !== "undefined" && typeof HTMLFormElement.prototype.submit === "function") {{
+      try {{
+        HTMLFormElement.prototype.submit.call(form);
+        submitted = true;
+      }} catch (_) {{}}
+    }}
+  }}
+  return {{ ok: true, submitted }};
+}})()"##
+    )
+}
+
+/// Human-like character-by-character typing into a verified target element (used when
+/// `[browser] humanized = true`). Falls back to synchronous write when headless/non-DOM.
+pub(crate) fn type_humanized_js(
+    ref_id: Option<u64>,
+    selector: Option<&str>,
+    expected: Option<ExpectedTarget<'_>>,
+    text: &str,
+    clear: bool,
+    submit: bool,
+) -> String {
+    let target = target_expr(ref_id, selector);
+    let verify = verify_target_js(expected);
+    let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r##"(async () => {{
+  const el = {target};
+  if (!el) return {{ ok: false, error: "Input element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  el.scrollIntoView({{ block: "center", inline: "center" }});
+  if (typeof el.focus === "function") el.focus();
+  const value = {text_json};
+  const clear = {clear};
+  const chars = Array.from(value);
+  const canAnimate = typeof requestAnimationFrame === "function" && chars.length <= 120;
+  if (el.isContentEditable) {{
+    let cur = clear ? "" : (el.textContent || "");
+    if (canAnimate) {{
+      if (clear) {{
+        el.textContent = "";
+        el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      }}
+      for (let i = 0; i < chars.length; i++) {{
+        const ch = chars[i];
+        cur += ch;
+        el.textContent = cur;
+        el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        await sleep((ch === " " ? 76 : 40) + ((i * 29 + ch.charCodeAt(0) * 11) % 30));
+      }}
+    }} else {{
+      el.textContent = cur + value;
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
+  }} else if ("value" in el) {{
+    const proto = Object.getPrototypeOf(el);
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    const setVal = (v) => {{ if (desc && desc.set) desc.set.call(el, v); else el.value = v; }};
+    if (canAnimate && clear) {{
+      let typed = "";
+      setVal("");
+      for (let i = 0; i < chars.length; i++) {{
+        const ch = chars[i];
+        typed += ch;
+        el.dispatchEvent(new KeyboardEvent("keydown", {{ key: ch, bubbles: true }}));
+        setVal(typed);
+        try {{
+          el.dispatchEvent(new InputEvent("input", {{ data: ch, inputType: "insertText", bubbles: true }}));
+        }} catch (_) {{
+          el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        }}
+        el.dispatchEvent(new KeyboardEvent("keyup", {{ key: ch, bubbles: true }}));
+        await sleep((ch === " " ? 76 : 40) + ((i * 29 + ch.charCodeAt(0) * 11) % 30));
+      }}
+    }} else {{
+      const next = clear ? value : String(el.value || "") + value;
+      setVal(next);
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }} else {{
+    return {{ ok: false, error: "Selected element cannot accept text input." }};
+  }}
+  if ({submit}) {{
+    if (canAnimate) await sleep(220);
+    if (el.form && typeof el.form.requestSubmit === "function") {{
+      el.form.requestSubmit();
+    }} else if (el.form && typeof el.form.submit === "function") {{
+      el.form.submit();
+    }} else {{
+      el.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
+      el.dispatchEvent(new KeyboardEvent("keyup", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
+    }}
+  }}
+  return {{ ok: true, tag: el.tagName.toLowerCase(), url: String(location.href || "") }};
+}})()"##
     )
 }
 
@@ -1150,5 +1604,19 @@ if (typeof URL === "undefined") {
         assert_eq!(res["noForm"]["out"]["ok"], true, "{:?}", res["noForm"]);
         assert_eq!(res["noForm"]["out"]["submitted"], false, "Enter outside a form is not a submit");
         assert_eq!(res["noForm"]["out"]["enterSent"], true);
+    }
+
+    #[test]
+    fn humanized_pointer_persists_coords_and_fade_gen_on_dom_dataset_not_window() {
+        let glide = glide_pointer_js(Some(1), None, None, true);
+        let search = humanized_search_js("input[name=\"q\"]", "omarchy");
+        for (label, js) in [("glide", &glide), ("search", &search)] {
+            assert!(!js.contains("window.__omakaiPtr"), "{label} must not store state on isolated-world window");
+            assert!(!js.contains("__omakaiPtrFade"), "{label} must not store fade timer on isolated-world window");
+            assert!(js.contains("host.dataset.x"), "{label} must persist x coordinate in DOM dataset");
+            assert!(js.contains("host.dataset.y"), "{label} must persist y coordinate in DOM dataset");
+            assert!(js.contains("host.dataset.fadeGen"), "{label} must use monotonic fadeGen in DOM dataset");
+        }
+        assert!(glide.contains("host.dataset.fadeGen === myGen"), "fade timer must check generation before hiding");
     }
 }

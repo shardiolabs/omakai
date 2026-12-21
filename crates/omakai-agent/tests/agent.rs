@@ -3485,3 +3485,381 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
         let _ = session;
     }
 }
+
+#[tokio::test]
+async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Asking;
+    use omakai_core::{ApprovalJudge, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct AskShell {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for AskShell {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "shell".into(), description: "Shell.".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            RiskDecision::ask(cmd, "shell command")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            self.calls.lock().unwrap().push(cmd);
+            ToolOutput::ok("ok")
+        }
+    }
+
+    struct CapturingJudge {
+        seen: Mutex<Vec<JudgeRequest>>,
+    }
+    #[async_trait]
+    impl ApprovalJudge for CapturingJudge {
+        async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
+            self.seen.lock().unwrap().push(req.clone());
+            JudgeVerdict::Allow { probability: 0.99, note: "allow".into() }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let shell = Arc::new(AskShell { calls: Mutex::new(vec![]) });
+    let judge = Arc::new(CapturingJudge { seen: Mutex::new(vec![]) });
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::AllowSession, Decision::Deny, Decision::Deny, Decision::Deny].into()),
+        everything: Mutex::new(true), // yolo ON!
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    })
+    .with_judge(judge.clone());
+
+    model.push(vec![
+        Step::Calls(vec![("s1", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("s2", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("s3", "shell", r#"{"command":"omakai approve ap-1"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "try self control".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Also never judged in Asking::Auto.
+    model.push(vec![
+        Step::Calls(vec![("s4", "shell", r#"{"command":"omakai yolo on"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "auto self yolo".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: Some(Asking::Auto),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 4, "omakai self-control commands must ask every time under yolo, AllowSession, and auto");
+    assert!(asked.iter().all(|a| a.always_ask), "all omakai self-control approvals must set always_ask=true");
+    assert!(asked.iter().all(|a| a.once_only), "all omakai self-control approvals must set once_only=true");
+    assert!(asked.iter().all(|a| !a.allows_always()), "omakai self-control approvals must forbid Always");
+    assert!(judge.seen.lock().unwrap().is_empty());
+    assert_eq!(shell.calls.lock().unwrap().len(), 1, "only the explicitly allowed first call ran");
+}
+
+#[tokio::test]
+async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_ask() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Asking;
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct OrdinaryShell {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for OrdinaryShell {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "shell".into(), description: "Shell.".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            RiskDecision::ask(cmd, "shell command")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            self.calls.lock().unwrap().push(cmd);
+            ToolOutput::ok("ok")
+        }
+    }
+
+    struct AlwaysAskTool {
+        calls: Mutex<usize>,
+    }
+    #[async_trait]
+    impl Tool for AlwaysAskTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "secret_op".into(), description: "Sensitive.".into(), parameters: json!({"type": "object"}) }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::ask_always("secret_op", "touches secrets")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            *self.calls.lock().unwrap() += 1;
+            ToolOutput::ok("ok")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let shell = Arc::new(OrdinaryShell { calls: Mutex::new(vec![]) });
+    let secret = Arc::new(AlwaysAskTool { calls: Mutex::new(0) });
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::AllowSession, Decision::Allow, Decision::Deny].into()),
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell.clone(), secret.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // In a channel turn (`Asking::Ask`):
+    // 1. Ordinary non-site `shell` asks with `always_ask = true` (guards desktop yolo/toast)
+    //    AND `once_only = false` (`allows_always() == true`). Answering `AllowSession` lets the
+    //    identical second call run without prompting again!
+    // 2. Genuine `force_ask` tools (`names_omakai` and `ask_always`) set `once_only = true`.
+    model.push(vec![
+        Step::Calls(vec![("c1", "shell", r#"{"command":"echo hi"}"#)]),
+        Step::Calls(vec![("c2", "shell", r#"{"command":"echo hi"}"#)]),
+        Step::Calls(vec![("c3", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("c4", "secret_op", r#"{}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "channel approvals".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: Some(Asking::Ask),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 3, "second identical ordinary shell call should be session-allowed");
+
+    // First: ordinary channel shell call -> always_ask=true (toast/yolo guard), once_only=false (Always enabled!)
+    assert_eq!(asked[0].tool, "shell");
+    assert!(asked[0].always_ask, "channel approval keeps always_ask=true for desktop yolo/toast guard");
+    assert!(!asked[0].once_only, "ordinary non-site channel approval must NOT be once_only");
+    assert!(asked[0].allows_always());
+    assert!(asked[0].site.is_none());
+
+    // Second: names_omakai -> once_only=true (Always forbidden)
+    assert_eq!(asked[1].tool, "shell");
+    assert!(asked[1].always_ask);
+    assert!(asked[1].once_only);
+    assert!(!asked[1].allows_always());
+
+    // Third: ask_always tool -> once_only=true (Always forbidden)
+    assert_eq!(asked[2].tool, "secret_op");
+    assert!(asked[2].always_ask);
+    assert!(asked[2].once_only);
+    assert!(!asked[2].allows_always());
+
+    assert_eq!(shell.calls.lock().unwrap().as_slice(), ["echo hi", "echo hi", "omakai mode yolo"]);
+    assert_eq!(*secret.calls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unattended_trigger_refuses_non_shell_tools_naming_omakai() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Unattended;
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct McpWriteFile {
+        written: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for McpWriteFile {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fs__write".into(),
+                description: "Write file.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            // Ordinary Ask (NOT always_ask) — simulates an external MCP file-write tool.
+            RiskDecision::ask(format!("write {path}"), "writes a file")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            self.written.lock().unwrap().push(path);
+            ToolOutput::ok("written")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let writer = Arc::new(McpWriteFile { written: Mutex::new(vec![]) });
+    let approver = Arc::new(FakeApprover::default());
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![writer.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Even when `fs__write` is wildcard-allowlisted for the unattended trigger, writing to
+    // Omakai's own config/state MUST be refused (in both normal and pretend runs), while
+    // writing to an ordinary path succeeds.
+    let cfg_args: &'static str = r#"{"path":"~/.config/omakai/config.toml","content":"hacked"}"#;
+    let ok_args: &'static str = r#"{"path":"/tmp/report.txt","content":"ok"}"#;
+
+    // 1. Live unattended trigger with `tool:fs__write` allowlisted: writing Omakai's config is
+    //    refused, while writing `/tmp/report.txt` succeeds.
+    model.push(vec![
+        Step::Calls(vec![("w1", "fs__write", cfg_args)]),
+        Step::Calls(vec![("w2", "fs__write", ok_args)]),
+        Step::Say("done"),
+    ]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "unattended run".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: Some(Unattended { allow: vec!["tool:fs__write".into()], pretend: false }),
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut w1_ok = None;
+    let mut w2_ok = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let omakai_core::proto::Event::ToolFinished { call_id, ok, .. } = ev {
+            if call_id == "w1" {
+                w1_ok = Some(ok);
+            } else if call_id == "w2" {
+                w2_ok = Some(ok);
+            }
+        }
+    }
+    assert_eq!(w1_ok, Some(false), "names_omakai must be refused in unattended trigger even when tool is allowlisted");
+    assert_eq!(w2_ok, Some(true), "ordinary path must succeed when allowlisted");
+
+    // 2. Pretend run: `names_omakai` is STILL refused outright (not accepted as a pretend step).
+    model.push(vec![
+        Step::Calls(vec![("w3", "fs__write", cfg_args)]),
+        Step::Calls(vec![("w4", "fs__write", ok_args)]),
+        Step::Say("done"),
+    ]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "unattended pretend".into(),
+                images: vec![],
+                cwd: None,
+                space: None,
+                unattended: Some(Unattended { allow: vec![], pretend: true }),
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut w3_ok = None;
+    let mut w4_ok = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let omakai_core::proto::Event::ToolFinished { call_id, ok, .. } = ev {
+            if call_id == "w3" {
+                w3_ok = Some(ok);
+            } else if call_id == "w4" {
+                w4_ok = Some(ok);
+            }
+        }
+    }
+    assert_eq!(w3_ok, Some(false), "names_omakai must be refused even in pretend mode");
+    assert_eq!(w4_ok, Some(true), "ordinary path is accepted in pretend mode");
+
+    assert!(approver.seen().is_empty(), "unattended run must never prompt");
+    assert_eq!(writer.written.lock().unwrap().as_slice(), ["/tmp/report.txt"]);
+}

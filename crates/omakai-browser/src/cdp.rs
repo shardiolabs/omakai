@@ -569,6 +569,10 @@ impl CdpClient {
         Duration::from_secs(self.config.timeout_secs.clamp(5, 120))
     }
 
+    pub(crate) fn humanized(&self) -> bool {
+        self.config.humanized
+    }
+
     pub(crate) fn output_bytes(&self) -> usize {
         self.config.output_bytes.max(1024)
     }
@@ -919,6 +923,26 @@ impl CdpClient {
         expression: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        self.eval_json_inner(target, expression, false, cancel).await
+    }
+
+    /// Evaluate an async JS expression (awaiting its returned Promise) in an isolated world.
+    pub(crate) async fn eval_json_async(
+        &self,
+        target: &TargetInfo,
+        expression: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        self.eval_json_inner(target, expression, true, cancel).await
+    }
+
+    async fn eval_json_inner(
+        &self,
+        target: &TargetInfo,
+        expression: &str,
+        await_promise: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
         let ws_url = target
             .ws_url
             .as_deref()
@@ -954,7 +978,7 @@ impl CdpClient {
             let params = json!({
                 "expression": expression,
                 "returnByValue": true,
-                "awaitPromise": false,
+                "awaitPromise": await_promise,
                 "userGesture": true,
                 "contextId": cid,
             });

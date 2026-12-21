@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use omakai_core::{Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester};
 use omakai_proto::{Approval, ApprovalMode, Decision, KeepMode, SecretRequest, State, Status};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -23,8 +23,8 @@ struct Inner {
     pending: BTreeMap<String, Pending>,
     pending_secrets: BTreeMap<String, PendingSecret>,
     busy: Vec<String>,
-    /// Active sessions whose running turn came from an async channel (WhatsApp / Telegram).
-    channel_sessions: BTreeSet<String>,
+    /// Active sessions whose running turn came from an async channel (`session_id -> channel_name`).
+    channel_sessions: BTreeMap<String, String>,
     keep: KeepMode,
     asleep: Option<String>,
     /// Why the last try to load the model failed, until a model runs again.
@@ -219,18 +219,23 @@ impl Hub {
 
     /// Mark a session as running a turn. False when it already is.
     pub fn begin(&self, session: &str) -> bool {
-        self.begin_origin(session, false)
+        self.begin_origin(session, None)
     }
 
-    /// Mark a session as running a turn, noting whether it came from an async channel.
-    pub fn begin_origin(&self, session: &str, is_channel: bool) -> bool {
+    /// Mark a session as running a turn from `channel`. False when it already is.
+    pub fn begin_channel(&self, session: &str, channel: &str) -> bool {
+        self.begin_origin(session, Some(channel))
+    }
+
+    /// Mark a session as running a turn, noting the channel name when it came from an async channel.
+    pub fn begin_origin(&self, session: &str, channel: Option<&str>) -> bool {
         let mut inner = self.lock();
         if inner.busy.iter().any(|s| s == session) {
             return false;
         }
         inner.busy.push(session.to_string());
-        if is_channel {
-            inner.channel_sessions.insert(session.to_string());
+        if let Some(ch) = channel {
+            inner.channel_sessions.insert(session.to_string(), ch.to_string());
         }
         drop(inner);
         self.touch();
@@ -243,6 +248,47 @@ impl Hub {
         inner.channel_sessions.remove(session);
         drop(inner);
         self.touch();
+    }
+
+    /// Pending approvals belonging to active turns of `channel` only (fails closed for other
+    /// channels and desktop turns).
+    pub fn pending_approvals_for_channel(&self, channel: &str) -> Vec<Approval> {
+        let inner = self.lock();
+        inner
+            .pending
+            .values()
+            .filter(|p| inner.channel_sessions.get(&p.approval.session).is_some_and(|ch| ch == channel))
+            .map(|p| p.approval.clone())
+            .collect()
+    }
+
+    /// Answer a pending approval only if it belongs to `channel`. Refuses `AllowSession` when
+    /// the approval is once-only (`!approval.allows_always()`).
+    pub fn resolve_for_channel(&self, channel: &str, approval_id: &str, decision: Decision) -> Result<(), String> {
+        let pending = {
+            let mut inner = self.lock();
+            let Some(existing) = inner.pending.get(approval_id) else {
+                return Err("approval not found or already answered".into());
+            };
+            let owner_matches = inner.channel_sessions.get(&existing.approval.session).is_some_and(|ch| ch == channel);
+            if !owner_matches {
+                return Err("approval does not belong to this channel".into());
+            }
+            if decision == Decision::AllowSession && !existing.approval.allows_always() {
+                return Err("this action always asks and cannot be allowed always".into());
+            }
+            let p = inner.pending.remove(approval_id);
+            if p.is_some() {
+                sync_computer_approval_pending(&inner);
+            }
+            p
+        };
+        let Some(pending) = pending else {
+            return Err("approval not found or already answered".into());
+        };
+        let _ = pending.answer.send(decision);
+        self.touch();
+        Ok(())
     }
 
     /// Answer a pending approval. False when the id is unknown (already answered or timed out).
@@ -342,7 +388,7 @@ impl Approver for Hub {
         let id = approval.id.clone();
         let is_channel = {
             let mut inner = self.lock();
-            let ch = inner.channel_sessions.contains(&approval.session);
+            let ch = inner.channel_sessions.contains_key(&approval.session);
             inner.pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
             sync_computer_approval_pending(&inner);
             ch
@@ -498,6 +544,7 @@ mod tests {
             summary: "echo hi".into(),
             reason: "runs a command".into(),
             always_ask: true,
+            once_only: false,
             site: None,
         }
     }
@@ -514,7 +561,7 @@ mod tests {
         assert!(!hub.resolve("a-desk", Decision::Allow), "a timed-out approval is gone");
         hub.end("desktop-s");
 
-        assert!(hub.begin_origin("chan-s", true));
+        assert!(hub.begin_channel("chan-s", "telegram"));
         let h = hub.clone();
         let ask = tokio::spawn(async move { h.request(approval("a-chan", "chan-s")).await });
         tokio::time::sleep(DAY).await;
@@ -527,7 +574,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_channel_approval_with_a_limit_times_out_as_a_no() {
         let hub = hub(120, 300);
-        assert!(hub.begin_origin("chan-s", true));
+        assert!(hub.begin_channel("chan-s", "telegram"));
         let started = tokio::time::Instant::now();
         assert_eq!(hub.request(approval("a-chan", "chan-s")).await, Decision::Deny);
         assert_eq!(started.elapsed(), Duration::from_secs(300), "the channel's limit, not the desktop's");
@@ -538,7 +585,7 @@ mod tests {
     async fn only_a_turn_begun_by_a_channel_gets_the_channel_wait() {
         let hub = hub(120, 0);
         // The same session, once the channel's turn is over, run from the desktop.
-        assert!(hub.begin_origin("s", true));
+        assert!(hub.begin_channel("s", "telegram"));
         hub.end("s");
         assert!(hub.begin("s"));
         assert_eq!(hub.request(approval("a1", "s")).await, Decision::Deny);
@@ -602,5 +649,78 @@ mod tests {
         let _ = sec_task.await;
         assert!(!computer.is_approval_pending());
         assert!(!hub.has_pending_secret("sec-lock"));
+    }
+
+    #[tokio::test]
+    async fn channel_scoped_approvals_only_see_and_resolve_own_channel() {
+        let hub = hub(60, 0);
+        assert!(hub.begin_channel("tg-s", "telegram"));
+        assert!(hub.begin_channel("wa-s", "whatsapp"));
+        assert!(hub.begin("desk-s"));
+
+        let mut tg_ap = approval("ap-tg", "tg-s");
+        tg_ap.always_ask = true;
+        tg_ap.once_only = false;
+        tg_ap.site = Some("example.com".into());
+
+        // Ordinary non-site channel approval: `always_ask = true` (guards desktop yolo/toast)
+        // while `once_only = false` so "Always" (`AllowSession`) is offered and accepted.
+        let mut tg_shell_ap = approval("ap-tg-shell", "tg-s");
+        tg_shell_ap.always_ask = true;
+        tg_shell_ap.once_only = false;
+        tg_shell_ap.site = None;
+
+        // Genuine `force_ask` channel approval: `once_only = true`, refuses `AllowSession`.
+        let mut wa_ap = approval("ap-wa", "wa-s");
+        wa_ap.always_ask = true;
+        wa_ap.once_only = true;
+
+        let desk_ap = approval("ap-desk", "desk-s");
+
+        let h1 = hub.clone();
+        let tg_wait = tokio::spawn(async move { h1.request(tg_ap).await });
+        let h1b = hub.clone();
+        let tg_shell_wait = tokio::spawn(async move { h1b.request(tg_shell_ap).await });
+        let h2 = hub.clone();
+        let wa_wait = tokio::spawn(async move { h2.request(wa_ap).await });
+        let h3 = hub.clone();
+        let desk_wait = tokio::spawn(async move { h3.request(desk_ap).await });
+
+        for _ in 0..50 {
+            if hub.pending_approvals_for_channel("telegram").len() == 2
+                && hub.pending_approvals_for_channel("whatsapp").len() == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Each channel sees only its own pending approvals.
+        assert_eq!(hub.pending_approvals_for_channel("telegram").len(), 2);
+        assert_eq!(hub.pending_approvals_for_channel("whatsapp").len(), 1);
+        assert_eq!(hub.pending_approvals_for_channel("whatsapp")[0].id, "ap-wa");
+
+        // Cross-channel and desktop approvals cannot be resolved by telegram.
+        assert!(hub.resolve_for_channel("telegram", "ap-wa", Decision::Allow).is_err());
+        assert!(hub.resolve_for_channel("telegram", "ap-desk", Decision::Allow).is_err());
+
+        // Genuine force_ask (`once_only = true`) channel approval refuses AllowSession.
+        assert!(hub.resolve_for_channel("whatsapp", "ap-wa", Decision::AllowSession).is_err());
+
+        // Ordinary non-site channel approval (`always_ask = true, once_only = false`) accepts AllowSession!
+        assert!(hub.resolve_for_channel("telegram", "ap-tg-shell", Decision::AllowSession).is_ok());
+        assert_eq!(tg_shell_wait.await.unwrap(), Decision::AllowSession);
+
+        // Site approval accepts AllowSession; once-only accepts Deny.
+        assert!(hub.resolve_for_channel("telegram", "ap-tg", Decision::AllowSession).is_ok());
+        assert_eq!(tg_wait.await.unwrap(), Decision::AllowSession);
+        assert!(hub.resolve_for_channel("whatsapp", "ap-wa", Decision::Deny).is_ok());
+        assert_eq!(wa_wait.await.unwrap(), Decision::Deny);
+        assert!(hub.resolve("ap-desk", Decision::Allow));
+        assert_eq!(desk_wait.await.unwrap(), Decision::Allow);
+
+        hub.end("tg-s");
+        hub.end("wa-s");
+        hub.end("desk-s");
     }
 }

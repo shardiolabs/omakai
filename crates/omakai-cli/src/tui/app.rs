@@ -60,6 +60,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("cancel", "stop every running turn", Runs::Cli),
     ("daemon", "/daemon status or /daemon restart", Runs::Cli),
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
+    ("clear", "start a new session (same as /new)", Runs::Native),
 ];
 /// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
 /// Only the ones that work from the chat; a test checks each against the `omakai` command.
@@ -767,12 +768,17 @@ impl App {
         // must never answer an approval.
         let settled = self.approval_shown.is_none_or(|shown| shown.elapsed() >= APPROVAL_GRACE);
         if let Some(approval) = self.approvals.front().filter(|_| self.input.is_empty() && settled) {
+            let allow_always = approval_allows_always(approval);
             let decision = match key.code {
                 // An always-ask command the window was too small to show whole cannot be allowed.
                 KeyCode::Char('y' | 'Y') if !(approval.always_ask && self.approval_hidden) => Some(Decision::Allow),
-                // What always asks cannot be allowed for the session. A web site can be
-                // allowed for good, and the question says so.
-                KeyCode::Char('s' | 'S') if !approval.always_ask || approval.site.is_some() => Some(Decision::AllowSession),
+                // What always asks cannot be allowed for the session, except a web site.
+                // Accept both `s` and `a` ("always").
+                KeyCode::Char('s' | 'S' | 'a' | 'A')
+                    if allow_always && !(approval.always_ask && self.approval_hidden) =>
+                {
+                    Some(Decision::AllowSession)
+                }
                 KeyCode::Char('n' | 'N') => Some(Decision::Deny),
                 _ => None,
             };
@@ -1326,11 +1332,11 @@ impl App {
                 self.quit = true;
                 self.cancel_turn()
             }
-            "new" if self.busy() => {
-                self.notice("A turn is still running. Press Esc to stop it, then /new.");
+            "new" | "clear" if self.busy() => {
+                self.notice("A turn is still running. Press Esc to stop it, then /new or /clear.");
                 vec![]
             }
-            "new" => {
+            "new" | "clear" => {
                 self.session = None;
                 self.steer_reqs.clear();
                 self.entries.clear();
@@ -2017,11 +2023,13 @@ impl App {
             n => format!("  (+{n} more)"),
         };
         // A question about a web site can be answered for good; any other question that
-        // always asks is for this once.
-        let choices = match (&approval.site, approval.always_ask) {
-            (Some(_), _) => "[y]es  [s] always  [n]o",
-            (None, true) => "[y]es (once)  [n]o",
-            (None, false) => "[y]es  [s]ession  [n]o",
+        // is once-only is for this once.
+        let choices = if approval.site.is_some() {
+            "[y]es  [s] always  [n]o"
+        } else if !approval.allows_always() {
+            "[y]es (once)  [n]o"
+        } else {
+            "[y]es  [s]ession  [n]o"
         };
         let keys = if self.input.is_empty() {
             format!("{choices}{more}")
@@ -2062,6 +2070,11 @@ fn split_path_and_caption(rest: &str) -> Option<(String, String)> {
         Some((p, c)) => Some((p.to_string(), c.trim().to_string())),
         None => Some((rest.to_string(), String::new())),
     }
+}
+
+/// Whether an inline approval supports "Allow always" (`Decision::AllowSession`).
+fn approval_allows_always(approval: &Approval) -> bool {
+    approval.allows_always()
 }
 
 fn from_transcript(entry: TranscriptEntry) -> Entry {
@@ -2119,7 +2132,7 @@ mod tests {
     }
 
     fn approval(id: &str) -> Approval {
-        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, site: None }
+        Approval { id: id.into(), session: "s1".into(), tool: "shell".into(), summary: "shell rm x".into(), reason: "deletes a file".into(), always_ask: false, once_only: false, site: None }
     }
 
     /// An app with a turn in flight; returns the turn's request id.
@@ -2467,6 +2480,19 @@ mod tests {
         let sent = app.on_key(key(KeyCode::Char('s')));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].call, Call::Approve { approval_id: "a".into(), decision: Decision::AllowSession });
+
+        // `a` ("always") also answers site approvals, and `/clear` resets the session like `/new`.
+        let (mut app, id) = running();
+        let about_a_site = Approval { site: Some("shop.example".into()), always_ask: true, ..approval("b") };
+        event(&mut app, id, Event::ApprovalRequested { approval: about_a_site });
+        std::thread::sleep(APPROVAL_GRACE);
+        let sent = app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].call, Call::Approve { approval_id: "b".into(), decision: Decision::AllowSession });
+        let mut app = App::new(false, None);
+        app.session = Some("s1".into());
+        type_text(&mut app, "/clear");
+        assert_eq!(app.session, None);
     }
 
     #[test]
@@ -2768,7 +2794,7 @@ mod tests {
     fn a_letter_typed_ahead_never_answers_an_approval() {
         let mut app = App::new(false, None);
         app.input = "ye".into();
-        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, site: None };
+        let approval = Approval { id: "a".into(), session: "s".into(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes".into(), always_ask: false, once_only: false, site: None };
         app.on_frame(Frame::Event { id: 1, event: Event::ApprovalRequested { approval } });
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
@@ -2975,14 +3001,16 @@ mod tests {
             summary: "vault exec [github -> $GITHUB_TOKEN] curl ...".into(),
             reason: "injects secret".into(),
             always_ask: true,
+            once_only: true,
             site: None,
         };
         event(&mut app, id, Event::ApprovalRequested { approval: vault_approval });
         let (question, keys) = app.approval_prompt().unwrap();
         assert!(question.starts_with("[VAULT · always asks] Allow vault exec"));
         assert_eq!(keys, "[y]es (once)  [n]o");
-        // Pressing `s` must be ignored for always_ask approvals.
+        // Pressing `s` or `a` must be ignored for always_ask vault approvals.
         assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
+        assert!(app.on_key(key(KeyCode::Char('a'))).is_empty());
         assert_eq!(app.approvals.len(), 1);
         let sent = app.on_key(key(KeyCode::Char('y')));
         assert_eq!(sent[0].call, Call::Approve { approval_id: "v1".into(), decision: Decision::Allow });

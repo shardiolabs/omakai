@@ -5,10 +5,10 @@ use crate::store::{self, ChannelFile};
 use crate::{Channel, Host, telegram::Telegram, whatsapp::WhatsApp};
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::CancellationToken;
-use omakai_proto::ChannelInfo;
+use omakai_proto::{ApprovalMode, ChannelInfo};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// Maximum time one proactive outbound message (such as a trigger delivery) may wait on a chat service.
@@ -285,8 +285,22 @@ struct Running {
     file: ChannelFile,
     key: String,
     live: Arc<Mutex<Live>>,
+    /// Live approval mode shared with the running `Runner`, updated in-place for
+    /// writable mode switches (`ask` / `auto` / `yolo`) without restarting the runner.
+    mode: Arc<RwLock<ApprovalMode>>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// True when two channel files match in every non-approval setting (so a writable
+/// `approvals` change can be applied in-place without stopping the runner).
+fn non_approval_eq(a: &ChannelFile, b: &ChannelFile) -> bool {
+    a.kind == b.kind
+        && a.enabled == b.enabled
+        && a.chat_id == b.chat_id
+        && a.new_session_after_hours == b.new_session_after_hours
+        && a.base_url == b.base_url
+        && a.previews == b.previews
 }
 
 pub struct Manager {
@@ -305,8 +319,48 @@ impl Manager {
         Arc::new(Self { host, dir, state_dir, running: Arc::new(Mutex::new(BTreeMap::new())) })
     }
 
+    /// Current effective approval mode string for `name` (`ask`, `auto`, `yolo`, or `read-only`),
+    /// checking disk first so a `read_only` lockdown is never bypassed and reading the live
+    /// runner state when writable.
+    pub fn channel_approvals(&self, name: &str) -> Option<String> {
+        store::check_name(name).ok()?;
+        let path = self.dir.join(format!("{name}.toml"));
+        let file = store::load(&path).ok()?;
+        if file.read_only() {
+            return Some("read-only".into());
+        }
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = running.get(name) {
+            return Some(entry.mode.read().unwrap_or_else(|p| p.into_inner()).as_str().into());
+        }
+        Some(file.approvals)
+    }
+
+    /// Update a writable channel's approval mode (`ask`, `auto`, or `yolo`) on disk and in the
+    /// live `Runner` in-place, without restarting the runner, aborting any running turn, or
+    /// ending the channel's `/s/<token>` live view. Refuses `read_only` channels before mutating
+    /// anything.
+    pub fn set_channel_approvals(&self, name: &str, next: ApprovalMode) -> Result<ApprovalMode, String> {
+        store::check_name(name).map_err(|e| format!("{e:#}"))?;
+        let path = self.dir.join(format!("{name}.toml"));
+        let mut file = store::load(&path).map_err(|e| format!("Could not load channel `{name}`: {e:#}"))?;
+        if file.read_only() {
+            return Err(format!(
+                "This channel is read-only. Change it on the computer with: omakai channel approvals {name} ask|auto|yolo|read-only"
+            ));
+        }
+        file.approvals = next.as_str().into();
+        store::save(&self.dir, name, &file).map_err(|e| format!("Could not save channel `{name}`: {e:#}"))?;
+        if let Some(entry) = self.running.lock().unwrap_or_else(|p| p.into_inner()).get_mut(name) {
+            entry.file.approvals = file.approvals;
+            *entry.mode.write().unwrap_or_else(|p| p.into_inner()) = next;
+        }
+        Ok(next)
+    }
+
     /// Bring the running channels in line with the files: start new and changed ones, stop
-    /// removed and disabled ones, leave the rest alone.
+    /// removed and disabled ones, apply writable approval mode edits in-place, and leave
+    /// the rest alone.
     pub fn reload(&self) {
         let mut wanted = BTreeMap::new();
         for (name, file) in store::load_all(&self.dir) {
@@ -326,9 +380,23 @@ impl Manager {
         let mut stopped: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
         let names: Vec<String> = running.keys().cloned().collect();
         for name in names {
-            let keep = running.get(&name).is_some_and(|r| {
-                wanted.get(&name).is_some_and(|(file, key)| *file == r.file && *key == r.key)
-            });
+            let mut keep = false;
+            if let (Some(r), Some((file, key))) = (running.get_mut(&name), wanted.get(&name)) {
+                if *file == r.file && *key == r.key {
+                    keep = true;
+                } else if *key == r.key
+                    && non_approval_eq(file, &r.file)
+                    && !r.file.read_only()
+                    && !file.read_only()
+                    && let Some(next) = ApprovalMode::parse(&file.approvals)
+                {
+                    // Only writable approval mode changed: update live runner in-place without
+                    // restarting it, aborting active turns, or killing `/s/<token>`.
+                    r.file.approvals = file.approvals.clone();
+                    *r.mode.write().unwrap_or_else(|p| p.into_inner()) = next;
+                    keep = true;
+                }
+            }
             if !keep
                 && let Some(old) = running.remove(&name)
             {
@@ -346,6 +414,8 @@ impl Manager {
                 continue;
             }
             let live = Arc::new(Mutex::new(Live::default()));
+            let initial_mode = ApprovalMode::parse(&file.approvals).unwrap_or(ApprovalMode::Ask);
+            let mode = Arc::new(RwLock::new(initial_mode));
             let stop = CancellationToken::new();
             tracing::info!(channel = %name, kind = %file.kind, "channel started");
             let prev = stopped.remove(&name);
@@ -358,6 +428,7 @@ impl Manager {
             let run_file = file.clone();
             let run_key = key.clone();
             let run_live = live.clone();
+            let run_mode = mode.clone();
             let task = tokio::spawn(async move {
                 // Wait for the previous runner to exit completely before constructing the new
                 // channel so two pollers never collide with HTTP 409 and the new channel reads
@@ -372,16 +443,16 @@ impl Manager {
                 let channel = build_channel(&run_file, run_key, cursor);
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let save_name = run_name.clone();
-                // The only write a chat message can cause: back to asking. The value is
-                // fixed here, so no message can turn it into something looser.
-                let on_ask = Arc::new(move || -> Result<(), String> {
+                let on_mode_handle = run_mode.clone();
+                let on_mode = Arc::new(move |next: ApprovalMode| -> Result<(), String> {
                     let path = config_dir.join(format!("{save_name}.toml"));
                     let mut file = store::load(&path).map_err(|e| format!("{e:#}"))?;
                     if file.read_only() {
                         return Err("the channel is read-only".into());
                     }
-                    file.approvals = "ask".into();
+                    file.approvals = next.as_str().into();
                     store::save(&config_dir, &save_name, &file).map_err(|e| format!("{e:#}"))?;
+                    *on_mode_handle.write().unwrap_or_else(|p| p.into_inner()) = next;
                     if let Some(entry) = running_map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&save_name) {
                         entry.file.approvals = file.approvals;
                     }
@@ -399,11 +470,12 @@ impl Manager {
                     new_session_after: Duration::from_secs(run_file.new_session_after_hours.max(1).saturating_mul(3600)),
                     live: run_live,
                     max_backoff: Duration::from_secs(60),
-                    on_ask: Some(on_ask),
+                    live_mode: Some(run_mode),
+                    on_mode: Some(on_mode),
                 };
                 runner.run(run_stop).await;
             });
-            running.insert(name, Running { file, key, live, stop, task });
+            running.insert(name, Running { file, key, live, mode, stop, task });
         }
     }
 

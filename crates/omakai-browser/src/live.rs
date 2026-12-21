@@ -173,6 +173,39 @@ pub struct ArtifactFile {
     pub bytes: Vec<u8>,
 }
 
+/// Callback interface wired by `omakaid` so `/s/<token>` can inspect and switch approval mode
+/// (`ask`, `auto`, `yolo`) without coupling `omakai-browser` to `omakaid`. Read-only channels
+/// stay `read-only`.
+pub trait ModeProvider: Send + Sync {
+    fn approval_mode(&self, channel: &str, may_control: bool) -> String;
+    fn set_approval_mode(&self, channel: &str, may_control: bool, mode: &str) -> Result<String, String>;
+}
+
+/// One pending approval shown in `/s/<token>` for its owning channel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveApproval {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub reason: String,
+    pub always_ask: bool,
+    pub allow_always: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+/// Callback interface wired by `omakaid` so `/s/<token>` can display and resolve pending
+/// approvals belonging strictly to the token's owning channel.
+pub trait ApprovalProvider: Send + Sync {
+    fn pending_approvals(&self, owner: &str) -> Vec<LiveApproval>;
+    fn resolve_approval(
+        &self,
+        owner: &str,
+        id: &str,
+        decision: omakai_proto::Decision,
+    ) -> Result<(), String>;
+}
+
 /// Read-only callback interface wired by `omakaid` so `/a/<token>` can serve one Space's
 /// artifacts and diffs without coupling `omakai-browser` to `omakai-spaces`.
 pub trait ArtifactProvider: Send + Sync {
@@ -234,6 +267,8 @@ struct Shared {
     secrets: Mutex<Vec<PendingSecretLink>>,
     artifact_provider: Mutex<Option<Arc<dyn ArtifactProvider>>>,
     artifacts: Mutex<Vec<PendingArtifactLink>>,
+    mode_provider: Mutex<Option<Arc<dyn ModeProvider>>>,
+    approval_provider: Mutex<Option<Arc<dyn ApprovalProvider>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -473,6 +508,8 @@ impl LiveServer {
             secrets: Mutex::new(Vec::new()),
             artifact_provider: Mutex::new(None),
             artifacts: Mutex::new(Vec::new()),
+            mode_provider: Mutex::new(None),
+            approval_provider: Mutex::new(None),
         });
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
@@ -731,6 +768,16 @@ impl LiveServer {
         *lock(&self.shared.artifact_provider) = Some(provider);
     }
 
+    /// Register the approval-mode provider for `/s/<token>`.
+    pub(crate) fn set_mode_provider(&self, provider: Arc<dyn ModeProvider>) {
+        *lock(&self.shared.mode_provider) = Some(provider);
+    }
+
+    /// Register the owner-scoped approval provider for `/s/<token>`.
+    pub(crate) fn set_approval_provider(&self, provider: Arc<dyn ApprovalProvider>) {
+        *lock(&self.shared.approval_provider) = Some(provider);
+    }
+
     /// Mint (or reuse) a scoped HTTPS link (`/a/<token>`) for `channel` to view one Space's
     /// artifacts. A link belongs to the channel it was made for and is never shared with another.
     pub(crate) fn artifact_view_url(&self, channel: &str, space: &str, initial_file: Option<&str>) -> Option<String> {
@@ -984,16 +1031,27 @@ where
     };
     let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
     let Some(access) = shared.access(token) else {
-        let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"this live view has ended").await;
+        write_refusal(
+            &mut stream,
+            request.method == "GET" && sub.is_empty(),
+            "SESSION ENDED",
+            "Live browser view ended",
+            "This live view has ended.",
+            Some("Ask Omakai to open a page in chat for a fresh link."),
+            "this live view has ended",
+        )
+        .await;
         return;
     };
     if !shared.user_allowed(request.tailscale_user.as_deref()) {
-        let _ = write_response(
+        write_refusal(
             &mut stream,
-            "403 Forbidden",
-            "text/plain",
-            &[],
-            b"this live view is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
+            request.method == "GET" && sub.is_empty(),
+            "ACCESS RESTRICTED",
+            "Live view is restricted",
+            "This live view is for other Tailscale users.",
+            Some("Open the link from an allowed Tailscale account, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid."),
+            "this live view is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
         )
         .await;
         return;
@@ -1003,6 +1061,17 @@ where
     // link still cannot post with it from a browser.
     if post && !origin_allowed(&request, &shared) {
         let _ = write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"wrong origin").await;
+        return;
+    }
+    if post && matches!(sub, "mode" | "approve" | "control" | "input" | "stop") && !is_json(&request) {
+        let _ = write_response(
+            &mut stream,
+            "415 Unsupported Media Type",
+            "text/plain",
+            &[],
+            b"expected application/json",
+        )
+        .await;
         return;
     }
     shared.touch(&access.owner);
@@ -1022,6 +1091,12 @@ where
             }
             let ctrl = if shared.controlled_by(&access.owner) { "1" } else { "0" };
             let running = if access.cancel.is_some() { "1" } else { "0" };
+            let mode = sanitize_header_value(&current_mode(&shared, &access.owner, access.may_control));
+            let has_approval = if access.may_control && !pending_approvals(&shared, &access.owner).is_empty() {
+                "1"
+            } else {
+                "0"
+            };
             match frame {
                 Some(FrameState { seq, preview: Some(p), activity }) => {
                     let seq_s = seq.to_string();
@@ -1035,6 +1110,8 @@ where
                         ("X-Activity", act.as_str()),
                         ("X-Control", ctrl),
                         ("X-Running", running),
+                        ("X-Mode", mode.as_str()),
+                        ("X-Pending-Approval", has_approval),
                     ];
                     let _ = write_response(&mut stream, "200 OK", "image/jpeg", &extra, &p.jpeg).await;
                 }
@@ -1043,12 +1120,42 @@ where
                         &mut stream,
                         "204 No Content",
                         "text/plain",
-                        &[("X-Control", ctrl), ("X-Running", running)],
+                        &[
+                            ("X-Control", ctrl),
+                            ("X-Running", running),
+                            ("X-Mode", mode.as_str()),
+                            ("X-Pending-Approval", has_approval),
+                        ],
                         b"",
                     )
                     .await;
                 }
             }
+        }
+        (false, "mode") => {
+            respond_json(
+                &mut stream,
+                "200 OK",
+                json!({
+                    "mode": current_mode(&shared, &access.owner, access.may_control),
+                    "may_control": access.may_control,
+                }),
+            )
+            .await;
+        }
+        (true, "mode") => {
+            handle_mode_post(&mut stream, &request, &shared, &access.owner, access.may_control).await;
+        }
+        (false, "approvals") => {
+            let list = if access.may_control {
+                pending_approvals(&shared, &access.owner)
+            } else {
+                Vec::new()
+            };
+            respond_json(&mut stream, "200 OK", json!({ "pending_approvals": list })).await;
+        }
+        (true, "approve") => {
+            handle_approve_post(&mut stream, &request, &shared, &access.owner, access.may_control).await;
         }
         (true, "control") => {
             if !access.may_control {
@@ -1212,6 +1319,230 @@ async fn write_response<S: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     write_response_csp(stream, status, content_type, DEFAULT_CSP, extra, body).await
+}
+
+/// Serve a styled dark status card for top-level GET page refusals (expired/ended links or
+/// restricted Tailscale access), while keeping compact `text/plain` for API/polling routes.
+/// Always sends `403 Forbidden` with `DEFAULT_CSP` (`frame-ancestors 'none'`).
+async fn write_refusal<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    is_page: bool,
+    badge: &str,
+    heading: &str,
+    message: &str,
+    next_step: Option<&str>,
+    plain: &str,
+) {
+    if !is_page {
+        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], plain.as_bytes()).await;
+        return;
+    }
+    let hint_html = next_step
+        .map(|h| format!(r#"<div class="hint">{}</div>"#, escape_html_text(h)))
+        .unwrap_or_default();
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>{heading} · Omakai</title>
+<style>
+  :root {{
+    --bg: #0a0c10; --surface: #12161f; --border: rgba(255,255,255,.10);
+    --fg: #eef1f7; --muted: #9aa3b2; --accent: 247, 118, 142;
+    --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 var(--ui); -webkit-font-smoothing: antialiased;
+  }}
+  body {{
+    display: grid; place-items: center; min-height: 100dvh;
+    padding: calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+    background-image: radial-gradient(rgba(255,255,255,.045) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }}
+  main {{
+    width: min(420px, 100%); padding: 24px 22px; border-radius: 16px;
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: 0 20px 50px rgba(0,0,0,.55);
+  }}
+  .top {{ display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }}
+  .icon {{
+    width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+    display: grid; place-items: center;
+    background: rgba(var(--accent), .14); border: 1px solid rgba(var(--accent), .35);
+    color: rgb(var(--accent));
+  }}
+  .icon svg {{ width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }}
+  .badge {{
+    font: 700 10.5px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase;
+    color: rgb(var(--accent));
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 19px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; }}
+  p {{ margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; }}
+  .hint {{
+    margin-top: 16px; padding: 11px 13px; border-radius: 10px;
+    background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.07);
+    color: #c8d0df; font-size: 13px; line-height: 1.45;
+  }}
+  .brand {{
+    margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.06);
+    font: 500 11.5px/1 var(--mono); color: #677082; letter-spacing: .04em;
+  }}
+</style>
+</head>
+<body>
+<main role="status">
+  <div class="top">
+    <div class="icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.1"/></svg>
+    </div>
+    <span class="badge">{badge}</span>
+  </div>
+  <h1>{heading}</h1>
+  <p>{message}</p>
+  {hint_html}
+  <div class="brand">OMAKAI</div>
+</main>
+</body>
+</html>"#,
+        heading = escape_html_text(heading),
+        badge = escape_html_text(badge),
+        message = escape_html_text(message),
+    );
+    let _ = write_response(stream, "403 Forbidden", "text/html; charset=utf-8", &[], html.as_bytes()).await;
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn current_mode(shared: &Shared, owner: &str, may_control: bool) -> String {
+    if !may_control {
+        return "read-only".into();
+    }
+    lock(&shared.mode_provider)
+        .as_ref()
+        .map(|p| p.approval_mode(owner, true))
+        .unwrap_or_else(|| "ask".into())
+}
+
+async fn handle_mode_post<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    request: &Request,
+    shared: &Shared,
+    owner: &str,
+    may_control: bool,
+) {
+    if !may_control {
+        respond_json(
+            stream,
+            "403 Forbidden",
+            json!({ "error": "This channel is read-only. Change its mode on the computer." }),
+        )
+        .await;
+        return;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+        respond_json(stream, "400 Bad Request", json!({ "error": "invalid JSON" })).await;
+        return;
+    };
+    let Some(wanted) = parsed.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        respond_json(stream, "400 Bad Request", json!({ "error": "missing mode" })).await;
+        return;
+    };
+    let Some(provider) = lock(&shared.mode_provider).clone() else {
+        respond_json(stream, "503 Service Unavailable", json!({ "error": "approval mode switching is unavailable" })).await;
+        return;
+    };
+    match provider.set_approval_mode(owner, true, wanted) {
+        Ok(mode) => {
+            shared.broadcast_meta();
+            respond_json(stream, "200 OK", json!({ "ok": true, "mode": mode })).await;
+        }
+        Err(e) => {
+            let status = if e.to_ascii_lowercase().contains("read-only") {
+                "403 Forbidden"
+            } else {
+                "400 Bad Request"
+            };
+            respond_json(stream, status, json!({ "error": e })).await;
+        }
+    }
+}
+
+fn pending_approvals(shared: &Shared, owner: &str) -> Vec<LiveApproval> {
+    lock(&shared.approval_provider)
+        .as_ref()
+        .map(|p| p.pending_approvals(owner))
+        .unwrap_or_default()
+}
+
+async fn handle_approve_post<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    request: &Request,
+    shared: &Shared,
+    owner: &str,
+    may_control: bool,
+) {
+    if !may_control {
+        respond_json(
+            stream,
+            "403 Forbidden",
+            json!({ "error": "This channel is read-only: approvals cannot be answered from this link." }),
+        )
+        .await;
+        return;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
+        respond_json(stream, "400 Bad Request", json!({ "error": "invalid JSON" })).await;
+        return;
+    };
+    let Some(id) = parsed.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        respond_json(stream, "400 Bad Request", json!({ "error": "missing approval id" })).await;
+        return;
+    };
+    let decision = match parsed.get("decision").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("allow" | "yes") => Some(omakai_proto::Decision::Allow),
+        Some("always" | "session") => Some(omakai_proto::Decision::AllowSession),
+        Some("deny" | "no") => Some(omakai_proto::Decision::Deny),
+        Some(_) => None,
+        None => parsed.get("allow").and_then(Value::as_bool).map(|ok| {
+            if ok {
+                omakai_proto::Decision::Allow
+            } else {
+                omakai_proto::Decision::Deny
+            }
+        }),
+    };
+    let Some(decision) = decision else {
+        respond_json(stream, "400 Bad Request", json!({ "error": "invalid decision (expected allow, always, or deny)" })).await;
+        return;
+    };
+    let Some(provider) = lock(&shared.approval_provider).clone() else {
+        respond_json(stream, "503 Service Unavailable", json!({ "error": "approvals are unavailable" })).await;
+        return;
+    };
+    match provider.resolve_approval(owner, id, decision) {
+        Ok(()) => respond_json(stream, "200 OK", json!({ "ok": true })).await,
+        Err(e) => respond_json(stream, "400 Bad Request", json!({ "error": e })).await,
+    }
 }
 
 async fn write_response_csp<S: AsyncWrite + Unpin>(
@@ -1627,16 +1958,27 @@ fn safe_artifact_file(raw: &str) -> Option<String> {
 async fn handle_artifact<S: AsyncWrite + Unpin>(stream: &mut S, request: &Request, rest: &str, shared: &Shared) {
     let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
     let Some(space) = find_artifact_link(shared, token) else {
-        let _ = write_response(stream, "403 Forbidden", "text/plain", &[], b"This artifact link has expired. Send /spaces in the chat for a new one.").await;
+        write_refusal(
+            stream,
+            request.method == "GET" && sub.is_empty(),
+            "LINK ENDED",
+            "Artifact link expired",
+            "This artifact link has expired.",
+            Some("Send /spaces in chat for a fresh link."),
+            "This artifact link has expired. Send /spaces in the chat for a new one.",
+        )
+        .await;
         return;
     };
     if !shared.user_allowed(request.tailscale_user.as_deref()) {
-        let _ = write_response(
+        write_refusal(
             stream,
-            "403 Forbidden",
-            "text/plain",
-            &[],
-            b"this artifact viewer is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
+            request.method == "GET" && sub.is_empty(),
+            "ACCESS RESTRICTED",
+            "Artifact viewer is restricted",
+            "This artifact viewer is for other Tailscale users.",
+            Some("Open the link from an allowed Tailscale account, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid."),
+            "this artifact viewer is for other Tailscale users. Open the link from a device signed in to Tailscale as an allowed user, or add your login to live_allowed_users under [browser] in config.toml and restart omakaid.",
         )
         .await;
         return;

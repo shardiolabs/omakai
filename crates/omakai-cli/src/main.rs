@@ -102,7 +102,7 @@ enum Cmd {
         deny: bool,
         /// Allow this and identical requests for the rest of the session; for a question
         /// about a web site, allow the site until `omakai site remove`
-        #[arg(long)]
+        #[arg(long, visible_alias = "always")]
         session: bool,
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which

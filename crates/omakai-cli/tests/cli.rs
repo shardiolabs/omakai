@@ -204,6 +204,7 @@ fn approval() -> Approval {
         summary: "omarchy theme set nord".into(),
         reason: "changes the desktop".into(),
         always_ask: false,
+        once_only: false,
         site: None,
     }
 }
@@ -239,6 +240,7 @@ fn usage_errors_are_exit_2() {
     let fake = Fake::down();
     assert_eq!(fake.run(&["model", "use"]).code, 2);
     assert_eq!(fake.run(&["approve", "a1", "--deny", "--session"]).code, 2);
+    assert_eq!(fake.run(&["approve", "a1", "--deny", "--always"]).code, 2);
     assert_eq!(fake.run(&["--no-such-flag"]).code, 2);
     // The chat needs a terminal; the tests have none.
     let run = fake.run(&[]);
@@ -1628,6 +1630,7 @@ fn approve_sends_the_decision() {
     assert_eq!(fake.run(&["approve", "a1"]).code, 0);
     assert_eq!(fake.run(&["approve", "a1", "--deny"]).code, 0);
     assert_eq!(fake.run(&["approve", "a1", "--session"]).code, 0);
+    assert_eq!(fake.run(&["approve", "a1", "--always"]).code, 0);
     let decisions: Vec<Decision> = fake
         .calls()
         .into_iter()
@@ -1636,7 +1639,7 @@ fn approve_sends_the_decision() {
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(decisions, [Decision::Allow, Decision::Deny, Decision::AllowSession]);
+    assert_eq!(decisions, [Decision::Allow, Decision::Deny, Decision::AllowSession, Decision::AllowSession]);
 }
 
 // ---- one-shot ----

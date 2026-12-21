@@ -72,11 +72,16 @@ shell: omakai mcp add <name> <target> --env KEY=VALUE
 - Send a file into chat: `call_tool: {"name": "channel__send_file", "arguments": {"path": "<path>", "caption": "<text>"}}`
 - Remembered web sites: `call_tool: {"name": "site__list", "arguments": {}}`; revoke: `call_tool: {"name": "site__remove", "arguments": {"site": "<host>"}}`.
 
-## Approvals and yolo
+## Approvals and mode
 
-- Stop asking: `shell: omakai yolo on`; ask again: `shell: omakai yolo off`; check: `call_tool: {"name": "omakai__status", "arguments": {}}`.
-- "Stop asking me" / "allow everything" is yolo. Say that refused commands stay refused. Never turn yolo on unless the user asks.
-- Reads run without asking; changes ask once; dangerous commands (`sudo`, system updates, resets, reboot) are refused — give the user the command to run instead. If denied, stop and ask what they want.
+You ask before anything that changes the system. The user can switch the runtime approval mode without editing `config.toml`:
+
+- Ask before changes: `shell: omakai mode ask`
+- Decision model decides: `shell: omakai mode auto`
+- Stop asking (yolo): `shell: omakai mode yolo`
+- Check current mode: `shell: omakai mode` or `call_tool: {"name": "omakai__status", "arguments": {}}`
+
+Switching approval mode always asks the user to approve the command and updates runtime state only; never edit `config.toml` for a mode switch. Reads run without asking; changes ask once; dangerous commands (`sudo`, system updates, resets, reboot) are refused — give the user the command to run instead. If denied, stop and ask what they want. Never switch to `auto` or `yolo` unless the user asks.
 
 ## Triggers and skills
 

@@ -224,9 +224,20 @@ async fn control_is_asked_for_held_by_one_chat_and_given_back() {
 
     // Looking is not controlling.
     assert_eq!(live.post(&format!("{phone}/input"), click.clone()).await, 409);
-    // A body that does not say what is wanted changes nothing.
+    // A body that does not say what is wanted changes nothing; non-JSON media type is 415.
     assert_eq!(live.post(&format!("{phone}/control"), json!({})).await, 400);
-    assert_eq!(live.http.post(format!("{phone}/control")).body("active=true").send().await.unwrap().status(), 400);
+    assert_eq!(live.http.post(format!("{phone}/control")).body("active=true").send().await.unwrap().status(), 415);
+    assert_eq!(
+        live.http
+            .post(format!("{phone}/control"))
+            .header("Content-Type", "application/json")
+            .body("active=true")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert!(!live.cdp.is_taken_over());
 
     assert_eq!(live.post(&format!("{phone}/control"), json!({ "active": true })).await, 200);
@@ -1315,5 +1326,194 @@ async fn turns_and_the_control_watchdog_never_wait_on_each_other() {
     }
     watchdog.join().unwrap();
     turns.join().unwrap();
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly() {
+    struct FakeMode(Mutex<String>);
+    impl ModeProvider for FakeMode {
+        fn approval_mode(&self, _channel: &str, may_control: bool) -> String {
+            if !may_control {
+                return "read-only".into();
+            }
+            self.0.lock().unwrap().clone()
+        }
+        fn set_approval_mode(&self, _channel: &str, may_control: bool, mode: &str) -> Result<String, String> {
+            if !may_control {
+                return Err("read-only".into());
+            }
+            if !matches!(mode, "ask" | "auto" | "yolo") {
+                return Err(format!("unknown mode {mode}"));
+            }
+            *self.0.lock().unwrap() = mode.to_string();
+            Ok(mode.to_string())
+        }
+    }
+
+    struct FakeApprovals {
+        pending: Mutex<Vec<(String, LiveApproval)>>,
+        resolved: Mutex<Vec<(String, String, omakai_proto::Decision)>>,
+    }
+    impl ApprovalProvider for FakeApprovals {
+        fn pending_approvals(&self, owner: &str) -> Vec<LiveApproval> {
+            self.pending
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(ch, _)| ch == owner)
+                .map(|(_, a)| a.clone())
+                .collect()
+        }
+        fn resolve_approval(&self, owner: &str, id: &str, decision: omakai_proto::Decision) -> Result<(), String> {
+            let mut list = self.pending.lock().unwrap();
+            let Some(pos) = list.iter().position(|(ch, a)| ch == owner && a.id == id) else {
+                return Err("not found".into());
+            };
+            if decision == omakai_proto::Decision::AllowSession && !list[pos].1.allow_always {
+                return Err("once only".into());
+            }
+            list.remove(pos);
+            self.resolved.lock().unwrap().push((owner.to_string(), id.to_string(), decision));
+            Ok(())
+        }
+    }
+
+    let live = start();
+    let mode = Arc::new(FakeMode(Mutex::new("ask".into())));
+    let approvals = Arc::new(FakeApprovals {
+        pending: Mutex::new(vec![
+            (
+                "phone".into(),
+                LiveApproval {
+                    id: "ap-site".into(),
+                    tool: "browser__click".into(),
+                    summary: "browser click #1".into(),
+                    reason: "clicks on page".into(),
+                    always_ask: true,
+                    allow_always: true,
+                    site: Some("example.com".into()),
+                },
+            ),
+            (
+                "other".into(),
+                LiveApproval {
+                    id: "ap-other".into(),
+                    tool: "shell".into(),
+                    summary: "omakai mode yolo".into(),
+                    reason: "self-control".into(),
+                    always_ask: true,
+                    allow_always: false,
+                    site: None,
+                },
+            ),
+        ]),
+        resolved: Mutex::new(Vec::new()),
+    });
+    live.server.set_mode_provider(mode.clone());
+    live.server.set_approval_provider(approvals.clone());
+
+    let (_cancel, browser_url) = live.turn("phone", true);
+
+    // Mode GET / POST works for writable link and rejects bogus values.
+    let get_m = live.http.get(format!("{browser_url}/mode")).send().await.unwrap();
+    assert_eq!(get_m.status(), 200);
+    assert_eq!(get_m.json::<Value>().await.unwrap()["mode"], "ask");
+
+    let set_auto = live.http.post(format!("{browser_url}/mode")).json(&json!({"mode": "auto"})).send().await.unwrap();
+    assert_eq!(set_auto.status(), 200);
+    assert_eq!(set_auto.json::<Value>().await.unwrap()["mode"], "auto");
+
+    let bad = live.http.post(format!("{browser_url}/mode")).json(&json!({"mode": "bogus"})).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Approvals GET returns only phone's approvals, and POST resolves with Allow / Always / Deny.
+    let ap_resp = live.http.get(format!("{browser_url}/approvals")).send().await.unwrap();
+    assert_eq!(ap_resp.status(), 200);
+    let ap_json: Value = ap_resp.json().await.unwrap();
+    assert_eq!(ap_json["pending_approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(ap_json["pending_approvals"][0]["id"], "ap-site");
+
+    // Cross-channel approval cannot be resolved by phone.
+    let hijack = live
+        .http
+        .post(format!("{browser_url}/approve"))
+        .json(&json!({"id": "ap-other", "decision": "allow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hijack.status(), 400);
+
+    // Own site approval accepts "always".
+    let ok_always = live
+        .http
+        .post(format!("{browser_url}/approve"))
+        .json(&json!({"id": "ap-site", "decision": "always"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_always.status(), 200);
+    assert_eq!(
+        approvals.resolved.lock().unwrap().as_slice(),
+        [("phone".to_string(), "ap-site".to_string(), omakai_proto::Decision::AllowSession)]
+    );
+
+    // Read-only link cannot change mode or view/answer approvals.
+    let (_ro_cancel, ro_url) = live.turn("guest", false);
+    let ro_m = live.http.get(format!("{ro_url}/mode")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(ro_m["mode"], "read-only");
+    assert_eq!(live.http.post(format!("{ro_url}/mode")).json(&json!({"mode": "yolo"})).send().await.unwrap().status(), 403);
+    assert_eq!(
+        live.http.post(format!("{ro_url}/approve")).json(&json!({"id": "ap-other", "decision": "allow"})).send().await.unwrap().status(),
+        403
+    );
+
+    // Ended top-level GET returns styled HTML refusal with DEFAULT_CSP; API routes keep text/plain.
+    live.server.session_ended("phone");
+    let ended_page = live.http.get(&browser_url).send().await.unwrap();
+    assert_eq!(ended_page.status(), 403);
+    assert!(ended_page.headers().get("content-type").unwrap().to_str().unwrap().starts_with("text/html"));
+    assert!(ended_page.headers().get("content-security-policy").unwrap().to_str().unwrap().contains("frame-ancestors 'none'"));
+    let body = ended_page.text().await.unwrap();
+    assert!(body.contains("Live browser view ended"));
+
+    let ended_api = live.http.get(format!("{browser_url}/mode")).send().await.unwrap();
+    assert_eq!(ended_api.status(), 403);
+    assert_eq!(ended_api.headers().get("content-type").unwrap().to_str().unwrap(), "text/plain");
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_viewer_posts_require_json_content_type() {
+    let live = start();
+    let (cancel, url) = live.turn("phone", true);
+    for route in ["mode", "approve", "control", "input", "stop"] {
+        let endpoint = format!("{url}/{route}");
+        // Missing Content-Type -> 415
+        let res = live.http.post(&endpoint).body("{}").send().await.unwrap();
+        assert_eq!(res.status(), 415, "missing Content-Type on /{route}");
+        // Form Content-Type -> 415
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("mode=yolo")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "form Content-Type on /{route}");
+        // text/plain Content-Type -> 415
+        let res = live
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 415, "text/plain Content-Type on /{route}");
+    }
+    assert!(!cancel.is_cancelled(), "rejected /stop without JSON Content-Type must not cancel turn");
     live.server.shutdown().await;
 }

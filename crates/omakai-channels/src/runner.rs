@@ -7,7 +7,7 @@ use omakai_core::CancellationToken;
 use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
@@ -19,6 +19,9 @@ pub struct Live {
     pub detail: Option<String>,
     pub messages: u64,
 }
+
+/// Callback that persists a channel's updated approval mode (`ask`, `auto`, or `yolo`).
+pub type OnModeFn = Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>;
 
 pub struct Runner {
     pub name: String,
@@ -37,10 +40,12 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
-    /// Writes `approvals = "ask"` to the channel's file when `/mode ask` is sent in the
-    /// chat. It takes no mode on purpose: asking again is the one change a chat message may
-    /// make, so there is nothing here that could write a looser one.
-    pub on_ask: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    /// Shared live approval mode handle owned by `Manager`, so `/mode` in chat and `/s/<token>`
+    /// web mode switches stay in sync in-place without restarting the runner.
+    pub live_mode: Option<Arc<RwLock<ApprovalMode>>>,
+    /// Writes the updated approval mode (`ask`, `auto`, or `yolo`) to the channel's file when
+    /// `/mode <mode>` is sent in a writable chat. Read-only channels are never changed here.
+    pub on_mode: Option<OnModeFn>,
 }
 
 /// One queued message (text and optional attached images) waiting for the current turn to end.
@@ -72,10 +77,9 @@ struct Conversation {
     /// Whether this conversation's chat was sent a link to the live view. Only then does
     /// an idle `stop` mean "close it".
     live_link_sent: bool,
-    /// `/mode ask` was sent in this chat: it asks before changes whatever its file said
-    /// when the loop began. A flag and not a mode, so a chat message has nothing to set
-    /// that could make the channel ask less.
-    asks_again: bool,
+    /// Approval mode set via `/mode ask|auto|yolo` in this chat, overriding what the
+    /// channel's file held when the loop started.
+    mode_override: Option<ApprovalMode>,
     /// What was sent after `stop`, while the stopped turn was still ending. It runs once
     /// the turn is gone: a stop clears what waited before it, not what was said after it.
     after_stop: VecDeque<QueuedItem>,
@@ -272,11 +276,14 @@ impl Runner {
         Ok(())
     }
 
-    /// How this channel asks now: as its file says, or `ask` once `/mode ask` was sent.
-    /// Every turn start reads it here, so one started from the queue asks the same way.
+    /// How this channel asks now: from the live shared handle (when managed), `/mode` in
+    /// chat, or as its file said at start. Every turn start reads it here, so one started
+    /// from the queue or after a `/s/<token>` switch asks the same way.
     fn mode(&self, conv: &Conversation) -> ApprovalMode {
-        if conv.asks_again {
-            ApprovalMode::Ask
+        if let Some(live) = &self.live_mode {
+            *live.read().unwrap_or_else(|p| p.into_inner())
+        } else if let Some(m) = conv.mode_override {
+            m
         } else if self.yolo {
             ApprovalMode::Yolo
         } else if self.auto {
@@ -286,10 +293,9 @@ impl Runner {
         }
     }
 
-    /// Answer `/mode` sent in the chat. How a channel asks is set by the owner on the
-    /// machine; a chat message comes from outside it, so it may read the mode and may make
-    /// the channel ask again, and that is all. It never moves a channel to `auto` or `yolo`
-    /// and never out of read-only: the answer names the command to run on the computer.
+    /// Answer `/mode [ask|auto|yolo]` sent in the chat. Writable channels can switch freely
+    /// between `ask`, `auto`, and `yolo` (persisted to the channel's file and starting a new
+    /// conversation). Read-only channels stay read-only and must be changed on the computer.
     fn mode_command(&self, wanted: Option<&str>, conv: &mut Conversation) -> String {
         let mode = self.mode(conv);
         let on_the_computer = format!("omakai channel approvals {} ask|auto|yolo|read-only", self.name);
@@ -308,10 +314,10 @@ impl Runner {
             } else {
                 String::new()
             };
-            return format!("Mode: {desc}.{note} Send /mode ask to be asked before changes. Other modes are set on the computer with: {on_the_computer}");
+            return format!("Mode: {desc}.{note} Send /mode ask, /mode auto, or /mode yolo to change it.");
         };
         let Some(next) = ApprovalMode::parse(raw) else {
-            return format!("Unknown mode `{raw}`. Send /mode to see the mode, or /mode ask to be asked before changes.");
+            return format!("Unknown mode `{raw}`. Send /mode ask, /mode auto, or /mode yolo.");
         };
         if self.read_only {
             return format!("This channel is read-only, and a chat message cannot change that. Change it on the computer with: {on_the_computer}");
@@ -319,28 +325,34 @@ impl Runner {
         if next == mode {
             return format!("Already in {} mode.", next.as_str());
         }
-        if next != ApprovalMode::Ask {
+        if let Some(save) = &self.on_mode
+            && let Err(e) = save(next)
+        {
             return format!(
-                "Not changed: a chat message cannot make this channel ask less. Set it on the computer with: omakai channel approvals {} {}",
+                "Could not save the mode: {e}. Set it on the computer with: omakai channel approvals {} {}",
                 self.name,
                 next.as_str()
             );
         }
-        if let Some(save) = &self.on_ask
-            && let Err(e) = save()
-        {
-            return format!("Could not save the mode: {e}. Set it on the computer with: omakai channel approvals {} ask", self.name);
+        if let Some(live) = &self.live_mode {
+            *live.write().unwrap_or_else(|p| p.into_inner()) = next;
+        } else {
+            conv.mode_override = Some(next);
         }
-        conv.asks_again = true;
-        // A fresh conversation, as `/new` makes one: nothing allowed "always" under the
-        // looser mode carries over.
+        // A fresh conversation, as `/new` makes one: nothing allowed under the previous
+        // mode carries over.
         self.host.revoke_artifact_links(&self.name);
         self.forget_session();
         if self.previews {
             self.host.browser_session_ended(&self.name);
         }
         conv.live_link_sent = false;
-        "Mode set to ask. Started a new conversation.".into()
+        let desc = match next {
+            ApprovalMode::Ask => "ask (asks before changes)",
+            ApprovalMode::Auto => "auto (a decision model decides when to ask)",
+            ApprovalMode::Yolo => "yolo (nothing is asked)",
+        };
+        format!("Mode set to {desc}. Started a new conversation.")
     }
 
     /// True when a queue holding `held` messages takes one more. When it does not, the
@@ -369,6 +381,15 @@ impl Runner {
                 && let Some(approval) = &running.asking
                 && approval.id == cb_id
             {
+                if decision == Decision::AllowSession && !approval.allows_always() {
+                    let _ = self
+                        .say(&format!(
+                            "Waiting for your answer about `{}`. This action always asks; reply yes or no.",
+                            approval.summary
+                        ))
+                        .await;
+                    return;
+                }
                 if !self.host.answer(&approval.id, decision) {
                     let _ = self.say("That question was already answered or timed out.").await;
                 }
@@ -400,7 +421,7 @@ impl Runner {
             if let Some(approval) = &running.asking {
                 let decision = match word {
                     "yes" | "y" | "ok" | "allow" => Some(Decision::Allow),
-                    "always" => Some(Decision::AllowSession),
+                    "always" if approval.allows_always() => Some(Decision::AllowSession),
                     "no" | "n" | "deny" => Some(Decision::Deny),
                     _ => None,
                 };
@@ -421,7 +442,7 @@ impl Runner {
                         let _ = self.say("Stopping.").await;
                     }
                     None => {
-                        let hint = if approval.always_ask { "Reply yes or no." } else { "Reply yes, always, or no." };
+                        let hint = if approval.allows_always() { "Reply yes, always, or no." } else { "Reply yes or no." };
                         let _ = self.say(&format!("Waiting for your answer about `{}`. {hint}", approval.summary)).await;
                     }
                 }
@@ -476,7 +497,7 @@ impl Runner {
         // not at all: a number sent later is an ordinary message again.
         let menu = conv.pending_menu.take().filter(|m| m.shown.elapsed() < MENU_REPLY_WINDOW);
 
-        if images.is_empty() && matches!(word, "/new" | "new") {
+        if images.is_empty() && matches!(word, "/new" | "new" | "/clear") {
             self.host.revoke_artifact_links(&self.name);
             self.forget_session();
             if self.previews {
@@ -793,7 +814,7 @@ impl Runner {
                         "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
                         approval.summary
                     ),
-                    None if approval.always_ask => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None if !approval.allows_always() => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
                     None => format!(
                         "Allow this?\n`{}`\n{}\nReply yes, always (for this chat), or no.",
                         approval.summary, approval.reason
@@ -1328,7 +1349,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 }
 
 fn is_control_word(word: &str) -> bool {
-    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/mode" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 /// A word that answers an approval question.

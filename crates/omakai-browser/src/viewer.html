@@ -3,69 +3,396 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>Omakai Browser</title>
 <style>
+  :root {
+    --bg: #0a0c10; --stage: #06070a; --surface: #11141a; --raised: #181c24; --hover: #202632;
+    --line: rgba(255,255,255,.07); --line-strong: rgba(255,255,255,.13);
+    --text: #e7eaf0; --muted: #8a92a3; --faint: #5b6373;
+    --blue: 122,162,247; --green: 158,206,106; --amber: 224,175,104; --orange: 255,158,100;
+    --red: 247,118,142; --violet: 187,154,247; --cyan: 125,207,255; --grey: 138,146,163;
+    --state: var(--green);
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  body[data-state="control"] { --state: var(--amber); }
+  body[data-state="thinking"] { --state: var(--violet); }
+  body[data-state="approval"] { --state: var(--orange); }
+  body[data-state="wait"], body[data-state="offline"] { --state: var(--amber); }
+  body[data-state="idle"], body[data-state="ended"] { --state: var(--grey); }
+
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-  html, body { width: 100%; height: 100%; background: #000; color: #f5f7fa; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; overflow: hidden; display: flex; flex-direction: column; }
-  header { padding: max(12px, env(safe-area-inset-top)) 16px 10px; background: #000; text-align: center; flex-shrink: 0; }
-  .title-row { display: inline-flex; align-items: center; justify-content: center; gap: 7px; max-width: 100%; }
-  .brand-mark { width: 18px; height: 18px; flex-shrink: 0; display: block; }
-  .title { font-size: 16px; font-weight: 600; color: #f5f7fa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .sub { margin-top: 2px; font-size: 12px; color: #8b919a; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #25d366; flex-shrink: 0; }
-  .dot.wait { background: #eab308; }
-  .dot.idle { background: #6b7280; }
-  .subtext { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  main { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #0a0b0d; position: relative; }
-  .stage { position: relative; max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center; }
-  #screen { max-width: 100vw; max-height: 100%; object-fit: contain; display: none; user-select: none; -webkit-user-select: none; touch-action: none; }
-  #screen.interactive { cursor: crosshair; box-shadow: 0 0 0 2px #25d366; }
-  #ripple { position: absolute; width: 28px; height: 28px; border-radius: 50%; border: 2px solid #25d366; background: rgba(37,211,102,0.28); transform: translate(-50%, -50%) scale(0.4); opacity: 0; pointer-events: none; transition: transform 240ms ease-out, opacity 240ms ease-out; }
-  #ripple.show { transform: translate(-50%, -50%) scale(1.25); opacity: 1; }
-  #empty { color: #8b919a; font-size: 14px; text-align: center; padding: 24px; }
-  .controls { display: none; padding: 8px 12px; gap: 6px; background: #111317; border-top: 1px solid #22262e; align-items: center; flex-shrink: 0; }
+  [hidden] { display: none !important; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+    background: var(--stage); color: var(--text);
+    font: 14px/1.35 var(--sans); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  }
+  svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  svg.brand-mark { width: 18px; height: 18px; flex-shrink: 0; display: block; stroke: none; }
+  .title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+  .top {
+    position: relative; flex-shrink: 0; display: flex; align-items: center; gap: 12px;
+    padding: calc(10px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 10px calc(14px + env(safe-area-inset-left));
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  .top::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+    background: linear-gradient(90deg, transparent, rgba(var(--state), .9) 20%, rgba(var(--state), .9) 80%, transparent);
+    opacity: .55; transition: opacity .3s ease;
+  }
+  body[data-state="thinking"] .top::after, body[data-state="wait"] .top::after, body[data-state="offline"] .top::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(var(--state), .95) 50%, transparent 100%);
+    background-size: 45% 100%; background-repeat: no-repeat; opacity: 1; animation: sweep 1.5s ease-in-out infinite;
+  }
+  body[data-state="approval"] .top::after { opacity: 1; animation: blink 1s ease-in-out infinite; }
+  body[data-state="idle"] .top::after, body[data-state="ended"] .top::after { opacity: .2; }
+
+  .beacon { position: relative; width: 9px; height: 9px; border-radius: 50%; background: rgb(var(--state)); flex-shrink: 0; margin: 0 3px; transition: background .25s ease; }
+  .beacon::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%; background: rgb(var(--state));
+    animation: ping 1.9s cubic-bezier(0, 0, .2, 1) infinite;
+  }
+  body[data-state="idle"] .beacon::after, body[data-state="ended"] .beacon::after, body[data-state="control"] .beacon::after { animation: none; opacity: 0; }
+  body[data-state="approval"] .beacon::after { animation-duration: 1s; }
+
+  .ident { flex: 1; min-width: 0; }
+  .title { font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .meta { margin-top: 2px; display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+  .state { flex-shrink: 0; font: 600 10.5px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: rgb(var(--state)); transition: color .25s ease; }
+  .sub { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 11.5px; }
+  .brand { display: none; font: 500 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--faint); }
+
+  .stage {
+    position: relative; flex: 1; min-height: 0; overflow: hidden;
+    background-image: radial-gradient(rgba(255,255,255,.05) 1px, transparent 1px);
+    background-size: 22px 22px; background-position: center;
+  }
+  .frame { position: absolute; inset: 8px; display: flex; align-items: center; justify-content: center; }
+  #screen {
+    display: block; max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+    box-shadow: 0 0 0 1px var(--line-strong), 0 18px 50px rgba(0,0,0,.6);
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    transition: box-shadow .2s ease, opacity .3s ease, filter .3s ease;
+  }
+  body.ctl #screen { cursor: crosshair; box-shadow: 0 0 0 2px rgb(var(--amber)), 0 0 0 6px rgba(var(--amber), .16), 0 18px 50px rgba(0,0,0,.6); }
+  body[data-state="ended"] #screen { opacity: .3; filter: grayscale(1); }
+  .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; color: var(--muted); font-size: 14px; }
+  .spin { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: rgb(var(--state)); animation: spin .9s linear infinite; }
+  .empty.done .spin { display: none; }
+
+  .notice {
+    position: absolute; z-index: 5; top: 10px; left: 10px; right: 10px; margin: 0 auto; max-width: 560px;
+    display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 10px 10px 10px 12px;
+    --tone: var(--red);
+    background: rgba(17,20,26,.94); border: 1px solid rgba(var(--tone), .45); border-left: 3px solid rgb(var(--tone)); border-radius: 12px;
+    box-shadow: 0 12px 36px rgba(0,0,0,.55); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    animation: drop .22s ease-out;
+  }
+  .notice[data-kind="warn"] { --tone: var(--amber); }
+  .notice[data-kind="info"] { --tone: var(--blue); }
+  .n-ico { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; color: rgb(var(--tone)); }
+  .n-body { flex: 1 1 0; min-width: 0; }
+  .n-title { font-size: 13px; font-weight: 600; }
+  .n-text { margin-top: 1px; font-size: 13px; color: #c3c9d5; overflow-wrap: anywhere; }
+  .n-text:empty { display: none; }
+  .n-detail {
+    flex: 1 1 100%; min-width: 0; padding: 8px 10px; max-height: 30vh; overflow: auto; border-radius: 8px;
+    background: rgba(0,0,0,.4); border: 1px solid var(--line); color: var(--muted);
+    font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+  }
+  .n-btn {
+    flex-shrink: 0; height: 30px; padding: 0 9px; border-radius: 8px; border: 1px solid transparent; background: transparent;
+    color: var(--muted); font: 600 12px var(--sans); cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    transition: background .15s ease, color .15s ease;
+  }
+  .n-btn:hover { background: var(--hover); color: var(--text); }
+  .n-btn svg { width: 14px; height: 14px; transition: transform .18s ease; }
+  .n-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .n-btn.x { width: 30px; padding: 0; justify-content: center; }
+
+  #approval-bar {
+    display: none; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 10px;
+    margin: 0 calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); padding: 12px; border-radius: 14px;
+    background: linear-gradient(180deg, rgba(var(--orange), .17), rgba(var(--orange), .07)), var(--surface);
+    border: 1px solid rgba(var(--orange), .65);
+  }
+  #approval-bar.show { display: flex; animation: rise .25s ease-out, alarm 1.6s ease-in-out .25s infinite; }
+  .ap-head { flex: 1 1 100%; display: flex; align-items: center; gap: 8px; min-width: 0; color: rgb(var(--orange)); }
+  .ap-head svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .ap-badge { flex-shrink: 0; font: 700 11px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: #1f1004; background: rgb(var(--orange)); padding: 4px 7px; border-radius: 6px; }
+  .ap-hint { min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-text {
+    flex: 1 1 100%; min-width: 0; max-height: 22vh; overflow: auto; padding: 9px 11px; border-radius: 9px;
+    background: rgba(0,0,0,.38); border: 1px solid rgba(var(--orange), .25); color: #ffe4d2;
+    font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .ap-actions { flex: 1 1 100%; display: flex; flex-wrap: nowrap; gap: 8px; min-width: 0; }
+  .ap-split { position: relative; flex: 1 1 50%; min-width: 0; display: flex; }
+  .ap-split > #ap-allow { flex: 1 1 auto; min-width: 0; height: 46px; padding: 0 12px; }
+  .ap-split.has-more > #ap-allow { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .ap-caret {
+    flex: 0 0 44px; width: 44px; height: 46px; padding: 0;
+    border-top-left-radius: 0; border-bottom-left-radius: 0;
+    border-left: 1px solid rgba(11, 31, 14, .28);
+  }
+  .ap-caret svg { transition: transform .15s ease; }
+  .ap-caret[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .ap-menu {
+    position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
+    min-width: max(100%, 248px); max-width: min(86vw, 340px); padding: 6px;
+    border-radius: 12px; background: var(--surface); border: 1px solid var(--line-strong);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .65); display: flex; flex-direction: column; gap: 4px;
+    animation: rise .16s ease-out;
+  }
+  .ap-menu[hidden] { display: none; }
+  .ap-item {
+    display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 46px;
+    padding: 9px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text);
+    font: inherit; text-align: left; cursor: pointer;
+  }
+  .ap-item:hover, .ap-item:focus-visible { background: rgba(255, 255, 255, .08); outline: none; }
+  .ap-item svg { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; color: rgb(var(--green)); }
+  #ap-always svg { color: rgb(var(--blue)); }
+  .ap-item-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .ap-item-title { font-size: 13.5px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+  .ap-item-sub { font-size: 11.5px; color: var(--muted); line-height: 1.3; overflow-wrap: anywhere; }
+  #ap-deny { flex: 1 1 50%; min-width: 0; height: 46px; padding: 0 12px; }
+
+  .dock {
+    flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+    background: var(--surface); border-top: 1px solid var(--line);
+  }
+  .dock > * { min-width: 0; }
+  .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .grow { flex: 1 1 0; min-width: 0; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-shrink: 0;
+    height: 44px; padding: 0 14px; border-radius: 11px; border: 1px solid var(--line-strong);
+    background: var(--raised); color: var(--text); font: 600 14px/1 var(--sans); white-space: nowrap;
+    cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none;
+    transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .2s ease, transform .08s ease, opacity .15s ease;
+  }
+  .btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+  .btn:hover { background: var(--hover); }
+  .btn:active { transform: scale(.97); }
+  .btn:focus-visible, .n-btn:focus-visible, .field:focus-visible { outline: 2px solid rgb(var(--blue)); outline-offset: 2px; }
+  .btn:disabled { opacity: .4; cursor: default; transform: none; }
+  .btn.sq { width: 44px; padding: 0; }
+  .btn.key { font: 600 12px var(--mono); padding: 0 11px; color: #c3c9d5; }
+  .btn.primary { background: rgb(var(--blue)); border-color: transparent; color: #0a1022; }
+  .btn.primary:hover { background: #8fb1f9; }
+  .btn.hold { background: rgb(var(--amber)); border-color: transparent; color: #1c1405; }
+  .btn.hold:hover { background: #e8bd7d; }
+  .btn.go { background: rgb(var(--green)); border-color: transparent; color: #0d1a04; }
+  .btn.go:hover { background: #add97f; }
+  .btn.danger { background: rgba(var(--red), .1); border-color: rgba(var(--red), .38); color: rgb(var(--red)); }
+  .btn.danger:hover { background: rgba(var(--red), .18); }
+
+  .field {
+    flex: 1 1 0; min-width: 0; height: 44px; padding: 0 13px; border-radius: 11px;
+    border: 1px solid var(--line-strong); background: var(--bg); color: var(--text); font: 16px/1 var(--sans);
+  }
+  .field::placeholder { color: var(--faint); }
+
+  #ripple {
+    position: absolute; width: 32px; height: 32px; margin: -16px 0 0 -16px; border-radius: 50%;
+    border: 2px solid rgb(var(--amber)); pointer-events: none; opacity: 0; transform: scale(.4);
+  }
+  #ripple.show { opacity: 0; transform: scale(1.8); transition: transform .28s ease-out, opacity .28s ease-out; }
+
+  @keyframes ping { 0% { transform: scale(1); opacity: .65; } 80%, 100% { transform: scale(2.9); opacity: 0; } }
+  @keyframes sweep { 0% { background-position: -80% 0; } 100% { background-position: 180% 0; } }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes drop { from { transform: translateY(-8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes rise { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes alarm {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(var(--orange), .5), 0 14px 40px rgba(0,0,0,.5); }
+    55% { box-shadow: 0 0 0 8px rgba(var(--orange), 0), 0 14px 40px rgba(0,0,0,.5); }
+  }
+
+  .mode-wrap { position: relative; flex-shrink: 0; }
+  .mode-btn { gap: 6px; padding: 0 10px; font-weight: 600; }
+  .mode-btn svg { width: 15px; height: 15px; }
+  .mode-btn .mode-caret { width: 13px; height: 13px; opacity: .75; transition: transform .15s ease; }
+  .mode-btn[aria-expanded="true"] .mode-caret { transform: rotate(180deg); }
+  .mode-btn[data-mode="ask"] { color: rgb(var(--blue)); border-color: rgba(var(--blue), .42); background: rgba(var(--blue), .10); }
+  .mode-btn[data-mode="auto"] { color: rgb(var(--cyan)); border-color: rgba(var(--cyan), .42); background: rgba(var(--cyan), .10); }
+  .mode-btn[data-mode="yolo"] { color: rgb(var(--amber)); border-color: rgba(var(--amber), .50); background: rgba(var(--amber), .13); }
+  .mode-btn[data-mode="read-only"] { color: var(--muted); border-color: var(--line); background: transparent; cursor: default; }
+  .mode-menu {
+    position: absolute; right: 0; top: calc(100% + 8px); z-index: 40;
+    min-width: 224px; max-width: min(86vw, 280px); padding: 6px;
+    border-radius: 12px; background: var(--surface); border: 1px solid var(--line-strong);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .65); display: flex; flex-direction: column; gap: 3px;
+    animation: drop .16s ease-out;
+  }
+  .mode-menu[hidden] { display: none; }
+  .mode-item {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px;
+    padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text);
+    font: inherit; text-align: left; cursor: pointer;
+  }
+  .mode-item:hover, .mode-item:focus-visible { background: rgba(255,255,255,.07); outline: none; }
+  .mode-item[aria-checked="true"] { background: rgba(255,255,255,.06); }
+  .mode-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .mode-dot[data-m="ask"] { background: rgb(var(--blue)); }
+  .mode-dot[data-m="auto"] { background: rgb(var(--cyan)); }
+  .mode-dot[data-m="yolo"] { background: rgb(var(--amber)); }
+  .mode-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .mode-name { font-size: 13px; font-weight: 600; color: var(--text); }
+  .mode-sub { font-size: 11px; color: var(--muted); line-height: 1.3; }
+  .mode-chk { width: 16px; height: 16px; flex-shrink: 0; color: rgb(var(--green)); opacity: 0; }
+  .mode-item[aria-checked="true"] .mode-chk { opacity: 1; }
+
+  .hint {
+    display: none; flex: 1 1 100%; align-items: center; gap: 8px; padding: 8px 11px; border-radius: 10px;
+    background: rgba(var(--amber), .1); border: 1px solid rgba(var(--amber), .28); color: #f0d7a8; font-size: 12.5px;
+    animation: rise .2s ease-out;
+  }
+  .hint.open { display: flex; }
+  .hint svg { width: 15px; height: 15px; flex-shrink: 0; color: rgb(var(--amber)); }
+  .controls { display: none; flex: 1 1 100%; flex-wrap: wrap; gap: 8px; animation: rise .2s ease-out; }
   .controls.open { display: flex; }
-  .cbtn { height: 34px; min-width: 34px; padding: 0 9px; border-radius: 10px; border: 1px solid #2c313c; background: #1b1e24; color: #f5f7fa; font-size: 13px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
-  .cbtn:active { background: #2c313c; }
-  #typeInput { flex: 1; min-width: 0; height: 34px; padding: 0 11px; border-radius: 10px; border: 1px solid #2c313c; background: #0b0d10; color: #f5f7fa; font-size: 14px; outline: none; }
-  #typeInput:focus { border-color: #25d366; }
-  .actions { display: flex; gap: 10px; padding: 10px 14px max(12px, env(safe-area-inset-bottom)); background: #000; border-top: 1px solid #181a1f; flex-shrink: 0; }
-  .pill { flex: 1; height: 46px; border-radius: 999px; border: none; font-size: 15px; font-weight: 600; cursor: pointer; transition: opacity 150ms ease, transform 80ms ease; }
-  .pill:active { transform: scale(0.98); }
-  .pill:disabled { opacity: 0.45; cursor: default; transform: none; }
-  .pill.stop { background: #24262a; color: #f5f7fa; border: 1px solid #32353b; }
-  .pill.take { background: #25d366; color: #06140b; }
-  .pill.resume { background: #f5f7fa; color: #0b0d10; }
-  .hint { display: none; text-align: center; font-size: 11px; color: #25d366; background: #0a170f; padding: 4px 10px; border-top: 1px solid #163321; flex-shrink: 0; }
-  .hint.open { display: block; }
+  .controls .typing { flex: 1 1 100%; }
+  .controls .nav { flex: 1 1 100%; }
+  .controls .nav .btn { flex: 1 1 0; }
+  .actions { flex: 1 1 100%; }
+
+  @media (min-width: 720px) {
+    .top { padding: 11px 20px; }
+    .brand { display: block; }
+    .frame { inset: 16px 20px; }
+    .dock {
+      align-self: center; width: min(1040px, calc(100% - 40px)); margin: 0 0 16px; padding: 10px 12px;
+      border-radius: 16px; border: 1px solid var(--line-strong); box-shadow: 0 14px 40px rgba(0,0,0,.55);
+    }
+    .field { font-size: 14px; }
+    .controls .typing { flex: 1 1 260px; }
+    .controls .nav { flex: 0 0 auto; }
+    .controls .nav .btn { flex: 0 0 44px; }
+    .actions { flex: 0 0 auto; margin-left: auto; }
+    .actions .grow { flex: 0 0 auto; }
+    #approval-bar { align-self: center; width: min(1040px, calc(100% - 40px)); margin: 0 0 12px; padding: 14px; }
+    .ap-text { flex: 1 1 0; }
+    .ap-actions { flex: 0 0 auto; flex-wrap: nowrap; }
+    .ap-split { flex: 0 0 auto; }
+    .ap-split > #ap-allow { min-width: 104px; }
+    .ap-menu { left: auto; right: 0; min-width: 264px; }
+    #ap-deny { flex: 0 0 auto; min-width: 104px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  }
 </style>
 </head>
-<body>
-<header>
-  <div class="title-row"><svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" aria-hidden="true"><path fill="#295360" d="M13 7 L36 24 L60 13 L84 24 L107 7 L99 34 L95 38 L110 53 L101 58 L112 80 L88 88 L97 101 L77 108 L60 113 L43 108 L23 101 L32 88 L8 80 L19 58 L10 53 L25 38 L21 34Z"/><path fill="#3F7787" d="M23 101 L40 76 L60 97 L43 108Z"/><path fill="#31606E" d="M97 101 L80 76 L60 97 L77 108Z"/><path fill="#5697A8" d="M23 101 L40 76 L43 94Z"/><path fill="#3F7787" d="M97 101 L80 76 L77 94Z"/><path fill="#1D242E" d="M36 78H84L60 113Z"/><path fill="#F3EFE6" d="M36 78 L60 89 L60 104 L43 91Z"/><path fill="#E0D7C6" d="M84 78 L60 89 L60 104 L77 91Z"/><path fill="#DFB459" d="M53 99 L60 92 L67 99 L60 106Z"/><path fill="#B58431" d="M60 92 L67 99 L60 106Z"/><path fill="#31606E" d="M19 58 L35 48 L44 84 L32 88 L8 80Z"/><path fill="#5697A8" d="M19 58 L31 56 L8 80Z"/><path fill="#3F7787" d="M8 80 L31 56 L27 75Z"/><path fill="#295360" d="M101 58 L85 48 L76 84 L88 88 L112 80Z"/><path fill="#3F7787" d="M101 58 L89 56 L112 80Z"/><path fill="#31606E" d="M112 80 L89 56 L93 75Z"/><path fill="#1D242E" d="M24 50 L60 39 L96 50 L89 77 L60 93 L31 77Z"/><path fill="#F3EFE6" d="M28 54 L60 45 L92 54 L84 75 L60 88 L36 75Z"/><path fill="#E0D7C6" d="M60 45 L92 54 L84 75 L60 88Z"/><path fill="#E7E0D1" d="M36 75 L60 79 L60 88Z"/><path fill="#D6CCB9" d="M84 75 L60 79 L60 88Z"/><path fill="#1D242E" d="M40 56H47L52 61V69L47 74H40L35 69V61Z M73 56H80L85 61V69L80 74H73L68 69V61Z"/><path fill="#F3EFE6" d="M41 58 L44.5 61.5 L41 65 L37.5 61.5Z M74 58 L77.5 61.5 L74 65 L70.5 61.5Z"/><path fill="#3F7787" d="M10 53 L25 38 L36 24 L60 13 L84 24 L95 38 L110 53 L60 43Z"/><path fill="#5697A8" d="M25 38 L36 24 L60 13 L60 43Z"/><path fill="#31606E" d="M60 13 L84 24 L95 38 L60 43Z"/><path fill="#1D242E" d="M10 53 L60 36 L110 53 L101 58 L60 49 L19 58Z"/><path fill="#5697A8" d="M10 53 L25 38 L60 36Z"/><path fill="#3F7787" d="M110 53 L95 38 L60 36Z"/><path fill="#3F7787" d="M10 53 L60 36 L60 46Z"/><path fill="#295360" d="M110 53 L60 36 L60 46Z"/><path fill="#B58431" d="M13 7 L49 33 L60 37 L71 33 L107 7 L99 34 L85 43 L60 54 L35 43 L21 34Z"/><path fill="#DFB459" d="M13 7 L49 33 L60 37 L60 47 L30 34Z"/><path fill="#CE9D43" d="M13 7 L30 34 L60 47 L60 54 L35 43 L21 34Z"/><path fill="#CE9D43" d="M107 7 L71 33 L60 37 L60 47 L90 34Z"/><path fill="#DFB459" d="M107 7 L99 34 L90 34Z"/><path fill="#F3EFE6" d="M60 29 L68 38 L60 48 L52 38Z"/><path fill="#DFB459" d="M60 29 L68 38 L60 48Z"/></svg><div class="title" id="title">Connecting to browser...</div></div>
-  <div class="sub"><span class="dot wait" id="dot"></span><span class="subtext" id="sub">Omakai live view</span></div>
+<body data-state="wait">
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M5 4l6 16 2.5-6.5L20 11z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5.5l11 6.5-11 6.5z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3M20 4v7h-7"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-enter" viewBox="0 0 24 24"><path d="M19 6v6a2 2 0 0 1-2 2H6M10 10l-4 4 4 4"/></symbol>
+  <symbol id="i-bksp" viewBox="0 0 24 24"><path d="M21 6H9l-6 6 6 6h12a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1zM12 9.5l5 5M17 9.5l-5 5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 15.5H3zM12 10v4.5M12 17.2v.1"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.1"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7.5 3v6c0 4.6-3.2 7.8-7.5 9-4.3-1.2-7.5-4.4-7.5-9V6z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-checks" viewBox="0 0 24 24"><path d="M2.5 12.5l4 4 8.5-9M12 15.5l1 1 8.5-9"/></symbol>
+</svg>
+
+<header class="top">
+  <span class="beacon" id="dot"></span>
+  <div class="ident">
+    <div class="title-row"><svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" aria-hidden="true"><path fill="#295360" d="M13 7 L36 24 L60 13 L84 24 L107 7 L99 34 L95 38 L110 53 L101 58 L112 80 L88 88 L97 101 L77 108 L60 113 L43 108 L23 101 L32 88 L8 80 L19 58 L10 53 L25 38 L21 34Z"/><path fill="#3F7787" d="M23 101 L40 76 L60 97 L43 108Z"/><path fill="#31606E" d="M97 101 L80 76 L60 97 L77 108Z"/><path fill="#5697A8" d="M23 101 L40 76 L43 94Z"/><path fill="#3F7787" d="M97 101 L80 76 L77 94Z"/><path fill="#1D242E" d="M36 78H84L60 113Z"/><path fill="#F3EFE6" d="M36 78 L60 89 L60 104 L43 91Z"/><path fill="#E0D7C6" d="M84 78 L60 89 L60 104 L77 91Z"/><path fill="#DFB459" d="M53 99 L60 92 L67 99 L60 106Z"/><path fill="#B58431" d="M60 92 L67 99 L60 106Z"/><path fill="#31606E" d="M19 58 L35 48 L44 84 L32 88 L8 80Z"/><path fill="#5697A8" d="M19 58 L31 56 L8 80Z"/><path fill="#3F7787" d="M8 80 L31 56 L27 75Z"/><path fill="#295360" d="M101 58 L85 48 L76 84 L88 88 L112 80Z"/><path fill="#3F7787" d="M101 58 L89 56 L112 80Z"/><path fill="#31606E" d="M112 80 L89 56 L93 75Z"/><path fill="#1D242E" d="M24 50 L60 39 L96 50 L89 77 L60 93 L31 77Z"/><path fill="#F3EFE6" d="M28 54 L60 45 L92 54 L84 75 L60 88 L36 75Z"/><path fill="#E0D7C6" d="M60 45 L92 54 L84 75 L60 88Z"/><path fill="#E7E0D1" d="M36 75 L60 79 L60 88Z"/><path fill="#D6CCB9" d="M84 75 L60 79 L60 88Z"/><path fill="#1D242E" d="M40 56H47L52 61V69L47 74H40L35 69V61Z M73 56H80L85 61V69L80 74H73L68 69V61Z"/><path fill="#F3EFE6" d="M41 58 L44.5 61.5 L41 65 L37.5 61.5Z M74 58 L77.5 61.5 L74 65 L70.5 61.5Z"/><path fill="#3F7787" d="M10 53 L25 38 L36 24 L60 13 L84 24 L95 38 L110 53 L60 43Z"/><path fill="#5697A8" d="M25 38 L36 24 L60 13 L60 43Z"/><path fill="#31606E" d="M60 13 L84 24 L95 38 L60 43Z"/><path fill="#1D242E" d="M10 53 L60 36 L110 53 L101 58 L60 49 L19 58Z"/><path fill="#5697A8" d="M10 53 L25 38 L60 36Z"/><path fill="#3F7787" d="M110 53 L95 38 L60 36Z"/><path fill="#3F7787" d="M10 53 L60 36 L60 46Z"/><path fill="#295360" d="M110 53 L60 36 L60 46Z"/><path fill="#B58431" d="M13 7 L49 33 L60 37 L71 33 L107 7 L99 34 L85 43 L60 54 L35 43 L21 34Z"/><path fill="#DFB459" d="M13 7 L49 33 L60 37 L60 47 L30 34Z"/><path fill="#CE9D43" d="M13 7 L30 34 L60 47 L60 54 L35 43 L21 34Z"/><path fill="#CE9D43" d="M107 7 L71 33 L60 37 L60 47 L90 34Z"/><path fill="#DFB459" d="M107 7 L99 34 L90 34Z"/><path fill="#F3EFE6" d="M60 29 L68 38 L60 48 L52 38Z"/><path fill="#DFB459" d="M60 29 L68 38 L60 48Z"/></svg><div class="title" id="title">Omakai Browser</div></div>
+    <div class="meta"><span class="state" id="state">Connecting</span><span class="sub" id="sub">Waiting for browser...</span></div>
+  </div>
+  <span class="brand">Omakai / browser</span>
+  <div class="mode-wrap" id="mode-wrap">
+    <button id="mode-btn" class="btn mode-btn" type="button" data-mode="ask" aria-haspopup="menu" aria-expanded="false" title="Approval mode"><svg aria-hidden="true"><use href="#i-shield"/></svg><span id="mode-label">Ask</span><svg class="mode-caret" id="mode-caret" aria-hidden="true"><use href="#i-down"/></svg></button>
+    <div id="mode-menu" class="mode-menu" role="menu" hidden>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="ask" aria-checked="true"><span class="mode-dot" data-m="ask"></span><span class="mode-copy"><span class="mode-name">Ask</span><span class="mode-sub">Ask before every change</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="auto" aria-checked="false"><span class="mode-dot" data-m="auto"></span><span class="mode-copy"><span class="mode-name">Auto</span><span class="mode-sub">Decision model approves routine steps</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button class="mode-item" type="button" role="menuitemradio" data-mode="yolo" aria-checked="false"><span class="mode-dot" data-m="yolo"></span><span class="mode-copy"><span class="mode-name">Yolo</span><span class="mode-sub">Run changes without asking</span></span><svg class="mode-chk" aria-hidden="true"><use href="#i-check"/></svg></button>
+    </div>
+  </div>
 </header>
-<main>
-  <div id="empty">Waiting for the browser page...</div>
-  <div class="stage">
-    <img id="screen" alt="Live browser view" draggable="false">
+
+<main class="stage">
+  <div class="empty" id="emptyBox"><span class="spin"></span><span id="empty">Waiting for the browser page...</span></div>
+  <div class="frame">
+    <img id="screen" alt="Live browser view" draggable="false" hidden>
     <div id="ripple"></div>
   </div>
+  <div class="notice" id="notice" role="status" aria-live="polite" data-kind="error" hidden>
+    <svg class="n-ico" aria-hidden="true"><use id="noticeIcon" href="#i-alert"/></svg>
+    <div class="n-body">
+      <div class="n-title" id="noticeTitle"></div>
+      <div class="n-text" id="noticeText"></div>
+    </div>
+    <button class="n-btn" id="noticeMore" type="button" aria-expanded="false" hidden>Details<svg aria-hidden="true"><use href="#i-down"/></svg></button>
+    <button class="n-btn x" id="noticeClose" type="button" aria-label="Dismiss"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    <pre class="n-detail" id="noticeDetail" hidden></pre>
+  </div>
 </main>
-<div class="hint" id="hint">You are in control: click or tap the page, scroll with mouse wheel or swipe, or type below.</div>
-<div class="controls" id="controls">
-  <button class="cbtn" id="btnBack" title="Back">&#8592;</button>
-  <button class="cbtn" id="btnReload" title="Reload">&#8635;</button>
-  <button class="cbtn" id="btnUp" title="Scroll up">&#9650;</button>
-  <button class="cbtn" id="btnDown" title="Scroll down">&#9660;</button>
-  <input id="typeInput" type="text" placeholder="Type text..." autocomplete="off" autocorrect="off" autocapitalize="off">
-  <button class="cbtn" id="btnSend">Send</button>
-  <button class="cbtn" id="btnEnter" title="Enter">&#8629;</button>
-  <button class="cbtn" id="btnBksp" title="Backspace">&#9003;</button>
-</div>
-<div class="actions">
-  <button class="pill stop" id="btnStop">Stop task</button>
-  <button class="pill take" id="btnControl">Take control</button>
+
+<section id="approval-bar" role="alertdialog" aria-labelledby="ap-title" aria-describedby="ap-summary">
+  <div class="ap-head">
+    <svg aria-hidden="true"><use href="#i-alert"/></svg>
+    <span class="ap-badge" id="ap-title">Approval needed</span>
+    <span class="ap-hint">Omakai is waiting for your answer</span>
+  </div>
+  <div class="ap-text" id="ap-summary"></div>
+  <div class="ap-actions">
+    <div class="ap-split" id="ap-split">
+      <button id="ap-allow" class="btn go" type="button"><svg aria-hidden="true"><use href="#i-check"/></svg><span>Allow</span></button>
+      <button id="ap-more" class="btn go ap-caret" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More allow options" hidden><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+      <div id="ap-menu" class="ap-menu" role="menu" hidden>
+        <button id="ap-once" class="ap-item" type="button" role="menuitem">
+          <svg aria-hidden="true"><use href="#i-check"/></svg>
+          <span class="ap-item-copy"><span class="ap-item-title">Allow once</span><span class="ap-item-sub">Approve this single action</span></span>
+        </button>
+        <button id="ap-always" class="ap-item" type="button" role="menuitem">
+          <svg aria-hidden="true"><use href="#i-checks"/></svg>
+          <span class="ap-item-copy"><span class="ap-item-title" id="ap-always-label">Always</span><span class="ap-item-sub" id="ap-always-sub">Allow for this session</span></span>
+        </button>
+      </div>
+    </div>
+    <button id="ap-deny" class="btn danger" type="button"><svg aria-hidden="true"><use href="#i-x"/></svg><span>Deny</span></button>
+  </div>
+</section>
+
+<div class="dock">
+  <div class="hint" id="hint"><svg aria-hidden="true"><use href="#i-cursor"/></svg><span>You are in control: click or tap the page, scroll with mouse wheel or swipe, or type below.</span></div>
+  <div class="controls" id="controls">
+    <div class="row typing">
+      <input class="field" id="typeInput" type="text" placeholder="Type text..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+      <button class="btn" id="btnSend" type="button">Send</button>
+      <button class="btn sq" id="btnEnter" type="button" title="Enter" aria-label="Enter"><svg aria-hidden="true"><use href="#i-enter"/></svg></button>
+      <button class="btn sq" id="btnBksp" type="button" title="Backspace" aria-label="Backspace"><svg aria-hidden="true"><use href="#i-bksp"/></svg></button>
+    </div>
+    <div class="row nav">
+      <button class="btn sq" id="btnBack" type="button" title="Back" aria-label="Back"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+      <button class="btn sq" id="btnReload" type="button" title="Reload" aria-label="Reload"><svg aria-hidden="true"><use href="#i-reload"/></svg></button>
+      <button class="btn sq" id="btnUp" type="button" title="Scroll up" aria-label="Scroll up"><svg aria-hidden="true"><use href="#i-up"/></svg></button>
+      <button class="btn sq" id="btnDown" type="button" title="Scroll down" aria-label="Scroll down"><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+    </div>
+  </div>
+  <div class="row actions">
+    <button class="btn danger grow" id="btnStop" type="button"><svg aria-hidden="true"><use id="stopIcon" href="#i-stop"/></svg><span id="stopLabel">Stop task</span></button>
+    <button class="btn primary grow" id="btnControl" type="button"><svg aria-hidden="true"><use id="controlIcon" href="#i-cursor"/></svg><span id="controlLabel">Take control</span></button>
+  </div>
 </div>
 <script>
 // The address of this page is the session: nothing about it is written into the page.
@@ -74,32 +401,144 @@ const mayControl = __MAY_CONTROL__;
 const img = document.getElementById("screen");
 const ripple = document.getElementById("ripple");
 const empty = document.getElementById("empty");
-const dot = document.getElementById("dot");
+const emptyBox = document.getElementById("emptyBox");
 const titleEl = document.getElementById("title");
+const stateEl = document.getElementById("state");
 const subEl = document.getElementById("sub");
 const hintEl = document.getElementById("hint");
 const controlsEl = document.getElementById("controls");
 const typeInput = document.getElementById("typeInput");
 const btnStop = document.getElementById("btnStop");
+const stopLabel = document.getElementById("stopLabel");
+const stopIcon = document.getElementById("stopIcon");
 const btnControl = document.getElementById("btnControl");
+const controlLabel = document.getElementById("controlLabel");
+const controlIcon = document.getElementById("controlIcon");
+const notice = document.getElementById("notice");
+const noticeIcon = document.getElementById("noticeIcon");
+const noticeTitle = document.getElementById("noticeTitle");
+const noticeText = document.getElementById("noticeText");
+const noticeDetail = document.getElementById("noticeDetail");
+const noticeMore = document.getElementById("noticeMore");
+const apBar = document.getElementById("approval-bar");
+const apSummary = document.getElementById("ap-summary");
+const apSplit = document.getElementById("ap-split");
+const apAllow = document.getElementById("ap-allow");
+const apMore = document.getElementById("ap-more");
+const apMenu = document.getElementById("ap-menu");
+const apOnce = document.getElementById("ap-once");
+const apAlways = document.getElementById("ap-always");
+const apAlwaysLabel = document.getElementById("ap-always-label");
+const apAlwaysSub = document.getElementById("ap-always-sub");
+const apDeny = document.getElementById("ap-deny");
 
 let seq = 0, frames = 0, prevUrl = null, inControl = false, isRunning = true, ended = false;
+let activity = "Connecting", hostName = "", offline = false;
 let touchStartY = null, touchMoved = false;
+let noticeTimer = null;
+let currentApprovalId = null;
+let approvalsInFlight = false;
 
-function updateUi(act, host) {
-  btnControl.style.display = (mayControl && !ended) ? "" : "none";
-  btnControl.textContent = inControl ? "Resume agent" : "Take control";
-  btnControl.className = inControl ? "pill resume" : "pill take";
+// Everything shown here goes in as text: titles, hosts and errors come from the page or the server.
+function hideNotice() {
+  clearTimeout(noticeTimer);
+  notice.hidden = true;
+}
+function notify(kind, title, text, detail) {
+  clearTimeout(noticeTimer);
+  const hasDetail = !!detail && detail !== text;
+  notice.dataset.kind = kind;
+  noticeIcon.setAttribute("href", kind === "info" ? "#i-info" : "#i-alert");
+  noticeTitle.textContent = title;
+  noticeText.textContent = text || "";
+  noticeDetail.textContent = hasDetail ? detail : "";
+  noticeDetail.hidden = true;
+  noticeMore.hidden = !hasDetail;
+  noticeMore.setAttribute("aria-expanded", "false");
+  notice.hidden = false;
+  if (kind === "info") noticeTimer = setTimeout(hideNotice, 4000);
+}
+noticeMore.addEventListener("click", () => {
+  const open = noticeDetail.hidden;
+  noticeDetail.hidden = !open;
+  noticeMore.setAttribute("aria-expanded", open ? "true" : "false");
+});
+document.getElementById("noticeClose").addEventListener("click", hideNotice);
+
+function closeApprovalMenu() {
+  apMenu.hidden = true;
+  apMore.setAttribute("aria-expanded", "false");
+}
+function hideApproval() {
+  currentApprovalId = null;
+  closeApprovalMenu();
+  apMore.hidden = true;
+  apSplit.classList.remove("has-more");
+  apBar.classList.remove("show");
+}
+function showApproval(item) {
+  const changed = currentApprovalId !== item.id;
+  currentApprovalId = item.id;
+  const summary = item.summary || item.tool || "Action awaiting approval";
+  apSummary.textContent = item.reason ? (summary + "\n" + item.reason) : summary;
+  const canAlways = typeof item.allow_always === "boolean"
+    ? item.allow_always
+    : (typeof item.once_only === "boolean" ? !item.once_only : (!item.always_ask || Boolean(item.site)));
+  if (changed) closeApprovalMenu();
+  apMore.hidden = !canAlways;
+  apSplit.classList.toggle("has-more", canAlways);
+  if (canAlways) {
+    if (item.site) {
+      apAlwaysLabel.textContent = "Always on " + item.site;
+      apAlwaysSub.textContent = "Remember this site until removed";
+    } else {
+      apAlwaysLabel.textContent = "Always (this session)";
+      apAlwaysSub.textContent = "Allow identical actions in this session";
+    }
+  }
+  apBar.classList.add("show");
+}
+
+function currentState() {
+  if (ended) return ["ended", "Ended"];
+  if (offline) return ["offline", "Reconnecting"];
+  if (currentApprovalId) return ["approval", "Approval needed"];
+  if (inControl) return ["control", "In control"];
+  if (!isRunning) return ["idle", "Idle"];
+  if (/approv|permission/i.test(activity)) return ["approval", "Approval needed"];
+  if (/think|opening|click|typ|scroll|press|navig|read|resum|sign|wait/i.test(activity)) return ["thinking", "Working"];
+  if (frames === 0) return ["wait", "Connecting"];
+  return ["live", "Live"];
+}
+
+function updateUi() {
+  btnControl.hidden = !(mayControl && !ended);
+  controlLabel.textContent = inControl ? "Resume agent" : "Take control";
+  controlIcon.setAttribute("href", inControl ? "#i-play" : "#i-cursor");
+  btnControl.className = inControl ? "btn hold grow" : "btn primary grow";
+  document.body.classList.toggle("ctl", inControl);
   controlsEl.classList.toggle("open", inControl);
   hintEl.classList.toggle("open", inControl);
-  img.classList.toggle("interactive", inControl);
-  btnStop.textContent = isRunning ? "Stop task" : "Close";
+  stopLabel.textContent = isRunning ? "Stop task" : "Close";
+  stopIcon.setAttribute("href", isRunning ? "#i-stop" : "#i-x");
+  btnStop.className = isRunning ? "btn danger grow" : "btn grow";
   btnStop.disabled = ended;
-  if (act !== undefined) {
-    const status = inControl ? "In control" : (act || (isRunning ? "Live" : "Completed"));
-    subEl.textContent = host ? (status + " · " + host) : status;
-    dot.className = inControl ? "dot" : (isRunning ? "dot" : "dot idle");
+  if (ended) hideApproval();
+  if (typeof modeBtn !== "undefined") {
+    modeBtn.disabled = ended || !mayControl || approvalMode === "read-only";
+    if (ended) closeModeMenu();
   }
+
+  const [key, label] = currentState();
+  document.body.dataset.state = key;
+  stateEl.textContent = label;
+  let detail;
+  if (ended) detail = "Live view ended";
+  else if (offline) detail = "Trying to reach Omakai...";
+  else if (currentApprovalId) detail = "Waiting for your approval";
+  else if (inControl) detail = "Agent is waiting for you";
+  else detail = activity || (isRunning ? "Live" : "Completed");
+  subEl.textContent = hostName && !ended && !offline ? (detail + " · " + hostName) : detail;
 }
 
 async function post(path, payload) {
@@ -116,6 +555,62 @@ async function sendInput(payload) {
   try { await post("/input", payload); } catch (_) {}
 }
 
+function httpDetail(path, res, data) {
+  return "POST " + path + " failed (HTTP " + res.status + ")" + (data.error ? ": " + data.error : "");
+}
+
+async function refreshApprovals() {
+  if (ended || !mayControl || approvalsInFlight) return;
+  approvalsInFlight = true;
+  try {
+    const res = await fetch(base + "/approvals", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    const list = Array.isArray(data.pending_approvals) ? data.pending_approvals : [];
+    if (list.length > 0 && !ended) {
+      showApproval(list[0]);
+    } else {
+      hideApproval();
+    }
+    updateUi();
+  } catch (_) {
+  } finally {
+    approvalsInFlight = false;
+  }
+}
+
+async function answerApproval(decision) {
+  const id = currentApprovalId;
+  if (!id) return;
+  closeApprovalMenu();
+  const buttons = [apAllow, apMore, apOnce, apAlways, apDeny];
+  for (const b of buttons) b.disabled = true;
+  try {
+    const res = await post("/approve", { id, decision });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notify("error", "Approval failed", data.error || "Could not send your decision.", httpDetail("/approve", res, data));
+    } else {
+      hideApproval();
+      updateUi();
+    }
+  } catch (_) {
+    notify("error", "Approval failed", "Could not reach Omakai. Try again.");
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+apAllow.addEventListener("click", () => answerApproval("allow"));
+apOnce.addEventListener("click", () => answerApproval("allow"));
+apAlways.addEventListener("click", () => answerApproval("always"));
+apDeny.addEventListener("click", () => answerApproval("deny"));
+apMore.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  const open = apMenu.hidden;
+  apMenu.hidden = !open;
+  apMore.setAttribute("aria-expanded", open ? "true" : "false");
+});
+
 btnControl.addEventListener("click", async () => {
   const next = !inControl;
   btnControl.disabled = true;
@@ -124,11 +619,15 @@ btnControl.addEventListener("click", async () => {
     if (res.ok) {
       const data = await res.json();
       inControl = !!data.control;
-      updateUi(inControl ? "In control" : (isRunning ? "Resuming agent..." : "Completed"), "");
+      activity = inControl ? "In control" : (isRunning ? "Resuming agent..." : "Completed");
+      hideNotice();
+      updateUi();
     } else {
       const data = await res.json().catch(() => ({}));
-      subEl.textContent = data.error || "Control could not be changed.";
+      notify("error", "Control not changed", data.error || "Control could not be changed.", httpDetail("/control", res, data));
     }
+  } catch (_) {
+    notify("error", "Control not changed", "Could not reach Omakai. Try again.");
   } finally {
     btnControl.disabled = false;
   }
@@ -140,17 +639,18 @@ btnStop.addEventListener("click", async () => {
     const res = await post("/stop", {});
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      subEl.textContent = data.error || "Could not close live view. Try again.";
+      notify("error", "Not stopped", data.error || "Could not close live view. Try again.", httpDetail("/stop", res, data));
       btnStop.disabled = false;
       return;
     }
     inControl = false;
     isRunning = false;
     ended = true;
-    updateUi("Closed", "");
+    activity = "Closed";
+    updateUi();
     try { window.close(); } catch (_) {}
   } catch (_) {
-    subEl.textContent = "Could not reach Omakai. Try again.";
+    notify("error", "Not stopped", "Could not reach Omakai. Try again.");
     btnStop.disabled = false;
   }
 });
@@ -181,9 +681,13 @@ function normalizedPoint(clientX, clientY) {
   };
 }
 
+function askForControl() {
+  if (mayControl && !ended) notify("info", "Watching only", "Click Take control below to click or scroll.");
+}
+
 function sendTapAt(clientX, clientY) {
   if (!inControl) {
-    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    askForControl();
     return;
   }
   const pt = normalizedPoint(clientX, clientY);
@@ -206,7 +710,7 @@ img.addEventListener("click", (e) => {
 let wheelAccum = 0, wheelNx = 0.5, wheelNy = 0.5, wheelTimer = null;
 img.addEventListener("wheel", (e) => {
   if (!inControl) {
-    if (mayControl) subEl.textContent = "Click Take control below to click or scroll";
+    askForControl();
     return;
   }
   e.preventDefault();
@@ -279,16 +783,19 @@ async function poll() {
   while (true) {
     try {
       const res = await fetch(base + "/frame?seq=" + seq, { cache: "no-store" });
+      // A frame that was on its way when the view was stopped must not bring control back.
+      if (ended) return;
+      offline = false;
       if (res.status === 403) {
-        dot.className = "dot idle";
-        subEl.textContent = "Live view ended";
         inControl = false;
         isRunning = false;
         ended = true;
-        updateUi(undefined, "");
+        hideNotice();
+        updateUi();
         empty.textContent = "This live view has ended. You can close this window.";
-        empty.style.display = "block";
-        img.style.display = "none";
+        emptyBox.classList.add("done");
+        emptyBox.hidden = false;
+        img.hidden = true;
         try { window.close(); } catch (_) {}
         return;
       }
@@ -296,6 +803,14 @@ async function poll() {
       if (ctrlHdr !== null) inControl = ctrlHdr === "1";
       const runHdr = res.headers.get("X-Running");
       if (runHdr !== null) isRunning = runHdr === "1";
+      const modeHdr = res.headers.get("X-Mode");
+      if (modeHdr) setModeUI(modeHdr);
+      const pendingHdr = res.headers.get("X-Pending-Approval");
+      if (pendingHdr === "1") {
+        refreshApprovals();
+      } else if (pendingHdr === "0" && currentApprovalId) {
+        hideApproval();
+      }
       if (res.status === 200) {
         const nextSeq = Number(res.headers.get("X-Seq") || "0");
         const host = res.headers.get("X-Host") || "";
@@ -308,24 +823,105 @@ async function poll() {
           prevUrl = url;
         };
         img.src = url;
-        img.style.display = "block";
-        empty.style.display = "none";
+        img.hidden = false;
+        emptyBox.hidden = true;
         titleEl.textContent = title;
-        updateUi(act, host);
+        activity = act;
+        hostName = host;
         if (nextSeq > seq) seq = nextSeq;
         frames++;
-      } else if (res.status === 204) {
-        updateUi(undefined, "");
-        if (frames === 0) subEl.textContent = "Waiting for browser...";
+        updateUi();
+      } else {
+        if (res.status === 204 && frames === 0) activity = "Waiting for browser...";
+        updateUi();
       }
     } catch (_) {
-      dot.className = "dot wait";
-      subEl.textContent = "Reconnecting...";
+      offline = true;
+      updateUi();
       await new Promise(r => setTimeout(r, 1000));
     }
   }
 }
-updateUi("Connecting", "");
+
+const modeWrap = document.getElementById("mode-wrap");
+const modeBtn = document.getElementById("mode-btn");
+const modeLabel = document.getElementById("mode-label");
+const modeCaret = document.getElementById("mode-caret");
+const modeMenu = document.getElementById("mode-menu");
+const modeItems = Array.from(modeMenu.querySelectorAll(".mode-item"));
+let approvalMode = mayControl ? "ask" : "read-only";
+const MODE_LABELS = { ask: "Ask", auto: "Auto", yolo: "Yolo", "read-only": "Read-only" };
+
+function closeModeMenu() {
+  modeMenu.hidden = true;
+  modeBtn.setAttribute("aria-expanded", "false");
+}
+function setModeUI(mode) {
+  const m = MODE_LABELS[mode] ? mode : (mayControl ? "ask" : "read-only");
+  approvalMode = m;
+  modeBtn.dataset.mode = m;
+  modeLabel.textContent = MODE_LABELS[m];
+  modeCaret.hidden = !mayControl || m === "read-only";
+  modeBtn.disabled = ended || !mayControl || m === "read-only";
+  for (const item of modeItems) {
+    item.setAttribute("aria-checked", item.dataset.mode === m ? "true" : "false");
+  }
+}
+setModeUI(approvalMode);
+modeBtn.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  if (modeBtn.disabled) return;
+  const open = modeMenu.hidden;
+  modeMenu.hidden = !open;
+  modeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+});
+for (const item of modeItems) {
+  item.addEventListener("click", async () => {
+    const wanted = item.dataset.mode;
+    closeModeMenu();
+    if (!wanted || wanted === approvalMode || !mayControl || ended) return;
+    modeBtn.disabled = true;
+    try {
+      const res = await post("/mode", { mode: wanted });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Mode not changed", data.error || "Mode could not be changed.", httpDetail("/mode", res, data));
+      } else {
+        setModeUI(data.mode || wanted);
+        notify("info", "Approval mode", "Switched to " + (MODE_LABELS[data.mode || wanted] || wanted) + ".");
+      }
+    } catch (_) {
+      notify("error", "Mode not changed", "Could not reach Omakai. Try again.");
+    } finally {
+      modeBtn.disabled = ended || !mayControl || approvalMode === "read-only";
+    }
+  });
+}
+document.addEventListener("click", (ev) => {
+  if (!modeMenu.hidden && !modeWrap.contains(ev.target)) closeModeMenu();
+  if (!apMenu.hidden && !apSplit.contains(ev.target)) closeApprovalMenu();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    if (!modeMenu.hidden) closeModeMenu();
+    if (!apMenu.hidden) closeApprovalMenu();
+  }
+});
+(async () => {
+  try {
+    const res = await fetch(base + "/mode", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.mode) setModeUI(data.mode);
+    }
+  } catch (_) {}
+  refreshApprovals();
+})();
+setInterval(() => {
+  if (!ended && mayControl && (isRunning || currentApprovalId)) refreshApprovals();
+}, 1500);
+
+updateUi();
 poll();
 </script>
 </body>
