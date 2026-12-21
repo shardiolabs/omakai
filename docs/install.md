@@ -54,7 +54,7 @@ To do the same by hand, in this order:
 1. Install CapyCTL, 0.2.3 or later: `curl -fsSL https://edurdias.github.io/capyctl/install.sh | sh -s -- --systemd standalone`
 2. Register a llama.cpp build: `capyctl engine add <path to llama-server> --name llamacpp`. This comes before the service: CapyCTL does not start with no engine.
 3. Run it as a service: `systemctl --user enable --now capyctl-standalone`
-4. Download and start the model: `omakai model use qwen4-35b-a3b-8gib`
+4. Download and start the model: `omakai model use qwen4-35b-a3b-12gib` on a 12 GB+ GPU, or `omakai model use qwen4-35b-a3b-8gib` on an 8 GB GPU
 
 Until CapyCTL is there, `omakai model list` shows Omakai's own models as `needs setup`, and `omakai doctor` says what is missing. See [Models](models.md).
 

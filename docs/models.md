@@ -4,7 +4,7 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Two ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
+| `capyctl` | [CapyCTL](https://github.com/edurdias/capyctl) recipes | Three ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
 
@@ -36,16 +36,17 @@ The model in use comes first, then the recommended one, then those ready to use,
 
 ## The recommended model
 
-Omakai ships two recipes for an 8 GB NVIDIA GPU and marks the model it suggests for your machine in `omakai model`:
+Omakai ships three recipes for NVIDIA GPUs and marks the model it suggests for your machine in `omakai model`:
 
+- **With an NVIDIA GPU of 12 GB or more and 16 GB of RAM:** `qwen4-35b-a3b-12gib`, Qwen4 35B-A3B with all MoE layers on the GPU at about 110 tokens a second.
 - **With an NVIDIA GPU of 8 GB or more and 20 GB of RAM:** `qwen4-35b-a3b-8gib`, Qwen4 35B-A3B at about 40 tokens a second.
 - **Otherwise:** one of Omarchy's local models that is already set up.
 
-`omakai model use qwen4-35b-a3b-8gib` downloads the model first, about 20 GB, into `~/models`. Nothing is downloaded unless you ask for it.
+`omakai model use qwen4-35b-a3b-12gib` (or `qwen4-35b-a3b-8gib`) downloads the model first, about 20 GB, into `~/models` — both Qwen4 recipes share the same weights on disk. Nothing is downloaded unless you ask for it.
 
-The second recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
+The third recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
 
-Both need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL the two are still listed, marked `needs setup`, and the first is still the one recommended.
+All three need CapyCTL 0.2.3 or later with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without CapyCTL they are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
 Which model starts when the daemon does:
 

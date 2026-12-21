@@ -1,0 +1,34 @@
+# Qwen4-35B-A3B UD-IQ1_S on llama.cpp, sized for a 12 GB+ GPU (fast 1x32k single-stream).
+# Keeps the PLE shard in host RAM; all MoE layers, attention, router, and the 32k Q8_0 KV cache
+# stay on the GPU (~11 GiB VRAM, ~110 tok/s decode on a 16 GB laptop GPU).
+schema_version: 1
+kind: deployment
+name: qwen4-35b-a3b-12gib
+engine: llamacpp
+model: Qwen4-35B-A3B-UD-IQ1_S
+residency: restart_only
+devices: [{id: gpu0}]
+resources: {gpu: 11GiB, ram: 14GiB}
+engine_config:
+  context_length: 32768
+  max_concurrent_requests: 1
+  kv_cache_dtype: q8_0
+  llamacpp:
+    gguf_file: UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+  accept_extra_args: true
+  extra_args:
+    - --override-tensor
+    - per_layer_token_embd.weight=CPU
+    - --batch-size
+    - "2048"
+    - --ubatch-size
+    - "512"
+    - --flash-attn
+    - "on"
+    - --jinja
+    - --temp
+    - "1.0"
+    - --top-p
+    - "0.95"
+    - --top-k
+    - "20"
