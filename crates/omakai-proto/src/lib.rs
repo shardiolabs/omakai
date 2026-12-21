@@ -75,6 +75,13 @@ pub enum Call {
     },
     /// -> `Reply::Transcript`
     SessionGet { session: String },
+    /// Recent privacy-preserving tool approval/execution audit entries. -> `Reply::Audit`
+    Audit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     /// -> `Reply::Models`
     ModelList,
     /// Switch recipe. Streams `Event::Progress`. -> `Reply::Model`
@@ -467,9 +474,23 @@ pub enum Event {
 pub enum Reply {
     Ok,
     Status { status: Status },
-    Turn { session: String, text: String, stopped: StopReason },
+    Turn {
+        session: String,
+        text: String,
+        stopped: StopReason,
+        /// Tool calls refused by policy, unattended allow-list, read-only channel, or user denial.
+        #[serde(default)]
+        refused_calls: u32,
+        /// Tool calls that ran and returned an error (or could not be dispatched).
+        #[serde(default)]
+        failed_calls: u32,
+    },
     Sessions { sessions: Vec<SessionInfo> },
     Transcript { session: SessionInfo, entries: Vec<TranscriptEntry> },
+    Audit {
+        #[serde(default)]
+        entries: Vec<AuditEntry>,
+    },
     Models { models: Vec<RecipeInfo> },
     Model { model: ActiveModel },
     McpServers { servers: Vec<McpServerInfo> },
@@ -876,6 +897,37 @@ pub struct TranscriptEntry {
     /// this field sends none, which reads as done.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+}
+
+/// One privacy-preserving tool decision record from the daemon's SQLite `tool_audit` table.
+/// Raw command text, typed desktop text, approval summaries, and secret values are never stored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub session_id: String,
+    pub seq: i64,
+    pub call_id: String,
+    pub tool: String,
+    /// Lowercase hex SHA-256 of the serialized JSON arguments.
+    pub args_sha256: String,
+    /// `read_only`, `ask`, or `deny`.
+    pub risk: String,
+    /// Who authorized or refused the call (`read_only`, `deny`, `person_allow`,
+    /// `person_allow_session`, `person_deny`, `yolo`, `auto_judge_allow`, `site_grant`,
+    /// `session_allow`, `computer_session`, `unattended_allow`, `unattended_pretend`,
+    /// `unattended_refuse`, `read_only_channel`, `cancelled`).
+    pub decided_by: String,
+    /// Calibrated probability when the `auto` decision model authorized the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_prob: Option<f64>,
+    /// True when the session was tainted by untrusted content at the time of the decision.
+    pub tainted: bool,
+    /// `ok`, `error`, `refused`, `denied`, or `cancelled`.
+    pub outcome: String,
+    pub duration_ms: u64,
+    /// Unix seconds.
+    pub created_at: i64,
 }
 
 /// Encode one protocol line, including the trailing newline.
@@ -1356,5 +1408,52 @@ mod tests {
         assert_eq!(p.audio_path, None);
         let serialized = serde_json::to_value(&p).unwrap();
         assert!(serialized.get("audio_path").is_none());
+    }
+
+    #[test]
+    fn turn_counts_and_audit_calls_work_across_versions() {
+        // An older daemon omits `refused_calls` and `failed_calls` on Reply::Turn; both default to 0.
+        let old_turn = r#"{"type":"turn","session":"s1","text":"Done.","stopped":"done"}"#;
+        let reply: Reply = serde_json::from_str(old_turn).unwrap();
+        assert_eq!(
+            reply,
+            Reply::Turn { session: "s1".into(), text: "Done.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 }
+        );
+
+        let with_counts = Reply::Turn {
+            session: "s1".into(),
+            text: "Could not run.".into(),
+            stopped: StopReason::Done,
+            refused_calls: 2,
+            failed_calls: 1,
+        };
+        let wire = serde_json::to_value(&with_counts).unwrap();
+        assert_eq!(wire["refused_calls"], 2);
+        assert_eq!(wire["failed_calls"], 1);
+        assert_eq!(serde_json::from_value::<Reply>(wire).unwrap(), with_counts);
+
+        // Call::Audit defaults omitted fields cleanly and round-trips.
+        let bare: Request = serde_json::from_str(r#"{"id":10,"method":"audit","params":{}}"#).unwrap();
+        assert_eq!(bare.call, Call::Audit { session: None, limit: None });
+        let filtered = Request { id: 11, call: Call::Audit { session: Some("s1".into()), limit: Some(25) } };
+        assert_eq!(serde_json::from_str::<Request>(&encode(&filtered)).unwrap(), filtered);
+
+        let entry = AuditEntry {
+            id: 7,
+            session_id: "s1".into(),
+            seq: 3,
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            args_sha256: "a".repeat(64),
+            risk: "ask".into(),
+            decided_by: "auto_judge_allow".into(),
+            judge_prob: Some(0.94),
+            tainted: false,
+            outcome: "ok".into(),
+            duration_ms: 15,
+            created_at: 1_700_000_000,
+        };
+        let audit_reply = Frame::Result { id: 11, result: Reply::Audit { entries: vec![entry] } };
+        assert_eq!(serde_json::from_str::<Frame>(&encode(&audit_reply)).unwrap(), audit_reply);
     }
 }

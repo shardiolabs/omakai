@@ -743,7 +743,7 @@ async fn allow_session_keys_on_full_arguments_not_summary() {
         )
         .await
         .unwrap();
-    assert_eq!(reply, Reply::Turn { session: match &reply { Reply::Turn { session, .. } => session.clone(), _ => unreachable!() }, text: "done".into(), stopped: StopReason::Done });
+    assert_eq!(reply, Reply::Turn { session: match &reply { Reply::Turn { session, .. } => session.clone(), _ => unreachable!() }, text: "done".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 });
     assert_eq!(approver.seen().len(), 2, "c2 reuses c1's AllowSession, but c3 with different args must ask again");
 }
 
@@ -2103,7 +2103,7 @@ async fn steer_appends_mid_turn_between_steps_and_preserves_prefix() {
         events.push(ev);
     }
 
-    let Reply::Turn { session, text, stopped } = handle.await.unwrap() else { panic!("not a turn") };
+    let Reply::Turn { session, text, stopped, .. } = handle.await.unwrap() else { panic!("not a turn") };
     assert_eq!(stopped, StopReason::Done);
     assert_eq!(text, "Switched focus to nord.");
     // Once finished, steer returns false so callers know to start a new turn.
@@ -4027,4 +4027,1215 @@ async fn watermark_audio_compaction_strips_older_audio_across_turns() {
     assert!(reqs[1].messages.iter().any(|m| m.content.contains("[Earlier audio clip omitted]")));
     // Turn 3 extends turn 2 prefix without mutating earlier messages.
     assert!(wires[2].as_bytes().starts_with(wires[1].as_bytes()));
+}
+
+#[tokio::test]
+async fn approval_ids_are_restart_safe_and_stale_id_cannot_resolve_resumed_session() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::Approver;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{Notify, oneshot};
+
+    #[derive(Default)]
+    struct HubApprover {
+        pending: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+        seen: Mutex<Vec<omakai_core::proto::Approval>>,
+        arrived: Notify,
+    }
+
+    impl HubApprover {
+        fn resolve(&self, id: &str, decision: Decision) -> bool {
+            let tx = self.pending.lock().unwrap().remove(id);
+            match tx {
+                Some(tx) => {
+                    let _ = tx.send(decision);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Approver for HubApprover {
+        async fn request(&self, approval: omakai_core::proto::Approval) -> Decision {
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(approval.id.clone(), tx);
+            self.seen.lock().unwrap().push(approval);
+            self.arrived.notify_one();
+            rx.await.unwrap_or(Decision::Deny)
+        }
+    }
+
+    // Run 1 (before daemon restart): create a session and trigger its first approval.
+    let h1 = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
+    h1.model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("first done"),
+    ]);
+    let t1 = h1.turn(None, "set theme nord").await;
+    assert_eq!(t1.text, "first done");
+    let stale_id = h1.approver.seen()[0].id.clone();
+    assert_eq!(stale_id.len(), 32);
+    assert!(stale_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_ne!(stale_id, format!("{}-1", t1.session));
+    assert!("a:".len() + stale_id.len() <= 64, "approval callback_data must fit Telegram's 64-byte limit");
+
+    let dir = h1.dir.clone();
+    let session = t1.session.clone();
+    drop(h1);
+
+    // Run 2 (after daemon restart): fresh Agent + Store + HubApprover resuming the same session.
+    let store2 = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let approver2 = Arc::new(HubApprover::default());
+    let omarchy2 = FakeTool::new("omarchy", "Run an Omarchy command.", "theme is gruvbox");
+    let agent2 = Arc::new(Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            omarchy2.clone(),
+            FakeTool::new("hyprctl", "Run hyprctl.", "[]"),
+            FakeTool::new("shell", "Run a bash command.", "done"),
+            FakeTool::new("load_skill", "Load a skill by name.", "skill body"),
+        ],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver2.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    }));
+
+    model2.push(vec![
+        Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]),
+        Step::Say("second done"),
+    ]);
+    let runner = {
+        let agent2 = agent2.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::mpsc::channel(32);
+            agent2
+                .run_turn(
+                    omakai_core::proto::PromptParams {
+                        session: Some(session),
+                        text: "set theme gruvbox".into(),
+                        images: vec![],
+                        audio: vec![],
+                        audio_path: None,
+                        cwd: None,
+                        space: None,
+                        unattended: None,
+                        asking: None,
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        })
+    };
+
+    approver2.arrived.notified().await;
+    let new_id = approver2.seen.lock().unwrap()[0].id.clone();
+    assert_ne!(new_id, stale_id, "restarted daemon must never reuse a prior approval ID on the same session");
+    assert_eq!(new_id.len(), 32);
+
+    // Stale approval ID from before restart must NOT resolve the new pending approval.
+    assert!(!approver2.resolve(&stale_id, Decision::Allow), "stale approval ID must be rejected");
+    assert!(approver2.resolve(&new_id, Decision::Allow), "fresh approval ID must resolve once");
+    assert!(!approver2.resolve(&new_id, Decision::Allow), "resolved approval ID must stay one-shot");
+
+    let Reply::Turn { text, .. } = runner.await.unwrap() else { panic!("expected Reply::Turn") };
+    assert_eq!(text, "second done");
+    assert_eq!(omarchy2.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn image_cut_seq_survives_store_and_agent_reopen_for_turn_and_prime() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{ImagePart, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MultiShot(AtomicUsize);
+    #[async_trait]
+    impl Tool for MultiShot {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "take_shot".into(),
+                description: "Returns a fake screenshot.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("take_shot")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutput::ok(format!("Captured shot #{n}.")).with_images(vec![ImagePart {
+                mime: "image/jpeg".into(),
+                data_base64: format!("SHOT{n:04}"),
+            }])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+
+    // Agent 1 triggers watermark image compaction (3 screenshots cross 75% of 6000 tokens).
+    let session = {
+        let store1 = Arc::new(Store::open(&db).unwrap());
+        let model1 = Arc::new(Model::default());
+        let mut config = Config::default();
+        config.agent.max_steps = 8;
+        let agent1 = Agent::new(AgentDeps {
+            config,
+            store: store1.clone(),
+            models: Arc::new(Manager { model: Some(model1.clone()), context_tokens: 6000 }),
+            core_tools: vec![Arc::new(MultiShot(AtomicUsize::new(0)))],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+        model1.push(vec![
+            Step::Calls(vec![("c1", "take_shot", "{}")]),
+            Step::Calls(vec![("c2", "take_shot", "{}")]),
+            Step::Calls(vec![("c3", "take_shot", "{}")]),
+            Step::Say("All captured."),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let Reply::Turn { session, text, .. } = agent1
+            .run_turn(
+                omakai_core::proto::PromptParams {
+                    session: None,
+                    text: "capture three".into(),
+                    images: vec![],
+                    audio: vec![],
+                    audio_path: None,
+                    cwd: None,
+                    space: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("not a turn");
+        };
+        assert_eq!(text, "All captured.");
+        assert!(store1.image_cut(&session).unwrap() > 0, "image_cut_seq must be persisted in SQLite");
+        session
+    };
+
+    // Reopen Store and Agent 2 (simulating daemon restart).
+    let store2 = Arc::new(Store::open(&db).unwrap());
+    let persisted_cut = store2.image_cut(&session).unwrap();
+    assert!(persisted_cut > 0, "image_cut_seq must survive Store reopen");
+    let model2 = Arc::new(Model::default());
+    let mut config2 = Config::default();
+    config2.agent.warm_up = true;
+    let agent2 = Agent::new(AgentDeps {
+        config: config2,
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 6000 }),
+        core_tools: vec![Arc::new(MultiShot(AtomicUsize::new(3)))],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover { decisions: Mutex::new(vec![].into()), ..Default::default() }),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Both prime() and the next turn must respect persisted image_cut_seq and NOT re-inject shots #1/#2.
+    model2.push(vec![Step::Say(""), Step::Say("still compact")]);
+    agent2.prime(Some(&session), std::time::Duration::ZERO).await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let Reply::Turn { text, .. } = agent2
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(session.clone()),
+                text: "follow up".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not a turn");
+    };
+    assert_eq!(text, "still compact");
+
+    let reqs = model2.requests();
+    assert_eq!(reqs.len(), 2, "prime + resumed turn");
+    for (idx, label) in [(0, "prime"), (1, "resumed turn")] {
+        let imgs: Vec<&str> = reqs[idx].messages.iter().flat_map(|m| m.images.iter()).map(|i| i.data_base64.as_str()).collect();
+        assert_eq!(imgs, ["SHOT0003"], "{label} must keep shots #1 and #2 stripped after restart");
+        let placeholders = reqs[idx].messages.iter().filter(|m| m.content == "[Earlier tool screenshot omitted]").count();
+        assert_eq!(placeholders, 2, "{label} must keep fixed placeholders for shots #1 and #2");
+    }
+}
+
+#[tokio::test]
+async fn crash_interrupted_single_tool_call_is_reconciled_append_only_on_next_turn() {
+    use omakai_agent::Origin;
+    use omakai_core::{Message, Role, ToolCall};
+
+    let mut config = Config::default();
+    config.agent.warm_up = true;
+    let h = harness(Opts { config, ..Opts::default() });
+
+    // Simulate a session left mid-tool-call / mid-approval when omakaid was SIGKILLed.
+    let rec = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&rec.id, &Message::user("do something")).unwrap();
+    h.store
+        .append(
+            &rec.id,
+            &Message::assistant(
+                "",
+                vec![ToolCall { id: "c1".into(), name: "shell".into(), arguments: r#"{"command":"set x"}"#.into() }],
+            ),
+        )
+        .unwrap();
+    let before_stored: Vec<String> = h
+        .store
+        .messages(&rec.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+
+    // prime() must stay strictly read-only: never mutate SQLite or send an invalid prompt.
+    h.agent.prime(Some(&rec.id), std::time::Duration::ZERO).await.unwrap();
+    assert!(h.model.requests().is_empty(), "prime must skip a crash-interrupted session without calling the model");
+    assert_eq!(h.store.messages(&rec.id, 0).unwrap().len(), 2, "prime must never mutate stored history");
+
+    // Next user turn reconciles the dangling call append-only before appending the new user message.
+    h.model.push(vec![Step::Say("checked state")]);
+    let t = h.turn(Some(&rec.id), "what happened?").await;
+    assert_eq!(t.text, "checked state");
+
+    let reqs = h.model.requests();
+    assert_eq!(reqs.len(), 1);
+    let roles: Vec<Role> = reqs[0].messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Assistant, Role::User],
+        "reconciled history must satisfy strict chat templates"
+    );
+    assert_eq!(reqs[0].messages[3].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(
+        reqs[0].messages[3].content,
+        "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change."
+    );
+
+    // Prior stored messages remain byte-for-byte unchanged.
+    let after_stored: Vec<String> = h
+        .store
+        .messages(&rec.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+    assert_eq!(&after_stored[..2], &before_stored[..]);
+
+    // Transcript marks the synthetic interrupted tool result as failed.
+    let (_, entries) = h.store.transcript(&rec.id).unwrap();
+    let tool_entry = entries.iter().find(|e| e.role == "tool").expect("tool entry in transcript");
+    assert!(tool_entry.failed, "synthetic interrupted tool result must be marked failed");
+    assert!(tool_entry.text.contains("Interrupted: Omakai stopped before this tool call finished."));
+
+    // A follow-up turn extends the wire prefix cleanly without repeating reconciliation.
+    h.model.push(vec![Step::Say("all good")]);
+    h.turn(Some(&rec.id), "continue").await;
+    let wires = h.model.wires();
+    assert!(wires[1].as_bytes().starts_with(wires[0].as_bytes()), "prefix must stay byte-stable after recovery");
+}
+
+#[tokio::test]
+async fn crash_interrupted_multiple_tool_calls_repairs_only_unanswered_calls_in_order() {
+    use omakai_agent::Origin;
+    use omakai_core::{Message, Role, ToolCall};
+
+    let mut config = Config::default();
+    config.agent.warm_up = true;
+    let h = harness(Opts { config, ..Opts::default() });
+
+    // Case A: 3 tool calls where c1 finished and c2, c3 were interrupted mid-flight.
+    let partial = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&partial.id, &Message::user("three steps")).unwrap();
+    h.store
+        .append(
+            &partial.id,
+            &Message::assistant(
+                "",
+                vec![
+                    ToolCall { id: "c1".into(), name: "shell".into(), arguments: r#"{"command":"echo 1"}"#.into() },
+                    ToolCall { id: "c2".into(), name: "shell".into(), arguments: r#"{"command":"set 2"}"#.into() },
+                    ToolCall { id: "c3".into(), name: "shell".into(), arguments: r#"{"command":"set 3"}"#.into() },
+                ],
+            ),
+        )
+        .unwrap();
+    h.store.append(&partial.id, &Message::tool_result("c1", "step 1 ok")).unwrap();
+    let partial_before: Vec<String> = h
+        .store
+        .messages(&partial.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+
+    // prime() must not mutate or send requests while the turn is open.
+    h.agent.prime(Some(&partial.id), std::time::Duration::ZERO).await.unwrap();
+    assert!(h.model.requests().is_empty());
+    assert_eq!(h.store.messages(&partial.id, 0).unwrap().len(), 3);
+
+    h.model.push(vec![Step::Say("recovered partial")]);
+    let t = h.turn(Some(&partial.id), "status?").await;
+    assert_eq!(t.text, "recovered partial");
+
+    let req = &h.model.requests()[0];
+    let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::Tool, Role::Assistant, Role::User]
+    );
+    let tool_msgs: Vec<(&str, &str)> = req
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.content.as_str()))
+        .collect();
+    assert_eq!(tool_msgs[0], ("c1", "step 1 ok"));
+    assert_eq!(
+        tool_msgs[1],
+        ("c2", "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.")
+    );
+    assert_eq!(
+        tool_msgs[2],
+        ("c3", "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.")
+    );
+
+    let partial_after: Vec<String> = h
+        .store
+        .messages(&partial.id, 0)
+        .unwrap()
+        .iter()
+        .map(|(_, m)| serde_json::to_string(m).unwrap())
+        .collect();
+    assert_eq!(&partial_after[..3], &partial_before[..], "existing stored messages must not be mutated");
+
+    let (_, entries) = h.store.transcript(&partial.id).unwrap();
+    let tool_flags: Vec<bool> = entries.iter().filter(|e| e.role == "tool").map(|e| e.failed).collect();
+    assert_eq!(tool_flags, [false, true, true], "only synthetic interrupted tool calls should be marked failed");
+
+    // Case B: 2 tool calls where NEITHER had a result before crash.
+    let all_missing = h.store.create_session("SYSTEM", &[], &Origin::Desktop).unwrap();
+    h.store.append(&all_missing.id, &Message::user("two steps")).unwrap();
+    h.store
+        .append(
+            &all_missing.id,
+            &Message::assistant(
+                "",
+                vec![
+                    ToolCall { id: "m1".into(), name: "omarchy".into(), arguments: r#"{"command":"set a"}"#.into() },
+                    ToolCall { id: "m2".into(), name: "omarchy".into(), arguments: r#"{"command":"set b"}"#.into() },
+                ],
+            ),
+        )
+        .unwrap();
+
+    h.model.push(vec![Step::Say("recovered both")]);
+    let t2 = h.turn(Some(&all_missing.id), "resume").await;
+    assert_eq!(t2.text, "recovered both");
+    let req2 = &h.model.requests()[1];
+    let missing_ids: Vec<&str> = req2
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.tool_call_id.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(missing_ids, ["m1", "m2"]);
+    let (_, entries2) = h.store.transcript(&all_missing.id).unwrap();
+    let tool_flags2: Vec<bool> = entries2.iter().filter(|e| e.role == "tool").map(|e| e.failed).collect();
+    assert_eq!(tool_flags2, [true, true]);
+}
+
+#[tokio::test]
+async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, NewAuditEntry, Store};
+    use omakai_core::proto::{Approval, ApprovalMode, Asking, PromptParams, Unattended};
+    use omakai_core::{ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    struct FixedJudge {
+        verdict: Mutex<VecDeque<JudgeVerdict>>,
+    }
+    #[async_trait]
+    impl ApprovalJudge for FixedJudge {
+        async fn judge(&self, _req: &JudgeRequest) -> JudgeVerdict {
+            self.verdict.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    struct AutoApprover;
+    #[async_trait]
+    impl Approver for AutoApprover {
+        async fn request(&self, _approval: Approval) -> Decision {
+            Decision::Deny
+        }
+        fn approval_mode(&self) -> ApprovalMode {
+            ApprovalMode::Auto
+        }
+    }
+
+    struct FailingTool;
+    #[async_trait]
+    impl Tool for FailingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fail_tool".into(),
+                description: "Always fails".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            }
+        }
+        fn risk(&self, _args: &serde_json::Value) -> RiskDecision {
+            RiskDecision::read_only("fail_tool")
+        }
+        async fn call(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput::error("boom")
+        }
+    }
+
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let h = harness(Opts::default());
+    const SECRET_ASK_JSON: &str = r#"{"command":"set token=SUPER_SECRET_TOKEN_98765 https://api.example.invalid/v1"}"#;
+    const SECRET_DENY_JSON: &str = r#"{"command":"rm /tmp/SUPER_SECRET_TOKEN_98765"}"#;
+    let secret_note = "judge saw SUPER_SECRET_JUDGE_NOTE_43210";
+
+    // 1. read_only + deny + person_allow + person_deny in one session.
+    h.model.push(vec![
+        Step::Calls(vec![("c_ro", "shell", r#"{"command":"echo READ_SECRET_111"}"#)]),
+        Step::Say("ro done"),
+    ]);
+    let t1 = h.turn(None, "read").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t1.refused_calls, t1.failed_calls), (0, 0));
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_deny", "shell", SECRET_DENY_JSON)]),
+        Step::Say("denied"),
+    ]);
+    let t2 = h.turn(Some(&t1.session), "deny").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t2.refused_calls, t2.failed_calls), (1, 0));
+
+    h.approver.decisions.lock().unwrap().push_back(Decision::Allow);
+    h.approver.decisions.lock().unwrap().push_back(Decision::Deny);
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c_allow", "shell", SECRET_ASK_JSON),
+            ("c_pdeny", "shell", SECRET_ASK_JSON),
+        ]),
+        Step::Say("mixed"),
+    ]);
+    let t3 = h.turn(Some(&t1.session), "ask").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t3.refused_calls, t3.failed_calls), (1, 0));
+
+    // 2. yolo in same session.
+    *h.approver.everything.lock().unwrap() = true;
+    h.model.push(vec![
+        Step::Calls(vec![("c_yolo", "shell", SECRET_ASK_JSON)]),
+        Step::Say("yolo done"),
+    ]);
+    let t4 = h.turn(Some(&t1.session), "yolo").with_subscriber(dispatch.clone()).await;
+    assert_eq!((t4.refused_calls, t4.failed_calls), (0, 0));
+    *h.approver.everything.lock().unwrap() = false;
+
+    // 3. unattended refuse, unattended allow, unattended pretend, and read_only_channel.
+    h.model.push(vec![
+        Step::Calls(vec![("c_uref", "shell", SECRET_ASK_JSON)]),
+        Step::Say("refused"),
+    ]);
+    let t5 = h
+        .turn_params(
+            PromptParams {
+                session: None,
+                text: "unattended".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec![], pretend: false }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t5.refused_calls, 1);
+    assert_eq!(t5.failed_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_uallow", "shell", SECRET_ASK_JSON)]),
+        Step::Say("allowed"),
+    ]);
+    let t5b = h
+        .turn_params(
+            PromptParams {
+                session: Some(t5.session.clone()),
+                text: "unattended allow".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec!["shell set *".into()], pretend: false }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t5b.refused_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_upret", "shell", SECRET_ASK_JSON)]),
+        Step::Say("pretended"),
+    ]);
+    let t6 = h
+        .turn_params(
+            PromptParams {
+                session: Some(t5.session.clone()),
+                text: "pretend".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: Some("/tmp".into()),
+                space: None,
+                unattended: Some(Unattended { allow: vec![], pretend: true }),
+                asking: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t6.refused_calls, 0);
+
+    h.model.push(vec![
+        Step::Calls(vec![("c_rochan", "shell", SECRET_ASK_JSON)]),
+        Step::Say("ro channel"),
+    ]);
+    let t7 = h
+        .turn_asking(Some(&t5.session), "ro", CancellationToken::new(), Some(Asking::ReadOnly))
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(t7.refused_calls, 1);
+
+    // 4. auto_judge_allow with probability and sensitive note + failing tool execution.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(Store::open(&dir2.path().join("auto.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let shell2 = FakeTool::new("shell", "Run shell", "ok");
+    let judge = Arc::new(FixedJudge {
+        verdict: Mutex::new(VecDeque::from([JudgeVerdict::Allow {
+            probability: 0.93,
+            note: secret_note.into(),
+        }])),
+    });
+    let agent2 = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store2.clone(),
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell2, Arc::new(FailingTool)],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(AutoApprover),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    })
+    .with_judge(judge);
+    model2.push(vec![
+        Step::Calls(vec![
+            ("c_auto", "shell", SECRET_ASK_JSON),
+            ("c_err", "fail_tool", r#"{"command":"false"}"#),
+        ]),
+        Step::Say("auto ok"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let reply = agent2
+        .run_turn(
+            PromptParams { session: None, text: "auto".into(), ..PromptParams::default() },
+            tx,
+            CancellationToken::new(),
+        )
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Turn { refused_calls: 0, failed_calls: 1, .. }));
+
+    // Verify tool_audit entries for session 1 (newest first).
+    let s1_entries = h.store.audit_entries(Some(&t1.session), 20).unwrap();
+    let s1_summary: Vec<(&str, &str, &str, &str)> = s1_entries
+        .iter()
+        .map(|e| (e.call_id.as_str(), e.risk.as_str(), e.decided_by.as_str(), e.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        s1_summary,
+        vec![
+            ("c_yolo", "ask", "yolo", "ok"),
+            ("c_pdeny", "ask", "person_deny", "denied"),
+            ("c_allow", "ask", "person_allow", "ok"),
+            ("c_deny", "deny", "deny", "denied"),
+            ("c_ro", "read_only", "read_only", "ok"),
+        ]
+    );
+    // Verify session 2 (unattended + read-only channel).
+    let s2_entries = h.store.audit_entries(Some(&t5.session), 20).unwrap();
+    let s2_summary: Vec<(&str, &str, &str)> = s2_entries
+        .iter()
+        .map(|e| (e.call_id.as_str(), e.decided_by.as_str(), e.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        s2_summary,
+        vec![
+            ("c_rochan", "read_only_channel", "refused"),
+            ("c_upret", "unattended_pretend", "ok"),
+            ("c_uallow", "unattended_allow", "ok"),
+            ("c_uref", "unattended_refuse", "refused"),
+        ]
+    );
+    // Verify auto judge entry with probability + failing tool error entry.
+    let auto_entries = store2.audit_entries(None, 10).unwrap();
+    assert_eq!(auto_entries.len(), 2);
+    assert_eq!(auto_entries[0].call_id, "c_err");
+    assert_eq!(auto_entries[0].outcome, "error");
+    assert_eq!(auto_entries[1].call_id, "c_auto");
+    assert_eq!(auto_entries[1].decided_by, "auto_judge_allow");
+    assert_eq!(auto_entries[1].outcome, "ok");
+    assert_eq!(auto_entries[1].judge_prob, Some(0.93));
+    assert_eq!(auto_entries[1].args_sha256.len(), 64);
+    assert!(auto_entries[1].args_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // Regression: raw commands, secrets, and judge notes must NEVER appear in tool_audit or tracing logs.
+    let all_audit_json = serde_json::to_string(&h.store.audit_entries(None, 100).unwrap()).unwrap()
+        + &serde_json::to_string(&auto_entries).unwrap();
+    for needle in ["SUPER_SECRET_TOKEN_98765", "SUPER_SECRET_JUDGE_NOTE_43210", "READ_SECRET_111", "api.example.invalid"] {
+        assert!(!all_audit_json.contains(needle), "secret leaked into tool_audit: {needle}");
+    }
+    let captured_logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for needle in ["SUPER_SECRET_TOKEN_98765", "SUPER_SECRET_JUDGE_NOTE_43210", "READ_SECRET_111", "api.example.invalid"] {
+        assert!(!captured_logs.contains(needle), "secret leaked into tracing logs: {needle}\nlogs:\n{captured_logs}");
+    }
+    assert!(captured_logs.contains("args_sha256="), "expected log-safe hash field in tracing logs:\n{captured_logs}");
+
+    // Verify bounded retention prunes oldest rows beyond max_rows.
+    for i in 0..5 {
+        h.store
+            .record_audit_with_retention(
+                &NewAuditEntry {
+                    session_id: &t1.session,
+                    seq: 100 + i,
+                    call_id: &format!("cap-{i}"),
+                    tool: "shell",
+                    args_sha256: &"a".repeat(64),
+                    risk: "read_only",
+                    decided_by: "read_only",
+                    judge_prob: None,
+                    tainted: false,
+                    outcome: "ok",
+                    duration_ms: 1,
+                },
+                3,
+            )
+            .unwrap();
+    }
+    let retained = h.store.audit_entries(None, 100).unwrap();
+    let retained_ids: Vec<&str> = retained.iter().map(|e| e.call_id.as_str()).collect();
+    assert_eq!(retained_ids, vec!["cap-4", "cap-3", "cap-2"]);
+}
+
+#[tokio::test]
+async fn max_tool_calls_refuses_calls_past_budget_without_running_or_asking() {
+    let mut config = Config::default();
+    config.agent.max_tool_calls = 2;
+    let h = harness(Opts { config, decisions: vec![Decision::Allow], ..Default::default() });
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c1", "omarchy", r#"{"command":"theme current"}"#),
+            ("c2", "find_tools", r#"{"query":"github"}"#),
+            ("c3", "omarchy", r#"{"command":"set nord"}"#),
+        ]),
+        Step::Calls(vec![("c4", "omarchy", r#"{"command":"theme list"}"#)]),
+        Step::Say("Finished with what I had."),
+    ]);
+
+    let turn = h.turn(None, "check and change").await;
+    assert_eq!(turn.stopped, StopReason::Done);
+    assert_eq!(turn.text, "Finished with what I had.");
+    assert_eq!(h.omarchy.calls().len(), 1, "only the first omarchy call should have executed");
+    assert!(h.approver.seen().is_empty(), "budget refusal must happen before asking for approval");
+
+    let reqs = h.model.requests();
+    let results = tool_results(&reqs[2]);
+    assert_eq!(results.len(), 4);
+    assert!(results[2].contains("tool call budget (2)"), "got: {}", results[2]);
+    assert!(results[3].contains("tool call budget (2)"), "got: {}", results[3]);
+}
+
+#[tokio::test]
+async fn max_mutations_counts_only_executed_mutations_and_keeps_read_only_working() {
+    let mut config = Config::default();
+    config.agent.max_mutations = 1;
+    // First `set` is denied by the user (must not consume mutation budget);
+    // second `set` is allowed and executes (consumes the 1 mutation budget);
+    // third `set` is refused by the mutation budget without asking the user;
+    // a read-only call after that still executes cleanly.
+    let h = harness(Opts { config, decisions: vec![Decision::Deny, Decision::Allow], ..Default::default() });
+    h.model.push(vec![
+        Step::Calls(vec![
+            ("c1", "omarchy", r#"{"command":"theme current"}"#),
+            ("c2", "omarchy", r#"{"command":"rm everything"}"#),
+            ("c3", "omarchy", r#"{"command":"set one"}"#),
+            ("c4", "omarchy", r#"{"command":"set two"}"#),
+            ("c5", "omarchy", r#"{"command":"set three"}"#),
+            ("c6", "omarchy", r#"{"command":"theme list"}"#),
+        ]),
+        Step::Say("Done within mutation budget."),
+    ]);
+
+    let turn = h.turn(None, "apply changes").await;
+    assert_eq!(turn.stopped, StopReason::Done);
+    // Executed: c1 (read-only), c4 (mutation #1), c6 (read-only).
+    assert_eq!(h.omarchy.calls().len(), 3);
+    assert_eq!(h.omarchy.calls()[0]["command"], "theme current");
+    assert_eq!(h.omarchy.calls()[1]["command"], "set two");
+    assert_eq!(h.omarchy.calls()[2]["command"], "theme list");
+    // Only c3 and c4 asked the approver; c2 was policy-denied and c5 hit mutation budget before asking.
+    assert_eq!(h.approver.seen().len(), 2);
+
+    let reqs = h.model.requests();
+    let results = tool_results(&reqs[1]);
+    assert!(results[1].contains("Refused:"), "policy Deny must stay a policy refusal: {}", results[1]);
+    assert!(results[2].contains("user denied"), "c3 was user-denied: {}", results[2]);
+    assert_eq!(results[3], "theme is nord");
+    assert!(results[4].contains("mutating action budget (1)"), "c5 hit mutation budget: {}", results[4]);
+    assert_eq!(results[5], "theme is nord", "read-only call still succeeds after mutation budget is reached");
+}
+
+#[tokio::test]
+async fn max_active_secs_excludes_human_approval_wait_time() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::Approval;
+    use omakai_core::Approver;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct SlowApprover {
+        delay: Duration,
+        seen: Mutex<Vec<Approval>>,
+    }
+
+    #[async_trait]
+    impl Approver for SlowApprover {
+        async fn request(&self, approval: Approval) -> Decision {
+            self.seen.lock().unwrap().push(approval);
+            tokio::time::sleep(self.delay).await;
+            Decision::Allow
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let mut config = Config::default();
+    config.agent.max_active_secs = 1;
+    let omarchy = FakeTool::new("omarchy", "Run an Omarchy command.", "switched to nord");
+    // Human waits longer than `max_active_secs` (1s) before clicking Allow.
+    let approver = Arc::new(SlowApprover { delay: Duration::from_millis(1200), seen: Mutex::default() });
+    let agent = Agent::new(AgentDeps {
+        config,
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![omarchy.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]),
+        Step::Say("Theme switched."),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "switch theme".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("waiting on human approval must not trip max_active_secs");
+
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Theme switched.");
+    assert_eq!(approver.seen.lock().unwrap().len(), 1);
+    assert_eq!(omarchy.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn max_active_secs_stops_active_overrun_cleanly_and_keeps_session_usable() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct SlowTool {
+        delay: Duration,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".into(),
+                description: "Takes a while.".into(),
+                parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("slow")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            tokio::time::sleep(self.delay).await;
+            ToolOutput::ok("finished")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let mut config = Config::default();
+    config.agent.max_active_secs = 1;
+    let slow = Arc::new(SlowTool { delay: Duration::from_millis(1150), calls: Mutex::default() });
+    let agent = Agent::new(AgentDeps {
+        config,
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![slow.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Two calls in one step: c1 consumes >1s active time, so c2 must not run and the turn stops cleanly.
+    model.push(vec![
+        Step::Calls(vec![("c1", "slow", r#"{"n":1}"#), ("c2", "slow", r#"{"n":2}"#)]),
+        Step::Say("Still usable."),
+    ]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let collector = tokio::spawn(async move {
+        let mut session = None;
+        while let Some(ev) = rx.recv().await {
+            if let Event::Session { session: s } = ev {
+                session = Some(s);
+            }
+        }
+        session
+    });
+    let err = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "do slow work".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("active time overrun must stop the turn");
+    let session = collector.await.unwrap().expect("session event emitted");
+    assert!(format!("{err:#}").contains("active execution time budget (1s)"), "got: {err:#}");
+    assert_eq!(slow.calls.lock().unwrap().len(), 1, "second call must not execute once active time is exhausted");
+
+    // Stored history ends cleanly with an assistant closing note and every tool call has a result.
+    let history = store.messages(&session, 0).unwrap();
+    assert_eq!(history.last().unwrap().1.role, omakai_core::Role::Assistant);
+    assert!(history.last().unwrap().1.content.contains("active execution time budget"));
+
+    // Follow-up turn on the same session succeeds cleanly.
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(session),
+                text: "continue".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Still usable.");
+}
+
+#[tokio::test]
+async fn repeat_failure_circuit_breaker_trips_respects_args_and_resets_on_success() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedTool {
+        outcomes: Mutex<VecDeque<ToolOutput>>,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl Tool for ScriptedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "flaky".into(),
+                description: "Sometimes fails.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            RiskDecision::read_only(format!("flaky {args}"))
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            self.outcomes.lock().unwrap().pop_front().unwrap_or_else(|| ToolOutput::ok("ok"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let flaky = Arc::new(ScriptedTool {
+        outcomes: Mutex::new(VecDeque::from([
+            // First 2 failures of {a:1,b:2}, then 1 success -> resets counter to 0!
+            ToolOutput::error("err 1"),
+            ToolOutput::error("err 2"),
+            ToolOutput::ok("recovered"),
+            // Next 3 consecutive failures of {a:1,b:2} (including reordered keys {b:2,a:1}) -> trips breaker!
+            ToolOutput::error("err 3"),
+            ToolOutput::error("err 4"),
+            ToolOutput::error("err 5"),
+            // Different args {a:2,b:2} must still run!
+            ToolOutput::ok("other args worked"),
+        ])),
+        calls: Mutex::default(),
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(), // default max_repeat_failures = 3
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![flaky.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    model.push(vec![
+        Step::Calls(vec![
+            ("c1", "flaky", r#"{"a":1,"b":2}"#),
+            ("c2", "flaky", r#"{"b":2,"a":1}"#),
+            ("c3", "flaky", r#"{"a":1,"b":2}"#), // succeeds -> resets consecutive failure count!
+            ("c4", "flaky", r#"{"a":1,"b":2}"#), // fail 1
+            ("c5", "flaky", r#"{"b":2,"a":1}"#), // fail 2 (canonical key matches!)
+            ("c6", "flaky", r#"{"a":1,"b":2}"#), // fail 3
+            ("c7", "flaky", r#"{"b":2,"a":1}"#), // 4th consecutive identical attempt -> short-circuited!
+            ("c8", "flaky", r#"{"a":2,"b":2}"#), // different args -> still runs!
+        ]),
+        Step::Say("Handled blocker."),
+    ]);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "try flaky".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let Reply::Turn { text, stopped, .. } = reply else { panic!("expected Reply::Turn") };
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "Handled blocker.");
+    // c1..=c6 ran (6 times), c7 was short-circuited, c8 ran -> total 7 actual tool executions.
+    assert_eq!(flaky.calls.lock().unwrap().len(), 7);
+
+    let reqs = model.requests();
+    let results = tool_results(&reqs[1]);
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[2], "recovered");
+    assert!(results[6].contains("already failed 3 times in a row"), "got: {}", results[6]);
+    assert_eq!(results[7], "other args worked");
+
+    // Zero disables the repeat-failure circuit breaker.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(Store::open(&dir2.path().join("omakai.db")).unwrap());
+    let model2 = Arc::new(Model::default());
+    let flaky2 = Arc::new(ScriptedTool {
+        outcomes: Mutex::new(VecDeque::from([
+            ToolOutput::error("e1"),
+            ToolOutput::error("e2"),
+            ToolOutput::error("e3"),
+            ToolOutput::error("e4"),
+        ])),
+        calls: Mutex::default(),
+    });
+    let mut cfg = Config::default();
+    cfg.agent.max_repeat_failures = 0;
+    let agent2 = Agent::new(AgentDeps {
+        config: cfg,
+        store: store2,
+        models: Arc::new(Manager { model: Some(model2.clone()), context_tokens: 32768 }),
+        core_tools: vec![flaky2.clone()],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+    model2.push(vec![
+        Step::Calls(vec![
+            ("c1", "flaky", r#"{"a":1}"#),
+            ("c2", "flaky", r#"{"a":1}"#),
+            ("c3", "flaky", r#"{"a":1}"#),
+            ("c4", "flaky", r#"{"a":1}"#),
+        ]),
+        Step::Say("All four ran."),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent2
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "retry freely".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flaky2.calls.lock().unwrap().len(), 4);
 }

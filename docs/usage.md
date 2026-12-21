@@ -20,6 +20,7 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
 | `/new` or `/clear` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
+| `/audit` | recent tool approval decisions (`/audit [session] [--limit N]`) |
 | `/status` | what is running |
 | `/mode ask` / `auto` / `yolo` | choose how changes are approved; see [auto mode](#auto-mode) |
 | `/yolo on` / `/yolo off` | stop or resume asking for approval |
@@ -81,7 +82,11 @@ A question about a web page names its site. There, `s` means always: Omakai work
 ```
 omakai site list            # the sites you allowed with "always"
 omakai site remove <site>   # ask again before each step there
+omakai audit                # recent tool approval decisions (argument hashes only)
+omakai audit <id> --json    # decisions for one session, one JSON object per line
 ```
+
+Every tool decision is recorded locally in Omakai's SQLite `tool_audit` table with the tool name, risk level, who authorized or refused it (`read_only`, `person_allow`, `person_allow_session`, `person_deny`, `yolo`, `auto_judge_allow` with probability, `site_grant`, `session_allow`, `computer_session`, `unattended_allow`, `unattended_refuse`, `read_only_channel`, `deny`, `cancelled`), taint state, outcome, duration, and a SHA-256 hash of the serialized arguments. Raw command bodies, typed text, and secret values are never written to `tool_audit` or daemon approval logs.
 
 Commands that need `sudo` open in a terminal window, where you type the password yourself. You can let Omakai install packages, update the system and restart services as root by itself: see [Commands as root](sudo.md).
 

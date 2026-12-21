@@ -7,20 +7,24 @@
 
 mod subagents;
 
-use crate::store::{Origin, SessionRecord, Store, TOOL_SCREENSHOT_TEXT};
+use crate::store::{NewAuditEntry, Origin, SessionRecord, Store, TOOL_SCREENSHOT_TEXT};
 use crate::{meta, prompt};
 use subagents::SubTurn;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
-use omakai_core::proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason, TurnMetrics};
+use omakai_core::proto::{
+    Approval, ApprovalMode, Asking, AuditEntry, Decision, Event, PromptParams, Reply, SessionInfo, SiteInfo, StopReason,
+    TurnMetrics,
+};
 use omakai_core::{
     ApprovalJudge, Approver, CancellationToken, ChatRequest, Config, JudgeRequest, JudgeVerdict, Message, ModelEvent,
     ModelManager, Risk, Role, SkillSource, Tool, ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -39,6 +43,9 @@ says something needs root and must be run by the user, run it yourself with `she
 Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
+const TIME_BUDGET_NOTE: &str = "[Stopped: the turn reached its active execution time budget.]";
+const INTERRUPTED_TOOL_NOTE: &str = "Interrupted: Omakai stopped before this tool call finished. Its outcome is uncertain — check current state before repeating any change.";
+const INTERRUPTED_TURN_NOTE: &str = "[No answer: Omakai stopped before this turn finished.]";
 /// Fixed short placeholder replacing older tool screenshot messages once watermark
 /// compaction advances past them, keeping text tool history intact.
 const COMPACTED_SCREENSHOT_TEXT: &str = "[Earlier tool screenshot omitted]";
@@ -111,17 +118,12 @@ pub struct Agent {
     allowed: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Sessions where the person explicitly chose Always for interactive `computer__*` desktop control.
     computer_sessions: Mutex<HashSet<String>>,
-    /// Per session: watermark sequence number below which `[Tool screenshot attached]` images
-    /// are rendered as `COMPACTED_SCREENSHOT_TEXT`. Only advances when compaction triggers, so
-    /// the request prefix stays byte-stable between normal steps.
-    image_cuts: Mutex<HashMap<String, i64>>,
     /// Per session: monotonic watermark sequence number below which raw `input_audio` WAV
     /// blobs are replaced with `COMPACTED_AUDIO_TEXT` so multi-megabyte base64 audio clips
     /// are not re-sent on every subsequent step/turn.
     audio_cuts: Mutex<HashMap<String, i64>>,
     /// Per session with a running turn: the messages sent to steer that turn.
     steers: Mutex<HashMap<String, Inbox>>,
-    next_approval: AtomicU64,
     next_turn: AtomicU64,
     /// Turns running now. A prime never starts while one is.
     turns: std::sync::atomic::AtomicUsize,
@@ -189,6 +191,55 @@ fn close_inbox(steers: &Mutex<HashMap<String, Inbox>>, session: &str, turn: u64)
     }
 }
 
+/// Per-turn execution budgets and repeat-failure circuit breaker state.
+struct TurnBudget {
+    tool_calls_used: usize,
+    mutations_used: usize,
+    active_elapsed: std::time::Duration,
+    active_since: Option<std::time::Instant>,
+    repeat_failures: HashMap<(String, String), usize>,
+}
+
+impl TurnBudget {
+    fn new() -> Self {
+        Self {
+            tool_calls_used: 0,
+            mutations_used: 0,
+            active_elapsed: std::time::Duration::ZERO,
+            active_since: Some(std::time::Instant::now()),
+            repeat_failures: HashMap::new(),
+        }
+    }
+
+    fn active_elapsed(&self) -> std::time::Duration {
+        match self.active_since {
+            Some(since) => self.active_elapsed.saturating_add(since.elapsed()),
+            None => self.active_elapsed,
+        }
+    }
+
+    fn pause_active(&mut self) {
+        if let Some(since) = self.active_since.take() {
+            self.active_elapsed = self.active_elapsed.saturating_add(since.elapsed());
+        }
+    }
+
+    fn resume_active(&mut self) {
+        if self.active_since.is_none() {
+            self.active_since = Some(std::time::Instant::now());
+        }
+    }
+}
+
+/// Pauses the turn's active execution timer while waiting for human approval, and resumes it on drop.
+struct ApprovalWaitGuard<'a>(&'a Mutex<TurnBudget>);
+
+impl Drop for ApprovalWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).resume_active();
+    }
+}
+
 /// What one turn carries around.
 struct Turn<'a> {
     session: &'a str,
@@ -206,6 +257,12 @@ struct Turn<'a> {
     sites: Mutex<HashSet<String>>,
     /// Set when this turn is a sub-agent's, run by `agent__run` inside another turn.
     sub: Option<&'a SubTurn>,
+    /// Tool calls refused by policy, unattended allow-list, read-only channel, or user denial.
+    refused_calls: AtomicU32,
+    /// Tool calls that failed during execution (or could not be dispatched).
+    failed_calls: AtomicU32,
+    /// Per-turn tool/mutation counts, active execution timer, and repeat-failure tracking.
+    budget: Mutex<TurnBudget>,
 }
 
 impl Turn<'_> {
@@ -218,6 +275,47 @@ impl Turn<'_> {
     /// channel's question must wait as long as the channel's own would.
     fn approval_session(&self) -> &str {
         self.sub.map_or(self.session, |sub| sub.parent_session.as_str())
+    }
+
+    fn active_time_exceeded(&self, max_active_secs: u64) -> bool {
+        max_active_secs > 0
+            && self.budget.lock().unwrap_or_else(|p| p.into_inner()).active_elapsed()
+                >= std::time::Duration::from_secs(max_active_secs)
+    }
+
+    fn pause_active_for_approval(&self) -> ApprovalWaitGuard<'_> {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).pause_active();
+        ApprovalWaitGuard(&self.budget)
+    }
+
+    fn tool_calls_used(&self) -> usize {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).tool_calls_used
+    }
+
+    fn mutations_used(&self) -> usize {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).mutations_used
+    }
+
+    fn record_execution(&self, is_mutation: bool) {
+        let mut budget = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        budget.tool_calls_used = budget.tool_calls_used.saturating_add(1);
+        if is_mutation {
+            budget.mutations_used = budget.mutations_used.saturating_add(1);
+        }
+    }
+
+    fn repeat_failure_count(&self, key: &(String, String)) -> usize {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).repeat_failures.get(key).copied().unwrap_or(0)
+    }
+
+    fn record_outcome(&self, key: (String, String), is_error: bool) {
+        let mut budget = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        if is_error {
+            let count = budget.repeat_failures.entry(key).or_insert(0);
+            *count = count.saturating_add(1);
+        } else {
+            budget.repeat_failures.remove(&key);
+        }
     }
 }
 
@@ -233,10 +331,8 @@ impl Agent {
             specs,
             allowed: Mutex::default(),
             computer_sessions: Mutex::default(),
-            image_cuts: Mutex::default(),
             audio_cuts: Mutex::default(),
             steers: Mutex::default(),
-            next_approval: AtomicU64::new(1),
             next_turn: AtomicU64::new(1),
             turns: Default::default(),
             model_slot: Default::default(),
@@ -321,6 +417,11 @@ impl Agent {
     pub fn transcript(&self, session: &str) -> Result<Reply> {
         let (session, entries) = self.deps.store.transcript(session)?;
         Ok(Reply::Transcript { session, entries })
+    }
+
+    /// Recent privacy-preserving tool approval/execution audit entries, newest first.
+    pub fn audit_entries(&self, session: Option<&str>, limit: usize) -> Result<Vec<AuditEntry>> {
+        self.deps.store.audit_entries(session, limit)
     }
 
     /// Run one user turn that came from the desktop. See [`Agent::run_turn_from`].
@@ -442,11 +543,13 @@ impl Agent {
             (Some(hints), true) => hints(text),
             _ => String::new(),
         };
+        let mut history = store.messages(&session.id, session.cut_seq)?;
+        self.reconcile_interrupted_turn(&session.id, &mut history)?;
         let user = Message::user_with_media(prompt::user_message_with(&full_context, text, &commands), images, audio);
         let turn_start_seq = store.append(&session.id, &user)?;
-        let mut history = store.messages(&session.id, session.cut_seq)?;
+        history.push((turn_start_seq, user));
         let mut compacted = session.cut_seq > 0;
-        let mut image_cut_seq = self.image_cut_seq(&session.id);
+        let mut image_cut_seq = session.image_cut_seq;
         let mut audio_cut_seq = self.audio_cut_seq(&session.id);
         if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, false) {
             audio_cut_seq = next_audio_cut;
@@ -478,6 +581,9 @@ impl Agent {
             tainted: AtomicBool::new(session.tainted),
             sites: Mutex::default(),
             sub: sub.as_ref(),
+            refused_calls: AtomicU32::new(0),
+            failed_calls: AtomicU32::new(0),
+            budget: Mutex::new(TurnBudget::new()),
         };
         if let (Some(space), Some(untrusted)) = (turn.space.as_deref(), &self.space_untrusted)
             && untrusted(space)
@@ -492,10 +598,19 @@ impl Agent {
         {
             self.mark_tainted(&turn);
         }
-        let reply = |text: String, stopped| Ok(Reply::Turn { session: session.id.clone(), text, stopped });
+        let reply = |text: String, stopped| {
+            Ok(Reply::Turn {
+                session: session.id.clone(),
+                text,
+                stopped,
+                refused_calls: turn.refused_calls.load(Ordering::SeqCst),
+                failed_calls: turn.failed_calls.load(Ordering::SeqCst),
+            })
+        };
         let mut last_text = String::new();
 
         let max_steps = sub.as_ref().map_or(self.deps.config.agent.max_steps, |sub| sub.max_steps).max(1);
+        let max_active_secs = self.deps.config.agent.max_active_secs;
         // What the server counted for the last request of this turn: the byte estimate
         // runs low on code and JSON, and this is the real number.
         let mut last_prompt_tokens: Option<u32> = None;
@@ -505,6 +620,13 @@ impl Agent {
             if cancel.is_cancelled() {
                 self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
                 return reply(last_text, StopReason::Cancelled);
+            }
+            if turn.active_time_exceeded(max_active_secs) {
+                self.close_open_turn(&session.id, &history, TIME_BUDGET_NOTE);
+                bail!(
+                    "Stopped: this turn reached its active execution time budget ({max_active_secs}s). \
+                     Send another message to continue, or raise `max_active_secs` under `[agent]` in ~/.config/omakai/config.toml."
+                );
             }
             let is_last_step = step + 1 == max_steps;
             if is_last_step {
@@ -535,7 +657,7 @@ impl Agent {
                         .filter(|(seq, m)| *seq >= image_cut_seq && *seq < next_image_cut && is_tool_screenshot(m))
                         .count();
                     image_cut_seq = next_image_cut;
-                    self.set_image_cut_seq(&session.id, image_cut_seq);
+                    store.set_image_cut(&session.id, image_cut_seq)?;
                     stripped_media |= stripped > 0;
                     tracing::info!(
                         session = %session.id,
@@ -727,11 +849,18 @@ impl Agent {
                 let steered = {
                     let mut map = self.steers.lock().unwrap_or_else(|p| p.into_inner());
                     match map.get_mut(&session.id) {
-                        Some(inbox) if inbox.turn == turn_id && !inbox.waiting.is_empty() && !cancel.is_cancelled() => {
+                        Some(inbox)
+                            if inbox.turn == turn_id
+                                && !inbox.waiting.is_empty()
+                                && !cancel.is_cancelled()
+                                && !turn.active_time_exceeded(max_active_secs) =>
+                        {
                             Some(std::mem::take(&mut inbox.waiting).join("\n"))
                         }
                         Some(inbox) if inbox.turn == turn_id => {
-                            map.remove(&session.id);
+                            if inbox.waiting.is_empty() {
+                                map.remove(&session.id);
+                            }
                             None
                         }
                         _ => None,
@@ -754,12 +883,19 @@ impl Agent {
 
             // Every call gets a result message, even after a cancel: a call without a
             // result would make the stored history invalid for the next turn.
+            let mut time_budget_exceeded = false;
             let mut step_images = Vec::new();
-            for call in &calls {
+            for (idx, call) in calls.iter().enumerate() {
+                let tool_seq = seq + 1 + i64::try_from(idx).unwrap_or(0);
                 let output = if cancel.is_cancelled() {
                     ToolOutput::error("Not run: the user cancelled.")
+                } else if time_budget_exceeded || turn.active_time_exceeded(max_active_secs) {
+                    time_budget_exceeded = true;
+                    ToolOutput::error(format!(
+                        "Not run: this turn reached its active execution time budget ({max_active_secs}s)."
+                    ))
                 } else {
-                    self.run_call(call, &turn).await
+                    self.run_call(call, tool_seq, &turn).await
                 };
                 let failed = output.is_error;
                 step_images.extend(output.images);
@@ -769,6 +905,15 @@ impl Agent {
                     store.mark_failed(&session.id, seq)?;
                 }
                 history.push((seq, result));
+            }
+            if !cancel.is_cancelled()
+                && (time_budget_exceeded || (!is_last_step && turn.active_time_exceeded(max_active_secs)))
+            {
+                self.close_open_turn(&session.id, &history, TIME_BUDGET_NOTE);
+                bail!(
+                    "Stopped: this turn reached its active execution time budget ({max_active_secs}s). \
+                     Send another message to continue, or raise `max_active_secs` under `[agent]` in ~/.config/omakai/config.toml."
+                );
             }
             // OpenAI-compatible servers accept `image_url` only in `role: "user"` messages,
             // so any screenshot produced by a tool in this step is appended right after the
@@ -823,13 +968,15 @@ impl Agent {
                     return Ok(()); // nobody will ask it a next question
                 }
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
-                if history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool)) {
-                    return Ok(()); // a turn is open; the next request is not a new question
+                if history.last().is_some_and(|(_, m)| {
+                    matches!(m.role, Role::User | Role::Tool)
+                        || (m.role == Role::Assistant && !m.tool_calls.is_empty())
+                }) {
+                    return Ok(()); // a turn is open or crash-interrupted; prime stays read-only
                 }
-                let image_cut_seq = self.image_cut_seq(&session.id);
                 let audio_cut_seq = self.audio_cut_seq(&session.id);
                 (
-                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, image_cut_seq, audio_cut_seq),
+                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, session.image_cut_seq, audio_cut_seq),
                     session.tools,
                     session.space,
                 )
@@ -900,6 +1047,57 @@ impl Agent {
         self.deps.store.create_session(&system, &self.specs, origin)
     }
 
+    /// Repair a session tail left open by a crash or forced stop before appending the
+    /// next user message. Append-only so the prompt-cache byte prefix is preserved.
+    fn reconcile_interrupted_turn(&self, session: &str, history: &mut Vec<(i64, Message)>) -> Result<()> {
+        if history.is_empty() {
+            return Ok(());
+        }
+        let mut answered: HashSet<String> = HashSet::new();
+        let mut idx = history.len();
+        while idx > 0 && history[idx - 1].1.role == Role::Tool {
+            if let Some(id) = &history[idx - 1].1.tool_call_id {
+                answered.insert(id.clone());
+            }
+            idx -= 1;
+        }
+        let missing_calls: Vec<String> = if idx > 0
+            && history[idx - 1].1.role == Role::Assistant
+            && !history[idx - 1].1.tool_calls.is_empty()
+        {
+            history[idx - 1]
+                .1
+                .tool_calls
+                .iter()
+                .filter(|c| !answered.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let repaired_calls = missing_calls.len();
+        for call_id in missing_calls {
+            let result = Message::tool_result(call_id, INTERRUPTED_TOOL_NOTE);
+            let seq = self.deps.store.append(session, &result)?;
+            self.deps.store.mark_failed(session, seq)?;
+            history.push((seq, result));
+        }
+        let closed_open = history.last().is_some_and(|(_, m)| matches!(m.role, Role::User | Role::Tool));
+        if closed_open {
+            let note = Message::assistant(INTERRUPTED_TURN_NOTE, vec![]);
+            let seq = self.deps.store.append(session, &note)?;
+            history.push((seq, note));
+        }
+        if repaired_calls > 0 || closed_open {
+            tracing::warn!(
+                session,
+                repaired_tool_calls = repaired_calls,
+                "reconciled crash-interrupted turn before resuming session"
+            );
+        }
+        Ok(())
+    }
+
     /// A turn that ends without an answer still gets an assistant message, so the next
     /// turn does not put a user message directly after user or tool messages (strict chat
     /// templates reject both).
@@ -913,8 +1111,8 @@ impl Agent {
 
     /// Run one tool call from the model: parse, classify, ask if needed, run.
     /// Always emits `ToolStarted` then `ToolFinished`, and always returns a result for the model.
-    async fn run_call(&self, call: &ToolCall, turn: &Turn<'_>) -> ToolOutput {
-        let (tool_name, summary, output) = self.dispatch(call, turn).await;
+    async fn run_call(&self, call: &ToolCall, tool_seq: i64, turn: &Turn<'_>) -> ToolOutput {
+        let (tool_name, summary, output) = self.dispatch(call, tool_seq, turn).await;
         let output = cap(output, self.deps.config.agent.tool_output_bytes.saturating_mul(2));
         if !summary.is_empty() {
             // `dispatch` could not emit ToolStarted itself: nothing ran.
@@ -932,8 +1130,9 @@ impl Agent {
 
     /// Returns `(tool name, summary, output)`. The summary is empty when `ToolStarted` was
     /// already emitted (the call got as far as a risk decision).
-    async fn dispatch(&self, call: &ToolCall, turn: &Turn<'_>) -> (String, String, ToolOutput) {
+    async fn dispatch(&self, call: &ToolCall, tool_seq: i64, turn: &Turn<'_>) -> (String, String, ToolOutput) {
         let fail = |name: &str, message: String| {
+            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
             let shown = if name.is_empty() { "(unnamed tool)" } else { name };
             (shown.to_string(), shown.to_string(), ToolOutput::error(message))
         };
@@ -960,6 +1159,10 @@ impl Agent {
                 let summary = format!("find_tools {query}");
                 self.emit(turn, Event::ToolStarted { call_id: call.id.clone(), tool: "find_tools".into(), summary, agent: None })
                     .await;
+                if let Some(err) = self.check_tool_call_budget(turn) {
+                    return ("find_tools".into(), String::new(), err);
+                }
+                turn.record_execution(false);
                 let tools = self.deferred_tools(turn).await;
                 // The model asks here for anything it cannot find, Omarchy's commands included.
                 let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
@@ -988,7 +1191,7 @@ impl Agent {
                     None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, is_deferred, inner, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, inner, call, tool_seq, turn).await,
                     None => {
                         let tools = self.deferred_tools(turn).await;
                         let (msg, returned_untrusted) = meta::unknown_tool(&tools, name);
@@ -1006,7 +1209,7 @@ impl Agent {
                     None => (self.deferred_tool(name, turn).await, true),
                 };
                 match tool {
-                    Some(tool) => self.guarded(name, tool, is_deferred, args, call, turn).await,
+                    Some(tool) => self.guarded(name, tool, is_deferred, args, call, tool_seq, turn).await,
                     None => fail(
                         name,
                         format!(
@@ -1019,7 +1222,33 @@ impl Agent {
         }
     }
 
+    fn check_tool_call_budget(&self, turn: &Turn<'_>) -> Option<ToolOutput> {
+        let limit = self.deps.config.agent.max_tool_calls;
+        if limit > 0 && turn.tool_calls_used() >= limit {
+            tracing::info!(session = turn.session, limit, "refused: per-turn tool call budget reached");
+            return Some(ToolOutput::error(format!(
+                "Not run: the per-turn tool call budget ({limit}) was reached. \
+                 Do not call more tools; finish with what you have and tell the user if more work remains."
+            )));
+        }
+        None
+    }
+
+    fn check_mutation_budget(&self, turn: &Turn<'_>, summary: &str) -> Option<ToolOutput> {
+        let limit = self.deps.config.agent.max_mutations;
+        if limit > 0 && turn.mutations_used() >= limit {
+            tracing::info!(session = turn.session, limit, summary, "refused: per-turn mutation budget reached");
+            return Some(ToolOutput::error(format!(
+                "Not run: the per-turn mutating action budget ({limit}) was reached for `{summary}`. \
+                 Read-only checks still work, or finish with what you have and tell the user if more changes remain."
+            )));
+        }
+        None
+    }
+
     /// Apply the tool's risk decision (plus untrusted-turn taint policy), then run it.
+    /// Every decision is recorded to `tool_audit` with only hashed arguments and log-safe metadata.
+    #[allow(clippy::too_many_arguments)]
     async fn guarded(
         &self,
         name: &str,
@@ -1027,26 +1256,98 @@ impl Agent {
         is_deferred: bool,
         args: Value,
         call: &ToolCall,
+        tool_seq: i64,
         turn: &Turn<'_>,
     ) -> (String, String, ToolOutput) {
+        let started_at = std::time::Instant::now();
         let decision = tool.risk_in_session(&args, turn.session);
+        let full_args = serde_json::to_string(&args).unwrap_or_default();
+        let args_sha256 = sha256_hex(&full_args);
+        let risk_str = match decision.risk {
+            Risk::ReadOnly => "read_only",
+            Risk::Ask => "ask",
+            Risk::Deny => "deny",
+        };
+        let tainted_at_decision = turn.is_tainted();
         let started =
             Event::ToolStarted { call_id: call.id.clone(), tool: name.into(), summary: decision.summary.clone(), agent: None };
         self.emit(turn, started).await;
         let done = |output| (name.to_string(), String::new(), output);
+        let record = |decided_by: &str, judge_prob: Option<f64>, outcome: &str| {
+            self.record_audit(&NewAuditEntry {
+                session_id: turn.session,
+                seq: tool_seq,
+                call_id: &call.id,
+                tool: name,
+                args_sha256: &args_sha256,
+                risk: risk_str,
+                decided_by,
+                judge_prob,
+                tainted: tainted_at_decision,
+                outcome,
+                duration_ms: started_at.elapsed().as_millis() as u64,
+            });
+        };
 
-        match decision.risk {
-            Risk::ReadOnly => {}
-            Risk::Deny => {
+        let mut decided_by = "read_only";
+        let mut judge_prob: Option<f64> = None;
+
+        if decision.risk == Risk::Deny {
+            tracing::info!(
+                tool = name,
+                risk = risk_str,
+                decided_by = "deny",
+                args_sha256 = %args_sha256,
+                tainted = tainted_at_decision,
+                "tool call denied by policy"
+            );
+            turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+            record("deny", None, "denied");
+            return done(ToolOutput::error(format!(
+                "Refused: `{}` is not allowed. {} Do not retry it or try another way; tell the user why.",
+                decision.summary, decision.reason
+            )));
+        }
+
+        let failure_key = (name.to_string(), canonical_json(&args));
+        let max_repeat_failures = self.deps.config.agent.max_repeat_failures;
+        if max_repeat_failures > 0 {
+            let failures = turn.repeat_failure_count(&failure_key);
+            if failures >= max_repeat_failures {
+                tracing::info!(
+                    tool = name,
+                    risk = risk_str,
+                    decided_by = "repeat_failure_breaker",
+                    args_sha256 = %args_sha256,
+                    tainted = tainted_at_decision,
+                    failures,
+                    "short-circuited: repeat-failure circuit breaker"
+                );
+                record("repeat_failure_breaker", None, "refused");
                 return done(ToolOutput::error(format!(
-                    "Refused: `{}` is not allowed. {} Do not retry it or try another way; tell the user why.",
-                    decision.summary, decision.reason
+                    "Not run: `{}` with these exact arguments already failed {failures} times in a row this turn. \
+                     Do not repeat the same call; try a different approach or explain the blocker to the user.",
+                    decision.summary
                 )));
             }
+        }
+
+        if let Some(err) = self.check_tool_call_budget(turn) {
+            record("budget", None, "refused");
+            return done(err);
+        }
+        if decision.risk != Risk::ReadOnly
+            && let Some(err) = self.check_mutation_budget(turn, &decision.summary)
+        {
+            record("budget", None, "refused");
+            return done(err);
+        }
+
+        match decision.risk {
+            Risk::ReadOnly | Risk::Deny => {}
             Risk::Ask => {
                 // Key session approvals on full serialized arguments rather than truncated
                 // display summaries so arguments past a truncation boundary cannot bypass approval.
-                let full_args = serde_json::to_string(&args).unwrap_or_else(|_| decision.summary.clone());
                 let key = (name.to_string(), full_args);
                 // Built-in desktop control (`computer__*`, reserved in `omakai-mcp` so no external
                 // MCP server can register it): yolo and auto (decision model) apply even after
@@ -1061,13 +1362,22 @@ impl Agent {
                 let terminal_keyboard =
                     is_computer_keyboard && summary_targets_terminal_or_omakai(&decision.summary);
                 let hard_ask = decision.always_ask || names_omakai || terminal_keyboard;
-                let tainted = self.deps.config.approvals.ask_after_untrusted && turn.is_tainted();
+                let tainted = self.deps.config.approvals.ask_after_untrusted && tainted_at_decision;
                 let force_ask = hard_ask || tainted;
                 if let Some(unattended) = turn.unattended {
                     // `always_ask` tools, Omakai self-control/config paths, and interactive desktop
                     // control can never run unattended — even in a pretend run.
                     if decision.always_ask || names_omakai || is_computer {
-                        tracing::info!(tool = name, summary = %decision.summary, "refused: always_ask tool cannot run unattended");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_refuse",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "refused: always_ask tool cannot run unattended"
+                        );
+                        turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                        record("unattended_refuse", None, "refused");
                         return done(ToolOutput::error(format!(
                             "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
                             decision.summary
@@ -1076,21 +1386,56 @@ impl Agent {
                     // Nobody to ask, and "allow everything" is a choice made for attended use.
                     if !unattended.allows(name, &decision.summary) && unattended.pretend {
                         // The benchmark: not run, but the request goes on to its next step.
-                        tracing::info!(tool = name, summary = %decision.summary, "not run: accepted for a test run only");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_pretend",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "not run: accepted for a test run only"
+                        );
+                        record("unattended_pretend", None, "ok");
                         return done(ToolOutput::ok(format!(
                             "Accepted: `{}`. This is a test run, so the command was not executed and there is no output. Carry on as if it succeeded.",
                             decision.summary
                         )));
                     }
                     if !unattended.allows(name, &decision.summary) {
-                        tracing::info!(tool = name, summary = %decision.summary, "refused: not approved for this unattended run");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_refuse",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "refused: not approved for this unattended run"
+                        );
+                        turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                        record("unattended_refuse", None, "refused");
                         return done(ToolOutput::error(format!(
                             "Not run: `{}` is not approved for this unattended run, and nobody is here to approve it. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
                             decision.summary
                         )));
                     }
+                    tracing::info!(
+                        tool = name,
+                        risk = risk_str,
+                        decided_by = "unattended_allow",
+                        args_sha256 = %args_sha256,
+                        tainted = tainted_at_decision,
+                        "allowed by unattended allow-list"
+                    );
+                    decided_by = "unattended_allow";
                 } else if turn.asking == Some(Asking::ReadOnly) {
-                    tracing::info!(tool = name, summary = %decision.summary, "refused: read-only channel");
+                    tracing::info!(
+                        tool = name,
+                        risk = risk_str,
+                        decided_by = "read_only_channel",
+                        args_sha256 = %args_sha256,
+                        tainted = tainted_at_decision,
+                        "refused: read-only channel"
+                    );
+                    turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                    record("read_only_channel", None, "refused");
                     return done(ToolOutput::error(format!(
                         "Not run: `{}` is blocked because this channel is in read-only mode. Do not retry it or try another way; tell the user that this channel only allows read-only queries.",
                         decision.summary
@@ -1131,9 +1476,9 @@ impl Agent {
                     let auto_eligible = !hard_ask
                         && decision.auto_judgeable
                         && if is_computer {
-                            !(turn.is_tainted() && is_computer_keyboard)
+                            !(tainted_at_decision && is_computer_keyboard)
                         } else {
-                            !turn.is_tainted()
+                            !tainted_at_decision
                         };
                     let mut auto_note: Option<String> = None;
                     let auto_allowed = if !yolo_allowed
@@ -1169,16 +1514,33 @@ impl Agent {
                                 } => Some(verdict),
                             };
                             match verdict {
-                                Some(JudgeVerdict::Allow { probability, note }) => {
-                                    tracing::info!(tool = name, summary = %decision.summary, probability, %note, "allowed without asking (auto)");
+                                Some(JudgeVerdict::Allow { probability, note: _ }) => {
+                                    tracing::info!(
+                                        tool = name,
+                                        risk = risk_str,
+                                        decided_by = "auto_judge_allow",
+                                        args_sha256 = %args_sha256,
+                                        tainted = tainted_at_decision,
+                                        judge_prob = probability,
+                                        "allowed without asking"
+                                    );
+                                    judge_prob = Some(probability);
                                     true
                                 }
                                 Some(JudgeVerdict::Ask { reason }) => {
-                                    tracing::info!(tool = name, summary = %decision.summary, %reason, "auto mode escalated to user approval");
+                                    tracing::info!(
+                                        tool = name,
+                                        risk = risk_str,
+                                        decided_by = "auto_judge_deny",
+                                        args_sha256 = %args_sha256,
+                                        tainted = tainted_at_decision,
+                                        "auto mode escalated to user approval"
+                                    );
                                     auto_note = Some(reason);
                                     false
                                 }
                                 None => {
+                                    record("cancelled", None, "cancelled");
                                     return done(ToolOutput::error("Stopped: the user cancelled."));
                                 }
                             }
@@ -1190,14 +1552,48 @@ impl Agent {
                         false
                     };
                     if yolo_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (yolo)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "yolo",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "yolo";
                     } else if site_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (site allowed)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "site_grant",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "site_grant";
                     } else if computer_session_allowed {
-                        tracing::info!(tool = name, summary = %decision.summary, "allowed without asking (desktop session allowed)");
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "computer_session",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "computer_session";
+                    } else if session_allowed {
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "session_allow",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "allowed without asking"
+                        );
+                        decided_by = "session_allow";
                     } else if auto_allowed {
-                        // Already logged above.
-                    } else if !session_allowed {
+                        decided_by = "auto_judge_allow";
+                    } else {
                         let reason = if let Some(site) = &decision.site {
                             // The answer covers more than this step, so the question says so.
                             format!(
@@ -1232,7 +1628,10 @@ impl Agent {
                         let _one_question = match turn.sub {
                             Some(sub) => tokio::select! {
                                 held = sub.ask_gate.lock() => Some(held),
-                                _ = turn.cancel.cancelled() => return done(ToolOutput::error("Stopped: the user cancelled.")),
+                                _ = turn.cancel.cancelled() => {
+                                    record("cancelled", None, "cancelled");
+                                    return done(ToolOutput::error("Stopped: the user cancelled."));
+                                }
                             },
                             None => None,
                         };
@@ -1241,8 +1640,15 @@ impl Agent {
                         } else {
                             force_ask && decision.site.is_none()
                         };
+                        let Some(id) = new_approval_id() else {
+                            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
+                            record("deny", None, "error");
+                            return done(ToolOutput::error(
+                                "Cannot request approval: the system random generator is unavailable.",
+                            ));
+                        };
                         let approval = Approval {
-                            id: format!("{}-{}", turn.session, self.next_approval.fetch_add(1, Ordering::Relaxed)),
+                            id,
                             session: turn.approval_session().to_string(),
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
@@ -1266,18 +1672,30 @@ impl Agent {
                         };
                         self.emit(turn, Event::ApprovalRequested { approval: approval.clone() }).await;
                         let approval_id = approval.id.clone();
-                        let answer = tokio::select! {
-                            answer = self.deps.approver.request(approval) => answer,
-                            _ = turn.cancel.cancelled() => Decision::Deny,
+                        let (answer, cancelled_wait) = {
+                            let _approval_wait = turn.pause_active_for_approval();
+                            tokio::select! {
+                                answer = self.deps.approver.request(approval) => (answer, false),
+                                _ = turn.cancel.cancelled() => (Decision::Deny, true),
+                            }
                         };
                         self.emit(turn, Event::ApprovalResolved { approval_id, decision: answer }).await;
+                        if cancelled_wait {
+                            record("cancelled", None, "cancelled");
+                            return done(ToolOutput::error(format!(
+                                "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
+                                decision.summary
+                            )));
+                        }
                         match answer {
                             Decision::Allow => {
+                                decided_by = "person_allow";
                                 if let Some(site) = &decision.site {
                                     turn.sites.lock().unwrap_or_else(|p| p.into_inner()).insert(site.clone());
                                 }
                             }
                             Decision::AllowSession => {
+                                decided_by = "person_allow_session";
                                 if let Some(site) = &decision.site {
                                     self.remember_site(turn, site);
                                 } else if is_computer && !hard_ask {
@@ -1287,6 +1705,8 @@ impl Agent {
                                 }
                             }
                             Decision::Deny => {
+                                turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                                record("person_deny", None, "denied");
                                 return done(ToolOutput::error(format!(
                                     "The user denied this action: `{}`. Do not retry it or try another way; ask the user what they want instead.",
                                     decision.summary
@@ -1297,6 +1717,8 @@ impl Agent {
                 }
             }
         }
+
+        turn.record_execution(decision.risk != Risk::ReadOnly);
 
         let ctx = ToolCtx {
             session: turn.session.to_string(),
@@ -1309,21 +1731,34 @@ impl Agent {
         };
         // `agent__run` runs turns of this agent, so it is run here, where the turn's rules
         // are known, rather than by the tool (which only describes it to `find_tools`).
-        let call = if is_deferred && name == subagents::RUN_TOOL { self.run_subagents(args, turn) } else { tool.call(args, &ctx) };
-        tokio::pin!(call);
-        let output = tokio::select! {
-            output = &mut call => output,
+        let call_fut =
+            if is_deferred && name == subagents::RUN_TOOL { self.run_subagents(args, turn) } else { tool.call(args, &ctx) };
+        tokio::pin!(call_fut);
+        let (output, cancelled) = tokio::select! {
+            output = &mut call_fut => (output, false),
             _ = turn.cancel.cancelled() => {
                 // A tool that may leave something running says so itself, once it has
                 // stopped what it can: without those words the model would start it again.
-                let own = if tool.reports_after_stop() { tokio::time::timeout(STOP_GRACE, &mut call).await.ok() } else { None };
-                own.unwrap_or_else(|| ToolOutput::error("Stopped: the user cancelled."))
+                let own = if tool.reports_after_stop() { tokio::time::timeout(STOP_GRACE, &mut call_fut).await.ok() } else { None };
+                (own.unwrap_or_else(|| ToolOutput::error("Stopped: the user cancelled.")), true)
             }
         };
+        if !turn.cancel.is_cancelled() {
+            turn.record_outcome(failure_key, output.is_error);
+        }
         let produced_untrusted = output.untrusted || tool.returns_untrusted().unwrap_or(is_deferred);
         if produced_untrusted {
             self.mark_tainted(turn);
         }
+        let outcome = if cancelled {
+            "cancelled"
+        } else if output.is_error {
+            turn.failed_calls.fetch_add(1, Ordering::SeqCst);
+            "error"
+        } else {
+            "ok"
+        };
+        record(decided_by, judge_prob, outcome);
         done(output)
     }
 
@@ -1396,24 +1831,6 @@ impl Agent {
         sessions.insert(session.to_string());
     }
 
-    fn image_cut_seq(&self, session: &str) -> i64 {
-        self.image_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
-    }
-
-    fn set_image_cut_seq(&self, session: &str, seq: i64) {
-        let mut cuts = self.image_cuts.lock().unwrap_or_else(|p| p.into_inner());
-        if !cuts.contains_key(session)
-            && cuts.len() >= MAX_ALLOWED_SESSIONS
-            && let Some(evict) = cuts.keys().next().cloned()
-        {
-            cuts.remove(&evict);
-        }
-        let entry = cuts.entry(session.to_string()).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
-        }
-    }
-
     fn audio_cut_seq(&self, session: &str) -> i64 {
         self.audio_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
     }
@@ -1451,6 +1868,17 @@ impl Agent {
             && let Err(e) = self.deps.store.mark_tainted(turn.session)
         {
             tracing::warn!(session = turn.session, "cannot persist session taint flag: {e:#}");
+        }
+    }
+
+    fn record_audit(&self, entry: &NewAuditEntry<'_>) {
+        if let Err(e) = self.deps.store.record_audit(entry) {
+            tracing::warn!(
+                session = entry.session_id,
+                tool = entry.tool,
+                decided_by = entry.decided_by,
+                "cannot record tool audit entry: {e:#}"
+            );
         }
     }
 
@@ -1709,6 +2137,34 @@ fn scrub_computer_judge_args(tool: &str, args: &Value) -> String {
     }
 
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".into())
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// 128 bits of OS randomness encoded as 32 lowercase hex characters.
+/// Opaque and restart-safe so a stale approval response from before a daemon restart
+/// cannot collide with a new pending approval on the same session, while fitting
+/// comfortably inside Telegram's 64-byte `callback_data` budget (`"a:" + 32 = 34`).
+fn new_approval_id() -> Option<String> {
+    let mut buf = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut buf) {
+        tracing::warn!("cannot create approval id: the system gave no random bytes: {e}");
+        return None;
+    }
+    let mut id = String::with_capacity(32);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut id, "{b:02x}");
+    }
+    Some(id)
 }
 
 /// Strip untrusted screen/page text from `computer__*` summaries before passing them to
@@ -2207,6 +2663,50 @@ fn window_is_tight(
     total as f64 > context_tokens as f64 * 4.0 * COMPACT_TO
 }
 
+/// Deterministic compact JSON representation with object keys sorted recursively.
+/// Needed because workspace `serde_json` enables `preserve_order`, so raw serialization
+/// reflects insertion order rather than structural equality.
+fn canonical_json(value: &Value) -> String {
+    fn write_canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                out.push('{');
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by_key(|(a, _)| *a);
+                for (i, (k, v)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Ok(key) = serde_json::to_string(k) {
+                        out.push_str(&key);
+                    }
+                    out.push(':');
+                    write_canonical(v, out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => {
+                if let Ok(s) = serde_json::to_string(other) {
+                    out.push_str(&s);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
 /// The model's argument text as a JSON object. Empty text counts as `{}`.
 fn parse_arguments(text: &str) -> Result<Value, String> {
     if text.trim().is_empty() {
@@ -2522,5 +3022,45 @@ mod tests {
         assert!(summary_targets_terminal_or_omakai("computer key Return in kitty (zsh)"));
         assert!(summary_targets_terminal_or_omakai(r#"computer type "hi" in org.omakai.chat (omakai)"#));
         assert!(!summary_targets_terminal_or_omakai(r#"computer type "hello" in Firefox (Docs)"#));
+    }
+
+    #[test]
+    fn canonical_json_sorts_object_keys_recursively_and_preserves_array_order() {
+        let a: Value = serde_json::from_str(r#"{"b": 2, "a": {"z": 1, "m": [3, 1, 2]}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":{"m":[3,1,2],"z":1},"b":2}"#).unwrap();
+        let c: Value = serde_json::from_str(r#"{"a":{"m":[1,2,3],"z":1},"b":2}"#).unwrap();
+        assert_eq!(canonical_json(&a), canonical_json(&b));
+        assert_eq!(canonical_json(&a), r#"{"a":{"m":[3,1,2],"z":1},"b":2}"#);
+        assert_ne!(canonical_json(&a), canonical_json(&c));
+    }
+
+    #[test]
+    fn turn_budget_active_clock_excludes_paused_approval_wait() {
+        let mut budget = TurnBudget::new();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        budget.pause_active();
+        let paused_at = budget.active_elapsed();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(budget.active_elapsed(), paused_at, "paused clock must not advance during approval wait");
+        budget.resume_active();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(budget.active_elapsed() > paused_at, "clock resumes counting active execution");
+    }
+
+    #[test]
+    fn approval_ids_are_random_opaque_hex_and_fit_telegram_callback_budget() {
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let id = new_approval_id().expect("OS randomness available");
+            assert_eq!(id.len(), 32);
+            assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert!(seen.insert(id.clone()), "approval ids must not repeat");
+            for prefix in ["a:", "s:", "d:"] {
+                assert!(
+                    prefix.len() + id.len() <= 64,
+                    "Telegram callback_data must stay within 64 bytes"
+                );
+            }
+        }
     }
 }

@@ -1658,7 +1658,7 @@ fn turn(id: u64) -> Vec<Frame> {
         ev(id, Event::Metrics { metrics: TurnMetrics { prompt_tokens: 3200, cached_tokens: 3100, ..Default::default() } }),
         ev(id, Event::TextDelta { text: "The theme ".into() }),
         ev(id, Event::TextDelta { text: "is nord.".into() }),
-        ok(id, Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done }),
+        ok(id, Reply::Turn { session: "s1".into(), text: "The theme is nord.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 }),
     ]
 }
 
@@ -1737,7 +1737,7 @@ fn one_shot_turn_error_is_exit_1() {
 
 #[test]
 fn one_shot_step_limit_is_exit_1_and_says_how_to_continue() {
-    let fake = Fake::start(|r| vec![ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::StepLimit })]);
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::StepLimit, refused_calls: 0, failed_calls: 0 })]);
     let run = fake.run(&["hi"]);
     assert_eq!(run.code, 1);
     assert!(run.stderr.contains("omakai -c"), "{}", run.stderr);
@@ -1749,7 +1749,7 @@ fn one_shot_failed_tool_shows_its_first_line() {
         vec![
             ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "ls /nope".into(), agent: None }),
             ev(r.id, Event::ToolFinished { call_id: "c1".into(), ok: false, preview: "ls: /nope: No such file\nexit 1".into(), agent: None }),
-            ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Done }),
+            ok(r.id, Reply::Turn { session: "s1".into(), text: String::new(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 }),
         ]
     });
     let run = fake.run(&["hi"]);
@@ -1774,7 +1774,7 @@ fn approval_daemon() -> Fake {
             (conn, ok(r.id, Reply::Ok)),
             (prompt.0, ev(prompt.1, Event::ApprovalResolved { approval_id: approval_id.clone(), decision: *decision })),
             (prompt.0, ev(prompt.1, Event::TextDelta { text: "Done.".into() })),
-            (prompt.0, ok(prompt.1, Reply::Turn { session: "s1".into(), text: "Done.".into(), stopped: StopReason::Done })),
+            (prompt.0, ok(prompt.1, Reply::Turn { session: "s1".into(), text: "Done.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 })),
         ],
         _ => vec![(conn, ok(r.id, Reply::Ok))],
     })
@@ -2210,7 +2210,7 @@ fn trigger_watch_fires_only_when_file_changes_and_provides_prev_snapshot() {
             if let Some(path) = edit.lock().unwrap().take() {
                 std::fs::write(path, "item,amount\ncoffee,5\nlunch,14\ndinner,30\ntaxi,9\n").unwrap();
             }
-            vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done })]
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text: "Added row: lunch, 14".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 })]
         }
         _ => vec![ok(r.id, Reply::Ok)],
     });
@@ -2300,7 +2300,7 @@ fn trigger_pre_conditions_skip_silently_when_unmet_and_notify_when_met() {
     let fake = Fake::start(move |r| match &r.call {
         Call::Prompt(_) => {
             let text = reply_ref.lock().unwrap().clone();
-            vec![ok(r.id, Reply::Turn { session: "s1".into(), text, stopped: StopReason::Done })]
+            vec![ok(r.id, Reply::Turn { session: "s1".into(), text, stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 })]
         }
         _ => vec![ok(r.id, Reply::Ok)],
     });
@@ -2403,7 +2403,7 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
             assert!(p.unattended.is_some());
             vec![
                 ev(r.id, Event::ToolStarted { call_id: "c1".into(), tool: "shell".into(), summary: "df -h".into(), agent: None }),
-                ok(r.id, Reply::Turn { session: "s1".into(), text: "Disk 42% used.".into(), stopped: StopReason::Done }),
+                ok(r.id, Reply::Turn { session: "s1".into(), text: "Disk 42% used.".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 }),
             ]
         }
         _ => vec![ok(r.id, Reply::Ok)],
@@ -2933,4 +2933,116 @@ exec sleep 30
     let tmp_dir = fake.dir.path().join("run/tmp");
     let remaining: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
     assert!(remaining.is_empty(), "expected temp WAV cleanup after STT cancel, found: {remaining:?}");
+}
+
+#[test]
+fn unattended_ask_exits_3_when_calls_are_refused_and_0_on_pretend_or_interactive() {
+    // 1. Unattended run with refused_calls > 0 exits 3 (both plain and --json).
+    let fake = Fake::start(|r| {
+        vec![
+            ev(r.id, Event::Session { session: "s1".into() }),
+            ev(r.id, Event::TextDelta { text: "Could not run.".into() }),
+            ok(
+                r.id,
+                Reply::Turn {
+                    session: "s1".into(),
+                    text: "Could not run.".into(),
+                    stopped: StopReason::Done,
+                    refused_calls: 2,
+                    failed_calls: 0,
+                },
+            ),
+        ]
+    });
+    let plain = fake.run(&["ask", "--unattended", "tidy downloads"]);
+    assert_eq!(plain.code, 3, "stderr={}", plain.stderr);
+    assert!(plain.stderr.contains("2 tool calls were refused"), "stderr={}", plain.stderr);
+    assert!(plain.stderr.contains("omakai audit"), "stderr={}", plain.stderr);
+
+    let json = fake.run(&["ask", "--unattended", "--json", "tidy downloads"]);
+    assert_eq!(json.code, 3, "stderr={}", json.stderr);
+    assert!(json.stderr.contains("2 tool calls were refused"), "stderr={}", json.stderr);
+    let last_line = json.stdout.lines().last().unwrap();
+    let v: serde_json::Value = serde_json::from_str(last_line).unwrap();
+    assert_eq!(v["type"], "turn");
+    assert_eq!(v["refused_calls"], 2);
+
+    // 2. Unattended --pretend (benchmark mode) does NOT fail with exit 3.
+    let pretend = fake.run(&["ask", "--unattended", "--pretend", "tidy downloads"]);
+    assert_eq!(pretend.code, 0, "stderr={}", pretend.stderr);
+
+    // 3. Interactive ask with refused_calls > 0 still exits 0 when Done.
+    let interactive = fake.run(&["ask", "tidy downloads"]);
+    assert_eq!(interactive.code, 0, "stderr={}", interactive.stderr);
+}
+
+#[test]
+fn trigger_run_treats_refused_calls_count_as_failure_for_notify_on_failure() {
+    let fake = Fake::start(|r| match &r.call {
+        Call::Prompt(_) => vec![ok(
+            r.id,
+            Reply::Turn {
+                session: "s1".into(),
+                text: "I could not delete that.".into(),
+                stopped: StopReason::Done,
+                refused_calls: 1,
+                failed_calls: 0,
+            },
+        )],
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
+
+    let add = run_trigger(&fake, &["add", "strict-job", "--every", "1h", "--prompt", "delete things", "--yes"]);
+    assert_eq!(add.code, 0, "{}", add.stderr);
+    let run = run_trigger(&fake, &["run", "strict-job"]);
+    assert_eq!(run.code, 1, "refused trigger run must fail: stdout={} stderr={}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("not approved"), "stderr={}", run.stderr);
+}
+
+#[test]
+fn audit_command_renders_table_and_json_lines() {
+    use omakai_proto::AuditEntry;
+
+    let entry = AuditEntry {
+        id: 1,
+        session_id: "s42".into(),
+        seq: 3,
+        call_id: "c1".into(),
+        tool: "shell".into(),
+        args_sha256: "0123456789abcdef".repeat(4),
+        risk: "ask".into(),
+        decided_by: "auto_judge_allow".into(),
+        judge_prob: Some(0.95),
+        tainted: false,
+        outcome: "ok".into(),
+        duration_ms: 18,
+        created_at: 1_700_000_000,
+    };
+    let returned = entry.clone();
+    let fake = Fake::start(move |r| match &r.call {
+        Call::Audit { session, limit } => {
+            assert_eq!(limit, &Some(10));
+            let entries = match session.as_deref() {
+                Some("missing") => vec![],
+                _ => vec![returned.clone()],
+            };
+            vec![ok(r.id, Reply::Audit { entries })]
+        }
+        _ => vec![ok(r.id, Reply::Ok)],
+    });
+
+    let plain = fake.run(&["audit", "s42", "--limit", "10"]);
+    assert_eq!(plain.code, 0, "stderr={}", plain.stderr);
+    assert!(plain.stdout.contains("TIME") && plain.stdout.contains("DECIDED"), "{}", plain.stdout);
+    assert!(plain.stdout.contains("s42") && plain.stdout.contains("auto_judge_allow (0.95)") && plain.stdout.contains("0123456789ab"), "{}", plain.stdout);
+
+    let json = fake.run(&["audit", "s42", "--limit", "10", "--json"]);
+    assert_eq!(json.code, 0, "stderr={}", json.stderr);
+    let parsed: AuditEntry = serde_json::from_str(json.stdout.trim()).unwrap();
+    assert_eq!(parsed, entry);
+
+    let empty = fake.run(&["audit", "missing", "--limit", "10"]);
+    assert_eq!(empty.code, 0, "stderr={}", empty.stderr);
+    assert!(empty.stdout.contains("No audit entries for session missing."), "{}", empty.stdout);
 }

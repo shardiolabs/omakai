@@ -30,6 +30,14 @@ pub struct Config {
 pub struct AgentConfig {
     /// Model calls allowed in one user turn before the turn stops.
     pub max_steps: u32,
+    /// Tool calls allowed to execute in one user turn before further calls are refused. `0` disables the limit.
+    pub max_tool_calls: usize,
+    /// Mutating (non-read-only) tool calls allowed to execute in one user turn before further mutations are refused. `0` disables the limit.
+    pub max_mutations: usize,
+    /// Active execution time limit in seconds for one user turn, excluding time spent waiting on human approval. `0` disables the limit.
+    pub max_active_secs: u64,
+    /// Consecutive identical failures of the same `(tool, arguments)` within one turn before the circuit breaker stops retrying it. `0` disables the breaker.
+    pub max_repeat_failures: usize,
     /// Budget for the fixed prompt (system prompt, tool definitions, skill index), in tokens.
     pub fixed_prompt_tokens: u32,
     /// Largest tool result passed to the model, in bytes.
@@ -53,7 +61,19 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { max_steps: 12, fixed_prompt_tokens: 4000, tool_output_bytes: 8000, max_output_tokens: 2048, reasoning_effort: Some("minimal".into()), warm_up: true, command_hints: true }
+        Self {
+            max_steps: 12,
+            max_tool_calls: 48,
+            max_mutations: 24,
+            max_active_secs: 0,
+            max_repeat_failures: 3,
+            fixed_prompt_tokens: 4000,
+            tool_output_bytes: 8000,
+            max_output_tokens: 2048,
+            reasoning_effort: Some("minimal".into()),
+            warm_up: true,
+            command_hints: true,
+        }
     }
 }
 
@@ -738,7 +758,45 @@ mod tests {
         std::fs::write(&p, "[agent]\nmax_steps = 3\n").unwrap();
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.agent.max_steps, 3);
+        assert_eq!(c.agent.max_tool_calls, 48);
+        assert_eq!(c.agent.max_mutations, 24);
+        assert_eq!(c.agent.max_active_secs, 0);
+        assert_eq!(c.agent.max_repeat_failures, 3);
         assert_eq!(c.agent.tool_output_bytes, 8000);
+    }
+
+    #[test]
+    fn agent_execution_budgets_default_and_parse_from_toml() {
+        let def = Config::default();
+        assert_eq!(def.agent.max_tool_calls, 48);
+        assert_eq!(def.agent.max_mutations, 24);
+        assert_eq!(def.agent.max_active_secs, 0);
+        assert_eq!(def.agent.max_repeat_failures, 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[agent]\nmax_tool_calls = 10\nmax_mutations = 5\nmax_active_secs = 120\nmax_repeat_failures = 2\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.agent.max_tool_calls, 10);
+        assert_eq!(c.agent.max_mutations, 5);
+        assert_eq!(c.agent.max_active_secs, 120);
+        assert_eq!(c.agent.max_repeat_failures, 2);
+
+        // Zero disables every execution budget and the repeat-failure breaker.
+        std::fs::write(
+            &p,
+            "[agent]\nmax_tool_calls = 0\nmax_mutations = 0\nmax_active_secs = 0\nmax_repeat_failures = 0\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.agent.max_tool_calls, 0);
+        assert_eq!(c.agent.max_mutations, 0);
+        assert_eq!(c.agent.max_active_secs, 0);
+        assert_eq!(c.agent.max_repeat_failures, 0);
     }
 
     #[test]

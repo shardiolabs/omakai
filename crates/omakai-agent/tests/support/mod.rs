@@ -349,6 +349,8 @@ pub struct Turn {
     pub session: String,
     pub text: String,
     pub stopped: omakai_core::proto::StopReason,
+    pub refused_calls: u32,
+    pub failed_calls: u32,
     pub events: Vec<Event>,
 }
 
@@ -390,7 +392,9 @@ impl Harness {
         let reply = self.agent.run_turn(params, tx, cancel).await;
         let events = collector.await.unwrap();
         match reply? {
-            Reply::Turn { session, text, stopped } => Ok(Turn { session, text, stopped, events }),
+            Reply::Turn { session, text, stopped, refused_calls, failed_calls } => {
+                Ok(Turn { session, text, stopped, refused_calls, failed_calls, events })
+            }
             other => panic!("expected Reply::Turn, got {other:?}"),
         }
     }

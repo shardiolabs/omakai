@@ -297,3 +297,42 @@ fn a_database_from_before_allowed_sites_gets_the_table_and_stays_private() {
     assert!(store.is_site_allowed("example.org"));
     assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn image_cut_seq_persists_monotonically_across_reopen_and_migrates_old_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        let s = store.create_session("S", &tools(), &Origin::Desktop).unwrap();
+        assert_eq!(s.image_cut_seq, 0);
+        assert_eq!(store.image_cut(&s.id).unwrap(), 0);
+        store.set_image_cut(&s.id, 7).unwrap();
+        assert_eq!(store.image_cut(&s.id).unwrap(), 7);
+        assert_eq!(store.session(&s.id).unwrap().unwrap().image_cut_seq, 7);
+        // Never moves backward.
+        store.set_image_cut(&s.id, 3).unwrap();
+        assert_eq!(store.image_cut(&s.id).unwrap(), 7);
+        assert!(store.image_cut("missing").is_err());
+        assert!(store.set_image_cut("missing", 1).is_err());
+        s.id
+    };
+
+    // Survives Store reopen.
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(reopened.image_cut(&id).unwrap(), 7);
+    assert_eq!(reopened.session(&id).unwrap().unwrap().image_cut_seq, 7);
+    drop(reopened);
+
+    // Older database without `image_cut_seq` migrates idempotently.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE sessions DROP COLUMN image_cut_seq;")
+        .unwrap();
+    let migrated = Store::open(&db).unwrap();
+    assert_eq!(migrated.image_cut(&id).unwrap(), 0);
+    migrated.set_image_cut(&id, 11).unwrap();
+    drop(migrated);
+    let again = Store::open(&db).unwrap();
+    assert_eq!(again.image_cut(&id).unwrap(), 11);
+}

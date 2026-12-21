@@ -7,6 +7,10 @@ Everything works without a configuration file. To change a default, create `~/.c
 ```
 [agent]
 max_steps = 12                 # model calls allowed in one turn
+max_tool_calls = 48            # executed tool calls allowed in one turn; 0 disables the limit
+max_mutations = 24             # executed mutating (non-read-only) tool calls allowed in one turn; 0 disables the limit
+max_active_secs = 0            # active execution time limit in seconds per turn, excluding time spent waiting on human approval; 0 disables the limit
+max_repeat_failures = 3        # consecutive failures of the same tool and arguments in one turn before stopping retries; 0 disables the breaker
 max_output_tokens = 2048       # longest answer of one model call, thinking included; raise it if long commands arrive cut off
 fixed_prompt_tokens = 4000     # budget for the fixed prompt: instructions, tool definitions, skill index
 tool_output_bytes = 8000       # largest tool result handed to the model
