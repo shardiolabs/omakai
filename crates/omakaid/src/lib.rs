@@ -829,7 +829,7 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
             .prompt_from_desktop_view(channel, may_control, transcript.clone(), cancel)
             .await?;
         let (audio_base64, audio_mime, tts_source, tts_error) = if !steered && want_tts {
-            match synthesize_desktop_tts(self.computer.config(), &reply).await {
+            match synthesize_desktop_tts(self.computer.config(), daemon.voice_tts_config(), &reply).await {
                 DesktopTtsOutcome::Audio { base64, mime, source } => {
                     (Some(base64), Some(mime), Some(source), None)
                 }
@@ -1045,6 +1045,7 @@ async fn poll_superwhisper_read(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DesktopTtsOutcome {
     Audio { base64: String, mime: String, source: String },
     Unconfigured,
@@ -1052,15 +1053,53 @@ enum DesktopTtsOutcome {
 }
 
 /// Optional neural TTS synthesis for `/d/<token>/voice` replies (e.g. Fish Audio `s2-pro`
-/// via an OpenAI-compatible `/v1/audio/speech` endpoint). Returns detailed error diagnostics when
-/// configured TTS fails so the viewer can show why it fell back to browser speech.
+/// via an OpenAI-compatible `/v1/audio/speech` endpoint). Uses `[computer] tts_*` when
+/// `[computer] tts_url` is set, otherwise falls back cleanly to `[voice.tts]` when enabled.
+/// Returns detailed error diagnostics when configured TTS fails so the viewer can show why
+/// it fell back to browser speech.
 async fn synthesize_desktop_tts(
     cfg: &omakai_core::config::ComputerConfig,
+    voice_tts: &omakai_core::config::TtsConfig,
     reply: &str,
+) -> DesktopTtsOutcome {
+    synthesize_desktop_tts_in(cfg, voice_tts, reply, &omakai_proto::paths::home_dir()).await
+}
+
+async fn synthesize_desktop_tts_in(
+    cfg: &omakai_core::config::ComputerConfig,
+    voice_tts: &omakai_core::config::TtsConfig,
+    reply: &str,
+    home: &std::path::Path,
 ) -> DesktopTtsOutcome {
     let base = cfg.tts_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return DesktopTtsOutcome::Unconfigured;
+        if !voice_tts.enabled {
+            return DesktopTtsOutcome::Unconfigured;
+        }
+        if omakai_model::tts::clean_for_speech(reply).is_empty() {
+            return DesktopTtsOutcome::Unconfigured;
+        }
+        let client = match omakai_model::TtsClient::from_config_in_async(voice_tts, home).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return DesktopTtsOutcome::Unconfigured,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                tracing::warn!("Cannot initialize [voice.tts] for desktop TTS: {msg}");
+                return DesktopTtsOutcome::Failed(msg);
+            }
+        };
+        return match client.synthesize_wav(reply).await {
+            Ok(wav) => DesktopTtsOutcome::Audio {
+                base64: omakai_core::image::encode_base64(&wav),
+                mime: "audio/wav".to_string(),
+                source: client.model().to_string(),
+            },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                tracing::warn!("Desktop TTS fallback via [voice.tts] failed: {msg}; falling back to browser speech");
+                DesktopTtsOutcome::Failed(msg)
+            }
+        };
     }
     let clean = strip_markdown_for_tts(reply);
     if clean.is_empty() {
@@ -1084,7 +1123,7 @@ async fn synthesize_desktop_tts(
     }
     let ref_audio_cfg = cfg.tts_ref_audio.trim();
     if !ref_audio_cfg.is_empty() {
-        match load_tts_ref_audio(ref_audio_cfg) {
+        match omakai_model::tts::load_ref_audio_in_async(ref_audio_cfg, home).await {
             Ok(data_uri) => {
                 body["ref_audio"] = serde_json::json!(data_uri);
                 if !cfg.tts_ref_text.trim().is_empty() {
@@ -1092,14 +1131,15 @@ async fn synthesize_desktop_tts(
                 }
             }
             Err(e) => {
-                let msg = format!("Cannot load computer.tts_ref_audio `{ref_audio_cfg}`: {e}");
+                let msg = format!("Cannot load computer.tts_ref_audio `{ref_audio_cfg}`: {e:#}");
                 tracing::warn!("{msg}");
                 return DesktopTtsOutcome::Failed(msg);
             }
         }
     }
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(90))
         .build()
     {
         Ok(c) => c,
@@ -1108,16 +1148,20 @@ async fn synthesize_desktop_tts(
     let mut req = client.post(&url).json(&body);
     let key_file = cfg.tts_api_key_file.trim();
     if !key_file.is_empty() {
-        let key_path = omakai_proto::paths::expand_tilde(std::path::Path::new(key_file));
-        match std::fs::read_to_string(&key_path) {
-            Ok(raw) if !raw.trim().is_empty() => {
-                req = req.bearer_auth(raw.trim());
-            }
-            Ok(_) => {
-                let msg = format!("computer.tts_api_key_file `{key_file}` is empty");
-                tracing::warn!("{msg}");
-                return DesktopTtsOutcome::Failed(msg);
-            }
+        let key_path = omakai_proto::paths::expand_tilde_in(std::path::Path::new(key_file), home);
+        match tokio::fs::read_to_string(&key_path).await {
+            Ok(raw) => match omakai_model::tts::parse_api_key_contents(&raw) {
+                Some(key) => {
+                    req = req.bearer_auth(key);
+                }
+                None => {
+                    let msg = format!(
+                        "computer.tts_api_key_file `{key_file}` is empty or missing an `api_key` field"
+                    );
+                    tracing::warn!("{msg}");
+                    return DesktopTtsOutcome::Failed(msg);
+                }
+            },
             Err(e) => {
                 let msg = format!("Cannot read computer.tts_api_key_file `{key_file}`: {e}");
                 tracing::warn!("{msg}");
@@ -1144,6 +1188,7 @@ async fn synthesize_desktop_tts(
         Ok(r) => {
             let status = r.status();
             let detail = r.text().await.unwrap_or_default();
+            // Char-based truncation stays on UTF-8 boundaries on MSRV 1.90.
             let snippet: String = detail.trim().chars().take(240).collect();
             let msg = if snippet.is_empty() {
                 format!("TTS {url} ({model}) returned HTTP {status}")
@@ -1159,6 +1204,16 @@ async fn synthesize_desktop_tts(
             return DesktopTtsOutcome::Failed(msg);
         }
     };
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let raw = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
@@ -1176,6 +1231,21 @@ async fn synthesize_desktop_tts(
             raw.len()
         ));
     }
+    let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if content_type.contains("text/event-stream")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("text/")
+        || raw.starts_with(b"event:")
+        || raw.starts_with(b"data:")
+        || matches!(first_non_ws, Some(b'{' | b'[' | b'<'))
+    {
+        let body_text = String::from_utf8_lossy(&raw);
+        let snippet: String = body_text.trim().chars().take(240).collect();
+        let label = if content_type.is_empty() { "non-audio body" } else { &content_type };
+        let msg = format!("TTS {url} ({model}) returned {label} instead of audio: {snippet}");
+        tracing::warn!("{msg}; falling back to browser speech");
+        return DesktopTtsOutcome::Failed(msg);
+    }
     let (bytes, mime) = if raw.starts_with(b"RIFF") && raw.len() >= 12 && &raw[8..12] == b"WAVE" {
         (raw.to_vec(), "audio/wav")
     } else if raw.starts_with(b"OggS") {
@@ -1184,58 +1254,13 @@ async fn synthesize_desktop_tts(
         (raw.to_vec(), "audio/mpeg")
     } else {
         // Fish Audio S2-Pro streams raw 44.1 kHz mono 16-bit signed PCM.
-        (wrap_pcm16_wav(&raw, 44_100, 1), "audio/wav")
+        (omakai_core::audio::pcm16_to_wav(&raw, 44_100, 1), "audio/wav")
     };
     DesktopTtsOutcome::Audio {
         base64: omakai_core::image::encode_base64(&bytes),
         mime: mime.to_string(),
         source: model.to_string(),
     }
-}
-
-fn load_tts_ref_audio(spec: &str) -> std::result::Result<String, String> {
-    if spec.starts_with("data:") || spec.starts_with("http://") || spec.starts_with("https://") {
-        return Ok(spec.to_string());
-    }
-    let path = omakai_proto::paths::expand_tilde(std::path::Path::new(spec));
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    if bytes.is_empty() {
-        return Err("reference audio file is empty".into());
-    }
-    if bytes.len() > 10 * 1024 * 1024 {
-        return Err(format!("reference audio file is too large ({} bytes, max 10 MiB)", bytes.len()));
-    }
-    let mime = if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE" {
-        "audio/wav"
-    } else if bytes.starts_with(b"OggS") {
-        "audio/ogg"
-    } else if bytes.starts_with(b"fLaC") {
-        "audio/flac"
-    } else {
-        "audio/mpeg"
-    };
-    Ok(format!("data:{mime};base64,{}", omakai_core::image::encode_base64(&bytes)))
-}
-
-fn wrap_pcm16_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let data_len = pcm.len().min(u32::MAX as usize - 36) as u32;
-    let byte_rate = sample_rate.saturating_mul(u32::from(channels)).saturating_mul(2);
-    let block_align = channels.saturating_mul(2);
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&pcm[..data_len as usize]);
-    out
 }
 
 fn strip_markdown_for_tts(text: &str) -> String {
@@ -1654,5 +1679,222 @@ mod tests {
             parse_superwhisper_read(r#"{"session_id":42,"error":"boom"}"#, 42),
             Some(Err(_))
         ));
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut req_bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                for line in hdr.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().ok();
+                    }
+                }
+            }
+            if let (Some(end), Some(len)) = (header_end, content_len)
+                && req_bytes.len() >= end + len
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&req_bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn synthesize_desktop_tts_parses_keystone_json_and_yaml_keys_and_ref_audio() {
+        use tokio::io::AsyncWriteExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let cred_dir = home.path().join(".local/state/keystone/identity");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join("credentials"), r#"{"api_key": "ks-desktop-json"}"#).unwrap();
+        std::fs::write(cred_dir.join("yaml.key"), "api_key: 'ks-desktop-yaml'\n").unwrap();
+
+        let voices_dir = home.path().join("voices");
+        std::fs::create_dir_all(&voices_dir).unwrap();
+        let ref_wav = omakai_core::audio::pcm16_to_wav(&[1, 2, 3, 4], 16000, 1);
+        std::fs::write(voices_dir.join("desk.wav"), &ref_wav).unwrap();
+        let expected_ref = format!("data:audio/wav;base64,{}", omakai_core::image::encode_base64(&ref_wav));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            // 1 & 2: succeed with raw PCM16; 3: fail with HTTP 500 + >240 multi-byte UTF-8 chars.
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let raw = read_http_request(&mut stream).await;
+                seen_srv.lock().unwrap().push(raw);
+                if idx < 2 {
+                    let pcm = [0u8; 16];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pcm.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&pcm).await.unwrap();
+                } else {
+                    let body = "é".repeat(300);
+                    let head = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let voice_off = omakai_core::config::TtsConfig::default();
+
+        // 1. Keystone JSON key file + ~/ ref_audio + ref_text
+        let cfg_json = omakai_core::config::ComputerConfig {
+            tts_url: format!("http://{addr}/v1"),
+            tts_model: "fishaudio/s2-pro".into(),
+            tts_api_key_file: "~/.local/state/keystone/identity/credentials".into(),
+            tts_ref_audio: "~/voices/desk.wav".into(),
+            tts_ref_text: "Desktop clone prompt.".into(),
+            ..Default::default()
+        };
+        let out = synthesize_desktop_tts_in(&cfg_json, &voice_off, "Opened Firefox.", home.path()).await;
+        match out {
+            DesktopTtsOutcome::Audio { base64, mime, source } => {
+                assert_eq!(mime, "audio/wav");
+                assert_eq!(source, "fishaudio/s2-pro");
+                assert!(!base64.is_empty());
+            }
+            other => panic!("expected audio, got {other:?}"),
+        }
+
+        // 2. YAML key file
+        let cfg_yaml = omakai_core::config::ComputerConfig {
+            tts_url: format!("http://{addr}/v1/audio/speech"),
+            tts_model: "fishaudio/s2-pro".into(),
+            tts_api_key_file: "~/.local/state/keystone/identity/yaml.key".into(),
+            ..Default::default()
+        };
+        let out_yaml = synthesize_desktop_tts_in(&cfg_yaml, &voice_off, "Done.", home.path()).await;
+        assert!(matches!(out_yaml, DesktopTtsOutcome::Audio { .. }), "{out_yaml:?}");
+
+        // 3. Multi-byte UTF-8 error snippet truncation (MSRV 1.90 char-boundary safe)
+        let out_err = synthesize_desktop_tts_in(&cfg_yaml, &voice_off, "Boom.", home.path()).await;
+        match out_err {
+            DesktopTtsOutcome::Failed(msg) => {
+                assert!(msg.contains("500"), "{msg}");
+                assert_eq!(msg.matches('é').count(), 240, "{msg}");
+            }
+            other => panic!("expected failed outcome, got {other:?}"),
+        }
+
+        srv.await.unwrap();
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+
+        let (hdr1, body1) = reqs[0].split_once("\r\n\r\n").unwrap();
+        assert!(hdr1.starts_with("POST /v1/audio/speech HTTP/1.1"), "{hdr1}");
+        assert!(
+            hdr1.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer ks-desktop-json")),
+            "{hdr1}"
+        );
+        let j1: serde_json::Value = serde_json::from_str(body1).unwrap();
+        assert_eq!(j1["ref_audio"], expected_ref);
+        assert_eq!(j1["ref_text"], "Desktop clone prompt.");
+
+        let (hdr2, _) = reqs[1].split_once("\r\n\r\n").unwrap();
+        assert!(hdr2.starts_with("POST /v1/audio/speech HTTP/1.1"), "{hdr2}");
+        assert!(
+            hdr2.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer ks-desktop-yaml")),
+            "{hdr2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn synthesize_desktop_tts_falls_back_to_voice_tts_when_computer_tts_url_is_empty() {
+        use std::path::PathBuf;
+        use tokio::io::AsyncWriteExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let cred_dir = home.path().join(".local/state/keystone/identity");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join("credentials"), r#"{"api_key":"ks-voice-fallback"}"#).unwrap();
+
+        let voices_dir = home.path().join("voices");
+        std::fs::create_dir_all(&voices_dir).unwrap();
+        let ref_wav = omakai_core::audio::pcm16_to_wav(&[5, 6, 7, 8], 16000, 1);
+        std::fs::write(voices_dir.join("fallback.wav"), &ref_wav).unwrap();
+        let expected_ref = format!("data:audio/wav;base64,{}", omakai_core::image::encode_base64(&ref_wav));
+
+        // When both [computer] tts_url is empty and [voice.tts] enabled = false -> Unconfigured.
+        let comp_empty = omakai_core::config::ComputerConfig::default();
+        let voice_off = omakai_core::config::TtsConfig::default();
+        assert_eq!(
+            synthesize_desktop_tts_in(&comp_empty, &voice_off, "Hello.", home.path()).await,
+            DesktopTtsOutcome::Unconfigured
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            *seen_srv.lock().unwrap() = read_http_request(&mut stream).await;
+            let pcm = [0u8; 16];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                pcm.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&pcm).await.unwrap();
+        });
+
+        let voice_on = omakai_core::config::TtsConfig {
+            enabled: true,
+            base_url: format!("http://{addr}/v1/audio/speech"),
+            model: "fishaudio/s2-pro".into(),
+            api_key_file: Some(PathBuf::from("~/.local/state/keystone/identity/credentials")),
+            ref_audio: "~/voices/fallback.wav".into(),
+            ref_text: "Fallback reference transcript.".into(),
+            ..Default::default()
+        };
+
+        let out = synthesize_desktop_tts_in(&comp_empty, &voice_on, "Spoken via voice.tts fallback.", home.path()).await;
+        match out {
+            DesktopTtsOutcome::Audio { base64, mime, source } => {
+                assert_eq!(mime, "audio/wav");
+                assert_eq!(source, "fishaudio/s2-pro");
+                assert!(!base64.is_empty());
+            }
+            other => panic!("expected fallback audio, got {other:?}"),
+        }
+
+        srv.await.unwrap();
+        let req = seen.lock().unwrap();
+        let (hdr, body) = req.split_once("\r\n\r\n").unwrap();
+        assert!(hdr.starts_with("POST /v1/audio/speech HTTP/1.1"), "{hdr}");
+        assert!(
+            hdr.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer ks-voice-fallback")),
+            "{hdr}"
+        );
+        let j: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(j["model"], "fishaudio/s2-pro");
+        assert_eq!(j["ref_audio"], expected_ref);
+        assert_eq!(j["ref_text"], "Fallback reference transcript.");
     }
 }

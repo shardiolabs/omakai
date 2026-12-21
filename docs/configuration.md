@@ -123,11 +123,11 @@ dry_run = false                # validate and report planned pointer/keyboard ac
 pointer_speed = "instant"      # "human", "fast", or "instant" (falls back to `humanized` when omitted)
 max_width = 1024               # maximum screenshot width in pixels sent to the vision model
 remote_view = false            # serve live desktop and voice page (`/d/<token>`) to channels over Tailscale HTTPS (requires enabled = true)
-tts_url = ""                   # optional OpenAI-compatible `/v1` TTS base URL for `/d/<token>/voice` replies; empty uses browser speech
+tts_url = ""                   # optional OpenAI-compatible `/v1` TTS base URL for `/d/<token>/voice` replies; empty falls back to `[voice.tts]` when enabled, else browser speech
 tts_model = "fishaudio/s2-pro" # TTS model sent to `{tts_url}/audio/speech`
 tts_voice = ""                 # optional voice name sent to `{tts_url}/audio/speech`
 tts_api_key_env = ""           # optional env var holding the Bearer key for `tts_url`
-tts_api_key_file = ""          # optional private file holding the Bearer key for `tts_url`
+tts_api_key_file = ""          # optional private file holding the Bearer key for `tts_url` (bare key, YAML `api_key:`, or Keystone JSON)
 tts_ref_audio = ""             # optional reference audio path or data URI for zero-shot voice cloning (e.g. Fish Audio S2-Pro)
 tts_ref_text = ""              # transcript of `tts_ref_audio` when required by the TTS server
 
@@ -135,12 +135,14 @@ tts_ref_text = ""              # transcript of `tts_ref_audio` when required by 
 native_audio = false           # set true to forward channel voice notes & dropped audio paths natively via `input_audio` instead of `superwhisper`
 
 [voice.tts]
-enabled = false                # set true to synthesize spoken replies via an OpenAI `/v1/audio/speech` server (e.g. Fish Audio S2-Pro)
-base_url = "http://127.0.0.1:8091/v1"
+enabled = false                # set true to synthesize spoken replies (`omakai speak`, channel voice notes, and `/screen` when `[computer] tts_url` is unset)
+base_url = "http://127.0.0.1:8091/v1" # base URL ending in `/v1` or `/audio/speech`
 model = "fishaudio/s2-pro"
 voice = ""                     # optional voice name
 api_key_env = ""               # optional env var holding the bearer key
-# api_key_file = "~/.config/omakai/fish.key"
+# api_key_file = "~/.local/state/keystone/identity/credentials"  # bare key, YAML `api_key:`, or Keystone JSON
+ref_audio = ""                 # optional WAV/MP3/OGG/FLAC path (`~/` expanded) or `data:`/`http(s):` URI for zero-shot voice cloning
+ref_text = ""                  # transcript of `ref_audio`, required by Fish Audio S2-Pro when `ref_audio` is set
 stream_format = "audio"        # required by vLLM-Omni 0.35.0 S2-Pro to stream raw PCM instead of SSE JSON
 sample_rate = 44100            # PCM16 output sample rate in Hz
 reply_on_voice = true          # send an OGG/Opus voice reply when a channel message carried voice/audio
