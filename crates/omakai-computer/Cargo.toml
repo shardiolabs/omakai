@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 omakai-core = { workspace = true }
+omakai-omarchy = { workspace = true }
 omakai-proto = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

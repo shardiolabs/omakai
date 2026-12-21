@@ -5,19 +5,24 @@
 //! - Never reads `Value`, `Text`, `EditableText`, or clipboard interfaces.
 //! - Conservatively suppresses password fields (`password-text`, `password text`) and any
 //!   subtree whose role or accessible name suggests secrets, passwords, PINs, tokens, or cards.
-//! - Bounded: `<= 800 ms` timeout, max 120 interactive nodes, max depth 12, with cycle detection.
+//! - Bounded: `<= 800 ms` timeout, max 500 collected interactive nodes cached per session
+//!   (returned in pages of up to 120 by default), max depth 12, with cycle detection.
 
 use crate::capture::{MonitorInfo, WindowInfo, desktop_bounds};
 use crate::wayland::AbsPoint;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Maximum number of interactive accessibility nodes returned in one snapshot.
+/// Default and maximum number of interactive accessibility nodes returned in one page.
 pub const MAX_A11Y_NODES: usize = 120;
+
+/// Maximum number of sanitized interactive accessibility nodes collected and cached per session.
+pub const MAX_COLLECTED_A11Y_NODES: usize = 500;
 
 /// Maximum tree depth traversed from the focused window root.
 pub const MAX_A11Y_DEPTH: usize = 12;
@@ -290,7 +295,8 @@ pub fn sanitize_snapshot(mut snap: A11ySnapshot, active_address: Option<&str>) -
     snap.window_address = addr.clone();
     snap.app_name = clean_label(&snap.app_name);
 
-    let mut clean = Vec::with_capacity(snap.elements.len().min(MAX_A11Y_NODES));
+    let mut clean = Vec::with_capacity(snap.elements.len().min(MAX_COLLECTED_A11Y_NODES));
+    let mut seen_refs = HashSet::with_capacity(snap.elements.len().min(MAX_COLLECTED_A11Y_NODES));
     let mut next_ref: u32 = 1;
     let mut saw_extra = false;
 
@@ -307,16 +313,19 @@ pub fn sanitize_snapshot(mut snap: A11ySnapshot, active_address: Option<&str>) -
         {
             continue;
         }
-        if clean.len() >= MAX_A11Y_NODES {
+        if clean.len() >= MAX_COLLECTED_A11Y_NODES {
             saw_extra = true;
             break;
         }
-        let assigned_ref = if elem.r#ref > 0 && !clean.iter().any(|e: &A11yElement| e.r#ref == elem.r#ref) {
+        let assigned_ref = if elem.r#ref > 0 && seen_refs.insert(elem.r#ref) {
             next_ref = next_ref.max(elem.r#ref + 1);
             elem.r#ref
         } else {
+            while !seen_refs.insert(next_ref) {
+                next_ref = next_ref.saturating_add(1);
+            }
             let r = next_ref;
-            next_ref += 1;
+            next_ref = next_ref.saturating_add(1);
             r
         };
         clean.push(A11yElement {
@@ -371,8 +380,34 @@ pub fn element_center_to_abs(elem: &A11yElement, monitors: &[MonitorInfo]) -> Re
     Ok((AbsPoint { x, y, extent_x, extent_y }, mon_name))
 }
 
-/// Format an [`A11ySnapshot`] compactly for small VLMs without leaking raw pixel coordinates.
-pub fn format_snapshot_for_model(snap: &A11ySnapshot, active_window: Option<&WindowInfo>) -> String {
+/// Filtering and pagination options for formatting a sanitized [`A11ySnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotViewOptions<'a> {
+    pub query: Option<&'a str>,
+    pub offset: usize,
+    pub limit: usize,
+    pub from_cache: bool,
+}
+
+impl Default for SnapshotViewOptions<'_> {
+    fn default() -> Self {
+        Self {
+            query: None,
+            offset: 0,
+            limit: MAX_A11Y_NODES,
+            from_cache: false,
+        }
+    }
+}
+
+/// Format an [`A11ySnapshot`] compactly for small VLMs without leaking raw pixel coordinates,
+/// applying optional substring filtering (`query`) and pagination (`offset`, `limit`) while
+/// preserving each element's original stable `ref` ID.
+pub fn format_snapshot_view(
+    snap: &A11ySnapshot,
+    active_window: Option<&WindowInfo>,
+    opts: &SnapshotViewOptions<'_>,
+) -> String {
     let header_win = active_window
         .map(|w| format!("{} [{}]", w.label(), w.address))
         .unwrap_or_else(|| {
@@ -391,17 +426,87 @@ pub fn format_snapshot_for_model(snap: &A11ySnapshot, active_window: Option<&Win
         return format!("Accessibility snapshot for {header_win}: 0 interactive elements. {note}");
     }
 
-    let mut lines = Vec::with_capacity(snap.elements.len() + 3);
+    let query = opts.query.map(str::trim).filter(|s| !s.is_empty());
+    let limit = if opts.limit == 0 {
+        MAX_A11Y_NODES
+    } else {
+        opts.limit.clamp(1, MAX_A11Y_NODES)
+    };
+    let cache_tag = if opts.from_cache { " [cached]" } else { "" };
     let trunc = if snap.truncated { ", truncated" } else { "" };
-    lines.push(format!(
-        "Accessibility snapshot for {header_win} ({} interactive elements{trunc}):",
-        snap.elements.len()
-    ));
-    for el in &snap.elements {
+    let total_collected = snap.elements.len();
+
+    let matched: Vec<&A11yElement> = match query {
+        Some(q) => {
+            let needle = q.to_lowercase();
+            snap.elements
+                .iter()
+                .filter(|el| {
+                    el.role.to_lowercase().contains(&needle)
+                        || el.label.to_lowercase().contains(&needle)
+                })
+                .collect()
+        }
+        None => snap.elements.iter().collect(),
+    };
+    let total_matched = matched.len();
+
+    if total_matched == 0 {
+        let q = query.unwrap_or_default();
+        return format!(
+            "Accessibility snapshot for {header_win}{cache_tag}: 0 matching elements for query {q:?} (out of {total_collected} collected{trunc}). Try a broader query or call computer__snapshot with {{\"cached\": true}}."
+        );
+    }
+
+    let start = opts.offset.min(total_matched);
+    let end = start.saturating_add(limit).min(total_matched);
+    let page = &matched[start..end];
+
+    if page.is_empty() {
+        let query_note = query.map(|q| format!(" for query {q:?}")).unwrap_or_default();
+        return format!(
+            "Accessibility snapshot for {header_win}{cache_tag}: 0 elements at offset {} ({total_matched} matching{query_note}{trunc}).",
+            opts.offset
+        );
+    }
+
+    let is_paged = start > 0 || end < total_matched;
+    let mut lines = Vec::with_capacity(page.len() + 4);
+    let header = if let Some(q) = query {
+        format!(
+            "Accessibility snapshot for {header_win}{cache_tag} (showing {} of {total_matched} matching {q:?}, total {total_collected}, offset={start}{trunc}):",
+            page.len()
+        )
+    } else if is_paged {
+        format!(
+            "Accessibility snapshot for {header_win}{cache_tag} (showing {} of {total_collected} interactive elements, offset={start}{trunc}):",
+            page.len()
+        )
+    } else {
+        format!(
+            "Accessibility snapshot for {header_win}{cache_tag} ({total_matched} interactive elements{trunc}):"
+        )
+    };
+    lines.push(header);
+
+    for el in page {
         if el.label.is_empty() {
             lines.push(format!("[{}] {}", el.r#ref, el.role));
         } else {
             lines.push(format!("[{}] {} {:?}", el.r#ref, el.role, el.label));
+        }
+    }
+
+    if end < total_matched {
+        if let Some(q) = query {
+            let q_json = serde_json::to_string(q).unwrap_or_else(|_| format!("{q:?}"));
+            lines.push(format!(
+                "More matching elements remain; call computer__snapshot with {{\"cached\": true, \"query\": {q_json}, \"offset\": {end}}}."
+            ));
+        } else {
+            lines.push(format!(
+                "More elements remain; call computer__snapshot with {{\"cached\": true, \"offset\": {end}}}."
+            ));
         }
     }
     if let Some(ref note) = snap.note {
@@ -411,6 +516,11 @@ pub fn format_snapshot_for_model(snap: &A11ySnapshot, active_window: Option<&Win
         "Use `ref` with computer__click, computer__move, computer__scroll, or computer__type (valid while this window remains active).".into(),
     );
     lines.join("\n")
+}
+
+/// Format an [`A11ySnapshot`] compactly for small VLMs without leaking raw pixel coordinates.
+pub fn format_snapshot_for_model(snap: &A11ySnapshot, active_window: Option<&WindowInfo>) -> String {
+    format_snapshot_view(snap, active_window, &SnapshotViewOptions::default())
 }
 
 /// Production AT-SPI2 accessibility backend using a bounded read-only `python3` helper
@@ -443,13 +553,13 @@ impl AtSpi2Backend {
 /// Security invariants enforced inside the collector (and re-enforced in Rust):
 /// - Never calls `Text`, `EditableText`, `Value`, or clipboard interfaces.
 /// - Prunes any sensitive node AND its entire subtree before recursing into children.
-/// - Caps depth at 12, collected nodes at 120, tracks visited object identities for cycles,
+/// - Caps depth at 12, collected nodes at 500, tracks visited object identities for cycles,
 ///   and stops before the 800 ms deadline.
 const ATSPI2_COLLECTOR_SCRIPT: &str = r#"
 import json, re, sys, time
 
 DEADLINE = time.monotonic() + 0.68
-MAX_NODES = 120
+MAX_NODES = 500
 MAX_DEPTH = 12
 
 INTERACTIVE_ROLES = {
@@ -856,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_snapshot_scrubs_bounds_and_caps_at_120_nodes() {
+    fn sanitize_snapshot_scrubs_bounds_and_caps_at_collected_limit() {
         let mut elements = vec![
             elem(1, "password-text", "Login"),
             elem(2, "entry", "API Token"),
@@ -872,9 +982,11 @@ mod tests {
                 window_address: "0xabc".into(),
             },
         ];
-        for i in 5..=140 {
+        for i in 5..=(MAX_COLLECTED_A11Y_NODES as u32 + 40) {
             elements.push(elem(i, "push button", &format!("Button {i}")));
         }
+        // Sensitive node past index 120 must also be scrubbed before caching.
+        elements[150] = elem(999, "entry", "Master Password");
 
         let snap = A11ySnapshot {
             window_address: "0xold".into(),
@@ -887,11 +999,117 @@ mod tests {
         let clean = sanitize_snapshot(snap, Some("0xdeadbeef"));
         assert_eq!(clean.window_address, "0xdeadbeef");
         assert_eq!(clean.app_name, "Demo App");
-        assert_eq!(clean.elements.len(), MAX_A11Y_NODES);
+        assert_eq!(clean.elements.len(), MAX_COLLECTED_A11Y_NODES);
         assert!(clean.truncated);
         assert_eq!(clean.elements[0].label, "Save Now");
         assert_eq!(clean.elements[0].window_address, "0xdeadbeef");
-        assert!(!clean.elements.iter().any(|e| e.role.contains("password") || e.label.contains("Token")));
+        assert!(
+            !clean
+                .elements
+                .iter()
+                .any(|e| e.role.contains("password") || e.label.contains("Token") || e.label.contains("Password"))
+        );
+    }
+
+    #[test]
+    fn format_snapshot_view_paginates_filters_and_preserves_stable_refs() {
+        let elements: Vec<A11yElement> = (1..=160)
+            .map(|i| {
+                if i == 145 {
+                    elem(i, "check box", "Enable Telemetry")
+                } else if i % 10 == 0 {
+                    elem(i, "entry", &format!("Field {i}"))
+                } else {
+                    elem(i, "push button", &format!("Item {i}"))
+                }
+            })
+            .collect();
+        let snap = A11ySnapshot {
+            window_address: "0x1234".into(),
+            app_name: "Settings".into(),
+            elements,
+            truncated: false,
+            note: None,
+            coords_normalized: false,
+        };
+
+        // Default view returns only MAX_A11Y_NODES (120) elements and hints offset 120.
+        let page1 = format_snapshot_for_model(&snap, None);
+        assert!(page1.contains("showing 120 of 160 interactive elements, offset=0"), "{page1}");
+        assert!(page1.contains("[1] push button \"Item 1\""), "{page1}");
+        assert!(page1.contains("[120] entry \"Field 120\""), "{page1}");
+        assert!(!page1.contains("[121]"), "default view must stay capped at 120: {page1}");
+        assert!(page1.contains("\"offset\": 120"), "{page1}");
+
+        // Page 2 from cache starts at offset 120 and preserves ref 145.
+        let page2 = format_snapshot_view(
+            &snap,
+            None,
+            &SnapshotViewOptions {
+                query: None,
+                offset: 120,
+                limit: 50,
+                from_cache: true,
+            },
+        );
+        assert!(page2.contains("[cached]"), "{page2}");
+        assert!(page2.contains("showing 40 of 160 interactive elements, offset=120"), "{page2}");
+        assert!(page2.contains("[145] check box \"Enable Telemetry\""), "{page2}");
+        assert!(!page2.contains("More elements remain"), "{page2}");
+
+        // Query matches case-insensitively on label or role and preserves original ref IDs.
+        let by_label = format_snapshot_view(
+            &snap,
+            None,
+            &SnapshotViewOptions {
+                query: Some("telemetry"),
+                offset: 0,
+                limit: 10,
+                from_cache: true,
+            },
+        );
+        assert!(by_label.contains("[145] check box \"Enable Telemetry\""), "{by_label}");
+        assert!(by_label.contains("showing 1 of 1 matching \"telemetry\""), "{by_label}");
+
+        let by_role = format_snapshot_view(
+            &snap,
+            None,
+            &SnapshotViewOptions {
+                query: Some("ENTRY"),
+                offset: 10,
+                limit: 3,
+                from_cache: false,
+            },
+        );
+        assert!(by_role.contains("showing 3 of 16 matching \"ENTRY\", total 160, offset=10"), "{by_role}");
+        assert!(by_role.contains("[110] entry \"Field 110\""), "{by_role}");
+        assert!(by_role.contains("[130] entry \"Field 130\""), "{by_role}");
+        assert!(by_role.contains("\"offset\": 13"), "{by_role}");
+
+        // Zero matches and out-of-range offset produce clear summaries.
+        let none = format_snapshot_view(
+            &snap,
+            None,
+            &SnapshotViewOptions {
+                query: Some("nonexistent"),
+                offset: 0,
+                limit: 10,
+                from_cache: true,
+            },
+        );
+        assert!(none.contains("0 matching elements"), "{none}");
+
+        let past_end = format_snapshot_view(
+            &snap,
+            None,
+            &SnapshotViewOptions {
+                query: None,
+                offset: 500,
+                limit: 10,
+                from_cache: true,
+            },
+        );
+        assert!(past_end.contains("0 elements at offset 500"), "{past_end}");
     }
 
     #[test]
@@ -969,6 +1187,7 @@ mod tests {
             width: 960,
             height: 1054,
             focused: true,
+            floating: false,
         };
 
         // 1. Native Wayland with root_origin (0, 0): element at (40, 60) shifts to (1000, 86).
@@ -1052,6 +1271,7 @@ mod tests {
             width: 800,
             height: 600,
             focused: true,
+            floating: false,
         };
         let raw = A11ySnapshot {
             window_address: "0xabc".into(),

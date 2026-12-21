@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -108,6 +109,8 @@ pub struct WindowInfo {
     pub width: i32,
     pub height: i32,
     pub focused: bool,
+    #[serde(default)]
+    pub floating: bool,
 }
 
 impl WindowInfo {
@@ -142,6 +145,15 @@ pub struct CapturedScreen {
     pub width: u32,
     pub height: u32,
     pub monitor: Option<String>,
+}
+
+/// Full-monitor screenshot containing both the bounded model-facing [`CapturedScreen`]
+/// and the native-resolution image bytes prior to `max_width` downscaling.
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub screen: CapturedScreen,
+    /// Raw native-resolution capture bytes (JPEG/PNG) prior to `max_width` downscaling.
+    pub native_bytes: Arc<Vec<u8>>,
 }
 
 /// Logical compositor rectangle `<x>,<y> <w>x<h>` passed to `grim -g`.
@@ -753,13 +765,14 @@ fn encode_rgb_jpeg(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Capture a JPEG screenshot of `monitor` (or the focused/full desktop) using `grim`
-/// and bound its width to `<= max_width` in-process using pure-Rust resizing.
-pub async fn capture_jpeg(
+/// Capture a full-monitor JPEG screenshot of `monitor` (or the focused/full desktop) using
+/// `grim`, returning both the bounded model-facing [`CapturedScreen`] (`<= max_width`) and the
+/// native-resolution raw bytes prior to downscaling.
+pub async fn capture_native_and_downscaled(
     monitor: Option<&str>,
     max_width: u32,
     quality: u8,
-) -> Result<CapturedScreen> {
+) -> Result<CapturedFrame> {
     let state = query_desktop_state().await.ok();
     let chosen = state
         .as_ref()
@@ -792,14 +805,28 @@ pub async fn capture_jpeg(
         bail!("`grim` returned an empty screenshot.");
     }
 
-    let raw = out.stdout;
+    let raw = Arc::new(out.stdout);
+    let raw_for_resize = raw.clone();
     let (bytes, width, height) = tokio::task::spawn_blocking(move || {
-        downscale_to_jpeg(&raw, max_width, clamped_quality)
+        downscale_to_jpeg(&raw_for_resize, max_width, clamped_quality)
     })
     .await
     .context("Screenshot resize task panicked.")??;
 
-    Ok(CapturedScreen { bytes, mime: "image/jpeg", width, height, monitor: output_monitor })
+    Ok(CapturedFrame {
+        screen: CapturedScreen { bytes, mime: "image/jpeg", width, height, monitor: output_monitor },
+        native_bytes: raw,
+    })
+}
+
+/// Capture a JPEG screenshot of `monitor` (or the focused/full desktop) using `grim`
+/// and bound its width to `<= max_width` in-process using pure-Rust resizing.
+pub async fn capture_jpeg(
+    monitor: Option<&str>,
+    max_width: u32,
+    quality: u8,
+) -> Result<CapturedScreen> {
+    Ok(capture_native_and_downscaled(monitor, max_width, quality).await?.screen)
 }
 
 /// Capture a JPEG screenshot of a specific logical rectangle (`grim -g "<x>,<y> <w>x<h>"`).
@@ -1116,7 +1143,8 @@ fn parse_window_value(v: &serde_json::Value, focused: bool) -> Option<WindowInfo
             )
         })
         .unwrap_or((0, 0));
-    Some(WindowInfo { address, class, title, workspace, x, y, width, height, focused })
+    let floating = v.get("floating").and_then(|b| b.as_bool()).unwrap_or(false);
+    Some(WindowInfo { address, class, title, workspace, x, y, width, height, focused, floating })
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1443,6 +1471,7 @@ mod tests {
             width: 500,
             height: 400,
             focused: true,
+            floating: true,
         };
         assert_eq!(
             clamp_window_capture_rect(&overhang_tl, &mons),
@@ -1496,6 +1525,7 @@ mod tests {
             width: 960,
             height: 540,
             focused: true,
+            floating: false,
         };
         let (m, x0, y0, x1, y1) = window_monitor_bounds(&win, &mons).unwrap();
         assert_eq!(m.name, "DP-1");
@@ -1527,5 +1557,44 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(max_top_luma > 350, "expected bright outer-edge ticks on top border, max_luma={max_top_luma}");
+    }
+
+    #[test]
+    fn render_crop_512_slices_normalized_region_from_full_native_frame() {
+        // Build a 2000x1000 four-quadrant image:
+        // TL=red, TR=green, BL=blue, BR=yellow.
+        let quad = image::RgbImage::from_fn(2000, 1000, |x, y| match (x >= 1000, y >= 500) {
+            (false, false) => image::Rgb([220, 20, 20]),
+            (true, false) => image::Rgb([20, 210, 20]),
+            (false, true) => image::Rgb([20, 20, 220]),
+            (true, true) => image::Rgb([220, 210, 20]),
+        });
+        let mut jpeg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpeg, 85);
+        enc.encode_image(&quad).unwrap();
+
+        // Crop strictly inside TR (green): normalized x=[600..900], y=[100..400].
+        let tr = render_crop_512(&jpeg, 600.0, 100.0, 900.0, 400.0, true, DEFAULT_CROP_QUALITY).unwrap();
+        let decoded = image::load_from_memory(&tr).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (512, 512));
+        let center = decoded.get_pixel(256, 256);
+        assert!(center[1] > 170 && center[0] < 60 && center[2] < 60, "expected green TR crop, got {center:?}");
+
+        // Crop strictly inside BL (blue): normalized x=[100..400], y=[600..900].
+        let bl = render_crop_512(&jpeg, 100.0, 600.0, 400.0, 900.0, true, DEFAULT_CROP_QUALITY).unwrap();
+        let decoded_bl = image::load_from_memory(&bl).unwrap().to_rgb8();
+        assert_eq!(decoded_bl.dimensions(), (512, 512));
+        let center_bl = decoded_bl.get_pixel(256, 256);
+        assert!(center_bl[2] > 170 && center_bl[0] < 60 && center_bl[1] < 60, "expected blue BL crop, got {center_bl:?}");
+
+        // Outer-edge ticks remain rendered on top and left borders.
+        let max_left_luma = (0..512)
+            .map(|y| {
+                let p = decoded_bl.get_pixel(1, y);
+                u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_left_luma > 400, "expected bright outer-edge ticks on left border, max_luma={max_left_luma}");
     }
 }
