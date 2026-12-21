@@ -37,9 +37,13 @@ fn row_style(kind: Kind) -> Style {
 fn logo_lines() -> Vec<Line<'static>> {
     fn colour(pixel: u8) -> Option<Color> {
         match pixel {
-            b'1' => Some(Color::Rgb(137, 220, 235)),
-            b'2' => Some(Color::Rgb(116, 147, 247)),
-            b'3' => Some(Color::Rgb(69, 81, 150)),
+            b'1' => Some(Color::Rgb(86, 151, 168)),  // light matte teal (#5697A8)
+            b'2' => Some(Color::Rgb(63, 119, 135)),  // mid matte teal (#3F7787)
+            b'3' => Some(Color::Rgb(41, 83, 96)),    // deep matte teal (#295360)
+            b'4' => Some(Color::Rgb(243, 239, 230)), // soft washi ivory (#F3EFE6)
+            b'5' => Some(Color::Rgb(29, 36, 46)),    // matte ink (#1D242E)
+            b'6' => Some(Color::Rgb(223, 180, 89)),  // brushed gold (#DFB459)
+            b'7' => Some(Color::Rgb(181, 132, 49)),  // deep brushed gold (#B58431)
             _ => None,
         }
     }
@@ -92,7 +96,7 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
         input_rows.drain(..input_rows.len() - most);
     }
     let typed_rows = u16::try_from(input_rows.len()).unwrap_or(1);
-    // The header shrinks with the window: the cube goes first, then the text.
+    // The header shrinks with the window: the samurai goes first, then the text.
     let mut header_rows = if area.height >= 20 && area.width >= 40 { 6 } else if area.height >= 10 { 2 } else { 0 };
     if approval_always_ask {
         // A row of transcript, the rule, what is typed and the status line.
@@ -124,7 +128,7 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
     let fit = |text: &str| render::truncate(text, usize::from(header.width));
     let words = vec![Line::styled(fit(&first), Style::new().add_modifier(Modifier::BOLD)), Line::styled(fit(&second), dim())];
     if header_rows == 6 {
-        // The cube, the name beside it when the window is wide enough, then the status.
+        // The samurai, the name beside it when the window is wide enough, then the status.
         let wide = header.width >= 100;
         let [logo, _, name, _, text] = Layout::horizontal([
             Constraint::Length(12),
@@ -952,11 +956,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_chat_shows_the_cube_and_in_a_wide_one_the_name_too() {
+    fn a_tall_chat_shows_the_samurai_and_in_a_wide_one_the_name_too() {
         let mut app = App::new(false, None);
         let lines = screen(&mut app, 80, 22);
         // Six rows of half blocks, twelve wide; the status sits beside the middle rows.
-        assert!(lines[0].trim_start().starts_with('▄'), "{}", lines[0]);
+        assert!(lines[0].trim_start().starts_with('▀'), "{}", lines[0]);
         assert_eq!(lines[2].chars().take(12).filter(|c| *c == '▀').count(), 12, "{}", lines[2]);
         assert!(lines[2].ends_with("  Omakai · not connected to the daemon"), "{}", lines[2]);
         assert!(lines[3].ends_with("  approvals: asks first · model: sleeps while unused · new session"), "{}", lines[3]);

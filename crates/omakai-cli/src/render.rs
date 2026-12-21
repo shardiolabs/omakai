@@ -58,24 +58,25 @@ pub fn state(state: State) -> &'static str {
     }
 }
 
-/// The logo: a cube, twelve pixels square. `1` is its top face, `2` the left, `3` the
-/// right, `0` nothing. Two pixel rows make one row of text (see `tui::draw`).
+/// The logo: an origami samurai, twelve pixels square. `1` is light matte teal, `2` mid teal,
+/// `3` deep teal, `4` soft washi ivory, `5` matte ink, `6` light brushed gold, `7` deep gold,
+/// `0` nothing. Two pixel rows make one row of text (see `tui::draw`).
 pub const LOGO: [&str; 12] = [
-    "000001100000",
-    "000111111000",
-    "011111111110",
-    "211111111113",
-    "222111111333",
-    "222221133333",
-    "222222333333",
-    "222222333333",
-    "222222333333",
-    "022222333330",
-    "000222333000",
+    "060000000060",
+    "066001200660",
+    "006611237700",
+    "016664677730",
+    "112556755233",
+    "015444444520",
+    "125454454533",
+    "122454454333",
+    "001544445200",
+    "001256752300",
+    "000226733000",
     "000002300000",
 ];
 
-/// The name, drawn to sit beside the cube. Five rows, 41 columns.
+/// The name, drawn to sit beside the samurai. Five rows, 41 columns.
 pub const WORDMARK: [&str; 5] = [
     r"                       _         _ ",
     r"  ___  _ __ ___   __ _| | ____ _(_)",

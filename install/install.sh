@@ -1033,7 +1033,7 @@ main() {
   fi
 
   say ""
-  say "Omakai is installed. Click the cube in the bar, or run: omakai"
+  say "Omakai is installed. Click the samurai in the bar, or run: omakai"
   local undo="$ASSETS/install/uninstall.sh"
   if [[ -f $SHARE_DIR/install/uninstall.sh ]]; then
     undo="$SHARE_DIR/install/uninstall.sh"
