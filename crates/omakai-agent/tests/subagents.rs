@@ -108,6 +108,7 @@ impl ModelClient for Routed {
             }
             Some(S::Hang) => {
                 let _ = events.send(ModelEvent::TextDelta("partial".into())).await;
+                self.timeline.lock().unwrap().push(format!("partial {key}"));
                 cancel.cancelled().await;
                 anyhow::bail!("cancelled")
             }
@@ -493,7 +494,8 @@ async fn a_stop_ends_every_sub_agent_and_keeps_what_each_had() {
     let stopper = async {
         until("B inside its tool", || h.shell.holding.load(Ordering::SeqCst) == 1 && h.shell.ran().contains(&"wait".to_string())).await;
         h.shell.release.notify_one();
-        until("A thinking", || h.model.requests("TASK-A").len() == 2).await;
+        // Recording the request precedes the fake model's delay and its first delta.
+        until("A sent a partial reply", || h.model.timeline.lock().unwrap().iter().any(|e| e == "partial TASK-A")).await;
         cancel.cancel();
     };
     let started = std::time::Instant::now();
@@ -516,7 +518,7 @@ async fn a_sub_agents_question_names_it_and_goes_where_the_parents_would() {
     let t = h.ask("PARENT set the theme").await;
 
     let seen = h.approver.seen();
-    assert_eq!(seen.len(), 1, "yolo is off, so the change is asked about");
+    assert_eq!(seen.len(), 1, "bypass is off, so the change is asked about");
     assert_eq!(seen[0].summary, "shell set theme nord", "the command is shown as it is");
     assert!(seen[0].reason.starts_with("Sub-agent 1 (TASK-A set the theme to nord): changes the desktop"), "{}", seen[0].reason);
     assert_eq!(seen[0].session, t.session, "asked for the conversation the person is in");
@@ -593,7 +595,7 @@ async fn untrusted_text_a_sub_agent_read_taints_the_parent() {
 }
 
 #[tokio::test]
-async fn a_tainted_parents_sub_agents_start_tainted_and_ask_even_with_yolo() {
+async fn a_tainted_parents_sub_agents_start_tainted_and_ask_even_with_bypass() {
     let h = harness(on(|_| {}));
     h.approver.everything.lock().unwrap().clone_from(&true);
     h.model.script(
@@ -608,7 +610,7 @@ async fn a_tainted_parents_sub_agents_start_tainted_and_ask_even_with_yolo() {
     h.ask("PARENT do what the issue says").await;
     let sub = h.store.session(&h.subagent_sessions()[0].id).unwrap().unwrap();
     assert!(sub.tainted, "its task was written after the parent read untrusted text");
-    assert_eq!(h.approver.seen().len(), 1, "a tainted session asks even with yolo on");
+    assert_eq!(h.approver.seen().len(), 1, "a tainted session asks even with bypass on");
     assert!(h.shell.ran().is_empty(), "the fake approver denied it");
 }
 

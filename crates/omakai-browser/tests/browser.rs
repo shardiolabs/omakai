@@ -522,7 +522,8 @@ async fn default_config_is_opt_in_and_disabled_host_exposes_no_tools() {
     assert!(!config.browser.enabled);
     assert!(!config.browser.auto_launch);
     assert!(!config.browser.attach_existing);
-    let host = BrowserHost::new(&config);
+    let tmp = tempfile::tempdir().unwrap();
+    let host = BrowserHost::with_profile(&config, tmp.path().join("profile"));
     assert!(host.tools().await.is_empty());
 }
 
@@ -530,7 +531,8 @@ async fn default_config_is_opt_in_and_disabled_host_exposes_no_tools() {
 async fn risk_tiers_enforce_read_only_ask_and_scheme_deny() {
     let mut config = Config::default();
     config.browser.enabled = true;
-    let host = BrowserHost::new(&config);
+    let tmp = tempfile::tempdir().unwrap();
+    let host = BrowserHost::with_profile(&config, tmp.path().join("profile"));
     let names: Vec<String> = host.tools().await.into_iter().map(|t| t.spec().name).collect();
     assert_eq!(
         names,
@@ -645,7 +647,8 @@ async fn unreachable_browser_explains_what_to_do() {
     config.browser.enabled = true;
     config.browser.cdp_url = "http://127.0.0.1:1".into();
     config.browser.auto_launch = false;
-    let host = BrowserHost::new(&config);
+    let tmp = tempfile::tempdir().unwrap();
+    let host = BrowserHost::with_profile(&config, tmp.path().join("profile"));
     let out = find_tool(&host, "browser__tabs").await.call(json!({}), &ctx()).await;
     assert!(out.is_error);
     assert!(out.content.contains("--remote-debugging-port"), "{}", out.content);
@@ -657,7 +660,8 @@ async fn cancellation_and_timeout_stop_inflight_cdp_calls() {
     mock.state.lock().unwrap().stall_next = true;
     let mut config = enabled_config(&mock.base_url);
     config.browser.timeout_secs = 5;
-    let host = BrowserHost::new(&config);
+    let tmp = tempfile::tempdir().unwrap();
+    let host = BrowserHost::with_profile(&config, tmp.path().join("profile"));
 
     let c = ctx();
     let cancel = c.cancel.clone();

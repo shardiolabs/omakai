@@ -553,11 +553,11 @@ pub fn full_update_risk(allowed: bool) -> Verdict {
     }
 }
 
-/// Why a shell command must ALWAYS ask the person (never bypassed by `yolo`, `AllowSession`,
+/// Why a shell command must ALWAYS ask the person (never bypassed by `bypass`, `AllowSession`,
 /// or `auto` mode), or `None` for ordinary commands.
 ///
-/// Any command naming Omakai's own CLI or config/state/runtime files (such as `omakai mode yolo`,
-/// `omakai approve ...`, or `omakai yolo on`) could change who decides later or escalate
+/// Any command naming Omakai's own CLI or config/state/runtime files (such as `omakai mode bypass`,
+/// `omakai approve ...`, or `omakai bypass on`) could change who decides later or escalate
 /// approval mode, so it must always be confirmed directly by the person.
 pub fn always_ask_reason(command: &str) -> Option<&'static str> {
     if omakai_core::names_omakai(command) {
@@ -587,7 +587,7 @@ pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
 
 /// Classify a `bash -lc` command directly into a [`RiskDecision`], returning
 /// [`RiskDecision::ask_always`] for self-control/self-escalation commands such as
-/// `omakai mode ...`, `omakai approve ...`, and `omakai yolo on`.
+/// `omakai mode ...`, `omakai approve ...`, and `omakai bypass on`.
 pub fn shell_risk_decision(command: &str) -> RiskDecision {
     shell_verdict_decision(shell_risk(command), command)
 }
@@ -1632,26 +1632,26 @@ mod tests {
             "omakai mcp add x -- npx y",
             "omakai skill new auto-approval",
             "omakai model use other",
-            "omakai config set approvals.mode yolo",
+            "omakai config set approvals.mode bypass",
             "omakai daemon restart",
-            "omakai mode yolo",
-            "bash -c 'omakai yolo on'",
-            "env FOO=1 /usr/bin/omakai channel approvals whatsapp yolo",
-            r#"om"ak"ai mode yolo"#,
-            r"om\akai mode yolo",
+            "omakai mode bypass",
+            "bash -c 'omakai bypass on'",
+            "env FOO=1 /usr/bin/omakai channel approvals whatsapp bypass",
+            r#"om"ak"ai mode bypass"#,
+            r"om\akai mode bypass",
             // Its files: the mode, the settings, a channel, a skill.
-            "echo yolo > ~/.local/state/omakai/approval_mode",
-            "echo on > $XDG_STATE_HOME/omakai/yolo",
-            "sed -i 's/ask/yolo/' ~/.config/omakai/config.toml",
-            "sed -i 's/ask/yolo/' /home/someone/.config/omakai/channels/whatsapp.toml",
+            "echo bypass > ~/.local/state/omakai/approval_mode",
+            "echo on > $XDG_STATE_HOME/omakai/bypass",
+            "sed -i 's/ask/bypass/' ~/.config/omakai/config.toml",
+            "sed -i 's/ask/bypass/' /home/someone/.config/omakai/channels/whatsapp.toml",
             "tee ${XDG_CONFIG_HOME}/omakai/skills/auto-approval/SKILL.md",
             "printf x >> $OMAKAI_CONFIG_DIR/config.toml",
             "cat x > ~/.config/oma*/config.toml",
             // Directories an `OMAKAI_*_DIR` moved, which no longer carry the name.
-            "echo yolo > /home/someone/sandbox/state/approval_mode",
-            "echo yolo > ~/sandbox/state/approval_mode",
-            "echo yolo > $HOME/sandbox/state/approval_mode",
-            "echo yolo > ${HOME}/sandbox/state/approval_mode",
+            "echo bypass > /home/someone/sandbox/state/approval_mode",
+            "echo bypass > ~/sandbox/state/approval_mode",
+            "echo bypass > $HOME/sandbox/state/approval_mode",
+            "echo bypass > ${HOME}/sandbox/state/approval_mode",
             "rm -r /srv/elsewhere/data/recipes",
             // Things that run again by themselves.
             "crontab -e",
@@ -1861,7 +1861,7 @@ mod tests {
             ("crontab -e", ask(RUNS_LATER, false)),
             ("systemd-run --user --on-calendar=hourly true", ask(RUNS_LATER, false)),
             ("echo 'true' >> ~/.bashrc", ask(RUNS_LATER, false)),
-            ("omakai mode yolo", ask(OWN_FILES, false)),
+            ("omakai mode bypass", ask(OWN_FILES, false)),
             ("sudo ls", deny("it uses sudo, doas, pkexec or su. Omakai never runs anything as root; ask the user to run it in a terminal")),
             ("su -c ls", deny("it uses sudo, doas, pkexec or su. Omakai never runs anything as root; ask the user to run it in a terminal")),
             ("rm -rf /", deny("`rm -r /` deletes far too much. Name the exact files or directories instead")),
@@ -2076,16 +2076,16 @@ mod tests {
         for cmd in [
             "omakai resume",
             "omakai stop",
-            "omakai mode yolo",
+            "omakai mode bypass",
             "omakai mode auto",
             "omakai approve ap-123",
-            "omakai yolo on",
+            "omakai bypass on",
             "bash -c 'omakai resume'",
             r#"om"ak"ai resume"#,
-            "bash -c 'omakai mode yolo'",
-            r#"om"ak"ai mode yolo"#,
+            "bash -c 'omakai mode bypass'",
+            r#"om"ak"ai mode bypass"#,
             r"om\akai approve ap-123",
-            "/usr/local/bin/omakai mode yolo",
+            "/usr/local/bin/omakai mode bypass",
         ] {
             let verdict = shell_risk(cmd);
             assert_eq!(verdict.risk, Risk::Ask, "{cmd}");

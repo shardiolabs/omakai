@@ -51,7 +51,7 @@ pub struct ServerEntry {
     /// server, in addition to the built-in minimal allowlist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherit_env: Vec<String>,
-    /// Tools on this server that always require approval, even if marked read-only or with yolo on.
+    /// Tools on this server that always require approval, even if marked read-only or with bypass on.
     /// Accepts `<tool>`, `<server>__<tool>`, or `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_ask: Vec<String>,

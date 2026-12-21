@@ -46,6 +46,7 @@ struct Inner {
     artifacts_url: Option<String>,
     desktop_control: DesktopControlState,
     desktop_generation: u64,
+    viewer_cancel: CancellationToken,
     computer: Option<Arc<omakai_computer::ComputerHost>>,
     desktop_overlay: Option<omakai_proto::DesktopOverlay>,
     overlay_capture_hide_depth: usize,
@@ -68,10 +69,9 @@ pub struct Hub {
     channel_timeout: Option<Duration>,
     notify: bool,
     computer_enabled: bool,
-    /// Active approval mode (`ask`, `auto`, or `yolo`). Persisted in `mode_file` (and `yolo_file` for compatibility).
+    /// Active approval mode (`ask`, `auto`, or `bypass`). Persisted in `mode_file`.
     approval_mode: Mutex<ApprovalMode>,
     mode_file: std::path::PathBuf,
-    yolo_file: std::path::PathBuf,
     /// In-flight daemon work (turns before session assignment and read-ahead primes).
     active_work: std::sync::atomic::AtomicUsize,
 }
@@ -131,18 +131,22 @@ impl Drop for PendingSecretGuard<'_> {
 
 impl Hub {
     pub fn new(config: &Config) -> Arc<Self> {
-        let state_dir = omakai_core::paths::state_dir();
+        Self::new_in(config, &omakai_core::paths::state_dir())
+    }
+
+    pub fn new_in(config: &Config, state_dir: &std::path::Path) -> Arc<Self> {
         let mode_file = state_dir.join("approval_mode");
-        let yolo_file = state_dir.join("yolo");
-        let initial_mode = std::fs::read_to_string(&mode_file)
-            .ok()
-            .and_then(|s| ApprovalMode::parse(&s))
-            .or_else(|| match std::fs::read_to_string(&yolo_file).as_deref().map(str::trim) {
-                Ok("on") => Some(ApprovalMode::Yolo),
-                Ok("off") => Some(ApprovalMode::Ask),
-                _ => None,
-            })
-            .unwrap_or_else(|| config.approvals.effective_mode());
+        let initial_mode = match std::fs::read_to_string(&mode_file) {
+            Ok(raw) => ApprovalMode::parse(&raw).unwrap_or_else(|| {
+                tracing::warn!("invalid saved approval mode, using ask. Set it with omakai mode ask");
+                ApprovalMode::Ask
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => config.approvals.mode,
+            Err(e) => {
+                tracing::warn!("cannot read saved approval mode ({e}), using ask");
+                ApprovalMode::Ask
+            }
+        };
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             changed: watch::channel(0).0,
@@ -152,7 +156,6 @@ impl Hub {
             computer_enabled: config.computer.enabled,
             approval_mode: Mutex::new(initial_mode),
             mode_file,
-            yolo_file,
             active_work: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -169,26 +172,22 @@ impl Hub {
         *self.approval_mode.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn yolo(&self) -> bool {
-        self.approval_mode() == ApprovalMode::Yolo
+    pub fn bypass(&self) -> bool {
+        self.approval_mode() == ApprovalMode::Bypass
     }
 
-    /// Set approval mode (`ask`, `auto`, or `yolo`). Remembered across restarts.
+    /// Set approval mode (`ask`, `auto`, or `bypass`). Remembered across restarts.
     pub fn set_mode(&self, mode: ApprovalMode) -> std::io::Result<()> {
+        let mut current = self.approval_mode.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(dir) = self.mode_file.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&self.mode_file, format!("{}\n", mode.as_str()))?;
-        let _ = std::fs::write(&self.yolo_file, if mode == ApprovalMode::Yolo { "on\n" } else { "off\n" });
-        *self.approval_mode.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+        *current = mode;
+        drop(current);
         tracing::info!(mode = mode.as_str(), "approval mode changed");
         self.touch();
         Ok(())
-    }
-
-    /// Stop or resume asking. Remembered across restarts.
-    pub fn set_yolo(&self, on: bool) -> std::io::Result<()> {
-        self.set_mode(if on { ApprovalMode::Yolo } else { ApprovalMode::Ask })
     }
 
     /// The model could not be loaded, and why: shown until a model runs again. A model
@@ -364,10 +363,21 @@ impl Hub {
     }
 
     pub fn can_viewer_inject(&self, session_key: &str) -> bool {
-        matches!(
-            &self.lock().desktop_control,
-            DesktopControlState::ViewerTakeover { session_key: holder, .. } if holder == session_key
-        )
+        self.viewer_input_token(session_key).is_ok()
+    }
+
+    /// Validate the owner and pin this input to its lease in the same critical section.
+    pub fn viewer_input_token(&self, session_key: &str) -> Result<CancellationToken, String> {
+        let inner = self.lock();
+        match &inner.desktop_control {
+            DesktopControlState::ViewerTakeover { session_key: holder, .. } if holder == session_key => {
+                Ok(inner.viewer_cancel.clone())
+            }
+            DesktopControlState::EmergencyStopped { .. } => {
+                Err("Desktop is emergency stopped. Resume on the desktop before sending input.".into())
+            }
+            _ => Err("Tap Take control before sending desktop input.".into()),
+        }
     }
 
     /// Acquire interactive viewer takeover for `session_key`. Refused while `EmergencyStopped`
@@ -378,6 +388,7 @@ impl Hub {
             DesktopControlState::Idle => {
                 inner.desktop_generation += 1;
                 let generation = inner.desktop_generation;
+                inner.viewer_cancel = CancellationToken::new();
                 inner.desktop_control = DesktopControlState::ViewerTakeover {
                     session_key: session_key.to_string(),
                     generation,
@@ -408,6 +419,7 @@ impl Hub {
         match &inner.desktop_control {
             DesktopControlState::Idle => Ok(false),
             DesktopControlState::ViewerTakeover { session_key: holder, .. } if holder == session_key => {
+                inner.viewer_cancel.cancel();
                 inner.desktop_control = DesktopControlState::Idle;
                 if let Some(computer) = &inner.computer {
                     computer.resume();
@@ -430,6 +442,7 @@ impl Hub {
         let mut inner = self.lock();
         inner.desktop_generation += 1;
         let generation = inner.desktop_generation;
+        inner.viewer_cancel.cancel();
         inner.desktop_control = DesktopControlState::EmergencyStopped { generation };
         if let Some(computer) = &inner.computer {
             computer.pause();
@@ -442,6 +455,7 @@ impl Hub {
     /// Clear `EmergencyStopped` (or any active viewer takeover) and resume the attached `ComputerHost`.
     pub fn resume_desktop(&self) {
         let mut inner = self.lock();
+        inner.viewer_cancel.cancel();
         inner.desktop_control = DesktopControlState::Idle;
         if let Some(computer) = &inner.computer {
             computer.resume();
@@ -570,6 +584,11 @@ impl Hub {
     pub fn resolve(&self, approval_id: &str, decision: Decision) -> bool {
         let pending = {
             let mut inner = self.lock();
+            if decision == Decision::AllowSession
+                && inner.pending.get(approval_id).is_some_and(|p| !p.approval.allows_always())
+            {
+                return false;
+            }
             let p = inner.pending.remove(approval_id);
             if p.is_some() {
                 sync_computer_approval_pending(&inner);
@@ -671,7 +690,6 @@ impl Hub {
             pending_approvals: inner.pending.values().map(|p| p.approval.clone()).collect(),
             pending_secrets: inner.pending_secrets.values().map(|p| p.request.clone()).collect(),
             busy_sessions: inner.busy.clone(),
-            yolo: self.yolo(),
             approval_mode: self.approval_mode(),
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
@@ -689,7 +707,7 @@ impl Hub {
 #[async_trait]
 impl Approver for Hub {
     fn allows_everything(&self) -> bool {
-        self.yolo()
+        self.bypass()
     }
 
     fn approval_mode(&self) -> ApprovalMode {
@@ -697,15 +715,18 @@ impl Approver for Hub {
     }
 
     async fn request(&self, mut approval: Approval) -> Decision {
-        if self.yolo() && !approval.always_ask {
-            return Decision::Allow; // turned on while this one was on its way
-        }
+        let bypass = self.bypass();
         let (answer, wait) = oneshot::channel();
         let id = approval.id.clone();
         let is_channel = {
             let mut inner = self.lock();
             let ch = inner.channel_sessions.get(&approval.session).cloned();
             let is_ch = ch.is_some();
+            // The agent already applied the channel's mode. A desktop mode change
+            // must never answer a question that was sent to a chat.
+            if bypass && !is_ch && !approval.always_ask && !approval.once_only && approval.site.is_none() {
+                return Decision::Allow;
+            }
             approval.channel = ch;
             inner.pending.insert(id.clone(), Pending { approval: approval.clone(), answer });
             sync_computer_approval_pending(&inner);
@@ -722,7 +743,7 @@ impl Approver for Hub {
                     // The toast may have cut the command short, so for an approval that
                     // always asks it can only refuse. It offers no Allow; this holds even
                     // if one arrives.
-                    Some(Decision::Allow | Decision::AllowSession) if approval.always_ask => std::future::pending().await,
+                    Some(Decision::Allow | Decision::AllowSession) if is_channel || approval.always_ask || approval.once_only => std::future::pending().await,
                     Some(decision) => decision,
                     None => std::future::pending().await,
                 }
@@ -942,12 +963,31 @@ mod tests {
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-    fn hub(timeout_secs: u64, channel_timeout_secs: u64) -> Arc<Hub> {
+    fn hub(timeout_secs: u64, channel_timeout_secs: u64) -> (tempfile::TempDir, Arc<Hub>) {
         let mut config = Config::default();
         config.approvals.timeout_secs = timeout_secs;
         config.approvals.channel_timeout_secs = channel_timeout_secs;
         config.approvals.notify = false;
-        Hub::new(&config)
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new_in(&config, dir.path());
+        (dir, hub)
+    }
+
+    #[test]
+    fn saved_mode_overrides_config_and_invalid_state_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.approvals.mode = ApprovalMode::Bypass;
+        let hub = Hub::new_in(&config, dir.path());
+        assert_eq!(hub.approval_mode(), ApprovalMode::Bypass);
+        hub.set_mode(ApprovalMode::Auto).unwrap();
+        assert_eq!(Hub::new_in(&config, dir.path()).approval_mode(), ApprovalMode::Auto);
+        std::fs::write(&hub.mode_file, "invalid").unwrap();
+        assert_eq!(Hub::new_in(&config, dir.path()).approval_mode(), ApprovalMode::Ask);
+        std::fs::remove_file(&hub.mode_file).unwrap();
+        std::fs::create_dir(&hub.mode_file).unwrap();
+        assert!(hub.set_mode(ApprovalMode::Bypass).is_err());
+        assert_eq!(hub.approval_mode(), ApprovalMode::Auto);
     }
 
     /// A model manager that only says whether a model runs.
@@ -982,7 +1022,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_that_could_not_be_loaded_is_down_not_asleep() {
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
         let models = Models(std::sync::atomic::AtomicBool::new(false));
         // Nothing runs at start and the model waits to be needed: asleep, as before.
         hub.set_keep(KeepMode::AlwaysOn, Some("fast".into()), false);
@@ -1004,8 +1044,6 @@ mod tests {
         assert_eq!((status.state, status.model_problem), (State::Asleep, None));
     }
 
-    /// Marked `always_ask`, so a yolo file in the state directory of the machine running
-    /// the tests cannot answer in the test's place.
     fn approval(id: &str, session: &str) -> Approval {
         Approval {
             id: id.into(),
@@ -1025,7 +1063,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_desktop_approval_times_out_as_a_no_and_a_channel_one_waits_for_its_answer() {
-        let hub = hub(120, 0);
+        let (_dir, hub) = hub(120, 0);
 
         assert!(hub.begin("desktop-s"));
         assert_eq!(hub.request(approval("a-desk", "desktop-s")).await, Decision::Deny);
@@ -1044,7 +1082,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_channel_approval_with_a_limit_times_out_as_a_no() {
-        let hub = hub(120, 300);
+        let (_dir, hub) = hub(120, 300);
         assert!(hub.begin_channel("chan-s", "telegram"));
         let started = tokio::time::Instant::now();
         assert_eq!(hub.request(approval("a-chan", "chan-s")).await, Decision::Deny);
@@ -1054,7 +1092,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_a_turn_begun_by_a_channel_gets_the_channel_wait() {
-        let hub = hub(120, 0);
+        let (_dir, hub) = hub(120, 0);
         // The same session, once the channel's turn is over, run from the desktop.
         assert!(hub.begin_channel("s", "telegram"));
         hub.end("s");
@@ -1067,7 +1105,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_endless_wait_ends_when_the_turn_is_stopped_and_leaves_nothing_pending() {
-        let hub = hub(0, 0);
+        let (_dir, hub) = hub(0, 0);
         assert!(hub.begin("desktop-s"));
         let h = hub.clone();
         let ask = tokio::spawn(async move { h.request(approval("a-desk", "desktop-s")).await });
@@ -1081,10 +1119,27 @@ mod tests {
         assert!(!hub.busy());
     }
 
+    #[test]
+    fn viewer_input_is_pinned_to_one_lease() {
+        let (_dir, hub) = hub(0, 0);
+        hub.take_viewer_control("phone").unwrap();
+        let first = hub.viewer_input_token("phone").unwrap();
+        assert!(hub.viewer_input_token("tablet").is_err());
+        assert!(hub.release_viewer_control("tablet").is_err());
+        assert!(!first.is_cancelled());
+        hub.release_viewer_control("phone").unwrap();
+        hub.take_viewer_control("phone").unwrap();
+        let second = hub.viewer_input_token("phone").unwrap();
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        hub.resume_desktop();
+        assert!(second.is_cancelled());
+    }
+
     #[tokio::test]
     async fn desktop_control_state_separates_viewer_takeover_from_emergency_stop() {
         let config = Config::default();
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
         let computer = omakai_computer::ComputerHost::new(&config);
         let models = Models(std::sync::atomic::AtomicBool::new(true));
         hub.attach_computer(computer.clone());
@@ -1149,7 +1204,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_overlay_tracks_acting_capture_hide_approval_and_pause() {
         let config = Config::default();
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
         let computer = omakai_computer::ComputerHost::new(&config);
         let models = Models(std::sync::atomic::AtomicBool::new(true));
         hub.attach_computer(computer.clone());
@@ -1214,7 +1269,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn show_me_overlay_populates_markers_enforces_anti_spoofing_and_auto_expires() {
         let config = Config::default();
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
         let computer = omakai_computer::ComputerHost::new(&config);
         let models = Models(std::sync::atomic::AtomicBool::new(true));
         hub.attach_computer(computer);
@@ -1406,7 +1461,8 @@ mod tests {
         let mut cfg_off = Config::default();
         cfg_off.approvals.notify = true;
         cfg_off.computer.enabled = false;
-        let hub_off = Hub::new(&cfg_off);
+        let dir = tempfile::tempdir().unwrap();
+        let hub_off = Hub::new_in(&cfg_off, dir.path());
         assert!(!hub_off.status(&models).await.computer_enabled);
         assert!(hub_off.should_notify_approval(&computer_approval));
         assert!(hub_off.should_notify_approval(&shell_approval));
@@ -1415,7 +1471,7 @@ mod tests {
         let mut cfg_on = Config::default();
         cfg_on.approvals.notify = true;
         cfg_on.computer.enabled = true;
-        let hub_on = Hub::new(&cfg_on);
+        let hub_on = Hub::new_in(&cfg_on, dir.path());
         assert!(hub_on.status(&models).await.computer_enabled);
         assert!(hub_on.should_notify_approval(&computer_approval));
         assert!(hub_on.should_notify_approval(&shell_approval));
@@ -1431,7 +1487,7 @@ mod tests {
         let mut cfg_quiet = Config::default();
         cfg_quiet.approvals.notify = false;
         cfg_quiet.computer.enabled = true;
-        let hub_quiet = Hub::new(&cfg_quiet);
+        let hub_quiet = Hub::new_in(&cfg_quiet, dir.path());
         assert!(hub_quiet.status(&models).await.computer_enabled);
         assert!(!hub_quiet.should_notify_approval(&computer_approval));
         assert!(!hub_quiet.should_notify_approval(&shell_approval));
@@ -1443,7 +1499,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.approvals.notify = false;
         cfg.computer.enabled = true;
-        let hub = Hub::new(&cfg);
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new_in(&cfg, dir.path());
         let computer = omakai_computer::ComputerHost::new(&cfg);
         hub.attach_computer(computer.clone());
         assert!(!computer.is_approval_pending());
@@ -1492,7 +1549,8 @@ mod tests {
 
     #[tokio::test]
     async fn channel_scoped_approvals_only_see_and_resolve_own_channel() {
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
+        hub.set_mode(ApprovalMode::Bypass).unwrap();
         assert!(hub.begin_channel("tg-s", "telegram"));
         assert!(hub.begin_channel("wa-s", "whatsapp"));
         assert!(hub.begin("desk-s"));
@@ -1502,10 +1560,9 @@ mod tests {
         tg_ap.once_only = false;
         tg_ap.site = Some("example.com".into());
 
-        // Ordinary non-site channel approval: `always_ask = true` (guards desktop yolo/toast)
-        // while `once_only = false` so "Always" (`AllowSession`) is offered and accepted.
+        // Ordinary channel prompts still support session grants in chat.
         let mut tg_shell_ap = approval("ap-tg-shell", "tg-s");
-        tg_shell_ap.always_ask = true;
+        tg_shell_ap.always_ask = false;
         tg_shell_ap.once_only = false;
         tg_shell_ap.site = None;
 
@@ -1514,7 +1571,8 @@ mod tests {
         wa_ap.always_ask = true;
         wa_ap.once_only = true;
 
-        let desk_ap = approval("ap-desk", "desk-s");
+        let mut desk_ap = approval("ap-desk", "desk-s");
+        desk_ap.tool = "computer__key".into();
 
         let h1 = hub.clone();
         let tg_wait = tokio::spawn(async move { h1.request(tg_ap).await });
@@ -1544,9 +1602,10 @@ mod tests {
         assert!(hub.resolve_for_channel("telegram", "ap-desk", Decision::Allow).is_err());
 
         // Genuine force_ask (`once_only = true`) channel approval refuses AllowSession.
+        assert!(!hub.resolve("ap-wa", Decision::AllowSession));
         assert!(hub.resolve_for_channel("whatsapp", "ap-wa", Decision::AllowSession).is_err());
 
-        // Ordinary non-site channel approval (`always_ask = true, once_only = false`) accepts AllowSession!
+        assert!(!hub.resolve("ap-desk", Decision::AllowSession));
         assert!(hub.resolve_for_channel("telegram", "ap-tg-shell", Decision::AllowSession).is_ok());
         assert_eq!(tg_shell_wait.await.unwrap(), Decision::AllowSession);
 
@@ -1689,7 +1748,7 @@ mod tests {
         let ctx = ToolCtx::new("s1", std::env::temp_dir(), CancellationToken::new());
         assert!(!snap_tool.call(serde_json::json!({}), &ctx).await.is_error);
 
-        let hub = hub(60, 0);
+        let (_dir, hub) = hub(60, 0);
         let models = Models(std::sync::atomic::AtomicBool::new(true));
         hub.attach_computer(computer);
 

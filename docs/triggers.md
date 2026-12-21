@@ -92,10 +92,10 @@ Nobody is there to approve anything when a trigger runs, so the rules are fixed 
 - A **reminder** trigger only shows its text.
 - A **command** trigger runs exactly the command you approved, and a `--when` check exactly the check you wrote.
 - A **prompt** trigger may read freely, but may only change things with commands covered by its `--allow` patterns. `*` stands for anything within one command: `gio trash *` does not cover `gio trash x; rm -rf ~`. Anything else is refused, counted in the turn's `refused_calls`, and the run is reported as failed (so `--notify-on failure` fires). Direct unattended CLI runs (`omakai ask --unattended`) exit with status `3` when any tool call is refused. Inspect recorded decisions with `omakai audit [session]`.
-- Yolo mode does not apply to triggers.
+- Bypass mode does not apply to triggers.
 - Prefer the trash (`gio trash`) over deleting, so a wrong rule can be undone.
 
-When Omakai itself sets up, changes or runs a trigger for you in a conversation, it asks first, as for any shell command (unless yolo is on).
+When Omakai itself sets up, changes or runs a trigger for you in a conversation, it asks first, as for any shell command (unless bypass is on).
 
 Every run is logged, and a run that did something raises a notification with a one-line result. A skipped run raises none, and of several skips in a row only the first is written to the log. With `--channel`, a run that did something is also sent to that chat.
 

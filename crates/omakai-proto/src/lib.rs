@@ -32,10 +32,7 @@ pub enum Call {
     /// The user is about to ask (a popup opened, a chat got focus): have the local model
     /// read everything up to their words now. Returns at once. -> `Reply::Ok`
     Prime { session: Option<String> },
-    /// Turn asking for approval off (`on: true`: everything that would ask is allowed) or
-    /// back on. -> `Reply::Status`
-    Yolo { on: bool },
-    /// Set the approval mode (`ask`, `auto`, or `yolo`). -> `Reply::Status`
+    /// Set the approval mode (`ask`, `auto`, or `bypass`). -> `Reply::Status`
     Mode { mode: ApprovalMode },
     /// Answer a pending approval. -> `Reply::Ok`
     Approve { approval_id: String, decision: Decision },
@@ -208,15 +205,15 @@ pub struct PromptParams {
     pub asking: Option<Asking>,
 }
 
-/// Whether a turn asks before changing the system, when that is not left to the yolo setting.
+/// Whether a turn asks before changing the system, when that is not left to the bypass setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
-    /// Ask in the chat the turn came from, unless yolo or auto is on.
+    /// Ask in the chat the turn came from, unless bypass or auto is on.
     Ask,
     /// Use the configured decision model (CapyCTL `/v1/systemone`) to decide whether an
     /// `Ask` action can run automatically or requires explicit approval.
     Auto,
-    /// Ask nothing, as yolo does, for this turn only.
+    /// Ask nothing, as bypass does, for this turn only.
     Never,
     /// Refuse every state-changing action without asking, even if allowed earlier in the session.
     ReadOnly,
@@ -233,7 +230,7 @@ pub enum ApprovalMode {
     /// whether a state-changing action can run automatically or needs user approval.
     Auto,
     /// Allow every `Ask` action without prompting (hard-denied and `always_ask` actions stay protected).
-    Yolo,
+    Bypass,
 }
 
 impl ApprovalMode {
@@ -241,7 +238,7 @@ impl ApprovalMode {
         match self {
             Self::Ask => "ask",
             Self::Auto => "auto",
-            Self::Yolo => "yolo",
+            Self::Bypass => "bypass",
         }
     }
 
@@ -249,7 +246,7 @@ impl ApprovalMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "ask" => Some(Self::Ask),
             "auto" => Some(Self::Auto),
-            "yolo" => Some(Self::Yolo),
+            "bypass" => Some(Self::Bypass),
             _ => None,
         }
     }
@@ -529,7 +526,7 @@ pub struct ChannelInfo {
     /// `whatsapp`.
     pub kind: String,
     pub enabled: bool,
-    /// `ask` or `yolo`.
+    /// `ask`, `auto`, `bypass` or `read_only`.
     pub approvals: String,
     /// `connected`, `connecting`, `unreachable`, `key rejected`, `disabled`, `not running` or `broken`.
     pub state: String,
@@ -584,10 +581,7 @@ pub struct Status {
     pub pending_secrets: Vec<SecretRequest>,
     /// Sessions with a turn in progress.
     pub busy_sessions: Vec<String>,
-    /// Approvals are off: everything that would ask is allowed.
-    #[serde(default)]
-    pub yolo: bool,
-    /// Active approval mode (`ask`, `auto`, or `yolo`). Older daemons omit this and only set `yolo`.
+    /// Active approval mode (ask, auto or bypass).
     #[serde(default)]
     pub approval_mode: ApprovalMode,
     #[serde(default)]
@@ -672,15 +666,10 @@ pub struct Approval {
     pub summary: String,
     /// Why approval is needed.
     pub reason: String,
-    /// Asked even while desktop yolo is on (a turn from a channel set to ask, a site
-    /// approval, or a `force_ask` / `hard_ask` action). Guards `Hub::request` and desktop
-    /// toasts so desktop yolo or truncated toasts cannot auto-allow it.
+    /// Bypass and notification buttons may never approve this call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
-    /// True only when "Always" (`Decision::AllowSession`) is genuinely prohibited (e.g.
-    /// `always_ask` tools like `vault__exec`, `names_omakai`, tainted non-site calls, or
-    /// `hard_ask` computer actions). False for ordinary channel approvals and site approvals,
-    /// even when `always_ask` is set for the desktop-yolo/toast guard.
+    /// A single-use approval cannot grant permission for the session.
     #[serde(default)]
     pub once_only: bool,
     /// Set when the question is about a whole web site: allowing covers the agent's later
@@ -697,7 +686,7 @@ pub struct Approval {
 impl Approval {
     /// Whether this approval offers and accepts "Always" (`Decision::AllowSession`).
     pub fn allows_always(&self) -> bool {
-        self.site.is_some() || !self.once_only
+        self.site.is_some() || (!self.always_ask && !self.once_only)
     }
 }
 
@@ -914,7 +903,7 @@ pub struct AuditEntry {
     /// `read_only`, `ask`, or `deny`.
     pub risk: String,
     /// Who authorized or refused the call (`read_only`, `deny`, `person_allow`,
-    /// `person_allow_session`, `person_deny`, `yolo`, `auto_judge_allow`, `site_grant`,
+    /// `person_allow_session`, `person_deny`, `bypass`, `auto_judge_allow`, `site_grant`,
     /// `session_allow`, `computer_session`, `unattended_allow`, `unattended_pretend`,
     /// `unattended_refuse`, `read_only_channel`, `cancelled`).
     pub decided_by: String,
@@ -1035,7 +1024,7 @@ mod tests {
 
     #[test]
     fn the_approval_mode_works_across_versions() {
-        for (mode, word) in [(ApprovalMode::Ask, "ask"), (ApprovalMode::Auto, "auto"), (ApprovalMode::Yolo, "yolo")] {
+        for (mode, word) in [(ApprovalMode::Ask, "ask"), (ApprovalMode::Auto, "auto"), (ApprovalMode::Bypass, "bypass")] {
             let request = Request { id: 9, call: Call::Mode { mode } };
             let wire = serde_json::to_value(&request).unwrap();
             assert_eq!(wire, serde_json::json!({"id": 9, "method": "mode", "params": {"mode": word}}));
@@ -1047,15 +1036,12 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"id":9,"method":"mode","params":{"mode":"anything"}}"#).is_err());
         assert_eq!(ApprovalMode::parse("anything"), None);
 
-        // An older daemon's status has no `approval_mode`: it reads as `ask`, and `yolo`
-        // still says whether asking is off, so a client looks at both.
-        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[],"yolo":true}"#;
+        let old = r#"{"protocol":1,"version":"0.1.0","state":"idle","model":null,"pending_approvals":[],"busy_sessions":[]}"#;
         let status: Status = serde_json::from_str(old).unwrap();
-        assert_eq!((status.approval_mode, status.yolo), (ApprovalMode::Ask, true));
-        // A new daemon's status keeps `yolo` for an older client and round-trips.
-        let new = Status { approval_mode: ApprovalMode::Auto, yolo: false, ..status };
+        assert_eq!(status.approval_mode, ApprovalMode::Ask);
+        let new = Status { approval_mode: ApprovalMode::Auto, ..status };
         let wire = serde_json::to_value(&new).unwrap();
-        assert_eq!((&wire["approval_mode"], &wire["yolo"]), (&serde_json::json!("auto"), &serde_json::json!(false)));
+        assert_eq!(wire["approval_mode"], "auto");
         assert_eq!(serde_json::from_value::<Status>(wire).unwrap(), new);
     }
 

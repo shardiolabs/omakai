@@ -233,7 +233,7 @@ impl SkillSource for Skills {
 pub struct FakeApprover {
     pub decisions: Mutex<VecDeque<Decision>>,
     pub seen: Mutex<Vec<Approval>>,
-    /// Yolo: the user turned asking off.
+    /// Bypass: the user turned asking off.
     pub everything: Mutex<bool>,
 }
 

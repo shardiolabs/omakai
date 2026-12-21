@@ -92,6 +92,7 @@ impl Fake {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_omakai"));
         cmd.args(args)
+            .env("OMAKAI_STATE_DIR", self.dir.path().join("state"))
             .env("OMAKAI_RUNTIME_DIR", self.dir.path().join("run"))
             .env("OMAKAI_CONFIG_DIR", self.config())
             // Recipes are read by the CLI itself: never the ones of whoever runs the tests.
@@ -156,7 +157,6 @@ fn status(state: State) -> Status {
         pending_secrets: vec![],
         busy_sessions: vec![],
         keep: Default::default(),
-        yolo: false,
         approval_mode: Default::default(),
         asleep: None,
         model_problem: None,
@@ -317,6 +317,15 @@ fn watch_without_the_daemon_is_exit_1() {
     let run = Fake::down().run(&["watch", "--json"]);
     assert_eq!(run.code, 1);
     assert_eq!(run.stdout, "");
+}
+
+#[test]
+fn bypass_switches_use_the_mode_request() {
+    use omakai_proto::ApprovalMode;
+    let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
+    assert_eq!(fake.run(&["bypass", "on"]).code, 0);
+    assert_eq!(fake.run(&["bypass", "off"]).code, 0);
+    assert_eq!(fake.calls(), [Call::Mode { mode: ApprovalMode::Bypass }, Call::Mode { mode: ApprovalMode::Ask }]);
 }
 
 // ---- model ----
@@ -1824,6 +1833,8 @@ fn ask_json_leaves_approvals_to_the_widget() {
         }
         Command::new(env!("CARGO_BIN_EXE_omakai"))
             .args(["approve", "a1"])
+            .env("HOME", &dir)
+            .env("OMAKAI_STATE_DIR", dir.join("state"))
             .env("OMAKAI_RUNTIME_DIR", dir.join("run"))
             .stdin(Stdio::null())
             .output()
@@ -2033,6 +2044,8 @@ fn space_instructions_are_printed_not_erased_when_nothing_is_piped_in() {
         let out = Command::new(env!("CARGO_BIN_EXE_omakai"))
             .arg("space")
             .args(args)
+            .env("HOME", fake.dir.path())
+            .env("OMAKAI_STATE_DIR", fake.dir.path().join("state"))
             .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
             .env("OMAKAI_CONFIG_DIR", fake.config())
             .env("OMAKAI_DATA_DIR", &data_dir)
@@ -2423,13 +2436,10 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     omakai_channels::store::save(&ch_dir, "telegram", &ch_file).unwrap();
     omakai_channels::store::save_key(&ch_dir, "telegram", "123:tok").unwrap();
 
+    fake.stub("notify-send", "printf 'NOTIFY %s\\n' \"$*\" >> \"$STUB_LOG\"");
     let run_cli = |args: &[&str]| {
         Run::from(
-            Command::new(env!("CARGO_BIN_EXE_omakai"))
-                .args(args)
-                .env("OMAKAI_RUNTIME_DIR", fake.dir.path().join("run"))
-                .env("OMAKAI_CONFIG_DIR", fake.config())
-                .env("OMAKAI_DATA_DIR", &data_dir)
+            fake.command(args)
                 .env("OMAKAI_STATE_DIR", &state_dir)
                 .env("OMAKAI_NO_TIMER", "1")
                 .stdin(Stdio::null())

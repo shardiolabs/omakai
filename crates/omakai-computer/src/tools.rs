@@ -78,9 +78,9 @@ pub fn is_omakai_window(win: &WindowInfo) -> bool {
 }
 
 /// True when any line of `text` begins with an Omakai TUI/channel slash control command
-/// (`/yolo`, `/mode`, `/channel`, `/approve`) that could self-escalate approval settings.
+/// (`/bypass`, `/mode`, `/channel`, `/approve`) that could self-escalate approval settings.
 pub fn contains_tui_control_command(text: &str) -> bool {
-    const CONTROL_CMDS: &[&str] = &["/yolo", "/mode", "/channel", "/approve"];
+    const CONTROL_CMDS: &[&str] = &["/bypass", "/mode", "/channel", "/approve"];
     text.split(['\n', '\r']).any(|line| {
         let trimmed = line.trim_start().to_ascii_lowercase();
         CONTROL_CMDS.iter().any(|cmd| {
@@ -1275,6 +1275,7 @@ impl ComputerHost {
         button: MouseButton,
         double: bool,
         monitor: Option<&str>,
+        lease: CancellationToken,
     ) -> Result<()> {
         if self.dry_run() {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
@@ -1293,7 +1294,7 @@ impl ComputerHost {
         if let Some(refused) = self.check_own_overlay_targets(&[(lx, ly)]).await {
             bail!("{}", refused.content);
         }
-        self.inner.backend.pointer_click(pt, (min_x, min_y), button, double, StopToken::never()).await
+        self.inner.backend.pointer_click(pt, (min_x, min_y), button, double, StopToken::from_cancel(lease)).await
     }
 
     /// Dispatch a direct human-initiated scroll (e.g. from the live desktop takeover page).
@@ -1305,6 +1306,7 @@ impl ComputerHost {
         dx: f64,
         dy: f64,
         monitor: Option<&str>,
+        lease: CancellationToken,
     ) -> Result<()> {
         if self.dry_run() {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
@@ -1323,12 +1325,12 @@ impl ComputerHost {
         if let Some(refused) = self.check_own_overlay_targets(&[(lx, ly)]).await {
             bail!("{}", refused.content);
         }
-        self.inner.backend.pointer_scroll(pt, (min_x, min_y), dx, dy, StopToken::never()).await
+        self.inner.backend.pointer_scroll(pt, (min_x, min_y), dx, dy, StopToken::from_cancel(lease)).await
     }
 
     /// Dispatch direct human-initiated text typing (e.g. from the live desktop takeover page).
     /// Enforces `dry_run` and own-active-window protection.
-    pub async fn dispatch_type(&self, text: &str) -> Result<()> {
+    pub async fn dispatch_type(&self, text: &str, lease: CancellationToken) -> Result<()> {
         if self.dry_run() {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
         }
@@ -1339,12 +1341,12 @@ impl ComputerHost {
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
-        self.inner.backend.send_text(text, StopToken::never()).await
+        self.inner.backend.send_text(text, StopToken::from_cancel(lease)).await
     }
 
     /// Dispatch a direct human-initiated key combo (e.g. from the live desktop takeover page).
     /// Enforces `dry_run` and own-active-window protection.
-    pub async fn dispatch_key(&self, raw_combo: &str) -> Result<()> {
+    pub async fn dispatch_key(&self, raw_combo: &str, lease: CancellationToken) -> Result<()> {
         if self.dry_run() {
             bail!("Desktop input is disabled while computer.dry_run is enabled.");
         }
@@ -1355,7 +1357,7 @@ impl ComputerHost {
         if let Some(refused) = self.check_own_active_window(&state) {
             bail!("{}", refused.content);
         }
-        self.inner.backend.send_key(&combo, StopToken::never()).await
+        self.inner.backend.send_key(&combo, StopToken::from_cancel(lease)).await
     }
 
     fn backend(&self) -> &dyn ComputerBackend {

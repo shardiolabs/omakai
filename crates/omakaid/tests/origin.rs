@@ -278,6 +278,31 @@ async fn the_daemon_decides_where_a_session_came_from() {
         assert!(message.contains("no running turn") && message.contains("Send it as a new message"), "{message}");
     }
 
+    // A web viewer must not change the global mode when its channel cannot be saved.
+    use omakai_proto::ApprovalMode;
+    let path = channels.join("telegram.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(built.daemon.set_web_approval_mode(Some("missing"), true, "bypass").is_err());
+    std::fs::write(&path, format!("{original}approvals = \"read_only\"\n")).unwrap();
+    assert!(built.daemon.set_web_approval_mode(Some("telegram"), true, "bypass").is_err());
+    std::fs::write(&path, original.replace(&chat_url, "http://example.invalid")).unwrap();
+    assert!(built.daemon.set_web_approval_mode(Some("telegram"), true, "bypass").is_err());
+    assert_eq!(built.hub.approval_mode(), ApprovalMode::Ask);
+    assert!(session_file.exists());
+    std::fs::write(&path, original).unwrap();
+    built.daemon.set_web_approval_mode(Some("telegram"), true, "auto").unwrap();
+    assert_eq!(built.hub.approval_mode(), ApprovalMode::Ask);
+    assert!(!session_file.exists());
+    chat.say("/mode").await;
+    assert!(chat.answers.lock().unwrap().last().unwrap().contains("Mode: auto"));
+    for cmd in ["/new", "/clear"] {
+        std::fs::write(&session_file, &from_chat).unwrap();
+        built.daemon.prompt_from_desktop_view("telegram", true, cmd.into(), omakai_core::CancellationToken::new()).await.unwrap();
+        assert!(!session_file.exists());
+    }
+    std::fs::create_dir(&session_file).unwrap();
+    assert!(built.daemon.prompt_from_desktop_view("telegram", true, "/new".into(), omakai_core::CancellationToken::new()).await.is_err());
+
     assert_eq!(client.call(Call::Shutdown).await, Reply::Ok);
     serving.await.unwrap().unwrap();
 }

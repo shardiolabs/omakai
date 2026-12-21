@@ -450,7 +450,7 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
     let wins_out = wins.call(json!({}), &ctx()).await;
     assert!(!wins_out.is_error && wins_out.untrusted);
 
-    // Mutating tools fit the streamlined ask / auto / yolo + Allow always policy for pointer/focus
+    // Mutating tools fit the streamlined ask / auto / bypass + Allow always policy for pointer/focus
     // calls, while keyboard input into a terminal (`Alacritty`) enforces `always_ask = true`.
     let mutating_samples = [
         ("computer__focus", json!({"address": "0xdeadbeef"}), false),
@@ -481,7 +481,7 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
     }
 
     // Switching active window to a non-terminal GUI app (Firefox) restores streamlined risk for
-    // ordinary typing/keying, while leading TUI control commands (`/mode yolo`) still force always_ask.
+    // ordinary typing/keying, while leading TUI control commands (`/mode bypass`) still force always_ask.
     {
         let mut active = backend.active_window.lock().unwrap();
         let win = active.as_mut().unwrap();
@@ -494,7 +494,7 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
     assert!(!ff_type.always_ask && ff_type.auto_judgeable);
     let ff_key = find(&tools, "computer__key").risk_in_session(&json!({"combo": "Return"}), "sess-1");
     assert!(!ff_key.always_ask && ff_key.auto_judgeable);
-    let tui_ctrl = find(&tools, "computer__type").risk_in_session(&json!({"text": "/mode yolo"}), "sess-1");
+    let tui_ctrl = find(&tools, "computer__type").risk_in_session(&json!({"text": "/mode bypass"}), "sess-1");
     assert!(tui_ctrl.always_ask && !tui_ctrl.auto_judgeable);
 }
 
@@ -955,7 +955,7 @@ async fn mutating_tools_refuse_unattended_readonly_and_paused_states() {
     assert!(backend.actions.lock().unwrap().is_empty());
 
     // Direct human takeover dispatch still works while agent input is paused.
-    host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.unwrap();
+    host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None, CancellationToken::new()).await.unwrap();
     assert_eq!(backend.actions.lock().unwrap().as_slice(), ["click:640,400:left:false"]);
 
     host.resume();
@@ -1231,7 +1231,7 @@ async fn refuses_mutating_actions_targeting_omakai_windows_and_preview_panel() {
         ("computer__move", json!({"x": 200, "y": 200})),
         ("computer__drag", json!({"from_x": 100, "from_y": 100, "to_x": 300, "to_y": 300})),
         ("computer__scroll", json!({"x": 200, "y": 200, "dy": 40})),
-        ("computer__type", json!({"text": "/mode yolo", "key": "Return"})),
+        ("computer__type", json!({"text": "/mode bypass", "key": "Return"})),
         ("computer__key", json!({"combo": "Return"})),
     ] {
         let out = find(&tools, name).call(args, &ctx()).await;
@@ -1637,10 +1637,10 @@ async fn remote_dispatch_enforces_dry_run_own_overlay_and_own_window_guards() {
         ComputerConfig { enabled: true, dry_run: true, ..Default::default() },
         dry_backend.clone(),
     );
-    assert!(dry_host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.is_err());
-    assert!(dry_host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None).await.is_err());
-    assert!(dry_host.dispatch_type("hello").await.is_err());
-    assert!(dry_host.dispatch_key("Return").await.is_err());
+    assert!(dry_host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None, CancellationToken::new()).await.is_err());
+    assert!(dry_host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None, CancellationToken::new()).await.is_err());
+    assert!(dry_host.dispatch_type("hello", CancellationToken::new()).await.is_err());
+    assert!(dry_host.dispatch_key("Return", CancellationToken::new()).await.is_err());
     assert!(dry_backend.actions.lock().unwrap().is_empty());
 
     // 2. Own overlay rects block remote click & scroll while normal targets succeed.
@@ -1651,14 +1651,14 @@ async fn remote_dispatch_enforces_dry_run_own_overlay_and_own_window_guards() {
         backend.clone(),
     );
     // (500, 500) on 1280x800 -> (640, 400), inside overlay rect (500..820, 300..520).
-    let err = host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None).await.unwrap_err();
+    let err = host.dispatch_click(500.0, 500.0, MouseButton::Left, false, None, CancellationToken::new()).await.unwrap_err();
     assert!(err.to_string().contains(OWN_OVERLAY_ERROR_MSG), "{err:#}");
-    let err = host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None).await.unwrap_err();
+    let err = host.dispatch_scroll(500.0, 500.0, 0.0, 40.0, None, CancellationToken::new()).await.unwrap_err();
     assert!(err.to_string().contains(OWN_OVERLAY_ERROR_MSG), "{err:#}");
     assert!(backend.actions.lock().unwrap().is_empty());
 
     // Outside overlay rect succeeds.
-    host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None).await.unwrap();
+    host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None, CancellationToken::new()).await.unwrap();
     assert_eq!(backend.actions.lock().unwrap().len(), 1);
 
     // 3. Active Omakai window blocks remote click, scroll, type, and key.
@@ -1692,10 +1692,10 @@ async fn remote_dispatch_enforces_dry_run_own_overlay_and_own_window_guards() {
         active_window: Some(omakai_win.clone()),
         windows: vec![omakai_win],
     });
-    assert!(host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
-    assert!(host.dispatch_scroll(100.0, 100.0, 0.0, 40.0, None).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
-    assert!(host.dispatch_type("secret").await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
-    assert!(host.dispatch_key("Return").await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_click(100.0, 100.0, MouseButton::Left, false, None, CancellationToken::new()).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_scroll(100.0, 100.0, 0.0, 40.0, None, CancellationToken::new()).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_type("secret", CancellationToken::new()).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
+    assert!(host.dispatch_key("Return", CancellationToken::new()).await.unwrap_err().to_string().contains(OWN_WINDOW_ERROR_MSG));
     assert!(backend.actions.lock().unwrap().is_empty());
 }
 
@@ -1759,7 +1759,7 @@ async fn keyboard_actions_fail_closed_without_observation_and_on_focus_drift() {
     assert!(!key.call(json!({"combo": "Return"}), &ctx()).await.is_error);
     backend.actions.lock().unwrap().clear();
 
-    // 3. Focus drifts externally to Alacritty (simulating yolo / Allow always without re-observation).
+    // 3. Focus drifts externally to Alacritty (simulating bypass / Allow always without re-observation).
     backend.set_active(Some(alacritty_window(true)));
 
     let drifted_type = ty.call(json!({"text": "echo hi"}), &ctx()).await;

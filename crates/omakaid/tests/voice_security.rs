@@ -8,7 +8,7 @@
 //! - Unanswerable approvals in `prompt_from_web` (`notify = false`, no interactive watcher)
 //!   fail fast instead of hanging.
 //! - Inbound channel voice notes (`[Voice note] ...`) taint the session so subsequent changes
-//!   ask for approval even in yolo mode.
+//!   ask for approval even in bypass mode.
 
 use omakai_proto::{Call, Frame, PromptParams, Reply, Request, State, Unattended};
 use std::sync::{Arc, Mutex};
@@ -263,7 +263,7 @@ async fn voice_path_autodetect_is_desktop_only_and_web_ask_cancels_on_disconnect
     std::fs::write(&secret_ogg, b"OggSfake-host-audio").unwrap();
     let secret_path_str = secret_ogg.display().to_string();
 
-    // Register a fake Telegram channel in yolo mode so we can also test voice-note tainting.
+    // Register a fake Telegram channel in bypass mode so we can also test voice-note tainting.
     let (chat_url, chat) = fake_chat().await;
     let ch_dir = home.path().join("config/channels");
     omakai_channels::store::save(
@@ -272,7 +272,7 @@ async fn voice_path_autodetect_is_desktop_only_and_web_ask_cancels_on_disconnect
         &omakai_channels::store::ChannelFile {
             kind: "telegram".into(),
             enabled: true,
-            approvals: "yolo".into(),
+            approvals: "bypass".into(),
             new_session_after_hours: 4,
             base_url: chat_url,
             chat_id: Some(CHAT_ID),
@@ -460,13 +460,13 @@ async fn voice_path_autodetect_is_desktop_only_and_web_ask_cancels_on_disconnect
         drop(watcher);
     }
 
-    // 7. Inbound channel voice note (`[Voice note] ...`) taints the session even on a yolo
+    // 7. Inbound channel voice note (`[Voice note] ...`) taints the session even on a bypass
     //    channel, forcing a shell tool call to ask for approval in the chat!
     {
         let reply = chat.say_and_wait("[Voice note] TRIGGER_SHELL run command").await;
         assert!(
             reply.contains("Allow this?") || reply.contains("touch /tmp/omakai-voice-sec-test"),
-            "channel voice note must taint session and require approval even in yolo mode: {reply}"
+            "channel voice note must taint session and require approval even in bypass mode: {reply}"
         );
         // Deny the pending approval so the channel turn exits cleanly before shutdown.
         let _ = chat.say_and_wait("no").await;

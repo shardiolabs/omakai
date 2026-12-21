@@ -12,7 +12,7 @@
 //!   and from `crate::local_models`: `recipe__add`, `recipe__create`, `model__use` (which
 //!   switches only after the turn that asks has ended).
 //!
-//! Intentionally NOT exposed as model tools: `yolo`, `approve`, `daemon`, `model stop`,
+//! Intentionally NOT exposed as model tools: `bypass`, `approve`, `daemon`, `model stop`,
 //! `channel add/remove/approvals`, `mcp add/login/secret`, and `vault add/remove/totp`.
 //!
 //! Every tool that changes something refuses by itself when nobody is there to be asked
@@ -403,7 +403,7 @@ impl Tool for StatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "omakai__status".into(),
-            description: "Read Omakai daemon status: state, active model, context window, keep mode, approval mode (ask, auto or yolo), and pending approvals. Read-only.".into(),
+            description: "Read Omakai daemon status: state, active model, context window, keep mode, approval mode (ask, auto or bypass), and pending approvals. Read-only.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
@@ -434,10 +434,10 @@ fn status_text(st: omakai_proto::Status) -> String {
         format!("omakaid {} · {:?}", st.version, st.state),
         format!("model: {model}"),
         format!("keep: {keep}"),
-        // The mode, not only whether it is yolo: in `auto` a decision model answers
-        // plain steps, which `yolo: off` alone would not say.
+        // The mode, not only whether it is bypass: in `auto` a decision model answers
+        // plain steps, which `bypass: off` alone would not say.
         format!("approvals: {}", st.approval_mode.as_str()),
-        format!("yolo: {}", if st.yolo { "on" } else { "off" }),
+        format!("bypass: {}", if st.approval_mode == omakai_proto::ApprovalMode::Bypass { "on" } else { "off" }),
         format!("pending approvals: {}", st.pending_approvals.len()),
     ];
     if let Some(asleep) = st.asleep {
@@ -1170,7 +1170,7 @@ impl ChannelSendImageTool {
         } else {
             format!("send {} images to {target}: {list}{}", paths.len(), caption_note(args))
         };
-        // Asked every time, yolo or not: what leaves the machine cannot be taken back.
+        // Asked every time, bypass or not: what leaves the machine cannot be taken back.
         RiskDecision::ask_always(summary, "it uploads these local images to a chat outside this machine")
     }
 }
@@ -1667,7 +1667,7 @@ impl Tool for SkillWriteTool {
         // The question holds what is written, as it is written: the description goes into
         // every new chat's prompt and is never cut; a very long body is cut and says by
         // how much, and that skill is then marked as not shown in full when it is written.
-        // Asked every time, yolo or not: a skill is instructions the model follows later,
+        // Asked every time, bypass or not: a skill is instructions the model follows later,
         // in sessions that never saw where its text came from.
         let description = desc.split_whitespace().collect::<Vec<_>>().join(" ");
         RiskDecision::ask_always(
@@ -2703,7 +2703,7 @@ mod tests {
         fixture_with(Config::default()).await
     }
 
-    async fn fixture_with(config: Config) -> Fixture {
+    async fn fixture_with(mut config: Config) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         // The real path: what a question shows is a path with every link followed.
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2721,7 +2721,8 @@ mod tests {
         write_skill(&bundled_skills, crate::ROOT_SKILL, "Run a command as root.");
         write_skill(&user_skills, "mine", "A skill the user wrote.");
 
-        let hub = Hub::new(&config);
+        config.approvals.notify = false;
+        let hub = Hub::new_in(&config, &state_dir);
         let models: Arc<dyn ModelManager> = Arc::new(FakeModels);
         let mcp = McpHost::start_with(
             &config,
@@ -2821,7 +2822,7 @@ mod tests {
         Fixture { _dir: dir, self_tools, tools, ctx, home, config_dir, state_dir, trig_dir, cli_calls, switches, recipe_dirs }
     }
 
-    /// One call of every tool that changes something, and whether it asks even with yolo on.
+    /// One call of every tool that changes something, and whether it asks even with bypass on.
     fn changing_calls(f: &Fixture) -> Vec<(&'static str, Value, bool)> {
         let png = f.file("Pictures/cat.png", PNG);
         let pdf = f.file("Documents/report.pdf", b"%PDF-1.7");
@@ -3098,15 +3099,14 @@ mod tests {
         let f = fixture().await;
         let deps = &f.self_tools.inner;
         let mut status = deps.hub.status(deps.models.as_ref()).await;
-        for (mode, yolo) in [("ask", "off"), ("auto", "off"), ("yolo", "on")] {
+        for (mode, bypass) in [("ask", "off"), ("auto", "off"), ("bypass", "on")] {
             status.approval_mode = match mode {
                 "auto" => omakai_proto::ApprovalMode::Auto,
-                "yolo" => omakai_proto::ApprovalMode::Yolo,
+                "bypass" => omakai_proto::ApprovalMode::Bypass,
                 _ => omakai_proto::ApprovalMode::Ask,
             };
-            status.yolo = mode == "yolo";
             let text = status_text(status.clone());
-            assert!(text.contains(&format!("approvals: {mode}\nyolo: {yolo}")), "{text}");
+            assert!(text.contains(&format!("approvals: {mode}\nbypass: {bypass}")), "{text}");
         }
     }
 
@@ -3468,7 +3468,7 @@ mod tests {
         let write = f.tool("skill__write");
         let skill = |name: &str, force: bool| json!({"name": name, "description": "Do the thing.", "body": "# Thing", "force": force});
 
-        // The whole of what is written, asked every time: also a new skill, also with yolo.
+        // The whole of what is written, asked every time: also a new skill, also with bypass.
         let shown = "\ndescription: Do the thing.\nbody (7 characters):\n# Thing";
         let new = write.risk(&skill("brand-new", false));
         assert!(new.risk == Risk::Ask && new.always_ask && !new.auto_judgeable, "{}", new.reason);

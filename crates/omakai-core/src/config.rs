@@ -243,13 +243,11 @@ pub struct ApprovalConfig {
     pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
-    /// Approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo`.
-    /// `omakai mode <ask|auto|yolo>` changes it without editing this file.
+    /// Approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `bypass`.
+    /// `omakai mode <ask|auto|bypass>` changes it without editing this file.
     pub mode: omakai_proto::ApprovalMode,
-    /// Legacy alias for `mode = "yolo"`. `omakai yolo on|off` still works.
-    pub yolo: bool,
     /// Ask for approval on state-changing tools after a session reads untrusted MCP tool
-    /// output or metadata, even when `yolo`, `auto`, or session-allow is on.
+    /// output or metadata, even when `bypass`, `auto`, or session-allow is on.
     pub ask_after_untrusted: bool,
     /// Decision model settings used when approval mode is `auto`.
     pub decision: DecisionModelConfig,
@@ -262,20 +260,8 @@ impl Default for ApprovalConfig {
             channel_timeout_secs: 0,
             notify: true,
             mode: omakai_proto::ApprovalMode::Ask,
-            yolo: false,
             ask_after_untrusted: true,
             decision: DecisionModelConfig::default(),
-        }
-    }
-}
-
-impl ApprovalConfig {
-    /// Effective configured mode, honouring legacy `yolo = true` when `mode` is left at default.
-    pub fn effective_mode(&self) -> omakai_proto::ApprovalMode {
-        if self.mode == omakai_proto::ApprovalMode::Ask && self.yolo {
-            omakai_proto::ApprovalMode::Yolo
-        } else {
-            self.mode
         }
     }
 }
@@ -748,7 +734,7 @@ mod tests {
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.approvals.timeout_secs, 30);
         assert_eq!(c.approvals.channel_timeout_secs, 0, "a channel waits unless told otherwise");
-        assert!(!c.approvals.yolo, "and asking stays on");
+        assert_eq!(c.approvals.mode, omakai_proto::ApprovalMode::Ask, "and asking stays on");
     }
 
     #[test]

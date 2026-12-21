@@ -4,7 +4,7 @@
 
 **Your local-first desktop assistant for Omarchy.**
 
-Omakai puts a model you own in charge of everyday desktop work — switching themes, managing Hyprland windows, browsing the web, building versioned Spaces & Artifacts, and running scheduled chores — without handing your machine to the cloud. Reach it from your status bar, terminal, or phone over Telegram and WhatsApp. Every system change asks for your approval first.
+Omakai puts a model you own in charge of everyday desktop work — switching themes, managing Hyprland windows, browsing the web, building versioned Spaces & Artifacts, and running scheduled chores — without handing your machine to the cloud. Reach it from your status bar, terminal, or phone over Telegram and WhatsApp. By default, Omakai asks before changing your system.
 
 ![Omakai planning a trip to the Daytona 24 with a local model: the terminal chat, live browser control, Wayland computer use with an approval at the pointer, and a versioned Space artifact](docs/demo.gif)
 
@@ -17,7 +17,8 @@ Omakai puts a model you own in charge of everyday desktop work — switching the
 - **Shows what it is doing.** With `[computer] enabled = true`, a click-through overlay marks pointer targets, puts each approval next to the thing it is about, and draws numbered "Show me" rings without touching your mouse or keyboard. `SUPER + SHIFT + ALT + O` toggles a floating capsule for text or local push-to-talk voice (`omakai voice`), and `SUPER + ALT + ESCAPE` stops desktop control at once (`omakai stop`).
 - **Control from your phone — live.** Chat over Telegram or WhatsApp, steer active turns mid-flight, browse Spaces, watch Omakai's browser live over Tailscale HTTPS with inline approvals and one-tap human takeover, or send `/screen` to watch and guide the desktop itself, by voice if you like.
 - **Spaces & versioned Artifacts.** Organize ongoing work into persistent project Spaces with versioned HTML, Markdown, CSV, JSON, and SVG artifacts viewed in a sandboxed live preview panel.
-- **Approval-first, never reckless.** Every mutating action is classified as `ReadOnly`, `Ask`, or `Deny`. Keep full manual control (`ask`), let a separate decision model approve routine steps (`auto`), or go hands-off (`yolo`). Credentials live in an origin-bound local vault outside the model context.
+- **Choose how to approve changes.** Review changes yourself (`ask`), let a separate model judge routine steps (`auto`), or skip ordinary prompts (`bypass`). Protected actions such as typing in a terminal still ask. Review recent decisions with [`omakai audit`](docs/usage.md#approvals). Credentials stay in an origin-bound local vault outside the model context.
+- **Limit what a turn can do.** [Execution budgets](docs/configuration.md#settings) cap tool calls, changes and active time, and stop repeated failures. On Linux, the optional Landlock write guard restricts where shell and vault commands can write.
 
 ---
 
@@ -68,8 +69,9 @@ omakai model                      switch active model
 omakai model setup                set up a local model step by step
 omakai model browse               browse downloadable model recipes
 omakai model keep always|smart    keep the model loaded or sleep while idle
-omakai yolo on|off                stop or resume asking for approval
-omakai mode ask|auto|yolo         choose manual approvals, decision model, or yolo
+omakai mode ask|auto|bypass       choose how changes are approved
+omakai bypass on|off              skip or restore ordinary approval prompts
+omakai audit                      review recent tool decisions
 omakai stop / omakai resume       emergency-stop or resume desktop control
 omakai voice [--max-secs N]       record a local push-to-talk clip and print its transcript
 omakai skill list                 list built-in and custom skills
@@ -123,7 +125,7 @@ omakai daemon restart
 | Guide | Covers |
 |---|---|
 | [Install and remove](docs/install.md) | Release install, building from source, keybindings, uninstalling |
-| [Using Omakai](docs/usage.md) | Chat TUI, floating capsule, local voice, approvals, auto mode, yolo, sessions |
+| [Using Omakai](docs/usage.md) | Chat TUI, floating capsule, local voice, approvals, auto mode, bypass, sessions |
 | [Models](docs/models.md) | Keystone (formerly CapyCTL), Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
 | [Browser navigation](docs/browser.md) | Headless/managed Chrome, snapshots, site permissions, live takeover |
 | [Computer use](docs/computer-use.md) | Inspect and drive native Wayland/Hyprland applications, "Show me" rings, emergency stop, `/screen` live desktop |

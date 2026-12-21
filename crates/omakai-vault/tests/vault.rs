@@ -266,7 +266,7 @@ async fn vault_exec_always_asks_denies_dangerous_commands_and_redacts_secret_exf
     assert!(long_valid_cmd.chars().count() > 160 && long_valid_cmd.chars().count() <= 240);
     let decision = exec_tool.risk_in_session(&json!({"entry": "demo", "command": long_valid_cmd}), &ctx.session);
     assert_eq!(decision.risk, Risk::Ask);
-    assert!(decision.always_ask, "vault__exec must always ask (never bypassed by yolo or AllowSession)");
+    assert!(decision.always_ask, "vault__exec must always ask (never bypassed by bypass or AllowSession)");
     assert!(decision.summary.contains("demo -> $DEMO_API_KEY, origin https://api.example.invalid"), "{}", decision.summary);
     assert!(
         decision.summary.contains("; echo ok"),

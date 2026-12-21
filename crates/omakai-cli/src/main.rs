@@ -123,9 +123,9 @@ enum Cmd {
         #[arg(long, visible_alias = "always")]
         session: bool,
     },
-    /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
-    Yolo { mode: Option<String> },
-    /// Set approval mode: `ask` (default), `auto` (decision model via Keystone), or `yolo` (ask nothing). Without a word: show which
+    /// Skip ordinary prompts (`on`), or ask again (`off`). Without a word: show which
+    Bypass { mode: Option<String> },
+    /// Set approval mode: `ask` (default), `auto` (decision model via Keystone), or `bypass` (skip ordinary prompts). Without a word: show which
     Mode { mode: Option<String> },
     /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
     #[command(visible_alias = "schedule")]
@@ -447,9 +447,9 @@ pub enum ChannelCmd {
         key_file: Option<std::path::PathBuf>,
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
         #[arg(long, conflicts_with_all = ["read_only", "auto"])]
-        yolo: bool,
+        bypass: bool,
         /// Let the configured decision model (Keystone) decide which changes need approval
-        #[arg(long, conflicts_with_all = ["read_only", "yolo"])]
+        #[arg(long, conflicts_with_all = ["read_only", "bypass"])]
         auto: bool,
         /// Deny all state-changing tool calls from this chat automatically (queries only)
         #[arg(long)]
@@ -459,7 +459,7 @@ pub enum ChannelCmd {
     Remove { name: String },
     Enable { name: String },
     Disable { name: String },
-    /// What a chat may change: `ask` (asks in the chat first), `auto` (decision model), `yolo` (asks nothing) or `read-only` (refuses every change)
+    /// What a chat may change: `ask` (asks in the chat first), `auto` (decision model), `bypass` (skips ordinary prompts) or `read-only` (refuses every change)
     #[command(after_help = "Examples:\n  omakai channel approvals whatsapp ask\n  omakai channel approvals whatsapp auto\n  omakai channel approvals telegram read-only")]
     Approvals { name: String, mode: String },
     /// Send a message, a picture or a file to an enabled channel (e.g. from a trigger)
@@ -477,9 +477,6 @@ pub enum ChannelCmd {
         #[arg(value_name = "MESSAGE")]
         message: Vec<String>,
     },
-    /// The older spelling of `approvals`: `on` is yolo, `off` is ask
-    #[command(hide = true)]
-    Yolo { name: String, mode: String },
 }
 
 #[derive(Subcommand)]
@@ -859,7 +856,7 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             commands::approve(id, decision).await?;
         }
-        Cmd::Yolo { mode } => commands::yolo(mode).await?,
+        Cmd::Bypass { mode } => commands::bypass(mode).await?,
         Cmd::Mode { mode } => commands::mode(mode).await?,
         Cmd::Trigger { action } => return commands::trigger(action).await,
         Cmd::Channel { action } => commands::channel(action).await?,

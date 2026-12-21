@@ -13,7 +13,7 @@ Do not open a public issue, pull request or discussion for it.
 Include what lets us reproduce it:
 
 - the Omakai version (`omakai --version`) and how it was installed (release, package or source);
-- the settings that matter: the approval mode (`ask`, `auto` or `yolo`) and which of `[browser]`, `[computer]`, `[vault]`, `[sudo]`, `[sandbox]` and channels are on;
+- the settings that matter: the approval mode (`ask`, `auto` or `bypass`) and which of `[browser]`, `[computer]`, `[vault]`, `[sudo]`, `[sandbox]` and channels are on;
 - the steps, what happened, and what you expected instead;
 - what an attacker gains.
 
@@ -32,7 +32,7 @@ In scope:
 
 Out of scope:
 
-- What a setting is documented to allow. `yolo` runs commands without asking, and `[sudo] all` gives your user root: both say so in the docs.
+- What a setting is documented to allow. `bypass` runs commands without asking, and `[sudo] all` gives your user root: both say so in the docs.
 - A wrong or unhelpful answer from a model that crosses no approval.
 - Attacks that already need your user account or root on the machine.
 - Problems in Omarchy, Hyprland, a browser, a model or its runtime. Report those to their own projects.

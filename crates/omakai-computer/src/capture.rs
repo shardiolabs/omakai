@@ -569,7 +569,7 @@ pub async fn query_cursor_pos(min_x: f64, min_y: f64, extent_x: u32, extent_y: u
 }
 
 /// True when a Hyprland layer-shell namespace belongs to Omakai's interactive overlay surfaces
-/// or the Omarchy bar/popups hosting Omakai's bar widget (which includes a 1-click `yolo` toggle).
+/// or the Omarchy bar/popups hosting Omakai's bar widget (which includes a 1-click `bypass` toggle).
 ///
 /// The visual-only full-screen click-through surface (`"omakai-desktop-overlay"`, which always
 /// uses an empty input mask and `WlrKeyboardFocus.None`) is intentionally excluded so it does

@@ -125,11 +125,6 @@ pub struct StopToken {
 }
 
 impl StopToken {
-    /// A stop token that never stops (used for direct human-initiated live-desktop takeover input).
-    pub fn never() -> Self {
-        Self { paused: None, pause_notify: None, cancel: None, interference: None }
-    }
-
     /// Combine a shared pause flag + notifier with a turn cancellation token.
     pub fn new(paused: Arc<AtomicBool>, pause_notify: Arc<Notify>, cancel: CancellationToken) -> Self {
         Self {
@@ -1563,7 +1558,7 @@ mod tests {
         let pt = AbsPoint { x: 400, y: 300, extent_x: 1280, extent_y: 800 };
         {
             let mut vp = unix_client::VirtualPointer::connect_path(&sock_path).unwrap();
-            vp.scroll(None, pt, (0.0, 0.0), -15.0, 45.0, PointerSpeed::Instant, &StopToken::never())
+            vp.scroll(None, pt, (0.0, 0.0), -15.0, 45.0, PointerSpeed::Instant, &StopToken::from_cancel(omakai_core::CancellationToken::new()))
                 .unwrap();
         }
         server.join().unwrap();

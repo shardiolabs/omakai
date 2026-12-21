@@ -295,7 +295,7 @@ async fn a_window_or_a_keyword_is_no_way_around_what_auto_mode_may_not_answer() 
     let machine = Machine::new();
     let tools = machine.tools().await;
     for command in [
-        "launch tui omakai mode yolo",
+        "launch tui omakai mode bypass",
         "launch terminal crontab -e",
         "launch floating terminal with presentation 'echo true >> ~/.bashrc'",
     ] {
@@ -656,7 +656,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
     assert!(!log.contains("This one always asks."), "{log}");
     assert!(log.contains("computer click (500, 500)"), "{log}");
 
-    // Even when a computer__click approval is announce-only (always_ask: true, e.g. from a channel),
+    // Even when a computer__click approval is announce-only because it came from a channel,
     // it omits the misleading "This one always asks." phrase because Always is offered in chat/popup.
     let machine = Machine::new();
     machine.stub("omarchy-notification-send", NOTIFY_STUB);
@@ -664,7 +664,7 @@ async fn notify_approval_offers_no_allow_when_it_always_asks() {
     let computer_channel = Approval {
         tool: "computer__click".into(),
         summary: "computer click (500, 500) [left]".into(),
-        always_ask: true,
+        channel: Some("phone".into()),
         ..approval()
     };
     assert_eq!(
@@ -1343,7 +1343,7 @@ async fn a_stopped_root_command_says_it_may_still_be_running() {
 async fn shell_tool_risk_marks_omakai_self_control_as_always_ask() {
     let machine = Machine::new();
     let shell = &machine.tools().await[2];
-    for cmd in ["omakai mode yolo", "omakai approve a1", "omakai yolo on", "bash -c 'omakai mode auto'"] {
+    for cmd in ["omakai mode bypass", "omakai approve a1", "omakai bypass on", "bash -c 'omakai mode auto'"] {
         let decision = shell.risk(&json!({ "command": cmd }));
         assert_eq!(decision.risk, Risk::Ask, "{cmd}");
         assert!(decision.always_ask, "ShellTool::risk must mark always_ask: {cmd}");
