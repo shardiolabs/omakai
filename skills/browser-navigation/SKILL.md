@@ -18,7 +18,7 @@ find_tools: browser
 1. Open a page (asks for approval; only `http://`, `https://`, and `about:blank` are allowed):
 
 ```
-call_tool: browser__navigate {"url": "https://example.com"}
+call_tool: {"name": "browser__navigate", "arguments": {"url": "https://example.com"}}
 ```
 
 To open in a new tab, add `"new_tab": true`.
@@ -26,7 +26,7 @@ To open in a new tab, add `"new_tab": true`.
 2. Read the page and get numbered interactive elements (`ReadOnly` on a managed browser):
 
 ```
-call_tool: browser__snapshot {}
+call_tool: {"name": "browser__snapshot", "arguments": {}}
 ```
 
 The snapshot lists elements as `[1] a "Docs" -> https://...`, `[2] input[search] "Search"`, `[3] button "Go"`.
@@ -34,21 +34,21 @@ The snapshot lists elements as `[1] a "Docs" -> https://...`, `[2] input[search]
 3. Act on an element using its `ref` number from the latest snapshot (asks for approval):
 
 - Click a link or button:
-  `call_tool: browser__click {"ref": 1}`
+  `call_tool: {"name": "browser__click", "arguments": {"ref": 1}}`
 - Type into an input (set `"submit": true` to submit a search or form):
-  `call_tool: browser__type {"ref": 2, "text": "omarchy", "submit": true}`
+  `call_tool: {"name": "browser__type", "arguments": {"ref": 2, "text": "omarchy", "submit": true}}`
 - Scroll or press a key:
-  `call_tool: browser__press {"scroll": "down"}`
-  `call_tool: browser__press {"key": "Enter"}`
+  `call_tool: {"name": "browser__press", "arguments": {"scroll": "down"}}`
+  `call_tool: {"name": "browser__press", "arguments": {"key": "Enter"}}`
 
 4. After clicking, typing with submit, or navigating, call `browser__snapshot` again — element numbers are refreshed on each snapshot.
 
 ## Tabs and history
 
-- List open tabs: `call_tool: browser__tabs {}`
-- Go back, forward, or reload: `call_tool: browser__history {"action": "back"}`
-- Switch to a tab: `call_tool: browser__history {"action": "switch", "tab_id": "<id>"}`
-- Close a tab: `call_tool: browser__history {"action": "close", "tab_id": "<id>"}`
+- List open tabs: `call_tool: {"name": "browser__tabs", "arguments": {}}`
+- Go back, forward, or reload: `call_tool: {"name": "browser__history", "arguments": {"action": "back"}}`
+- Switch to a tab: `call_tool: {"name": "browser__history", "arguments": {"action": "switch", "tab_id": "<id>"}}`
+- Close a tab: `call_tool: {"name": "browser__history", "arguments": {"action": "close", "tab_id": "<id>"}}`
 
 ## Signing in with the credential vault
 
@@ -58,8 +58,8 @@ Only when `find_tools: browser` lists `browser__fill_login`. If it is not listed
 2. Check `vault__list` for a `login` entry matching that exact origin (`https://<host>`).
 3. If none exists, call `vault__request` with `kind: "login"`, the exact `origin` (`https://<host>`), a short lowercase `name`, and a one-line `prompt` (e.g. `"Sign in to example.com"`). Wait for the user to submit it in the Secure Store card.
 4. Fill and submit using `browser__fill_login` (never `browser__type` for passwords):
-   - Single-page login: `call_tool: browser__fill_login {"entry": "example", "username_ref": 2, "password_ref": 3, "submit_ref": 4}`
-   - Two-step login (email page first, password page second): step 1 `call_tool: browser__fill_login {"entry": "example", "username_ref": 1, "submit_ref": 3}`, run `browser__snapshot`, then step 2 `call_tool: browser__fill_login {"entry": "example", "password_ref": 2, "submit_ref": 4}`
+   - Single-page login: `call_tool: {"name": "browser__fill_login", "arguments": {"entry": "example", "username_ref": 2, "password_ref": 3, "submit_ref": 4}}`
+   - Two-step login (email page first, password page second): step 1 `call_tool: {"name": "browser__fill_login", "arguments": {"entry": "example", "username_ref": 1, "submit_ref": 3}}`, run `browser__snapshot`, then step 2 `call_tool: {"name": "browser__fill_login", "arguments": {"entry": "example", "password_ref": 2, "submit_ref": 4}}`
 5. Run `browser__snapshot` again to read the signed-in page.
 
 ## Rules

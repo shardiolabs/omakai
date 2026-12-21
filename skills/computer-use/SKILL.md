@@ -18,14 +18,14 @@ find_tools: computer
 1. Accessibility snapshot of the active window (preferred first step when an app exposes controls; returns clickable `ref` IDs and scrubs password/secret fields):
 
 ```
-call_tool: computer__snapshot {}
+call_tool: {"name": "computer__snapshot", "arguments": {}}
 ```
 
 2. Screenshot of a monitor or a single window (`"window": "active"` or `"0x..."` gives higher detail at fewer tokens):
 
 ```
-call_tool: computer__screenshot {}
-call_tool: computer__screenshot {"window": "active"}
+call_tool: {"name": "computer__screenshot", "arguments": {}}
+call_tool: {"name": "computer__screenshot", "arguments": {"window": "active"}}
 ```
 
 Optional: pass `"monitor": "<name>"` from `computer__windows` to capture one display.
@@ -33,26 +33,26 @@ Optional: pass `"monitor": "<name>"` from `computer__windows` to capture one dis
 3. Magnified 512x512 crop around a small icon or control (draws outer-edge `0..1000` coordinate ticks):
 
 ```
-call_tool: computer__crop {"x": 500, "y": 420, "radius": 160}
+call_tool: {"name": "computer__crop", "arguments": {"x": 500, "y": 420, "radius": 160}}
 ```
 
 4. List monitors, open windows, and hex addresses:
 
 ```
-call_tool: computer__windows {}
+call_tool: {"name": "computer__windows", "arguments": {}}
 ```
 
 5. Highlight 1 to 6 controls on screen with numbered rings (`1..6`) when the user asks "show me where" or wants visual guidance without sending input (auto-clears after 5..30s, default 25s; markers carry numbers only, so explain each numbered step in your plain chat reply):
 
 ```
-call_tool: computer__annotate {"targets": [{"ref": 3}, {"x": 500, "y": 420}]}
-call_tool: computer__annotate {"clear": true}
+call_tool: {"name": "computer__annotate", "arguments": {"targets": [{"ref": 3}, {"x": 500, "y": 420}]}}
+call_tool: {"name": "computer__annotate", "arguments": {"clear": true}}
 ```
 
 6. Wait briefly for a page or app to settle (prefer this over `shell: sleep`):
 
 ```
-call_tool: computer__wait {"seconds": 2}
+call_tool: {"name": "computer__wait", "arguments": {"seconds": 2}}
 ```
 
 ## Input actions
@@ -61,13 +61,13 @@ Input actions follow the active approval mode (`ask`, `auto`, or `yolo`), are re
 
 Use a `ref` from `computer__snapshot` whenever available (valid while the same window stays active), or normalized `0..1000` monitor coordinates (`0,0` top-left; `1000,1000` bottom-right; never guess pixel coordinates):
 
-- Focus a window: `call_tool: computer__focus {"address": "0x..."}`
-- Click by ref or coords: `call_tool: computer__click {"ref": 7}` or `call_tool: computer__click {"x": 500, "y": 420}` (optional `"button": "left"|"right"|"middle"`, `"double": true`)
-- Move pointer: `call_tool: computer__move {"ref": 7}` or `call_tool: computer__move {"x": 500, "y": 420}`
-- Drag: `call_tool: computer__drag {"from_x": 200, "from_y": 300, "to_x": 600, "to_y": 300}`
-- Scroll: `call_tool: computer__scroll {"ref": 7, "dy": 40}` or `call_tool: computer__scroll {"x": 500, "y": 500, "dy": 40}` (positive `dy` scrolls down; negative scrolls up)
-- Type text (optional `ref` to click first, `clear: true` to select-all + delete, `key` to submit): `call_tool: computer__type {"ref": 2, "clear": true, "text": "hello", "key": "Return"}`
-- Press a key or shortcut: `call_tool: computer__key {"combo": "Return"}` or `{"combo": "ctrl+l"}`
+- Focus a window: `call_tool: {"name": "computer__focus", "arguments": {"address": "0x..."}}`
+- Click by ref or coords: `call_tool: {"name": "computer__click", "arguments": {"ref": 7}}` or `call_tool: {"name": "computer__click", "arguments": {"x": 500, "y": 420}}` (optional `"button": "left"|"right"|"middle"`, `"double": true`)
+- Move pointer: `call_tool: {"name": "computer__move", "arguments": {"ref": 7}}` or `call_tool: {"name": "computer__move", "arguments": {"x": 500, "y": 420}}`
+- Drag: `call_tool: {"name": "computer__drag", "arguments": {"from_x": 200, "from_y": 300, "to_x": 600, "to_y": 300}}`
+- Scroll: `call_tool: {"name": "computer__scroll", "arguments": {"ref": 7, "dy": 40}}` or `call_tool: {"name": "computer__scroll", "arguments": {"x": 500, "y": 500, "dy": 40}}` (positive `dy` scrolls down; negative scrolls up)
+- Type text (optional `ref` to click first, `clear: true` to select-all + delete, `key` to submit): `call_tool: {"name": "computer__type", "arguments": {"ref": 2, "clear": true, "text": "hello", "key": "Return"}}`
+- Press a key or shortcut: `call_tool: {"name": "computer__key", "arguments": {"combo": "Return"}}` or `call_tool: {"name": "computer__key", "arguments": {"combo": "ctrl+l"}}`
 
 ## Rules
 

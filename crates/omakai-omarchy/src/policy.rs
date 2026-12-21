@@ -999,10 +999,10 @@ fn split(command: &str, plain: bool) -> Vec<Segment> {
         } else {
             word.trim_matches(|c| c == '"' || c == '\'').to_string()
         };
-        if !clean.is_empty() {
-            if let Some(last) = out.last_mut() {
-                last.words.push(clean);
-            }
+        if !clean.is_empty()
+            && let Some(last) = out.last_mut()
+        {
+            last.words.push(clean);
         }
         word.clear();
     };
@@ -1115,10 +1115,10 @@ fn screen(command: &str, screen: Screen) -> Option<String> {
             if seg.words.iter().any(no_preserve) {
                 return Some("rm --no-preserve-root deletes the whole system".into());
             }
-            if recursive {
-                if let Some(target) = seg.words.iter().find(|w| !w.starts_with('-') && target_is_too_wide(w, root)) {
-                    return Some(format!("`rm -r {target}` deletes far too much. Name the exact files or directories instead"));
-                }
+            if recursive
+                && let Some(target) = seg.words.iter().find(|w| !w.starts_with('-') && target_is_too_wide(w, root))
+            {
+                return Some(format!("`rm -r {target}` deletes far too much. Name the exact files or directories instead"));
             }
             // An option or a path that is only known when the line runs could be any of the above.
             if root && seg.words.iter().any(|w| is_unknown_until_run(w)) {
@@ -1192,10 +1192,11 @@ fn screen(command: &str, screen: Screen) -> Option<String> {
         }
         if seg.mentions(&["curl", "wget"]) {
             downloaded = true;
-            if seg.sep == Sep::Subst && i > 0 {
-                if segs[i - 1].runs_any(SHELLS) || segs[i - 1].runs_any(&["eval", "source", "."]) {
-                    return Some("it runs a download straight in a shell. Download the script, read it, then run it".into());
-                }
+            if seg.sep == Sep::Subst
+                && i > 0
+                && (segs[i - 1].runs_any(SHELLS) || segs[i - 1].runs_any(&["eval", "source", "."]))
+            {
+                return Some("it runs a download straight in a shell. Download the script, read it, then run it".into());
             }
         }
     }

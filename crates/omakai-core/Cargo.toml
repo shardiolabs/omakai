@@ -3,6 +3,7 @@ name = "omakai-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 omakai-proto.workspace = true

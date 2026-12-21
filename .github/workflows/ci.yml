@@ -53,10 +53,37 @@ jobs:
       # no rustfmt.toml). Add it here once `cargo fmt --all` has been applied:
       #   rustup component add rustfmt && cargo fmt --all -- --check
 
-      # Warnings are reported but do not fail the build: the tree still has a few
-      # (clippy::collapsible_if). Append `-- -D warnings` once they are gone.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked
+
+  msrv:
+    name: msrv (1.90)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.90
+        run: |
+          rustup toolchain install 1.90 --profile minimal
+          rustup default 1.90
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-msrv-1.90-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ci-msrv-1.90-${{ runner.os }}-cargo-
+
+      - name: Check MSRV
+        run: cargo check --workspace --all-targets --locked
