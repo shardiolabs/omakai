@@ -63,6 +63,12 @@ pub struct MonitorInfo {
     pub transform: i32,
     #[serde(default)]
     pub focused: bool,
+    /// Name of the active workspace displayed on this monitor (from `hyprctl -j monitors`).
+    #[serde(default)]
+    pub active_workspace: String,
+    /// Name of any active special workspace displayed on this monitor (empty when none).
+    #[serde(default)]
+    pub special_workspace: String,
 }
 
 fn default_scale() -> f64 {
@@ -357,19 +363,36 @@ pub fn select_monitor<'a>(monitors: &'a [MonitorInfo], name: Option<&str>) -> Re
     }
 }
 
-/// Query Hyprland monitors, active window, and open windows via `hyprctl -j`.
-pub async fn query_desktop_state() -> Result<DesktopState> {
-    let monitors_json = run_hyprctl(&["-j", "monitors"]).await?;
+async fn query_desktop_state_with<F, Fut>(mut run: F) -> Result<DesktopState>
+where
+    F: FnMut(&[&str]) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let monitors_json = run(&["-j", "monitors"]).await?;
     let monitors = parse_monitors_json(&monitors_json)?;
 
-    let active_json = run_hyprctl(&["-j", "activewindow"]).await.unwrap_or_default();
+    let active_json = run(&["-j", "activewindow"]).await.unwrap_or_default();
     let active_window = parse_active_window_json(&active_json);
 
-    let clients_json = run_hyprctl(&["-j", "clients"]).await.unwrap_or_else(|_| "[]".into());
+    let clients_json = run(&["-j", "clients"]).await?;
     let active_addr = active_window.as_ref().map(|w| w.address.as_str());
     let windows = parse_clients_json(&clients_json, active_addr);
 
     Ok(DesktopState { monitors, active_window, windows })
+}
+
+/// Query Hyprland monitors, active window, and open windows via `hyprctl -j`.
+pub async fn query_desktop_state() -> Result<DesktopState> {
+    query_desktop_state_with(|args| {
+        let owned: Vec<&'static str> = match args {
+            ["-j", "monitors"] => vec!["-j", "monitors"],
+            ["-j", "activewindow"] => vec!["-j", "activewindow"],
+            ["-j", "clients"] => vec!["-j", "clients"],
+            _ => unreachable!("unexpected hyprctl query"),
+        };
+        async move { run_hyprctl(&owned).await }
+    })
+    .await
 }
 
 /// Focus a Hyprland window by validated hex address (`0x...`).
@@ -1004,6 +1027,30 @@ pub fn parse_monitors_json(raw: &str) -> Result<Vec<MonitorInfo>> {
         if name.is_empty() {
             continue;
         }
+        let active_workspace = v
+            .get("activeWorkspace")
+            .and_then(|w| {
+                w.get("name")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        w.get("id")
+                            .and_then(|n| n.as_i64())
+                            .filter(|&id| id != 0)
+                            .map(|n| n.to_string())
+                    })
+            })
+            .unwrap_or_default();
+        let special_workspace = v
+            .get("specialWorkspace")
+            .and_then(|w| {
+                w.get("name")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         out.push(MonitorInfo {
             name,
             x: v.get("x").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
@@ -1013,6 +1060,8 @@ pub fn parse_monitors_json(raw: &str) -> Result<Vec<MonitorInfo>> {
             scale: v.get("scale").and_then(|n| n.as_f64()).unwrap_or(1.0),
             transform: v.get("transform").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
             focused: v.get("focused").and_then(|b| b.as_bool()).unwrap_or(false),
+            active_workspace,
+            special_workspace,
         });
     }
     Ok(out)
@@ -1082,7 +1131,18 @@ mod tests {
     use super::*;
 
     fn mon(name: &str, pos: (i32, i32), size: (u32, u32), scale: f64, transform: i32, focused: bool) -> MonitorInfo {
-        MonitorInfo { name: name.into(), x: pos.0, y: pos.1, width: size.0, height: size.1, scale, transform, focused }
+        MonitorInfo {
+            name: name.into(),
+            x: pos.0,
+            y: pos.1,
+            width: size.0,
+            height: size.1,
+            scale,
+            transform,
+            focused,
+            active_workspace: String::new(),
+            special_workspace: String::new(),
+        }
     }
 
     #[test]
@@ -1209,7 +1269,7 @@ mod tests {
     #[test]
     fn parses_hyprctl_json() {
         let mons = parse_monitors_json(
-            r#"[{"name":"Virtual-1","x":0,"y":0,"width":1280,"height":800,"scale":1.0,"transform":1,"focused":true}]"#,
+            r#"[{"name":"Virtual-1","x":0,"y":0,"width":1280,"height":800,"scale":1.0,"transform":1,"focused":true,"activeWorkspace":{"id":2,"name":"2"},"specialWorkspace":{"id":-98,"name":"special:omakai"}}]"#,
         )
         .unwrap();
         assert_eq!(mons.len(), 1);
@@ -1218,6 +1278,8 @@ mod tests {
         assert!(mons[0].is_rotated());
         assert_eq!(mons[0].logical_width(), 800.0);
         assert_eq!(mons[0].logical_height(), 1280.0);
+        assert_eq!(mons[0].active_workspace, "2");
+        assert_eq!(mons[0].special_workspace, "special:omakai");
 
         let active = parse_active_window_json(
             r#"{"address":"0xabc123","class":"Alacritty","title":"omakai","workspace":{"id":1,"name":"1"},"at":[10,20],"size":[600,400]}"#,
@@ -1395,6 +1457,24 @@ mod tests {
 
         let offscreen = WindowInfo { x: 2000, y: 100, width: 300, height: 200, ..overhang_tl };
         assert_eq!(clamp_window_capture_rect(&offscreen, &mons), None);
+    }
+
+    #[tokio::test]
+    async fn query_desktop_state_propagates_clients_query_failure() {
+        let err = query_desktop_state_with(|args| {
+            let key = args.join(" ");
+            async move {
+                match key.as_str() {
+                    "-j monitors" => Ok(r#"[{"name":"DP-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"focused":true}]"#.into()),
+                    "-j activewindow" => Ok(r#"{"address":"0x1","class":"Firefox","title":"Docs","workspace":{"id":1,"name":"1"},"at":[0,0],"size":[960,1080]}"#.into()),
+                    "-j clients" => bail!("hyprctl -j clients failed"),
+                    _ => bail!("unexpected {key}"),
+                }
+            }
+        })
+        .await
+        .expect_err("query_desktop_state must propagate clients query errors");
+        assert!(err.to_string().contains("clients"), "{err}");
     }
 
     #[test]

@@ -38,6 +38,8 @@ struct FakeBackend {
     mid_glide_hook: Mutex<Option<MidGlideHook>>,
     /// Optional hook invoked during send_key (e.g. after `ctrl+a` in `computer__type` with `clear: true`).
     mid_key_hook: Mutex<Option<MidKeyHook>>,
+    /// Optional full DesktopState override for multi-monitor / special workspace / None active_window tests.
+    state_override: Mutex<Option<DesktopState>>,
 }
 
 impl Default for FakeBackend {
@@ -63,6 +65,7 @@ impl Default for FakeBackend {
             slow_click_ms: 0,
             mid_glide_hook: Mutex::new(None),
             mid_key_hook: Mutex::new(None),
+            state_override: Mutex::new(None),
         }
     }
 }
@@ -77,6 +80,9 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn desktop_state(&self) -> Result<DesktopState> {
+        if let Some(ov) = self.state_override.lock().unwrap().clone() {
+            return Ok(ov);
+        }
         let active = self.active_window.lock().unwrap().clone();
         let other = WindowInfo {
             address: "0xfeedface".into(),
@@ -103,6 +109,8 @@ impl ComputerBackend for FakeBackend {
                 scale: 1.0,
                 transform: 0,
                 focused: true,
+                active_workspace: "1".into(),
+                special_workspace: String::new(),
             }],
             active_window: Some(active),
             windows,
@@ -264,6 +272,7 @@ impl A11yBackend for FakeA11y {
             elements: self.elements.clone(),
             truncated: false,
             note: None,
+            coords_normalized: false,
         })
     }
 }
@@ -1251,4 +1260,262 @@ async fn window_scoped_screenshot_clamps_overhanging_floating_window() {
         *backend.last_region_capture.lock().unwrap(),
         Some(CaptureRect { x: 0, y: 0, width: 440, height: 370 })
     );
+}
+
+#[tokio::test]
+async fn keyboard_toctou_guard_refuses_unexpected_terminal_switch_and_updates_cache() {
+    let backend = Arc::new(FakeBackend::default());
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // 1. None cached -> Terminal A live succeeds (because `risk()` already forced `ask_always` when None).
+    assert!(host.last_active_window().is_none());
+    let dec_unknown = find(&tools, "computer__type").risk(&json!({"text": "echo 1"}));
+    assert!(dec_unknown.always_ask);
+    let ok_from_none = find(&tools, "computer__type").call(json!({"text": "echo 1"}), &ctx()).await;
+    assert!(!ok_from_none.is_error, "None cached -> Terminal A should succeed: {}", ok_from_none.content);
+
+    // 2. Terminal A (0xdeadbeef) cached -> Terminal A (0xdeadbeef) live succeeds.
+    let ok_same_term = find(&tools, "computer__key").call(json!({"combo": "Return"}), &ctx()).await;
+    assert!(!ok_same_term.is_error, "Terminal A -> Terminal A should succeed: {}", ok_same_term.content);
+
+    // 3. Terminal A (0xdeadbeef) cached -> Terminal B (0x2222) live REFUSES before wtype.
+    backend.actions.lock().unwrap().clear();
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x2222".into(),
+        class: "kitty".into(),
+        title: "other-shell".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+        focused: true,
+    };
+    let refused_term_b = find(&tools, "computer__type").call(json!({"text": "whoami"}), &ctx()).await;
+    assert!(refused_term_b.is_error, "Terminal A -> Terminal B must refuse");
+    assert!(refused_term_b.content.contains("active window changed to terminal"), "{}", refused_term_b.content);
+    assert!(backend.actions.lock().unwrap().is_empty(), "wtype must not run on Terminal A -> B TOCTOU");
+    // Cache was updated to Terminal B so a retry immediately sees Terminal B.
+    assert_eq!(host.last_active_window().unwrap().address, "0x2222");
+
+    // 4. Firefox cached -> Alacritty live REFUSES both computer__type and computer__key before wtype,
+    //    and updates cache so retry immediately hits `always_ask = true`.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    assert!(!find(&tools, "computer__type").risk(&json!({"text": "hello"})).always_ask);
+
+    // Focus silently switches to Alacritty before call() runs.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x9999".into(),
+        class: "Alacritty".into(),
+        title: "bash".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    let refused_type = find(&tools, "computer__type").call(json!({"text": "rm -rf ~"}), &ctx()).await;
+    assert!(refused_type.is_error, "Firefox -> Alacritty must refuse computer__type");
+    assert!(refused_type.content.contains("active window changed to terminal"), "{}", refused_type.content);
+    assert!(backend.actions.lock().unwrap().is_empty());
+    // Retry immediately hits ask_always because record_window updated last_active_window.
+    assert!(find(&tools, "computer__type").risk(&json!({"text": "rm -rf ~"})).always_ask);
+
+    // Same TOCTOU check for computer__key (Firefox cached -> Alacritty live).
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0x9999".into(),
+        class: "Alacritty".into(),
+        title: "bash".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    let refused_key = find(&tools, "computer__key").call(json!({"combo": "Return"}), &ctx()).await;
+    assert!(refused_key.is_error, "Firefox -> Alacritty must refuse computer__key");
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // 5. Firefox cached -> active_window = None live fails closed.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xfeedface".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        focused: true,
+    };
+    assert!(!find(&tools, "computer__windows").call(json!({}), &ctx()).await.is_error);
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![MonitorInfo {
+            name: "Virtual-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: String::new(),
+        }],
+        active_window: None,
+        windows: vec![],
+    });
+    let refused_none = find(&tools, "computer__type").call(json!({"text": "hi"}), &ctx()).await;
+    assert!(refused_none.is_error, "Firefox cached -> None active_window must fail closed");
+    assert!(backend.actions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pointer_guard_blocks_visible_omakai_window_on_secondary_monitor_and_special_workspace() {
+    let backend = Arc::new(FakeBackend::default());
+    let firefox = WindowInfo {
+        address: "0x1111".into(),
+        class: "Firefox".into(),
+        title: "Docs".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: true,
+    };
+    let omakai_mon2 = WindowInfo {
+        address: "0x2222".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "2".into(),
+        x: 1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: false,
+    };
+    let omakai_hidden_ws = WindowInfo {
+        address: "0x3333".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "9".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        focused: false,
+    };
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![
+            MonitorInfo {
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                active_workspace: "1".into(),
+                special_workspace: String::new(),
+            },
+            MonitorInfo {
+                name: "DP-2".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                active_workspace: "2".into(),
+                special_workspace: String::new(),
+            },
+        ],
+        active_window: Some(firefox.clone()),
+        windows: vec![firefox.clone(), omakai_mon2, omakai_hidden_ws],
+    });
+
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // Clicking on secondary monitor DP-2 where Omakai chat is visibly displayed on ws "2" is REFUSED!
+    let click_mon2 = find(&tools, "computer__click")
+        .call(json!({"x": 500, "y": 500, "monitor": "DP-2"}), &ctx())
+        .await;
+    assert!(click_mon2.is_error, "visible Omakai window on DP-2 must refuse clicks");
+    assert_eq!(click_mon2.content, OWN_WINDOW_ERROR_MSG);
+    assert!(backend.actions.lock().unwrap().is_empty());
+
+    // Clicking on DP-1 (Firefox on ws "1") is NOT blocked by hidden Omakai on ws "9".
+    let click_mon1 = find(&tools, "computer__click")
+        .call(json!({"x": 500, "y": 500, "monitor": "DP-1"}), &ctx())
+        .await;
+    assert!(!click_mon1.is_error, "hidden ws 9 Omakai must not block DP-1 Firefox: {}", click_mon1.content);
+
+    // Omakai window on a `special:*` workspace overlapping DP-1 MUST be refused!
+    backend.actions.lock().unwrap().clear();
+    let omakai_special = WindowInfo {
+        address: "0x4444".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "special:omakai".into(),
+        x: 200,
+        y: 100,
+        width: 800,
+        height: 600,
+        focused: false,
+    };
+    *backend.state_override.lock().unwrap() = Some(DesktopState {
+        monitors: vec![MonitorInfo {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: 0,
+            focused: true,
+            active_workspace: "1".into(),
+            special_workspace: "special:omakai".into(),
+        }],
+        active_window: Some(firefox.clone()),
+        windows: vec![firefox, omakai_special],
+    });
+    // Normalized (300, 300) on 1920x1080 -> logical (576, 324), inside special:omakai (200..1000, 100..700).
+    let click_special = find(&tools, "computer__click")
+        .call(json!({"x": 300, "y": 300, "monitor": "DP-1"}), &ctx())
+        .await;
+    assert!(click_special.is_error, "special:* workspace Omakai window must refuse clicks");
+    assert_eq!(click_special.content, OWN_WINDOW_ERROR_MSG);
+    assert!(backend.actions.lock().unwrap().is_empty());
 }

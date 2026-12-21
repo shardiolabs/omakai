@@ -48,6 +48,10 @@ pub struct A11ySnapshot {
     pub truncated: bool,
     #[serde(default)]
     pub note: Option<String>,
+    /// True once `normalize_a11y_coords` has already run on `elements` so repeated
+    /// sanitization (e.g. `AtSpi2Backend::snapshot` followed by `SnapshotTool::call`) is idempotent.
+    #[serde(skip)]
+    pub coords_normalized: bool,
 }
 
 /// Pluggable backend for reading the focused window's accessibility tree.
@@ -257,14 +261,19 @@ pub fn normalize_a11y_coords(
 
 /// Enforce all security scrubbing, coordinate normalization (for native Wayland window-relative
 /// AT-SPI2 extents), bounding, and window-address invariants on an [`A11ySnapshot`].
+/// Idempotent: skips re-normalizing coordinates when `snap.coords_normalized` is already `true`.
 pub fn sanitize_snapshot_for_window(
     snap: A11ySnapshot,
     active_window: Option<&WindowInfo>,
     root_origin: Option<(f64, f64)>,
 ) -> A11ySnapshot {
+    let already_normalized = snap.coords_normalized;
     let mut clean = sanitize_snapshot(snap, active_window.map(|w| w.address.as_str()));
-    if let Some(win) = active_window {
+    if already_normalized {
+        clean.coords_normalized = true;
+    } else if let Some(win) = active_window {
         normalize_a11y_coords(&mut clean.elements, win, root_origin);
+        clean.coords_normalized = true;
     }
     clean
 }
@@ -720,6 +729,7 @@ impl A11yBackend for AtSpi2Backend {
                 note: Some(
                     "AT-SPI2 accessibility snapshots are only supported on Linux; use computer__screenshot.".into(),
                 ),
+                coords_normalized: true,
             });
         }
 
@@ -753,6 +763,7 @@ impl A11yBackend for AtSpi2Backend {
                         note: Some(
                             "AT-SPI2 helper unavailable; fall back to computer__screenshot and computer__crop.".into(),
                         ),
+                        coords_normalized: true,
                     });
                 }
                 Err(_) => {
@@ -764,6 +775,7 @@ impl A11yBackend for AtSpi2Backend {
                         note: Some(
                             "AT-SPI2 snapshot timed out; fall back to computer__screenshot and computer__crop.".into(),
                         ),
+                        coords_normalized: true,
                     });
                 }
             };
@@ -777,6 +789,7 @@ impl A11yBackend for AtSpi2Backend {
                     note: Some(
                         "AT-SPI2 accessibility tree unavailable; fall back to computer__screenshot.".into(),
                     ),
+                    coords_normalized: true,
                 });
             }
 
@@ -791,6 +804,7 @@ impl A11yBackend for AtSpi2Backend {
                         note: Some(
                             "AT-SPI2 returned unreadable output; fall back to computer__screenshot.".into(),
                         ),
+                        coords_normalized: true,
                     });
                 }
             };
@@ -868,6 +882,7 @@ mod tests {
             elements,
             truncated: false,
             note: None,
+            coords_normalized: false,
         };
         let clean = sanitize_snapshot(snap, Some("0xdeadbeef"));
         assert_eq!(clean.window_address, "0xdeadbeef");
@@ -891,6 +906,8 @@ mod tests {
                 scale: 1.0,
                 transform: 0,
                 focused: false,
+                active_workspace: String::new(),
+                special_workspace: String::new(),
             },
             MonitorInfo {
                 name: "DP-2".into(),
@@ -901,6 +918,8 @@ mod tests {
                 scale: 1.0,
                 transform: 0,
                 focused: true,
+                active_workspace: String::new(),
+                special_workspace: String::new(),
             },
         ];
         let el = A11yElement {
@@ -1015,6 +1034,53 @@ mod tests {
         // Element completely outside active window bounds is rejected by element_within_window.
         let outside = A11yElement { x: 50.0, y: 50.0, width: 40.0, height: 20.0, ..wayland_els[0].clone() };
         assert!(!element_within_window(&outside, &second_mon_win));
+    }
+
+    #[test]
+    fn sanitize_snapshot_for_window_is_idempotent_and_never_double_offsets() {
+        // Window at y=100; native Wayland element partially above wy (y=-20 relative to window,
+        // height=20 -> center y=-10; after first shift +100 -> y=80, center=90 which is < wy=100).
+        // A second sanitize_snapshot_for_window(..., None) call MUST NOT heuristically double-shift
+        // it to y=180 because `coords_normalized` is already true!
+        let win = WindowInfo {
+            address: "0xabc".into(),
+            class: "firefox".into(),
+            title: "Docs".into(),
+            workspace: "1".into(),
+            x: 0,
+            y: 100,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let raw = A11ySnapshot {
+            window_address: "0xabc".into(),
+            app_name: "Firefox".into(),
+            elements: vec![A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Tab".into(),
+                x: 40.0,
+                y: -20.0,
+                width: 80.0,
+                height: 20.0,
+                window_address: "0xabc".into(),
+            }],
+            truncated: false,
+            note: None,
+            coords_normalized: false,
+        };
+        let once = sanitize_snapshot_for_window(raw, Some(&win), Some((0.0, 0.0)));
+        assert!(once.coords_normalized);
+        assert_eq!((once.elements[0].x, once.elements[0].y), (40.0, 80.0));
+
+        let twice = sanitize_snapshot_for_window(once, Some(&win), None);
+        assert!(twice.coords_normalized);
+        assert_eq!(
+            (twice.elements[0].x, twice.elements[0].y),
+            (40.0, 80.0),
+            "second sanitize_snapshot_for_window must not double-offset"
+        );
     }
 
     #[cfg(target_os = "linux")]

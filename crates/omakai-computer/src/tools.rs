@@ -617,9 +617,48 @@ impl ComputerHost {
         None
     }
 
+    fn check_keyboard_toctou(
+        &self,
+        cached_win: Option<&WindowInfo>,
+        live_state: &DesktopState,
+    ) -> Option<ToolOutput> {
+        match (cached_win, live_state.active_window.as_ref()) {
+            (Some(_), None) => Some(ToolOutput::error(
+                "Blocked keyboard input: active window changed to none since approval. Re-check the desktop and retry.",
+            )),
+            (_, Some(live)) if is_terminal_window(live) => {
+                let already_authorized_terminal = match cached_win {
+                    None => true,
+                    Some(prev) => {
+                        is_terminal_window(prev) && prev.address.eq_ignore_ascii_case(&live.address)
+                    }
+                };
+                if !already_authorized_terminal {
+                    Some(ToolOutput::error(format!(
+                        "Blocked keyboard input: active window changed to terminal {} [{}] since approval. Retry so the user can confirm typing into this terminal.",
+                        live.label(),
+                        live.address
+                    )))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn check_own_pointer_targets(&self, points: &[(f64, f64)], state: &DesktopState) -> Option<ToolOutput> {
         if let Some(refused) = self.check_own_active_window(state) {
             return Some(refused);
+        }
+        let mut visible_workspaces: Vec<&str> = Vec::new();
+        for m in &state.monitors {
+            if !m.active_workspace.is_empty() {
+                visible_workspaces.push(m.active_workspace.as_str());
+            }
+            if !m.special_workspace.is_empty() {
+                visible_workspaces.push(m.special_workspace.as_str());
+            }
         }
         let active_ws = state
             .active_window
@@ -630,10 +669,15 @@ impl ComputerHost {
             if !is_omakai_window(w) || w.width <= 0 || w.height <= 0 {
                 continue;
             }
-            if let Some(aws) = active_ws
-                && !w.workspace.is_empty()
-                && w.workspace != aws
-            {
+            let ws_visible = if w.workspace.is_empty() || w.workspace.starts_with("special:") {
+                true
+            } else if !visible_workspaces.is_empty() {
+                visible_workspaces.contains(&w.workspace.as_str())
+                    || active_ws == Some(w.workspace.as_str())
+            } else {
+                active_ws.is_none() || active_ws == Some(w.workspace.as_str())
+            };
+            if !ws_visible {
                 continue;
             }
             let rect = OverlayRect {
@@ -2269,6 +2313,7 @@ impl Tool for TypeTool {
             Err(e) => return ToolOutput::error(e),
         };
 
+        let cached_win = self.0.last_active_window();
         let before_state = match self.0.backend().desktop_state().await {
             Ok(st) => st,
             Err(e) => {
@@ -2279,6 +2324,9 @@ impl Tool for TypeTool {
         };
         self.0.record_window(&before_state);
         if let Some(refused) = self.0.check_own_active_window(&before_state) {
+            return refused;
+        }
+        if let Some(refused) = self.0.check_keyboard_toctou(cached_win.as_ref(), &before_state) {
             return refused;
         }
 
@@ -2458,6 +2506,7 @@ impl Tool for KeyTool {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(e.to_string()),
         };
+        let cached_win = self.0.last_active_window();
         let state = match self.0.backend().desktop_state().await {
             Ok(st) => st,
             Err(e) => {
@@ -2468,6 +2517,9 @@ impl Tool for KeyTool {
         };
         self.0.record_window(&state);
         if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
+        if let Some(refused) = self.0.check_keyboard_toctou(cached_win.as_ref(), &state) {
             return refused;
         }
         if self.0.dry_run() {

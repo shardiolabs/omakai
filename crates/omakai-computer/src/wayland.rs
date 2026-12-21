@@ -196,6 +196,29 @@ impl StopToken {
         Ok(())
     }
 
+    /// Async counterpart to [`Self::check`]: checks pause/cancel immediately and, when an
+    /// [`InterferenceGuard`] is attached, runs the blocking cursor sampler via
+    /// `tokio::task::spawn_blocking` instead of blocking a Tokio worker thread.
+    pub async fn check_async(&self) -> Result<()> {
+        if let Some(ref guard) = self.interference
+            && guard.was_triggered()
+        {
+            bail!("{INTERFERENCE_ERROR_MSG}");
+        }
+        if self.is_paused() {
+            bail!("Desktop control was paused by the user.");
+        }
+        if self.is_cancelled() {
+            bail!("Desktop action was cancelled.");
+        }
+        if let Some(guard) = self.interference.clone() {
+            tokio::task::spawn_blocking(move || guard.check())
+                .await
+                .context("Interference check task panicked.")??;
+        }
+        Ok(())
+    }
+
     /// Sleep on a blocking thread in slices of `<= 10 ms`, aborting promptly if stopped.
     pub fn sleep_blocking(&self, duration: Duration) -> Result<()> {
         self.check()?;

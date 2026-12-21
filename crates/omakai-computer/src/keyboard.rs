@@ -213,7 +213,7 @@ async fn send_text_with_binary(
     stop: &StopToken,
 ) -> Result<()> {
     for chunk in chunk_by_unique_chars(text, 10) {
-        stop.check()?;
+        stop.check_async().await?;
         let mut cmd = Command::new(binary);
         // Small inter-key delay + trailing hold prevents clients from dropping the last key on virtual-keyboard teardown.
         cmd.args(["-d", delay_ms, "-", "-s", hold_ms])
@@ -242,7 +242,7 @@ async fn send_text_with_binary(
                     drop(stdin);
                     let _ = child.kill().await;
                     stderr_task.abort();
-                    stop.check()?;
+                    stop.check_async().await?;
                     bail!("Desktop typing was cancelled.");
                 }
                 res = stdin.write_all(chunk.as_bytes()) => res,
@@ -281,7 +281,7 @@ pub async fn send_key(combo: &KeyCombo, stop: &StopToken) -> Result<()> {
 }
 
 async fn send_key_with_binary(binary: &str, combo: &KeyCombo, stop: &StopToken) -> Result<()> {
-    stop.check()?;
+    stop.check_async().await?;
     let mut cmd = Command::new(binary);
     cmd.args(key_combo_argv(combo))
         .args(["-s", "50"])
@@ -308,7 +308,7 @@ async fn send_key_with_binary(binary: &str, combo: &KeyCombo, stop: &StopToken) 
         _ = stop.wait_stopped() => {
             let _ = child.kill().await;
             stderr_task.abort();
-            stop.check()?;
+            stop.check_async().await?;
             bail!("Desktop key press was cancelled.");
         }
         res = child.wait() => res.context("Failed waiting for `wtype`.")?,
