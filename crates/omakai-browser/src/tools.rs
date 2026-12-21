@@ -171,6 +171,12 @@ fn extract_cached_snapshot(v: &Value) -> CachedSnapshot {
             let Some(n) = item.get("ref").and_then(Value::as_u64) else { continue };
             let tag = item.get("tag").and_then(Value::as_str).unwrap_or("el").to_string();
             let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let input_type = if tag.eq_ignore_ascii_case("input") {
+                let trimmed = ty.trim();
+                if trimmed.is_empty() { "text".to_string() } else { trimmed.to_ascii_lowercase() }
+            } else {
+                String::new()
+            };
             let role = item.get("role").and_then(Value::as_str).unwrap_or("");
             let kind = format_kind(&tag, ty, role);
             let label = item.get("label").and_then(Value::as_str).unwrap_or("").to_string();
@@ -178,7 +184,7 @@ fn extract_cached_snapshot(v: &Value) -> CachedSnapshot {
             // A snapshot that does not say is read as the careful answer.
             let guarded = item.get("guarded").and_then(Value::as_bool).unwrap_or(true);
             let action = item.get("action").and_then(Value::as_str).unwrap_or("").to_string();
-            refs.insert(n, CachedRef { tag, kind, label, href, guarded, action });
+            refs.insert(n, CachedRef { tag, input_type, kind, label, href, guarded, action });
         }
     }
     CachedSnapshot { url, refs }
@@ -528,7 +534,7 @@ impl Tool for ClickTool {
             .get("ref")
             .and_then(Value::as_u64)
             .and_then(|n| self.cdp.cached_ref_for_active(n))
-            .and_then(|(url, item)| site_of_element(&self.cdp, &url, &item));
+            .and_then(|(url, item)| site_of_element(&self.cdp, ExpectedRef::from_cached(&url, &item)));
         // Never allow session-wide approval or yolo: bare ref/selector args are not bound to one site.
         in_site(RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page"), site)
     }
@@ -575,17 +581,17 @@ impl Tool for ClickTool {
             return ToolOutput::error(err);
         }
         let expected = match cached_ref.as_ref() {
-            Some(r) => ExpectedTarget::Ref(ExpectedRef {
-                url: &expected_url,
-                tag: &r.tag,
-                label: &r.label,
-                href: &r.href,
-            }),
+            Some(r) => ExpectedTarget::Ref(ExpectedRef::from_cached(&expected_url, r)),
             None => ExpectedTarget::Url(&expected_url),
         };
         if self.cdp.humanized() {
             let glide_js = scripts::glide_pointer_js(ref_id, selector, Some(expected), true);
-            let _ = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await;
+            if let Ok(v) = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await
+                && let Some(err) = target_mismatch_error(&v)
+            {
+                self.cdp.remove_tab_snapshot(&page.id);
+                return ToolOutput::error(err);
+            }
         }
         let js = scripts::click_js(ref_id, selector, Some(expected));
         match self.cdp.eval_json(&page, &js, &ctx.cancel).await {
@@ -601,7 +607,16 @@ impl Tool for ClickTool {
                 let inner = format!("Clicked {tag} \"{label}\". Call browser__snapshot to see the updated page.");
                 ToolOutput::ok(frame_untrusted(&inner, self.cdp.output_bytes()))
             }
-            Ok(v) => ToolOutput::error(v.get("error").and_then(Value::as_str).unwrap_or("click failed")),
+            Ok(v) => {
+                if ref_id.is_some() || target_mismatch_error(&v).is_some() {
+                    self.cdp.remove_tab_snapshot(&page.id);
+                }
+                ToolOutput::error(
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("click failed. Run browser__snapshot again before acting."),
+                )
+            }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
     }
@@ -668,7 +683,7 @@ impl Tool for TypeTool {
             .get("ref")
             .and_then(Value::as_u64)
             .and_then(|n| self.cdp.cached_ref_for_active(n))
-            .and_then(|(url, item)| site_of_element(&self.cdp, &url, &item));
+            .and_then(|(url, item)| site_of_element(&self.cdp, ExpectedRef::from_cached(&url, &item)));
         in_site(
             RiskDecision::ask_always(
                 format!("browser type {submit_tag}{target} \"{text}\""),
@@ -724,17 +739,17 @@ impl Tool for TypeTool {
             return ToolOutput::error(err);
         }
         let expected = match cached_ref.as_ref() {
-            Some(r) => ExpectedTarget::Ref(ExpectedRef {
-                url: &expected_url,
-                tag: &r.tag,
-                label: &r.label,
-                href: &r.href,
-            }),
+            Some(r) => ExpectedTarget::Ref(ExpectedRef::from_cached(&expected_url, r)),
             None => ExpectedTarget::Url(&expected_url),
         };
         let eval_res = if self.cdp.humanized() {
             let glide_js = scripts::glide_pointer_js(ref_id, selector, Some(expected), false);
-            let _ = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await;
+            if let Ok(v) = self.cdp.eval_json_async(&page, &glide_js, &ctx.cancel).await
+                && let Some(err) = target_mismatch_error(&v)
+            {
+                self.cdp.remove_tab_snapshot(&page.id);
+                return ToolOutput::error(err);
+            }
             let js = scripts::type_humanized_js(ref_id, selector, Some(expected), text, clear, submit);
             self.cdp.eval_json_async(&page, &js, &ctx.cancel).await
         } else {
@@ -757,7 +772,16 @@ impl Tool for TypeTool {
                     "Typed text into the field."
                 })
             }
-            Ok(v) => ToolOutput::error(v.get("error").and_then(Value::as_str).unwrap_or("typing failed")),
+            Ok(v) => {
+                if ref_id.is_some() || target_mismatch_error(&v).is_some() {
+                    self.cdp.remove_tab_snapshot(&page.id);
+                }
+                ToolOutput::error(
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("typing failed. Run browser__snapshot again before acting."),
+                )
+            }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
     }
@@ -1197,42 +1221,16 @@ impl Tool for FillLoginTool {
         }
 
         let password_target = match (&pw_item, password_val.as_deref()) {
-            (Some((n, item)), Some(pw)) => Some((
-                *n,
-                ExpectedRef {
-                    url: &expected_url,
-                    tag: &item.tag,
-                    label: &item.label,
-                    href: &item.href,
-                },
-                pw,
-            )),
+            (Some((n, item)), Some(pw)) => Some((*n, ExpectedRef::from_cached(&expected_url, item), pw)),
             _ => None,
         };
         let username_target = match (&user_item, username_val.as_deref().filter(|u| !u.is_empty())) {
-            (Some((n, item)), Some(u)) => Some((
-                *n,
-                ExpectedRef {
-                    url: &expected_url,
-                    tag: &item.tag,
-                    label: &item.label,
-                    href: &item.href,
-                },
-                u,
-            )),
+            (Some((n, item)), Some(u)) => Some((*n, ExpectedRef::from_cached(&expected_url, item), u)),
             _ => None,
         };
-        let submit_target = submit_item.as_ref().map(|(n, item)| {
-            (
-                *n,
-                ExpectedRef {
-                    url: &expected_url,
-                    tag: &item.tag,
-                    label: &item.label,
-                    href: &item.href,
-                },
-            )
-        });
+        let submit_target = submit_item
+            .as_ref()
+            .map(|(n, item)| (*n, ExpectedRef::from_cached(&expected_url, item)));
 
         let js = scripts::fill_login_js(
             &expected_url,
@@ -1278,10 +1276,15 @@ impl Tool for FillLoginTool {
             }
             // Anything but `ok: true` is a failure, whatever else the answer holds. The text is
             // one of the script's own fixed sentences; it is flattened all the same.
-            Ok(v) => ToolOutput::error(sanitize_inline(
-                v.get("error").and_then(Value::as_str).unwrap_or("The sign-in form could not be filled. Call browser__snapshot and try again."),
-                240,
-            )),
+            Ok(v) => {
+                if v.get("staleRef").and_then(Value::as_bool) == Some(true) {
+                    self.cdp.remove_tab_snapshot(&page.id);
+                }
+                ToolOutput::error(sanitize_inline(
+                    v.get("error").and_then(Value::as_str).unwrap_or("The sign-in form could not be filled. Call browser__snapshot and try again."),
+                    240,
+                ))
+            }
             Err(e) => ToolOutput::error(format!("{e:#}")),
         }
     }
@@ -1832,27 +1835,44 @@ fn leaves_site(cdp: &CdpClient, page_url: &str, target: &str, page_site: &str) -
     }
 }
 
+/// Return the refusal message when a page script signals a stale or mutated target ref
+/// (including during humanized pointer glides) so the caller invalidates cached refs and
+/// fails closed. Headless `{ ok: false, skipped: true }` glide results return `None`.
+fn target_mismatch_error(v: &Value) -> Option<&str> {
+    if v.get("staleRef").and_then(Value::as_bool) == Some(true) {
+        return Some(
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Element ref changed since the last snapshot. Run browser__snapshot again before acting."),
+        );
+    }
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return v.get("error").and_then(Value::as_str);
+    }
+    None
+}
+
 /// The site an element a snapshot numbered can be used in without asking again, once that
 /// site is allowed: none when it takes a secret, sits in a form that holds one, or leads or
-/// sends to another site.
-fn site_of_element(cdp: &CdpClient, page_url: &str, item: &CachedRef) -> Option<String> {
-    let page_site = site_of(cdp, page_url)?;
-    let stays = !item.guarded
-        && !is_sensitive_field(item)
-        && !leaves_site(cdp, page_url, &item.href, &page_site)
-        && !leaves_site(cdp, page_url, &item.action, &page_site);
+/// sends to another site. Takes the exact `ExpectedRef` fingerprint that `verify_target_js`
+/// re-verifies in-page before clicking or typing so authorization and execution cannot drift.
+fn site_of_element(cdp: &CdpClient, fp: ExpectedRef<'_>) -> Option<String> {
+    let page_site = site_of(cdp, fp.url)?;
+    let stays = !fp.guarded
+        && !is_sensitive_target(&fp)
+        && !leaves_site(cdp, fp.url, fp.href, &page_site)
+        && !leaves_site(cdp, fp.url, fp.action, &page_site);
     stays.then_some(page_site)
 }
 
 /// True when a form field looks like a password, file upload, OTP, payment, or secret input,
-/// going by what the snapshot showed of it. The snapshot's own `guarded` mark sees more (the
+/// going by its security fingerprint. The snapshot's own `guarded` mark sees more (the
 /// field's name, its autocomplete hint, the rest of its form); this is the second look.
-fn is_sensitive_field(item: &CachedRef) -> bool {
-    let kind = item.kind.to_ascii_lowercase();
-    if kind.contains("[password]") || kind.contains("[file]") {
+fn is_sensitive_target(fp: &ExpectedRef<'_>) -> bool {
+    if fp.tag == "input" && matches!(fp.input_type, "password" | "file") {
         return true;
     }
-    let label = item.label.to_ascii_lowercase();
+    let label = fp.label.to_ascii_lowercase();
     const SENSITIVE: &[&str] = &[
         "password", "passcode", "passwd", "secret", "api key", "apikey", "access token",
         "otp", "2fa", "mfa", "one-time", "verification code", "security code",

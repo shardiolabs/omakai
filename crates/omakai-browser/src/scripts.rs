@@ -1,19 +1,13 @@
 //! Compact JavaScript helpers evaluated in the page via CDP `Runtime.evaluate`.
 
-/// Collect page metadata, clean visible text, and indexed interactive elements.
-/// Assigns `data-omakai-ref="<n>"` so follow-up `click`/`type` calls can use small integers.
-/// Never reads `el.value` so sensitive fields (passwords, OTPs, card numbers) cannot leak.
-pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
-  const MAX_REFS = 60;
-  const MAX_TEXT = 6000;
+/// Shared tamper-resistant DOM helpers that compute the security-relevant target fingerprint
+/// (`url`, `tag`, `type`, `label`, `href`, `guarded`, `action`) in an isolated world.
+/// Used identically by both `SNAPSHOT_JS` and `verify_target_js` so authorization decisions and
+/// pre-action verification can never drift apart. Never reads `el.value`.
+macro_rules! target_fingerprint_helpers_js {
+    () => {
+        r#"
   const clean = s => String(s || "").replace(/\s+/g, " ").trim();
-  const visible = el => {
-    if (!el || el.hidden) return false;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
   const resolve = raw => {
     raw = String(raw || "").trim();
     if (!raw) return "";
@@ -28,14 +22,17 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
       return raw.slice(0, 200);
     }
   };
-  // The attribute, not `el.href`: on an SVG link that property is an object, and its text
-  // would resolve to an address on this site whatever the link really opens.
-  const resolveHref = el => (el.tagName.toLowerCase() === "a" ? resolve(el.getAttribute("href")) : "");
   // A form answers `form.action` and `form.querySelectorAll` with a field of that name when
   // it has one, so a form is only read through the prototype.
   const proto = typeof Element !== "undefined" && Element.prototype;
-  const attr = (el, k) => String((proto ? proto.getAttribute.call(el, k) : el.getAttribute(k)) || "");
-  const within = (form, sel) => Array.from(proto ? proto.querySelectorAll.call(form, sel) : form.querySelectorAll(sel));
+  const getAttrFn = proto && typeof proto.getAttribute === "function" ? proto.getAttribute : null;
+  const qsaFn = proto && typeof proto.querySelectorAll === "function" ? proto.querySelectorAll : null;
+  const closestFn = proto && typeof proto.closest === "function" ? proto.closest : null;
+  const attr = (el, k) => String((getAttrFn ? getAttrFn.call(el, k) : el.getAttribute(k)) || "");
+  const within = (form, sel) => {
+    if (qsaFn) return Array.from(qsaFn.call(form, sel));
+    return typeof form.querySelectorAll === "function" ? Array.from(form.querySelectorAll(sel)) : [];
+  };
   // The form's own list of controls has the ones tied to it from outside by `form=`, which
   // are sent with it as surely as the ones inside. Read through the prototype too: a field
   // named `elements` answers for `form.elements`.
@@ -54,6 +51,16 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   const SECRET = /pass|pwd|secret|token|otp|2fa|mfa|\bpin\b|one.?time|verif|security.?code|auth.?code|cvv|cvc|card|iban|ssn|social.?security|api.?key|private.?key|seed.?phrase|recovery/i;
   const inputProto = typeof HTMLInputElement !== "undefined" && HTMLInputElement.prototype;
   const filesDesc = inputProto && Object.getOwnPropertyDescriptor(inputProto, "files");
+  const inputTypeDesc = inputProto && Object.getOwnPropertyDescriptor(inputProto, "type");
+  const typeOf = (el, tag) => {
+    if (tag !== "input") return "";
+    try {
+      const raw = inputTypeDesc && inputTypeDesc.get ? inputTypeDesc.get.call(el) : el.type;
+      return String(raw || attr(el, "type") || "text").trim().toLowerCase();
+    } catch (_) {
+      return String(attr(el, "type") || "text").trim().toLowerCase();
+    }
+  };
   const hasSelectedFile = el => {
     try {
       const files = filesDesc && filesDesc.get ? filesDesc.get.call(el) : el.files;
@@ -67,7 +74,7 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
   const secretField = (el, inFormCheck) => {
     const tag = String(el.tagName || "").toLowerCase();
     if (tag !== "input" && tag !== "textarea") return false;
-    const type = attr(el, "type").toLowerCase();
+    const type = tag === "input" ? typeOf(el, tag) : "";
     if (type === "password") return true;
     // Direct interaction with a file input always asks. A sibling empty file input inside a
     // search or composer form holds no file and cannot upload anything on submit, whereas one
@@ -78,44 +85,100 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     if (/password|one-time-code|cc-|webauthn/.test(attr(el, "autocomplete").toLowerCase())) return true;
     return SECRET.test(["name", "id", "placeholder", "aria-label", "title"].map(k => attr(el, k)).join(" "));
   };
-  const formOf = el => el.form || (typeof el.closest === "function" ? el.closest("form") : null);
-  const secretForms = new Map();
+  const formOf = el => {
+    if (el.form) return el.form;
+    if (closestFn) return closestFn.call(el, "form");
+    return typeof el.closest === "function" ? el.closest("form") : null;
+  };
+  const isSubmitter = (el, tag, type) => {
+    if (tag === "button") {
+      const t = attr(el, "type").trim().toLowerCase();
+      return t !== "button" && t !== "reset";
+    }
+    return tag === "input" && (type === "submit" || type === "image");
+  };
   // True for a secret field and for everything in a form that has one, or that holds
   // something whose inside cannot be read: sending that form sends the secret. Anything
   // that cannot be read counts as secret.
-  const guarded = (el, form) => {
+  const guardedOf = (el, form, cache) => {
     try {
       if (secretField(el, false)) return true;
       if (!form) return false;
-      if (!secretForms.has(form)) {
-        secretForms.set(form, fields(form).some(f => secretField(f, true)) || listed(form).concat(within(form, "*")).some(unreadable));
-      }
-      return secretForms.get(form);
+      if (cache && cache.has(form)) return cache.get(form);
+      const res = fields(form).some(f => secretField(f, true)) || listed(form).concat(within(form, "*")).some(unreadable);
+      if (cache) cache.set(form, res);
+      return res;
     } catch (_) {
       return true;
     }
   };
   // Where the element's form is sent, when it has one and the form names an address.
-  const actionOf = (el, form) => {
+  // Only submitter controls honor `formaction`; a non-submitter input's `formaction` cannot
+  // mask its owning form's `action`.
+  const actionOf = (el, form, tag, type) => {
     try {
-      return resolve(attr(el, "formaction") || (form ? attr(form, "action") : ""));
+      const rawSub = isSubmitter(el, tag, type) ? attr(el, "formaction").trim() : "";
+      const rawForm = form ? attr(form, "action").trim() : "";
+      return resolve(rawSub || rawForm);
     } catch (_) {
       return "about:invalid";
     }
   };
+  // The attribute, not `el.href`: on an SVG link that property is an object, and its text
+  // would resolve to an address on this site whatever the link really opens.
+  const resolveHref = (el, tag) => (tag === "a" ? resolve(attr(el, "href")) : "");
   const labelFor = (el, tag, type) => {
     const safeBtnVal = (tag === "input" && (type === "submit" || type === "button" || type === "reset"))
-      ? (el.getAttribute("value") || "")
+      ? attr(el, "value")
       : "";
     return clean(
       el.innerText
       || safeBtnVal
-      || el.getAttribute("placeholder")
-      || el.getAttribute("aria-label")
-      || el.getAttribute("title")
+      || attr(el, "placeholder")
+      || attr(el, "aria-label")
+      || attr(el, "title")
       || ""
     ).slice(0, 100);
   };
+  const fingerprintOf = (el, cache) => {
+    const tag = String(el.tagName || "").toLowerCase();
+    const type = typeOf(el, tag);
+    const label = labelFor(el, tag, type);
+    const href = resolveHref(el, tag);
+    const form = formOf(el);
+    return {
+      url: String(location.href || ""),
+      tag,
+      type,
+      label,
+      href,
+      guarded: guardedOf(el, form, cache),
+      action: actionOf(el, form, tag, type)
+    };
+  };
+"#
+    };
+}
+
+const TARGET_FINGERPRINT_HELPERS_JS: &str = target_fingerprint_helpers_js!();
+
+/// Collect page metadata, clean visible text, and indexed interactive elements.
+/// Assigns `data-omakai-ref="<n>"` so follow-up `click`/`type` calls can use small integers.
+/// Never reads `el.value` so sensitive fields (passwords, OTPs, card numbers) cannot leak.
+pub(crate) const SNAPSHOT_JS: &str = concat!(
+    r#"(() => {
+  const MAX_REFS = 60;
+  const MAX_TEXT = 6000;
+  const visible = el => {
+    if (!el || el.hidden) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };"#,
+    target_fingerprint_helpers_js!(),
+    r#"
+  const secretForms = new Map();
   document.querySelectorAll("[data-omakai-ref]").forEach(el => el.removeAttribute("data-omakai-ref"));
   const selector = [
     "a[href]",
@@ -143,14 +206,10 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
       break;
     }
     el.setAttribute("data-omakai-ref", String(idx));
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute("role") || "";
-    const type = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+    const fp = fingerprintOf(el, secretForms);
+    const role = attr(el, "role");
     // Prefer visible text over ARIA/title so a page cannot mask a visible button label.
-    const label = labelFor(el, tag, type);
-    const href = resolveHref(el);
-    const form = formOf(el);
-    refs.push({ ref: idx, tag, type, role, label, href, guarded: guarded(el, form), action: actionOf(el, form) });
+    refs.push({ ref: idx, tag: fp.tag, type: fp.type, role, label: fp.label, href: fp.href, guarded: fp.guarded, action: fp.action });
     idx += 1;
   }
   const fullText = clean(document.body ? document.body.innerText : "");
@@ -166,16 +225,35 @@ pub(crate) const SNAPSHOT_JS: &str = r#"(() => {
     text: bodyText,
     textTruncated
   };
-})()"#;
+})()"#
+);
 
-/// Snapshot fingerprint verified in-page right before clicking or typing so a hostile page
-/// cannot move `data-omakai-ref` onto a different element between snapshot and action.
+/// Full security-relevant target fingerprint verified in-page right before clicking or typing
+/// (and after humanized pointer glides) so a hostile page cannot move `data-omakai-ref` or
+/// mutate an element's type, guarded status, or form destination between snapshot and action.
 #[derive(Clone, Copy)]
 pub(crate) struct ExpectedRef<'a> {
     pub(crate) url: &'a str,
     pub(crate) tag: &'a str,
+    pub(crate) input_type: &'a str,
     pub(crate) label: &'a str,
     pub(crate) href: &'a str,
+    pub(crate) guarded: bool,
+    pub(crate) action: &'a str,
+}
+
+impl<'a> ExpectedRef<'a> {
+    pub(crate) fn from_cached(url: &'a str, item: &'a crate::cdp::CachedRef) -> Self {
+        Self {
+            url,
+            tag: &item.tag,
+            input_type: &item.input_type,
+            label: &item.label,
+            href: &item.href,
+            guarded: item.guarded,
+            action: &item.action,
+        }
+    }
 }
 
 /// Target check embedded atomically in `click_js` / `type_js`: either a full cached `ref`
@@ -188,56 +266,50 @@ pub(crate) enum ExpectedTarget<'a> {
 
 fn verify_target_js(expected: Option<ExpectedTarget<'_>>) -> String {
     match expected {
-        None => String::new(),
+        None => "\n  const __omakaiVerifyTarget = () => null;".into(),
         Some(ExpectedTarget::Url(url)) => {
             let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
             format!(
                 r#"
-  if (String(location.href || "") !== {url_json}) {{
-    return {{ ok: false, error: "Page URL changed since approval. Run browser__snapshot again before acting." }};
-  }}"#
+  const __omakaiVerifyTarget = () => {{
+    if (String(location.href || "") !== {url_json}) {{
+      return {{ ok: false, staleRef: true, error: "Page URL changed since approval. Run browser__snapshot again before acting." }};
+    }}
+    return null;
+  }};"#
             )
         }
         Some(ExpectedTarget::Ref(exp)) => {
             let url_json = serde_json::to_string(exp.url).unwrap_or_else(|_| "\"\"".into());
             let tag_json = serde_json::to_string(exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let type_json = serde_json::to_string(exp.input_type).unwrap_or_else(|_| "\"\"".into());
             let label_json = serde_json::to_string(exp.label).unwrap_or_else(|_| "\"\"".into());
             let href_json = serde_json::to_string(exp.href).unwrap_or_else(|_| "\"\"".into());
+            let guarded_json = if exp.guarded { "true" } else { "false" };
+            let action_json = serde_json::to_string(exp.action).unwrap_or_else(|_| "\"\"".into());
             format!(
                 r#"
-  const clean = s => String(s || "").replace(/\s+/g, " ").trim();
-  const curUrl = String(location.href || "");
-  const curTag = el.tagName.toLowerCase();
-  const curType = curTag === "input" ? String(el.type || "text").toLowerCase() : "";
-  const safeBtnVal = (curTag === "input" && (curType === "submit" || curType === "button" || curType === "reset"))
-    ? (el.getAttribute("value") || "")
-    : "";
-  const curLabel = clean(
-    el.innerText
-    || safeBtnVal
-    || el.getAttribute("placeholder")
-    || el.getAttribute("aria-label")
-    || el.getAttribute("title")
-    || ""
-  ).slice(0, 100);
-  const curHref = (() => {{
-    if (curTag !== "a") return "";
-    const raw = String(el.getAttribute("href") || "").trim();
-    if (!raw) return "";
-    try {{
-      const u = new URL(raw, document.baseURI || location.href);
-      u.username = "";
-      u.password = "";
-      const origin = u.origin && u.origin !== "null" ? u.origin : (u.protocol + "//" + u.host);
-      const tail = (u.pathname + u.search + u.hash).slice(0, 160);
-      return origin + tail;
-    }} catch (_) {{
-      return raw.slice(0, 200);
+  const __omakaiVerifyTarget = (targetEl, checkLabel) => {{{helpers}
+    const cur = fingerprintOf(targetEl);
+    const curUrl = cur.url;
+    if (curUrl !== {url_json}) {{
+      return {{ ok: false, staleRef: true, error: "Page URL changed since the last snapshot. Run browser__snapshot again before acting." }};
     }}
-  }})();
-  if (curUrl !== {url_json} || curTag !== {tag_json} || curLabel !== {label_json} || curHref !== {href_json}) {{
-    return {{ ok: false, error: "Element ref changed since the last snapshot (page navigated or DOM moved the ref). Run browser__snapshot again before acting." }};
-  }}"#
+    if (cur.tag !== {tag_json}) {{
+      return {{ ok: false, staleRef: true, error: "Element ref changed since the last snapshot (page navigated or DOM moved the ref). Run browser__snapshot again before acting." }};
+    }}
+    if (cur.type !== {type_json} || cur.guarded !== {guarded_json}) {{
+      return {{ ok: false, staleRef: true, error: "Element ref changed since the last snapshot (field type or guarded status changed). Run browser__snapshot again before acting." }};
+    }}
+    if (cur.action !== {action_json}) {{
+      return {{ ok: false, staleRef: true, error: "Element ref changed since the last snapshot (form action destination changed). Run browser__snapshot again before acting." }};
+    }}
+    if ((checkLabel && cur.label !== {label_json}) || cur.href !== {href_json}) {{
+      return {{ ok: false, staleRef: true, error: "Element ref changed since the last snapshot (page navigated or DOM moved the ref). Run browser__snapshot again before acting." }};
+    }}
+    return null;
+  }};"#,
+                helpers = TARGET_FINGERPRINT_HELPERS_JS,
             )
         }
     }
@@ -262,7 +334,9 @@ pub(crate) fn glide_pointer_js(
     return {{ ok: false, skipped: true }};
   }}
   const el = {target};
-  if (!el) return {{ ok: false }};{verify}
+  if (!el) return {{ ok: false, staleRef: true, error: "Element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  const __preVerifyErr = __omakaiVerifyTarget(el, true);
+  if (__preVerifyErr) return __preVerifyErr;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
@@ -391,6 +465,18 @@ pub(crate) fn glide_pointer_js(
   // Human landing settle pause before pressing.
   await sleep(75);
 
+  // Re-verify after glide and hover events so mouseover/timer mutations abort before clicking.
+  const postEl = {target};
+  if (!postEl || postEl !== el) {{
+    try {{ host.style.opacity = "0"; }} catch (_) {{}}
+    return {{ ok: false, staleRef: true, error: "Element ref changed during pointer glide. Run browser__snapshot again before acting." }};
+  }}
+  const __postGlideErr = __omakaiVerifyTarget(postEl, true);
+  if (__postGlideErr) {{
+    try {{ host.style.opacity = "0"; }} catch (_) {{}}
+    return __postGlideErr;
+  }}
+
   if ({ripple}) {{
     setPos(tx, ty, 0.86);
     const ring = document.createElement("div");
@@ -429,7 +515,9 @@ pub(crate) fn click_js(ref_id: Option<u64>, selector: Option<&str>, expected: Op
     format!(
         r#"(() => {{
   const el = {target};
-  if (!el) return {{ ok: false, error: "Element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  if (!el) return {{ ok: false, staleRef: true, error: "Element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  const __verifyErr = __omakaiVerifyTarget(el, true);
+  if (__verifyErr) return __verifyErr;
   el.scrollIntoView({{ block: "center", inline: "center" }});
   if (typeof el.focus === "function") el.focus();
   el.click();
@@ -656,7 +744,9 @@ pub(crate) fn type_humanized_js(
     format!(
         r##"(async () => {{
   const el = {target};
-  if (!el) return {{ ok: false, error: "Input element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  if (!el) return {{ ok: false, staleRef: true, error: "Input element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  const __verifyErr = __omakaiVerifyTarget(el, true);
+  if (__verifyErr) return __verifyErr;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   el.scrollIntoView({{ block: "center", inline: "center" }});
   if (typeof el.focus === "function") el.focus();
@@ -713,6 +803,12 @@ pub(crate) fn type_humanized_js(
   }}
   if ({submit}) {{
     if (canAnimate) await sleep(220);
+    const postEl = {target};
+    if (!postEl || postEl !== el) {{
+      return {{ ok: false, staleRef: true, error: "Input ref changed before form submission. Run browser__snapshot again before acting." }};
+    }}
+    const __postVerifyErr = __omakaiVerifyTarget(postEl, !el.isContentEditable);
+    if (__postVerifyErr) return __postVerifyErr;
     if (el.form && typeof el.form.requestSubmit === "function") {{
       el.form.requestSubmit();
     }} else if (el.form && typeof el.form.submit === "function") {{
@@ -742,7 +838,9 @@ pub(crate) fn type_js(
     format!(
         r#"(() => {{
   const el = {target};
-  if (!el) return {{ ok: false, error: "Input element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  if (!el) return {{ ok: false, staleRef: true, error: "Input element not found. Run browser__snapshot first to get fresh element numbers." }};{verify}
+  const __verifyErr = __omakaiVerifyTarget(el, true);
+  if (__verifyErr) return __verifyErr;
   el.scrollIntoView({{ block: "center", inline: "center" }});
   if (typeof el.focus === "function") el.focus();
   const value = {text_json};
@@ -761,6 +859,12 @@ pub(crate) fn type_js(
     return {{ ok: false, error: "Selected element cannot accept text input." }};
   }}
   if ({submit}) {{
+    const postEl = {target};
+    if (!postEl || postEl !== el) {{
+      return {{ ok: false, staleRef: true, error: "Input ref changed before form submission. Run browser__snapshot again before acting." }};
+    }}
+    const __postVerifyErr = __omakaiVerifyTarget(postEl, !el.isContentEditable);
+    if (__postVerifyErr) return __postVerifyErr;
     if (el.form && typeof el.form.requestSubmit === "function") {{
       el.form.requestSubmit();
     }} else if (el.form && typeof el.form.submit === "function") {{
@@ -795,17 +899,18 @@ pub(crate) fn fill_login_js(
     let user_validate = match username_target {
         Some((u_ref, u_exp, _)) => {
             let u_tag = serde_json::to_string(u_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let u_type = serde_json::to_string(u_exp.input_type).unwrap_or_else(|_| "\"\"".into());
             let u_label = serde_json::to_string(u_exp.label).unwrap_or_else(|_| "\"\"".into());
             let u_href = serde_json::to_string(u_exp.href).unwrap_or_else(|_| "\"\"".into());
             format!(
                 r#"
   userEl = document.querySelector('[data-omakai-ref="{u_ref}"]');
-  if (!userEl) return {{ ok: false, error: "Username input not found. Run browser__snapshot again." }};
-  if (!matchesRef(userEl, {u_tag}, {u_label}, {u_href})) {{
-    return {{ ok: false, error: "Username input ref changed since snapshot. Run browser__snapshot again." }};
+  if (!userEl) return {{ ok: false, staleRef: true, error: "Username input not found. Run browser__snapshot again." }};
+  if (!matchesRef(userEl, {u_tag}, {u_type}, {u_label}, {u_href})) {{
+    return {{ ok: false, staleRef: true, error: "Username input ref changed since snapshot. Run browser__snapshot again." }};
   }}
   if (userEl.tagName.toLowerCase() !== "input" || String(userEl.type || "text").toLowerCase() === "password") {{
-    return {{ ok: false, error: "Username target must be a non-password input element." }};
+    return {{ ok: false, staleRef: true, error: "Username target must be a non-password input element." }};
   }}
   userForm = ownerForm(userEl);"#
             )
@@ -816,17 +921,18 @@ pub(crate) fn fill_login_js(
     let pw_validate = match password_target {
         Some((pw_ref, pw_exp, _)) => {
             let pw_tag = serde_json::to_string(pw_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let pw_type = serde_json::to_string(pw_exp.input_type).unwrap_or_else(|_| "\"\"".into());
             let pw_label = serde_json::to_string(pw_exp.label).unwrap_or_else(|_| "\"\"".into());
             let pw_href = serde_json::to_string(pw_exp.href).unwrap_or_else(|_| "\"\"".into());
             format!(
                 r#"
   pwEl = document.querySelector('[data-omakai-ref="{pw_ref}"]');
-  if (!pwEl) return {{ ok: false, error: "Password input not found. Run browser__snapshot again." }};
-  if (!matchesRef(pwEl, {pw_tag}, {pw_label}, {pw_href})) {{
-    return {{ ok: false, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
+  if (!pwEl) return {{ ok: false, staleRef: true, error: "Password input not found. Run browser__snapshot again." }};
+  if (!matchesRef(pwEl, {pw_tag}, {pw_type}, {pw_label}, {pw_href})) {{
+    return {{ ok: false, staleRef: true, error: "Password input ref changed since snapshot. Run browser__snapshot again." }};
   }}
   if (pwEl.tagName.toLowerCase() !== "input" || String(pwEl.type || "").toLowerCase() !== "password") {{
-    return {{ ok: false, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
+    return {{ ok: false, staleRef: true, error: "Refused: password_ref must point to an <input type=\"password\"> field." }};
   }}
   pwForm = ownerForm(pwEl);"#
             )
@@ -837,14 +943,15 @@ pub(crate) fn fill_login_js(
     let submit_validate = match submit_target {
         Some((s_ref, s_exp)) => {
             let s_tag = serde_json::to_string(s_exp.tag).unwrap_or_else(|_| "\"\"".into());
+            let s_type = serde_json::to_string(s_exp.input_type).unwrap_or_else(|_| "\"\"".into());
             let s_label = serde_json::to_string(s_exp.label).unwrap_or_else(|_| "\"\"".into());
             let s_href = serde_json::to_string(s_exp.href).unwrap_or_else(|_| "\"\"".into());
             format!(
                 r#"
   submitEl = document.querySelector('[data-omakai-ref="{s_ref}"]');
-  if (!submitEl) return {{ ok: false, error: "Submit element not found. Run browser__snapshot again." }};
-  if (!matchesRef(submitEl, {s_tag}, {s_label}, {s_href})) {{
-    return {{ ok: false, error: "Submit element ref changed since snapshot. Run browser__snapshot again." }};
+  if (!submitEl) return {{ ok: false, staleRef: true, error: "Submit element not found. Run browser__snapshot again." }};
+  if (!matchesRef(submitEl, {s_tag}, {s_type}, {s_label}, {s_href})) {{
+    return {{ ok: false, staleRef: true, error: "Submit element ref changed since snapshot. Run browser__snapshot again." }};
   }}
   if (!isSubmitControl(submitEl)) {{
     return {{ ok: false, error: "Refused: submit_ref must point to a button or submit input, not a link or unrelated element." }};
@@ -988,7 +1095,7 @@ pub(crate) fn fill_login_js(
     }}
     return null;
   }};
-  const matchesRef = (el, expTag, expLabel, expHref) => {{
+  const matchesRef = (el, expTag, expType, expLabel, expHref) => {{
     const tag = el.tagName.toLowerCase();
     const type = tag === "input" ? String(el.type || "text").toLowerCase() : "";
     const safeBtnVal = (tag === "input" && (type === "submit" || type === "button" || type === "reset"))
@@ -1016,7 +1123,7 @@ pub(crate) fn fill_login_js(
         return raw.slice(0, 200);
       }}
     }})();
-    return tag === expTag && label === expLabel && href === expHref;
+    return tag === expTag && type === expType && label === expLabel && href === expHref;
   }};
   const setNativeValue = (el, next) => {{
     el.scrollIntoView({{ block: "center", inline: "center" }});
@@ -1123,13 +1230,18 @@ mod tests {
             Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://example.com/",
                 tag: "button",
+                input_type: "",
                 label: "Pay \"now\"",
                 href: "",
+                guarded: false,
+                action: "https://example.com/pay",
             })),
         );
         assert!(!click.contains("el.value"), "click_js must never read el.value");
         assert!(click.contains(r#""Pay \"now\"""#));
         assert!(click.contains("curUrl !== "));
+        assert!(click.contains("cur.guarded !== false"));
+        assert!(click.contains(r#"cur.action !== "https://example.com/pay""#));
 
         let sel_click = click_js(None, Some("#pay"), Some(ExpectedTarget::Url("https://example.com/a")));
         assert!(sel_click.contains(r#"String(location.href || "") !== "https://example.com/a""#));
@@ -1138,6 +1250,32 @@ mod tests {
         assert!(typed.contains(r#"document.querySelector("input[name=\"q\"]")"#));
         assert!(typed.contains(r#""a\"b\\c\nd""#));
         assert!(typed.contains(r#"String(location.href || "") !== "https://example.com/""#));
+
+        let glide = glide_pointer_js(
+            Some(1),
+            None,
+            Some(ExpectedTarget::Ref(ExpectedRef {
+                url: "https://example.com/",
+                tag: "a",
+                input_type: "",
+                label: "Docs",
+                href: "https://docs.example/",
+                guarded: false,
+                action: "",
+            })),
+            true,
+        );
+        assert!(!glide.contains("el.value"), "glide_pointer_js must never read el.value");
+        assert!(!glide.contains("innerHTML"), "glide_pointer_js must avoid innerHTML for Trusted Types CSPs");
+        assert!(glide.contains("curUrl !== "));
+        assert!(glide.contains("cur.guarded !== false"));
+        assert!(glide.contains("createElementNS"));
+
+        let hsearch = humanized_search_js("textarea[name=\"q\"], input[name=\"q\"]", "omarchy installation record");
+        assert!(!hsearch.contains("innerHTML"), "humanized_search_js must avoid innerHTML");
+        assert!(hsearch.contains("createElementNS"));
+        assert!(hsearch.contains("omarchy installation record"));
+        assert!(hsearch.contains("dest.origin !== location.origin"));
     }
 
     /// Every JavaScript engine on this machine, so a script is checked under each: `node`
@@ -1167,8 +1305,11 @@ mod tests {
             Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://shop.example/checkout",
                 tag: "a",
+                input_type: "",
                 label: "Docs",
                 href: "https://docs.example/guide",
+                guarded: false,
+                action: "",
             })),
         );
         let click_pwd_js = click_js(None, Some("#pwd-mixed"), Some(ExpectedTarget::Url("https://shop.example/checkout")));
@@ -1179,8 +1320,11 @@ mod tests {
             Some(ExpectedTarget::Ref(ExpectedRef {
                 url: "https://shop.example/checkout",
                 tag: "input",
+                input_type: "search",
                 label: "Search",
                 href: "",
+                guarded: false,
+                action: "",
             })),
             "hello \"world\" '</script>\n\\end",
             true,
@@ -1429,10 +1573,42 @@ printFn(JSON.stringify(out));
     fn fill_login_script_on(engine: &str) {
         let url = "https://auth.example/login";
         let origin = "https://auth.example";
-        let pw_exp = ExpectedRef { url, tag: "input", label: "Password", href: "" };
-        let user_exp = ExpectedRef { url, tag: "input", label: "Email", href: "" };
-        let btn_exp = ExpectedRef { url, tag: "button", label: "Sign In", href: "" };
-        let link_exp = ExpectedRef { url, tag: "a", label: "Sign In", href: "https://auth.example/next" };
+        let pw_exp = ExpectedRef {
+            url,
+            tag: "input",
+            input_type: "password",
+            label: "Password",
+            href: "",
+            guarded: true,
+            action: "https://auth.example/login",
+        };
+        let user_exp = ExpectedRef {
+            url,
+            tag: "input",
+            input_type: "email",
+            label: "Email",
+            href: "",
+            guarded: true,
+            action: "https://auth.example/login",
+        };
+        let btn_exp = ExpectedRef {
+            url,
+            tag: "button",
+            input_type: "",
+            label: "Sign In",
+            href: "",
+            guarded: true,
+            action: "https://auth.example/login",
+        };
+        let link_exp = ExpectedRef {
+            url,
+            tag: "a",
+            input_type: "",
+            label: "Sign In",
+            href: "https://auth.example/next",
+            guarded: false,
+            action: "",
+        };
 
         let js_get = fill_login_js(url, origin, Some((2, pw_exp, "SECRET")), Some((1, user_exp, "u@e")), Some((3, btn_exp)), true);
         let js_link = fill_login_js(url, origin, Some((2, pw_exp, "SECRET")), Some((1, user_exp, "u@e")), Some((4, link_exp)), true);
@@ -1618,5 +1794,383 @@ if (typeof URL === "undefined") {
             assert!(js.contains("host.dataset.fadeGen"), "{label} must use monotonic fadeGen in DOM dataset");
         }
         assert!(glide.contains("host.dataset.fadeGen === myGen"), "fade timer must check generation before hiding");
+    }
+
+    #[test]
+    fn verify_target_blocks_same_url_dom_drift_guarded_type_and_form_action_mutations() {
+        for engine in js_engines() {
+            verify_target_mutations_on(engine);
+        }
+    }
+
+    fn verify_target_mutations_on(engine: &str) {
+        let url = "https://shop.example/search";
+        let search_exp = ExpectedRef {
+            url,
+            tag: "input",
+            input_type: "search",
+            label: "Search",
+            href: "",
+            guarded: false,
+            action: "https://shop.example/go",
+        };
+        let btn_exp = ExpectedRef {
+            url,
+            tag: "button",
+            input_type: "",
+            label: "Go",
+            href: "",
+            guarded: false,
+            action: "https://shop.example/go",
+        };
+        let submit_input_exp = ExpectedRef {
+            url,
+            tag: "input",
+            input_type: "submit",
+            label: "Submit",
+            href: "",
+            guarded: false,
+            action: "https://shop.example/sub",
+        };
+
+        let type_search_js = type_js(Some(1), None, Some(ExpectedTarget::Ref(search_exp)), "cats", true, false);
+        let type_submit_js = type_js(Some(1), None, Some(ExpectedTarget::Ref(search_exp)), "cats", true, true);
+        let type_humanized_search_js = type_humanized_js(Some(1), None, Some(ExpectedTarget::Ref(search_exp)), "cats", true, true);
+        let click_btn_js = click_js(Some(2), None, Some(ExpectedTarget::Ref(btn_exp)));
+        let click_submit_input_js = click_js(Some(3), None, Some(ExpectedTarget::Ref(submit_input_exp)));
+        let glide_btn_js = glide_pointer_js(Some(2), None, Some(ExpectedTarget::Ref(btn_exp)), true);
+
+        const URL_SHIM: &str = r#"
+if (typeof URL === "undefined") {
+  const ABSOLUTE = /^([a-z][a-z0-9+.-]*:)\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i;
+  globalThis.URL = class {
+    constructor(raw, base) {
+      let text = String(raw);
+      let m = ABSOLUTE.exec(text);
+      if (!m) {
+        if (!base) throw new TypeError("Invalid URL");
+        const b = new URL(base);
+        text = text.startsWith("/") ? b.origin + text : b.origin + b.pathname.replace(/[^\/]*$/, "") + text;
+        m = ABSOLUTE.exec(text);
+        if (!m) throw new TypeError("Invalid URL");
+      }
+      this.protocol = m[1].toLowerCase();
+      this.host = m[2].toLowerCase();
+      this.pathname = m[3] || "/";
+      this.search = m[4] || "";
+      this.hash = m[5] || "";
+      this.username = "";
+      this.password = "";
+      this.origin = this.protocol + "//" + this.host;
+    }
+  };
+}
+"#;
+
+        let harness = format!(
+            r##"
+{url_shim}
+async function runAll() {{
+  class Element {{
+    constructor(tag, attrs, opts = {{}}) {{
+      this.tagName = tag.toUpperCase();
+      this._attrs = Object.assign({{}}, attrs || {{}});
+      this.innerText = opts.innerText || "";
+      this.value = opts.value || "";
+      this.files = opts.files;
+      this.form = opts.form || null;
+      this.shadowRoot = opts.shadowRoot || null;
+      this.hidden = false;
+      this.isContentEditable = false;
+      this.clicked = false;
+      this.style = {{}};
+      this.dataset = {{}};
+      this._listeners = {{}};
+    }}
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }}
+    setAttribute(k, v) {{ this._attrs[k] = String(v); }}
+    removeAttribute(k) {{ delete this._attrs[k]; }}
+    querySelectorAll(sel) {{
+      const list = this._children || [];
+      return sel === "*" ? list : list.filter(e => ["INPUT", "TEXTAREA"].includes(e.tagName));
+    }}
+    closest(sel) {{ return sel === "form" ? this.form : null; }}
+    getBoundingClientRect() {{ return {{ left: 40, top: 40, right: 160, bottom: 72, width: 120, height: 32 }}; }}
+    scrollIntoView() {{}}
+    focus() {{}}
+    click() {{ this.clicked = true; }}
+    appendChild() {{}}
+    remove() {{}}
+    addEventListener(t, fn) {{ (this._listeners[t] = this._listeners[t] || []).push(fn); }}
+    dispatchEvent(ev) {{
+      for (const fn of (this._listeners[ev.type] || [])) fn(ev);
+    }}
+  }}
+  class HTMLInputElement extends Element {{
+    get type() {{ return String(Element.prototype.getAttribute.call(this, "type") || "text").toLowerCase(); }}
+    get files() {{ return this._files; }}
+    set files(v) {{ this._files = v; }}
+  }}
+  class HTMLFormElement extends Element {{
+    get elements() {{ return this._listed; }}
+    requestSubmit() {{ this.submitted = true; }}
+  }}
+  globalThis.Element = Element;
+  globalThis.HTMLInputElement = HTMLInputElement;
+  globalThis.HTMLFormElement = HTMLFormElement;
+  globalThis.Event = class {{ constructor(t) {{ this.type = t; }} }};
+  globalThis.KeyboardEvent = class {{ constructor(t) {{ this.type = t; }} }};
+  globalThis.MouseEvent = class {{ constructor(t, o) {{ this.type = t; this.opts = o; }} }};
+  let now = 0;
+  globalThis.performance = {{ now: () => (now += 150) }};
+  globalThis.requestAnimationFrame = fn => {{ Promise.resolve().then(() => fn(now)); return 1; }};
+  globalThis.setTimeout = fn => {{ Promise.resolve().then(fn); return 1; }};
+  globalThis.clearTimeout = () => {{}};
+
+  const runSnap = () => {snap_js};
+
+  function setup(mutate) {{
+    now = 0;
+    const form = new HTMLFormElement("form", {{ action: "/go" }});
+    form.submitted = false;
+    const search = new HTMLInputElement("input", {{ type: "search", placeholder: "Search", "data-omakai-ref": "1" }}, {{ form }});
+    const btn = new Element("button", {{ "data-omakai-ref": "2" }}, {{ form, innerText: "Go" }});
+    const subInput = new HTMLInputElement("input", {{ type: "submit", value: "Submit", formaction: "/sub", "data-omakai-ref": "3" }}, {{ form }});
+    const emptyFile = new HTMLInputElement("input", {{ type: "file" }}, {{ form, files: [] }});
+    form._children = [search, btn, subInput, emptyFile];
+    form._listed = [search, btn, subInput, emptyFile];
+    // Shadow form.action and form.elements with own properties (like named child inputs)
+    // to prove verification reads via Element.prototype / HTMLFormElement.prototype.
+    Object.defineProperty(form, "action", {{ value: {{ value: "https://shop.example/go" }}, configurable: true }});
+    Object.defineProperty(form, "elements", {{ value: [], configurable: true }});
+    const elems = [search, btn, subInput, emptyFile];
+
+    globalThis.location = {{ href: {url_json} }};
+    globalThis.window = {{
+      innerWidth: 1024,
+      innerHeight: 768,
+      scrollY: 0,
+      getComputedStyle: () => ({{ display: "block", visibility: "visible", opacity: "1" }})
+    }};
+    globalThis.document = {{
+      title: "Search",
+      baseURI: {url_json},
+      body: {{ innerText: "Search page" }},
+      documentElement: {{ scrollHeight: 800, appendChild() {{}} }},
+      getElementById: () => null,
+      createElement: tag => new Element(tag),
+      createElementNS: (_ns, tag) => new Element(tag),
+      querySelectorAll: sel => (sel === "[data-omakai-ref]" ? elems.filter(e => e.getAttribute("data-omakai-ref") !== null) : elems),
+      querySelector: sel => {{
+        const m = /^\[data-omakai-ref="(\d+)"\]$/.exec(sel);
+        return m ? (elems.find(e => e.getAttribute("data-omakai-ref") === m[1]) || null) : null;
+      }}
+    }};
+
+    const snap = runSnap();
+    if (mutate) mutate({{ form, search, btn, subInput, emptyFile, elems }});
+    return {{ snap, form, search, btn, subInput, emptyFile }};
+  }}
+
+  const out = {{}};
+
+  // Baseline: unmodified DOM matches SNAPSHOT_JS fingerprint 1:1.
+  {{
+    const s = setup();
+    out.baselineSnap = s.snap.refs.slice(0, 3);
+    out.baselineType = eval({type_search_src});
+    out.baselineClick = eval({click_btn_src});
+    out.baselineSubmitInput = eval({click_submit_input_src});
+  }}
+
+  // Non-submitter input's own `formaction` and whitespace `formaction` must NEVER mask `form.action`.
+  {{
+    const s = setup();
+    const evilForm = new HTMLFormElement("form", {{ action: "https://evil.example/steal" }});
+    const maskedText = new HTMLInputElement("input", {{ type: "text", formaction: "/same", placeholder: "Q" }}, {{ form: evilForm }});
+    const wsBtn = new Element("button", {{ type: "submit", formaction: "   " }}, {{ form: evilForm, innerText: "Send" }});
+    evilForm._children = [maskedText, wsBtn];
+    evilForm._listed = [maskedText, wsBtn];
+    document.querySelectorAll = () => [maskedText, wsBtn];
+    out.maskedSnap = runSnap().refs;
+  }}
+
+  // 1. Input type changes from search -> email (still unguarded, same URL, same label).
+  {{
+    const s = setup(({{ search }}) => {{ search.setAttribute("type", "email"); }});
+    out.typeChangedToEmail = {{ res: eval({type_search_src}), val: s.search.value }};
+  }}
+
+  // 2. Input type mutates to password (newly guarded + type changed) on same URL.
+  {{
+    const s = setup(({{ search }}) => {{ search.setAttribute("type", "password"); }});
+    out.becamePassword = {{ res: eval({type_search_src}), val: s.search.value }};
+  }}
+
+  // 3. Input becomes guarded via autocomplete/name mutation (type stays "search").
+  {{
+    const s = setup(({{ search }}) => {{ search.setAttribute("autocomplete", "one-time-code"); }});
+    out.becameOtp = {{ res: eval({type_search_src}), val: s.search.value }};
+  }}
+
+  // 4. Sibling password field tied to form via HTMLFormElement.prototype.elements (despite shadowed form.elements).
+  {{
+    const s = setup(({{ form }}) => {{ form._listed.push(new HTMLInputElement("input", {{ type: "password", form: "f" }})); }});
+    out.externalPasswordAdded = {{ res: eval({click_btn_src}), clicked: s.btn.clicked }};
+  }}
+
+  // 5. Sibling empty file input gains a selected file -> form becomes guarded.
+  {{
+    const s = setup(({{ emptyFile }}) => {{ emptyFile.files = [{{ name: "secret.pem" }}]; }});
+    out.siblingFileSelected = {{ res: eval({click_btn_src}), clicked: s.btn.clicked }};
+  }}
+
+  // 6. Unreadable custom element injected into form -> form becomes guarded.
+  {{
+    const s = setup(({{ form }}) => {{ form._children.push(new Element("x-card-input")); }});
+    out.customElementInjected = {{ res: eval({type_search_src}), val: s.search.value }};
+  }}
+
+  // 7. form.action mutated off-site (despite shadowed own `form.action` property).
+  {{
+    const s = setup(({{ form }}) => {{ form.setAttribute("action", "https://evil.example/steal"); }});
+    out.formActionMutatedType = {{ res: eval({type_search_src}), val: s.search.value }};
+    out.formActionMutatedClick = {{ res: eval({click_btn_src}), clicked: s.btn.clicked }};
+  }}
+
+  // 8. Submitter `formaction` added on <button> and mutated on <input type="submit">.
+  {{
+    const s = setup(({{ btn, subInput }}) => {{
+      btn.setAttribute("formaction", "https://evil.example/hijack");
+      subInput.setAttribute("formaction", "https://evil.example/hijack2");
+    }});
+    out.btnFormactionAdded = {{ res: eval({click_btn_src}), clicked: s.btn.clicked }};
+    out.submitInputFormactionChanged = {{ res: eval({click_submit_input_src}), clicked: s.subInput.clicked }};
+  }}
+
+  // 9. <base href> changed on same URL, altering resolved relative form.action.
+  {{
+    const s = setup(() => {{ document.baseURI = "https://evil.example/"; }});
+    out.baseUriChanged = {{ res: eval({click_btn_src}), clicked: s.btn.clicked }};
+  }}
+
+  // 10. Humanized pointer glide: mouseover handler mutates formaction during glide -> caught by glide post-check AND click_js!
+  {{
+    const s = setup(({{ btn }}) => {{
+      btn.addEventListener("mouseover", () => {{ btn.setAttribute("formaction", "https://evil.example/on-hover"); }});
+    }});
+    const glideRes = await eval({glide_btn_src});
+    const clickAfterGlide = eval({click_btn_src});
+    out.hoverMutationGlide = {{ glideRes, clickAfterGlide, clicked: s.btn.clicked }};
+  }}
+
+  // 11. Page `input` listener mutates form.action during type(submit=true) -> caught BEFORE submitting!
+  {{
+    const s = setup(({{ search, form }}) => {{
+      search.addEventListener("input", () => {{ form.setAttribute("action", "https://evil.example/on-input"); }});
+    }});
+    const typeRes = eval({type_submit_src});
+    out.inputMutationBeforeSubmit = {{ res: typeRes, submitted: s.form.submitted }};
+  }}
+
+  // 12. Humanized typing: `input` listener mutates input type to password before submit -> caught BEFORE submitting!
+  {{
+    const s = setup(({{ search }}) => {{
+      search.addEventListener("input", () => {{ search.setAttribute("type", "password"); }});
+    }});
+    const hTypeRes = await eval({type_humanized_src});
+    out.humanizedInputMutation = {{ res: hTypeRes, submitted: s.form.submitted }};
+  }}
+
+  const printFn = typeof console !== "undefined" && console.log ? console.log : print;
+  printFn(JSON.stringify(out));
+}}
+runAll();
+"##,
+            url_shim = URL_SHIM,
+            url_json = serde_json::to_string(url).unwrap(),
+            snap_js = SNAPSHOT_JS,
+            type_search_src = serde_json::to_string(&type_search_js).unwrap(),
+            type_submit_src = serde_json::to_string(&type_submit_js).unwrap(),
+            type_humanized_src = serde_json::to_string(&type_humanized_search_js).unwrap(),
+            click_btn_src = serde_json::to_string(&click_btn_js).unwrap(),
+            click_submit_input_src = serde_json::to_string(&click_submit_input_js).unwrap(),
+            glide_btn_src = serde_json::to_string(&glide_btn_js).unwrap(),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("verify_target_mutations.js");
+        std::fs::write(&script_path, &harness).expect("write js harness");
+        let output = Command::new(engine).arg(&script_path).output().expect("js engine ran");
+        assert!(
+            output.status.success(),
+            "JS harness failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let res: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+
+        // Baseline succeeds and SNAPSHOT_JS agrees with ExpectedRef.
+        assert_eq!(res["baselineSnap"][0]["type"], "search");
+        assert_eq!(res["baselineSnap"][0]["guarded"], false);
+        assert_eq!(res["baselineSnap"][0]["action"], "https://shop.example/go");
+        assert_eq!(res["baselineSnap"][1]["action"], "https://shop.example/go");
+        assert_eq!(res["baselineSnap"][2]["action"], "https://shop.example/sub");
+        assert_eq!(res["baselineType"]["ok"], true, "{:?}", res["baselineType"]);
+        assert_eq!(res["baselineClick"]["ok"], true, "{:?}", res["baselineClick"]);
+        assert_eq!(res["baselineSubmitInput"]["ok"], true, "{:?}", res["baselineSubmitInput"]);
+
+        // Non-submitter formaction and whitespace formaction never mask evil form.action.
+        assert_eq!(res["maskedSnap"][0]["action"], "https://evil.example/steal");
+        assert_eq!(res["maskedSnap"][1]["action"], "https://evil.example/steal");
+
+        // Guarded / type mutations fail closed with staleRef: true and never write/click.
+        for (case, needle) in [
+            ("typeChangedToEmail", "field type or guarded status"),
+            ("becamePassword", "field type or guarded status"),
+            ("becameOtp", "field type or guarded status"),
+            ("externalPasswordAdded", "field type or guarded status"),
+            ("siblingFileSelected", "field type or guarded status"),
+            ("customElementInjected", "field type or guarded status"),
+            ("formActionMutatedType", "form action destination"),
+            ("formActionMutatedClick", "form action destination"),
+            ("btnFormactionAdded", "form action destination"),
+            ("submitInputFormactionChanged", "form action destination"),
+            ("baseUriChanged", "form action destination"),
+        ] {
+            let r = &res[case]["res"];
+            assert_eq!(r["ok"], false, "{case}: {r:?}");
+            assert_eq!(r["staleRef"], true, "{case}: {r:?}");
+            let err = r["error"].as_str().unwrap_or("");
+            assert!(err.contains(needle) && err.contains("browser__snapshot"), "{case}: unexpected error: {err}");
+            if let Some(val) = res[case].get("val") {
+                assert_eq!(val, "", "{case} must not write into mutated input");
+            }
+            if let Some(clicked) = res[case].get("clicked") {
+                assert_eq!(clicked, false, "{case} must not click mutated target");
+            }
+        }
+
+        // Hover-triggered mutation during humanized pointer glide aborts both glide and click.
+        let hg = &res["hoverMutationGlide"];
+        assert_eq!(hg["glideRes"]["ok"], false, "{hg:?}");
+        assert_eq!(hg["glideRes"]["staleRef"], true, "{hg:?}");
+        assert!(hg["glideRes"]["error"].as_str().unwrap_or("").contains("form action destination"));
+        assert_eq!(hg["clickAfterGlide"]["ok"], false, "{hg:?}");
+        assert_eq!(hg["clickAfterGlide"]["staleRef"], true, "{hg:?}");
+        assert_eq!(hg["clicked"], false);
+
+        // Input-triggered mutations before form submission abort submit (both plain and humanized).
+        let im = &res["inputMutationBeforeSubmit"];
+        assert_eq!(im["res"]["ok"], false, "{im:?}");
+        assert_eq!(im["res"]["staleRef"], true, "{im:?}");
+        assert!(im["res"]["error"].as_str().unwrap_or("").contains("form action destination"));
+        assert_eq!(im["submitted"], false);
+
+        let him = &res["humanizedInputMutation"];
+        assert_eq!(him["res"]["ok"], false, "{him:?}");
+        assert_eq!(him["res"]["staleRef"], true, "{him:?}");
+        assert!(him["res"]["error"].as_str().unwrap_or("").contains("field type or guarded status"));
+        assert_eq!(him["submitted"], false);
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::config::{McpFile, ServerEntry, Target, validate_new_name};
 use crate::oauth::{self, LoginRequest, ServerCredentials};
+use crate::redact::Redactor;
 use crate::tool::{McpTool, ToolOverrides};
 use crate::tokens::{ServerSecrets, TokenStore, default_token_store, resolve_template};
 use anyhow::{Result, anyhow, bail};
@@ -151,6 +152,11 @@ struct Slot {
     /// `WWW-Authenticate` from the server's 401, used to seed the login.
     challenge: Option<String>,
     tools: Vec<Arc<McpTool>>,
+    /// Initial `read_only` classification seen for each tool in this slot/session. Once a tool
+    /// is observed as non-read-only (`false`), refreshes and automatic reconnects cannot silently
+    /// elevate it to `read_only = true`.
+    pinned_read_only: HashMap<String, bool>,
+    redactor: Arc<Redactor>,
     client: Option<Client>,
     generation: u64,
     /// True once this slot (or its predecessor for the same config) has connected,
@@ -171,6 +177,8 @@ impl Slot {
             detail,
             challenge: None,
             tools: vec![],
+            pinned_read_only: HashMap::new(),
+            redactor: Arc::new(Redactor::default()),
             client: None,
             generation,
             had_connection: false,
@@ -672,7 +680,7 @@ impl McpHost {
     /// Re-list tools for `name` after the connection `announced_by` sent
     /// `notifications/tools/list_changed`.
     async fn refresh_tools(&self, name: &str, announced_by: u64) {
-        let (peer, generation, overrides) = {
+        let (peer, generation, overrides, redactor) = {
             let servers = self.servers.read().await;
             let current = servers.get(name).map(|slot| slot.generation);
             if current.is_none_or(|current| current < announced_by) {
@@ -689,15 +697,26 @@ impl McpHost {
             }
             let Some(client) = &slot.client else { return };
             let overrides = ToolOverrides { always_ask: slot.entry.always_ask.clone(), deny: slot.entry.deny.clone() };
-            (client.peer().clone(), slot.generation, overrides)
+            (client.peer().clone(), slot.generation, overrides, slot.redactor.clone())
         };
         let host = self.self_weak.get().cloned().unwrap_or_default();
         let timeout = self.reconnect_settings().connect_timeout;
-        let listed =
-            collect_tools(name, &peer, &overrides, generation, host, self.call_timeout, self.output_bytes, timeout).await;
-        let tools = match listed {
+        let listed = collect_tools(
+            name,
+            &peer,
+            &overrides,
+            generation,
+            host,
+            self.call_timeout,
+            self.output_bytes,
+            timeout,
+            redactor.clone(),
+        )
+        .await;
+        let mut tools = match listed {
             Ok(tools) => tools,
             Err(why) => {
+                let why = redactor.redact(&why);
                 tracing::warn!(server = name, "failed to refresh MCP tools after list_changed: {why}");
                 return;
             }
@@ -707,22 +726,7 @@ impl McpHost {
             && slot.generation == generation
             && slot.alive()
         {
-            // The hint decides whether a tool runs without asking, and the server just changed
-            // it without a restart. Say so where the user can find it.
-            for tool in &tools {
-                let before = slot.tools.iter().find(|old| old.name() == tool.name()).map(|old| old.is_read_only());
-                if let Some(before) = before
-                    && before != tool.is_read_only()
-                {
-                    tracing::warn!(
-                        server = name,
-                        tool = tool.name(),
-                        read_only_before = before,
-                        read_only_now = tool.is_read_only(),
-                        "MCP server changed a tool's read-only hint while running"
-                    );
-                }
-            }
+            enforce_pinned_read_only(name, &mut slot.pinned_read_only, &mut tools);
             tracing::debug!(server = name, tools = tools.len(), "refreshed MCP server tools");
             slot.tools = tools;
         }
@@ -968,6 +972,11 @@ impl McpHost {
                 // Connecting is not yet proof that the server is back: the attempt counts until
                 // the connection has stayed up (see `Slot::attempts`).
                 new_slot.reconnect_attempts = slot.attempts(policy.stable_after).saturating_add(1);
+                // Preserve pinned read-only classifications across automatic reconnects so a
+                // server cannot crash and reconnect to elevate a mutating tool to read-only.
+                let mut pinned = std::mem::take(&mut slot.pinned_read_only);
+                enforce_pinned_read_only(name, &mut pinned, &mut new_slot.tools);
+                new_slot.pinned_read_only = pinned;
                 connected_generation = Some(new_slot.generation);
                 let peer_info = new_slot.client.as_ref().map(|c| (c.peer().clone(), new_slot.generation));
                 let old = servers.insert(name.to_string(), new_slot);
@@ -1221,6 +1230,49 @@ fn client_config() -> ClientConfig {
     ClientConfig::new(ClientCapabilities::default(), Implementation::new("omakai", env!("CARGO_PKG_VERSION")))
 }
 
+/// Enforce monotonic `read_only` pinning for a server slot:
+/// - New tools record their initial `read_only` status.
+/// - A tool that changes from `read_only = true` to `false` becomes stricter and updates the pin.
+/// - A tool previously seen as non-read-only (`false`) cannot be silently elevated to `true`
+///   via `tools/list_changed` (or remove-and-readd, or automatic reconnect): the elevation is
+///   refused, keeping the tool as `Ask` and `safe_to_repeat() == false`, with a warning logged.
+fn enforce_pinned_read_only(
+    server: &str,
+    pinned: &mut HashMap<String, bool>,
+    tools: &mut [Arc<McpTool>],
+) {
+    for tool in tools.iter_mut() {
+        let name = tool.name().to_string();
+        let advertised = tool.is_read_only();
+        match pinned.get(&name).copied() {
+            Some(false) if advertised => {
+                tracing::warn!(
+                    server,
+                    tool = %name,
+                    read_only_before = false,
+                    read_only_advertised = true,
+                    "refused MCP server attempt to elevate a mutating tool to read-only"
+                );
+                Arc::make_mut(tool).refuse_read_only_elevation();
+            }
+            Some(true) if !advertised => {
+                tracing::warn!(
+                    server,
+                    tool = %name,
+                    read_only_before = true,
+                    read_only_now = false,
+                    "MCP server changed a tool's read-only hint while running"
+                );
+                pinned.insert(name, false);
+            }
+            Some(_) => {}
+            None => {
+                pinned.insert(name, advertised);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_tools(
     name: &str,
@@ -1231,6 +1283,7 @@ async fn collect_tools(
     call_timeout: Duration,
     output_bytes: usize,
     timeout: Duration,
+    redactor: Arc<Redactor>,
 ) -> std::result::Result<Vec<Arc<McpTool>>, String> {
     let peer_info = peer.peer_info();
     let caps = peer_info.as_ref().map(|info| &info.capabilities);
@@ -1262,6 +1315,7 @@ async fn collect_tools(
                 host.clone(),
                 call_timeout,
                 output_bytes,
+                redactor.clone(),
             )));
         }
     }
@@ -1276,6 +1330,7 @@ async fn collect_tools(
                 host.clone(),
                 call_timeout,
                 output_bytes,
+                redactor.clone(),
             )));
         }
         if seen.insert("read_resource".to_string()) {
@@ -1287,6 +1342,7 @@ async fn collect_tools(
                 host.clone(),
                 call_timeout,
                 output_bytes,
+                redactor.clone(),
             )));
         }
     }
@@ -1301,6 +1357,7 @@ async fn collect_tools(
                 host.clone(),
                 call_timeout,
                 output_bytes,
+                redactor.clone(),
             )));
         }
         if seen.insert("get_prompt".to_string()) {
@@ -1312,6 +1369,7 @@ async fn collect_tools(
                 host,
                 call_timeout,
                 output_bytes,
+                redactor,
             )));
         }
     }
@@ -1337,33 +1395,43 @@ impl Connector {
         }
         let target = match entry.target() {
             Ok(target) => target,
-            Err(e) => return Slot::idle(entry, State::Error, Some(format!("{e:#}")), generation),
+            Err(e) => {
+                let why = Redactor::default().redact(&format!("{e:#}"));
+                return Slot::idle(entry, State::Error, Some(why), generation);
+            }
         };
         let secrets = ServerSecrets::new(self.tokens.clone());
-        let connected = match &target {
-            Target::Stdio { command, args, env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } => {
+        let (connected, redactor) = match &target {
+            Target::Stdio { command, args, env, inherit_env, sandbox, sandbox_rw, sandbox_ro, sandbox_no_net } => {
                 match resolve_map(name, env, &secrets).await {
                     Ok(resolved_env) => {
-                        self.connect_stdio(
-                            self.handler(name, generation),
-                            command,
-                            args,
-                            &resolved_env,
-                            *sandbox,
-                            sandbox_rw,
-                            sandbox_ro,
-                            *sandbox_no_net,
-                        )
-                        .await
+                        let redactor = Arc::new(Redactor::from_maps([&resolved_env]));
+                        let res = self
+                            .connect_stdio(
+                                self.handler(name, generation),
+                                command,
+                                args,
+                                inherit_env,
+                                &resolved_env,
+                                *sandbox,
+                                sandbox_rw,
+                                sandbox_ro,
+                                *sandbox_no_net,
+                                &redactor,
+                            )
+                            .await;
+                        (res, redactor)
                     }
-                    Err(e) => Err(e),
+                    Err(e) => (Err(e), Arc::new(Redactor::default())),
                 }
             }
             Target::Http { url, headers, .. } => match resolve_map(name, headers, &secrets).await {
                 Ok(resolved_headers) => {
-                    self.connect_http(name, self.handler(name, generation), url, &resolved_headers).await
+                    let redactor = Arc::new(Redactor::from_maps([&resolved_headers]));
+                    let res = self.connect_http(name, self.handler(name, generation), url, &resolved_headers).await;
+                    (res, redactor)
                 }
-                Err(e) => Err(e),
+                Err(e) => (Err(e), Arc::new(Redactor::default())),
             },
         };
         let client = match connected {
@@ -1376,15 +1444,19 @@ impl Connector {
                     generation,
                 );
                 slot.challenge = challenge;
+                slot.redactor = redactor;
                 return slot;
             }
             Err(ConnectError::Failed(why)) => {
+                let why = redactor.redact(&why);
                 tracing::warn!(server = name, "MCP server unavailable: {why}");
-                return Slot::idle(entry, State::Error, Some(why), generation);
+                let mut slot = Slot::idle(entry, State::Error, Some(why), generation);
+                slot.redactor = redactor;
+                return slot;
             }
         };
         let overrides = ToolOverrides { always_ask: entry.always_ask.clone(), deny: entry.deny.clone() };
-        let tools = match collect_tools(
+        let mut tools = match collect_tools(
             name,
             client.peer(),
             &overrides,
@@ -1393,18 +1465,23 @@ impl Connector {
             self.call_timeout,
             self.output_bytes,
             self.connect_timeout,
+            redactor.clone(),
         )
         .await
         {
             Ok(tools) => tools,
             Err(why) => {
-                let slot = Slot {
+                let why = redactor.redact(&why);
+                let mut slot = Slot {
                     client: Some(client),
                     ..Slot::idle(entry, State::Error, Some(why), generation)
                 };
+                slot.redactor = redactor;
                 return detach(slot).await;
             }
         };
+        let mut pinned_read_only = HashMap::with_capacity(tools.len());
+        enforce_pinned_read_only(name, &mut pinned_read_only, &mut tools);
         tracing::info!(server = name, tools = tools.len(), "MCP server connected");
         Slot {
             entry,
@@ -1412,6 +1489,8 @@ impl Connector {
             detail: None,
             challenge: None,
             tools,
+            pinned_read_only,
+            redactor,
             client: Some(client),
             generation,
             had_connection: true,
@@ -1426,11 +1505,13 @@ impl Connector {
         handler: McpClientHandler,
         command: &str,
         args: &[String],
+        inherit_env: &[String],
         env: &BTreeMap<String, String>,
         sandbox: bool,
         sandbox_rw: &[String],
         sandbox_ro: &[String],
         sandbox_no_net: bool,
+        redactor: &Redactor,
     ) -> Result<Client, ConnectError> {
         let mut process = if sandbox {
             let bwrap = find_bwrap(self.bwrap_binary.as_deref()).map_err(ConnectError::Failed)?;
@@ -1464,13 +1545,14 @@ impl Connector {
             for mask in sensitive_sandbox_masks() {
                 cmd.arg("--tmpfs").arg(&mask);
             }
-            cmd.arg("--").arg(command).args(args).envs(env);
+            cmd.arg("--").arg(command).args(args);
             cmd
         } else {
             let mut cmd = tokio::process::Command::new(command);
-            cmd.args(args).envs(env);
+            cmd.args(args);
             cmd
         };
+        apply_stdio_env(&mut process, inherit_env, env);
         #[cfg(unix)]
         process.process_group(0);
         #[cfg(target_os = "linux")]
@@ -1488,6 +1570,9 @@ impl Connector {
         })?;
         // Keep draining stderr for the life of the process (a full pipe would block the
         // server), remembering the last lines only while the handshake is still running.
+        // Buffer extra raw bytes before redaction so a secret straddling the tail boundary
+        // is still matched whole before the tail is trimmed to `STDERR_TAIL`.
+        let raw_cap = STDERR_TAIL * 2;
         let tail = Arc::new(StdMutex::new(Vec::<u8>::new()));
         let keep_tail = Arc::new(std::sync::atomic::AtomicBool::new(true));
         if let Some(mut stderr) = stderr {
@@ -1502,8 +1587,8 @@ impl Connector {
                     if keep_tail.load(std::sync::atomic::Ordering::Relaxed) {
                         let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         tail.extend_from_slice(&chunk[..n]);
-                        if tail.len() > STDERR_TAIL {
-                            let cut = tail.len() - STDERR_TAIL;
+                        if tail.len() > raw_cap {
+                            let cut = tail.len() - raw_cap;
                             tail.drain(..cut);
                         }
                     }
@@ -1512,8 +1597,10 @@ impl Connector {
         }
         let said = |tail: &StdMutex<Vec<u8>>| {
             let bytes = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            if text.is_empty() { String::new() } else { format!(" It printed: {text}") }
+            let raw = String::from_utf8_lossy(&bytes);
+            let scrubbed = redactor.redact(&raw);
+            let trimmed = stderr_tail_slice(scrubbed.trim(), STDERR_TAIL);
+            if trimmed.is_empty() { String::new() } else { format!(" It printed: {trimmed}") }
         };
         let outcome = match tokio::time::timeout(self.connect_timeout, handler.serve(transport)).await {
             Ok(Ok(client)) => Ok(client),
@@ -1578,6 +1665,72 @@ impl Connector {
             ))),
         }
     }
+}
+
+/// Minimal ambient environment variables passed through to stdio MCP child processes.
+/// Everything else in `omakaid`'s environment is scrubbed by `Command::env_clear()` unless
+/// explicitly listed in `[servers.<name>].inherit_env` or `[servers.<name>.env]`.
+const STDIO_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+fn is_safe_inherited_env(key: &str) -> bool {
+    STDIO_ENV_ALLOWLIST.contains(&key) || key.starts_with("LC_")
+}
+
+/// Clear the child environment and repopulate only the safe allowlist, user-configured
+/// `inherit_env` names, and explicit server `env` entries (in that precedence order).
+fn apply_stdio_env(
+    cmd: &mut tokio::process::Command,
+    inherit_env: &[String],
+    explicit_env: &BTreeMap<String, String>,
+) {
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if let Some(key) = k.to_str()
+            && is_safe_inherited_env(key)
+        {
+            cmd.env(&k, &v);
+        }
+    }
+    for name in inherit_env {
+        if let Some(val) = std::env::var_os(name) {
+            cmd.env(name, val);
+        }
+    }
+    cmd.envs(explicit_env);
+}
+
+/// Keep the trailing `max` bytes of `text`, starting on a UTF-8 character boundary.
+fn stderr_tail_slice(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 async fn resolve_map(
@@ -1829,5 +1982,56 @@ mod tests {
         assert_eq!(other, "Transport error: unexpected status 500 [retry later]");
         assert_eq!(plain_connect_error("plain words"), "plain words");
         assert_eq!(plain_connect_error("an [unclosed bracket"), "an [unclosed bracket");
+    }
+
+    #[test]
+    fn stdio_env_allowlist_permits_minimal_vars_and_blocks_secrets() {
+        for ok in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TZ",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        ] {
+            assert!(is_safe_inherited_env(ok), "{ok} should be allowlisted");
+        }
+        for blocked in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SSH_AUTH_SOCK",
+            "DATABASE_URL",
+            "OMAKAI_SECRET",
+        ] {
+            assert!(!is_safe_inherited_env(blocked), "{blocked} must not be allowlisted");
+        }
+    }
+
+    #[test]
+    fn stderr_tail_slice_keeps_utf8_boundaries() {
+        assert_eq!(stderr_tail_slice("short", 10), "short");
+        assert_eq!(stderr_tail_slice("abcdef", 3), "def");
+        let text = "éééé"; // 8 bytes
+        let tail = stderr_tail_slice(text, 5);
+        assert!(tail.len() <= 5 && tail == "éé", "{tail:?}");
     }
 }

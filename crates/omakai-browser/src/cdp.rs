@@ -141,16 +141,20 @@ pub(crate) fn validate_cdp_url(raw: &str, allow_remote: bool) -> Result<reqwest:
 }
 
 /// Snapshot metadata cached per tab and element ref so approval summaries describe the exact
-/// control and click/type calls can verify the page did not move `data-omakai-ref` after snapshot.
+/// control, `site_of_element` authorizes against the full security fingerprint, and click/type
+/// calls verify the live DOM still matches every security-relevant property before acting.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedRef {
     pub(crate) tag: String,
+    /// Normalized lowercase input type when `tag == "input"`, empty otherwise.
+    pub(crate) input_type: String,
     pub(crate) kind: String,
     pub(crate) label: String,
     pub(crate) href: String,
     /// A field that takes a secret, or anything in a form that has one.
     pub(crate) guarded: bool,
-    /// Where the element's form is sent; empty when it has no form or the form names no address.
+    /// Where the element's form is sent (`formaction` on submitters, else `form.action`);
+    /// empty when it has no form or the form names no address.
     pub(crate) action: String,
 }
 
