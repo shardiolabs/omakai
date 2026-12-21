@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Install the Omakai assistant: daemon, CLI, bar widget, menu entry and keybinding
-# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model|--with-capyctl]
+# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model|--with-keystone]
 # omarchy:examples=install.sh | install.sh --check | install.sh --from-dir target/release
 # omarchy:requires-sudo=true
 
@@ -69,6 +69,7 @@ KEYS="$DEFAULT_KEYS"
 BIND="yes"
 RUN_MODEL="yes"
 WITH_CAPYCTL="no"
+WITH_KEYSTONE_FLAG=""
 
 ASSETS=""
 MISSING=0
@@ -100,10 +101,10 @@ Where the binaries come from:
 Desktop:
   --bind <keys>         Keys that open the chat (default: "$DEFAULT_KEYS").
   --no-bind             Do not add a keybinding.
-  --with-capyctl        When no model can be used yet, run 'omakai model setup' without
-                        offering it first. It still asks before each of its steps:
-                        installing Keystone (formerly CapyCTL), building llama.cpp,
-                        downloading the model.
+  --with-keystone       When no model can be used yet, run 'omakai model setup' without
+                        offering it first (also accepted as --with-capyctl). It still
+                        asks before each of its steps: installing Keystone (formerly
+                        CapyCTL), building llama.cpp, downloading the model.
   --no-model            Skip choosing or setting up a model at the end.
 USAGE
 }
@@ -305,7 +306,10 @@ parse_args() {
       ;;
     --no-bind) BIND="no" ;;
     --no-model) RUN_MODEL="no" ;;
-    --with-capyctl) WITH_CAPYCTL="yes" ;;
+    --with-keystone | --with-capyctl)
+      WITH_CAPYCTL="yes"
+      WITH_KEYSTONE_FLAG="$1"
+      ;;
     -h | --help)
       usage
       exit 0
@@ -315,7 +319,7 @@ parse_args() {
     shift
   done
 
-  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and --with-capyctl contradict each other; pass one"
+  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and $WITH_KEYSTONE_FLAG contradict each other; pass one"
 
   # The keys end up inside a Lua string and a Hyprland config line.
   [[ $KEYS =~ ^[A-Za-z0-9_:\ +]+$ && $KEYS == *+* ]] || die "--bind takes key names joined by +, for example \"SUPER + ALT + O\""

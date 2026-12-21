@@ -212,7 +212,7 @@ fn says_yes(answer: &str) -> bool {
 }
 
 /// What is asked before a custom engine from a recipe that did not ship with Omakai is
-/// registered with CapyCTL. The manifest is shown whole, without control characters.
+/// registered with Keystone. The manifest is shown whole, without control characters.
 fn engine_question(recipe: &Recipe, engine: &CustomEngine) -> String {
     let manifest: String = engine
         .text
@@ -220,7 +220,7 @@ fn engine_question(recipe: &Recipe, engine: &CustomEngine) -> String {
         .map(|line| format!("    {}\n", line.chars().filter(|c| !c.is_control()).collect::<String>()))
         .collect();
     format!(
-        "{name} brings its own engine. Its recipe did not ship with Omakai. CapyCTL would register it and run it as you:\n\n  engine:   {engine_name}\n  program:  {program}\n  manifest: {path}\n\n{manifest}\nRead the program path and the arguments before you agree.\nRegister this engine? [y/N] ",
+        "{name} brings its own engine. Its recipe did not ship with Omakai. Keystone would register it and run it as you:\n\n  engine:   {engine_name}\n  program:  {program}\n  manifest: {path}\n\n{manifest}\nRead the program path and the arguments before you agree.\nRegister this engine? [y/N] ",
         name = recipe.name,
         engine_name = engine.name,
         program = engine.executable,
@@ -676,7 +676,7 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if yolo {
                 "With --yolo, anything asked from this chat runs on this computer without a question."
             } else if auto {
-                "With --auto, the configured CapyCTL decision model decides which changes run automatically and which ask in the chat."
+                "With --auto, the configured Keystone decision model decides which changes run automatically and which ask in the chat."
             } else {
                 "Before anything changes this computer, Omakai asks in the chat and waits for your yes. With `omakai yolo on` it does not ask here either; use --read-only for a chat that must never change anything."
             });
@@ -1347,7 +1347,7 @@ async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
 
 /// Check what Omakai needs. Only an unreachable daemon is a failure; the rest is advice.
 pub async fn doctor() -> Result<i32> {
-    let row = |ok: bool, name: &str, text: &str| say(&format!("{}  {name:<8} {text}", if ok { "ok" } else { "--" }));
+    let row = |ok: bool, name: &str, text: &str| say(&format!("{}  {name:<8}  {text}", if ok { "ok" } else { "--" }));
     let mut client = Client::connect().await;
     let status = match &mut client {
         Ok(client) => match client.call(Call::Status).await {

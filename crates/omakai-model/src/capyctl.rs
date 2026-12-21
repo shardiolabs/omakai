@@ -64,14 +64,14 @@ impl Program {
     }
 }
 
-/// Where to look for the program, in order. A path is used as it is. A bare name is looked
-/// up on `PATH` and then in `~/.local/bin`, where the installer puts it and which a user
-/// service often lacks on its `PATH`; when that name is one of [`NAMES`], the other one is
-/// looked for after it, so the default (`keystone`) also finds a CapyCTL and a `capyctl`
-/// someone wrote still finds a Keystone.
+/// Where to look for the program, in order. A path is used as it is (with a leading `~/`
+/// expanded against `home`). A bare name is looked up on `PATH` and then in `~/.local/bin`,
+/// where the installer puts it and which a user service often lacks on its `PATH`; when
+/// that name is one of [`NAMES`], the other one is looked for after it, so the default
+/// (`keystone`) also finds a CapyCTL and a `capyctl` someone wrote still finds a Keystone.
 pub fn candidates(configured: &str, home: &Path, find: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
     if Path::new(configured).components().count() > 1 {
-        return vec![PathBuf::from(configured)];
+        return vec![omakai_proto::paths::expand_tilde_in(Path::new(configured), home)];
     }
     let mut names = vec![configured];
     if NAMES.contains(&configured) {
@@ -280,10 +280,12 @@ impl Capyctl {
         parse_engines(&out.stdout)
     }
 
-    /// The first line `capyctl --version` prints, or `None` when it cannot be run or says
-    /// nothing. Asked without `--config`: the version is not a question for the server.
+    /// The first line `keystone --version` (or `capyctl --version`) prints, or `None` when
+    /// it cannot be run or says nothing. Asked without `--config`: the version is not a
+    /// question for the server.
     pub async fn version(&self) -> Option<String> {
-        let (code, stdout, _) = run_command(&self.binary, &["--version"], &[], LOOK_TIMEOUT, "", "").await.ok()?;
+        let binary = self.binary();
+        let (code, stdout, _) = run_command(&binary, &["--version"], &[], LOOK_TIMEOUT, "", "").await.ok()?;
         let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
         (code == Some(0)).then(|| crate::recipe::printable(line))
     }
@@ -456,4 +458,53 @@ pub fn parse_engines(json: &str) -> Option<Vec<String>> {
 pub fn read_api_key(config: &CapyctlConfig) -> Result<Option<String>> {
     let Some(path) = &config.api_key_file else { return Ok(None) };
     read_key_file(path).context("([capyctl] api_key_file in config.toml)").map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn version_uses_locate_across_local_bin_and_tilde_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // A bare name not on PATH is found in ~/.local/bin via locate().
+        omakai_testkit::write_executable(&bin.join("omakai-keystone-probe"), "#!/bin/sh\necho 'keystone 0.5.0'\n");
+        let probed = Capyctl {
+            binary: "omakai-keystone-probe".into(),
+            home: home.path().to_path_buf(),
+            server_config: None,
+            start_timeout: Duration::from_secs(5),
+            stop_timeout: Duration::from_secs(5),
+        };
+        assert_eq!(probed.version().await.as_deref(), Some("keystone 0.5.0"));
+
+        // A tilde path in [capyctl] binary is expanded against home before executing.
+        let tilde = Capyctl {
+            binary: "~/.local/bin/omakai-keystone-probe".into(),
+            home: home.path().to_path_buf(),
+            server_config: None,
+            start_timeout: Duration::from_secs(5),
+            stop_timeout: Duration::from_secs(5),
+        };
+        assert_eq!(tilde.version().await.as_deref(), Some("keystone 0.5.0"));
+
+        // When neither real binary sits on the host PATH, the default `keystone` falls back to
+        // ~/.local/bin/capyctl and switches to ~/.local/bin/keystone once present.
+        if find_in_path("keystone").is_none() && find_in_path("capyctl").is_none() {
+            omakai_testkit::write_executable(&bin.join("capyctl"), "#!/bin/sh\necho 'capyctl 0.3.2'\n");
+            let default = Capyctl {
+                binary: "keystone".into(),
+                home: home.path().to_path_buf(),
+                server_config: None,
+                start_timeout: Duration::from_secs(5),
+                stop_timeout: Duration::from_secs(5),
+            };
+            assert_eq!(default.version().await.as_deref(), Some("capyctl 0.3.2"));
+            omakai_testkit::write_executable(&bin.join("keystone"), "#!/bin/sh\necho 'keystone 0.5.0'\n");
+            assert_eq!(default.version().await.as_deref(), Some("keystone 0.5.0"));
+        }
+    }
 }

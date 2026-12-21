@@ -746,6 +746,19 @@ async fn a_key_or_binary_of_the_other_program_in_the_settings_is_named_and_left(
     sim.write_config(&format!("[capyctl]\nbinary = \"/opt/old/capyctl\"\napi_key_file = {}\n", toml::Value::String(key.display().to_string())));
     let stopped = sim.stopped().await;
     assert!(stopped.contains("sets `binary` under `[capyctl]` to /opt/old/capyctl") && stopped.contains("~/.local/bin/keystone"), "{stopped}");
+
+    // Tilde paths matching the found Keystone are accepted, and a tilde path pointing to
+    // the other program is caught; when both binary and api_key_file are stale, both are reported.
+    let mut sim = Sim::ready_keystone();
+    sim.write_config("[capyctl]\nbinary = \"~/.local/bin/keystone\"\napi_key_file = \"~/.local/state/keystone/identity/credentials\"\n");
+    run_in(&mut sim, &check, true).await.unwrap();
+    assert!(sim.said.iter().any(|line| line == "ok  settings  config.toml has what the daemon needs to reach Keystone"), "{:?}", sim.said);
+
+    let mut sim = Sim::ready_keystone();
+    sim.write_config("[capyctl]\nbinary = \"~/old/capyctl\"\napi_key_file = \"~/.local/state/capyctl/identity/credentials\"\n");
+    let stopped = sim.stopped().await;
+    assert!(stopped.contains("sets `binary` under `[capyctl]` to ~/old/capyctl"), "{stopped}");
+    assert!(stopped.contains("names CapyCTL's API key (~/.local/state/capyctl/identity/credentials)"), "{stopped}");
 }
 
 #[tokio::test]

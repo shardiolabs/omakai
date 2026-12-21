@@ -127,7 +127,7 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
         "mode",
         &[
             ("ask", "ask before every state-changing action"),
-            ("auto", "let the CapyCTL decision model decide when to ask"),
+            ("auto", "let the Keystone decision model decide when to ask"),
             ("yolo", "stop asking for approval"),
         ],
     ),

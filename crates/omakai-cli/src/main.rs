@@ -104,7 +104,7 @@ enum Cmd {
     },
     /// Allow everything without asking (`on`), or ask again (`off`). Without a word: show which
     Yolo { mode: Option<String> },
-    /// Set approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `yolo` (ask nothing). Without a word: show which
+    /// Set approval mode: `ask` (default), `auto` (decision model via Keystone), or `yolo` (ask nothing). Without a word: show which
     Mode { mode: Option<String> },
     /// Things Omakai does by itself on a schedule or when a file changes: list, add, remove, pause, run, log
     #[command(visible_alias = "schedule")]
@@ -392,7 +392,7 @@ pub enum ChannelCmd {
         /// Ask nothing for messages from this chat. Without it, changes are asked about in the chat
         #[arg(long, conflicts_with_all = ["read_only", "auto"])]
         yolo: bool,
-        /// Let the configured decision model (CapyCTL) decide which changes need approval
+        /// Let the configured decision model (Keystone) decide which changes need approval
         #[arg(long, conflicts_with_all = ["read_only", "yolo"])]
         auto: bool,
         /// Deny all state-changing tool calls from this chat automatically (queries only)

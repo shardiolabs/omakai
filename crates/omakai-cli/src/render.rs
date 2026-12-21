@@ -97,7 +97,7 @@ pub fn approval_mode(mode: omakai_proto::ApprovalMode) -> &'static str {
     match mode {
         omakai_proto::ApprovalMode::Ask => "Mode is ask: Omakai asks before anything that changes your system.",
         omakai_proto::ApprovalMode::Auto => {
-            "Mode is auto: the configured CapyCTL decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
+            "Mode is auto: the configured Keystone decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
         }
         omakai_proto::ApprovalMode::Yolo => {
             "Mode is yolo: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Switch back with: omakai mode ask"

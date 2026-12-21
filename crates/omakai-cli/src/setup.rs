@@ -409,31 +409,40 @@ fn wanted_settings<W: World>(world: &W, config: &Config, capy: &Capy) -> Vec<(&'
     wanted
 }
 
-/// A setting the user has that leads the daemon elsewhere than to the program found: a
+/// Settings the user has that lead the daemon elsewhere than to the program found: a
 /// `binary` path that is not it, or the API key of the other program (CapyCTL's, while
 /// Keystone is the one found, as after Keystone was installed beside it). Setup never
 /// changes a value that is there, so what to change is only said.
 fn stale_settings<W: World>(world: &W, config: &Config, capy: &Capy) -> Option<String> {
     let places = world.places();
+    let mut problems = vec![];
     let named = Path::new(&config.capyctl.binary);
-    if named.components().count() > 1 && named != capy.path {
-        return Some(format!(
-            "config.toml sets `binary` under `[capyctl]` to {}, and the {} to use is {}. Change it to that, or remove the line, then: omakai daemon restart",
-            places.show(named),
-            capy.program.name(),
-            places.show(&capy.path)
-        ));
+    if named.components().count() > 1 {
+        let expanded = paths::expand_tilde_in(named, &places.home);
+        if expanded != capy.path {
+            problems.push(format!(
+                "config.toml sets `binary` under `[capyctl]` to {}, and the {} to use is {}. Change it to that, or remove the line",
+                places.show(&expanded),
+                capy.program.name(),
+                places.show(&capy.path)
+            ));
+        }
     }
     let other = if capy.program == Program::Keystone { Program::Capyctl } else { Program::Keystone };
-    (config.capyctl.api_key_file.as_deref() == Some(places.credentials(other).as_path())).then(|| {
-        format!(
-            "config.toml names {}'s API key ({}), and the program found is {}. Change `api_key_file` under `[capyctl]` to {}, then: omakai daemon restart",
+    if config.capyctl.api_key_file.as_deref().map(|p| paths::expand_tilde_in(p, &places.home)) == Some(places.credentials(other)) {
+        problems.push(format!(
+            "config.toml names {}'s API key ({}), and the program found is {}. Change `api_key_file` under `[capyctl]` to {}",
             other.name(),
             places.show(&places.credentials(other)),
             capy.program.name(),
             places.show(&places.credentials(capy.program))
-        )
-    })
+        ));
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(format!("{}, then: omakai daemon restart", problems.join("; ")))
+    }
 }
 
 #[derive(Debug, PartialEq)]

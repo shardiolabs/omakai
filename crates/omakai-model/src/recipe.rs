@@ -276,7 +276,7 @@ impl Recipe {
     /// Said in place of registering such an engine where nobody can be shown it and asked.
     pub fn engine_refusal(&self, engine: &CustomEngine) -> String {
         format!(
-            "{name} brings its own engine `{engine_name}`, which CapyCTL would register and run as the program {program} with the arguments in {manifest}. Its recipe did not ship with Omakai, so the engine is registered only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the engine and asks.",
+            "{name} brings its own engine `{engine_name}`, which Keystone would register and run as the program {program} with the arguments in {manifest}. Its recipe did not ship with Omakai, so the engine is registered only after you have read it and agreed. Run `omakai model use {name}` in a terminal: it shows the engine and asks.",
             name = self.name,
             engine_name = engine.name,
             program = engine.executable,

@@ -53,8 +53,19 @@ impl Fake {
     /// Directories only; nothing listens on the socket.
     fn down() -> Fake {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["run", "config", "bin"] {
+        for sub in ["run", "config", "bin", "sysbin"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        // Standard utilities the tests and stub scripts need, without exposing a real
+        // /usr/bin/keystone or /usr/bin/capyctl from the host ahead of <temp>/bin stubs.
+        let sysbin = dir.path().join("sysbin");
+        for tool in [
+            "sh", "bash", "sleep", "touch", "cat", "echo", "true", "false", "rm", "cp", "mv", "mkdir", "git", "env",
+            "printf", "grep", "sed", "awk", "stty", "head", "tail", "cut", "tr", "wc", "sort",
+        ] {
+            if let Some(real) = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()) {
+                let _ = std::os::unix::fs::symlink(real, sysbin.join(tool));
+            }
         }
         Fake { dir, requests: Arc::default() }
     }
@@ -87,7 +98,7 @@ impl Fake {
             .env("OMAKAI_DATA_DIR", self.dir.path().join("data"))
             .env("OMAKAI_CACHE_DIR", self.dir.path().join("cache"))
             .env("OMAKAI_SHARE_DIR", self.dir.path().join("share"))
-            .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
+            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), self.dir.path().join("sysbin").display()))
             // Keystone is also looked for in ~/.local/bin: a home of its own keeps a real one out.
             .env("HOME", self.dir.path().join("home"))
             .env("STUB_LOG", self.dir.path().join("log"))
@@ -1889,15 +1900,11 @@ fn doctor_says_what_to_run_when_capyctl_is_not_installed() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    // /usr/bin may hold a real one; only check the words where neither is there. A new
-    // user is told the new name.
-    if ["/usr/bin/capyctl", "/bin/capyctl", "/usr/bin/keystone", "/bin/keystone"].iter().all(|path| !Path::new(path).exists()) {
-        let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
-        assert_eq!(
-            row,
-            "--  keystone Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
-        );
-    }
+    let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
+    assert_eq!(
+        row,
+        "--  keystone  Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
+    );
 }
 
 #[test]
@@ -1907,7 +1914,7 @@ fn doctor_says_when_capyctl_is_installed_and_its_server_is_not_running() {
         fake.stub("capyctl", "echo \"$@\" >> \"$STUB_LOG\"\necho '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
         let run = fake.run(&["doctor"]);
         let row = run.stdout.lines().find(|l| l.contains("capyctl")).unwrap_or_default();
-        assert!(row.starts_with("--  capyctl  ") && row.contains("bin/capyctl is installed, but its server is not running"), "{}", run.stdout);
+        assert!(row.starts_with("--  capyctl   ") && row.contains("bin/capyctl is installed, but its server is not running"), "{}", run.stdout);
         assert!(row.contains("Start it with: omakai model setup") && row.contains("systemctl --user enable --now capyctl-standalone"), "{row}");
         assert_eq!(fake.log().trim(), "list deployments --json", "it only looked");
     }
@@ -1917,7 +1924,7 @@ fn doctor_says_when_capyctl_is_installed_and_its_server_is_not_running() {
     fake.stub("keystone", "echo '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
     let run = fake.run(&["doctor"]);
     let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
-    assert!(row.starts_with("--  keystone ") && row.contains("bin/keystone is installed, but its server is not running"), "{}", run.stdout);
+    assert!(row.starts_with("--  keystone  ") && row.contains("bin/keystone is installed, but its server is not running"), "{}", run.stdout);
     assert!(row.contains("systemctl --user enable --now keystone-standalone"), "{row}");
 
     // A CapyCTL that fails some other way, or hangs, is not said to be down.
@@ -1942,12 +1949,12 @@ fn doctor_says_when_no_model_can_be_used_yet() {
     let fake = answer(new_machine().into_iter().filter(|r| r.name != "inkling-mini").collect());
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert_eq!(run.stdout.lines().nth(1), Some("--  model    none can be used yet. Set one up with: omakai model setup"), "{}", run.stdout);
+    assert_eq!(run.stdout.lines().nth(1), Some("--  model     none can be used yet. Set one up with: omakai model setup"), "{}", run.stdout);
     assert_eq!(fake.calls(), [Call::Status, Call::ModelList]);
 
     // One is ready and simply not running: choosing it is the next step.
     let run = answer(new_machine()).run(&["doctor"]);
-    assert_eq!(run.stdout.lines().nth(1), Some("--  model    none running. Choose one with: omakai model"), "{}", run.stdout);
+    assert_eq!(run.stdout.lines().nth(1), Some("--  model     none running. Choose one with: omakai model"), "{}", run.stdout);
 }
 
 #[test]

@@ -195,8 +195,9 @@ fn the_program_is_looked_for_as_keystone_first_then_capyctl() {
     assert_eq!(shown(candidates("keystone", home, on_path(&["capyctl"]))), ["/h/.local/bin/keystone", "/usr/bin/capyctl", "/h/.local/bin/capyctl"]);
     // `capyctl` written in the settings keeps CapyCTL first; Keystone is found after it.
     assert_eq!(shown(candidates("capyctl", home, on_path(&[]))), ["/h/.local/bin/capyctl", "/h/.local/bin/keystone"]);
-    // A path is used as it is; another name is only that name.
+    // A path is used as it is (with leading `~/` expanded); another name is only that name.
     assert_eq!(shown(candidates("/opt/capyctl/bin/capyctl", home, on_path(&["keystone"]))), ["/opt/capyctl/bin/capyctl"]);
+    assert_eq!(shown(candidates("~/.local/bin/keystone", home, on_path(&["capyctl"]))), ["/h/.local/bin/keystone"]);
     assert_eq!(shown(candidates("ks", home, on_path(&["keystone"]))), ["/h/.local/bin/ks"]);
 
     assert_eq!(Program::of(Path::new("/h/.local/bin/keystone")), Program::Keystone);

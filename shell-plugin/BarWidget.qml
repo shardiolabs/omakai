@@ -575,11 +575,11 @@ BarWidget {
     models = list
   }
 
-  // Who runs a model: CapyCTL, Omarchy's local models, or an endpoint. Empty
+  // Who runs a model: Keystone (formerly CapyCTL), Omarchy's local models, or an endpoint. Empty
   // for a daemon older than providers.
   function providerLabel(model) {
     var id = String(model.provider || "")
-    return id === "capyctl" ? "CapyCTL" : id === "omarchy" ? "Omarchy" : id === "endpoint" ? "Endpoint" : id
+    return id === "capyctl" ? "Keystone" : id === "omarchy" ? "Omarchy" : id === "endpoint" ? "Endpoint" : id
   }
 
   function modelDetail(model) {
