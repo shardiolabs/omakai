@@ -57,7 +57,7 @@ call_tool: {"name": "computer__wait", "arguments": {"seconds": 2}}
 
 ## Input actions
 
-Input actions follow the active approval mode (`ask`, `auto`, or `yolo`), are refused during unattended or read-only runs, and append a `[delta]` line showing the live active window and whether focus changed.
+Input actions follow the active approval mode (`ask`, `auto`, or `bypass`), are refused during unattended or read-only runs, and append a `[delta]` line showing the live active window and whether focus changed.
 
 Use a `ref` from `computer__snapshot` whenever available (valid while the same window stays active), or normalized `0..1000` monitor coordinates (`0,0` top-left; `1000,1000` bottom-right; never guess pixel coordinates):
 

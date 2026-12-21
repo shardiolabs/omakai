@@ -43,8 +43,8 @@ The local model answers one request at a time, so sub-agents never think at the 
 A sub-agent runs under the rules of the conversation that started it, never looser:
 
 - It asks before every change, as that conversation would: at the desktop, or in the channel the request came from. The question says which sub-agent asks and for what (`Sub-agent 2 (find which logs mention…)`). Sub-agents of one request ask one question at a time. "Allow for this session" covers your conversation and its sub-agents together.
-- Yolo, auto mode, a channel's approval mode, a read-only channel and a trigger's allow-list apply to it exactly as to its parent. A trigger's sub-agents ask nobody and run only what the trigger's `allow` list names.
-- If your conversation had read untrusted content (an MCP tool's output, a web page), its sub-agents start out the same way, so their changes are asked about even with yolo on. If a sub-agent reads untrusted content, your conversation counts as having read it too.
+- Bypass, auto mode, a channel's approval mode, a read-only channel and a trigger's allow-list apply to it exactly as to its parent. A trigger's sub-agents ask nobody and run only what the trigger's `allow` list names.
+- If your conversation had read untrusted content (an MCP tool's output, a web page), its sub-agents start out the same way, so their changes are asked about even with bypass on. If a sub-agent reads untrusted content, your conversation counts as having read it too.
 - A sub-agent cannot start sub-agents.
 - `stop` (or `Esc` in the chat) ends every sub-agent at once; the model is given what each had so far.
 - A message you send while they work goes to your conversation, not to a sub-agent.

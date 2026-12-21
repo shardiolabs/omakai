@@ -30,7 +30,7 @@ These work for every kind of channel:
 --key-file <file>  read the key from a file instead of asking
 --read-only        answer questions only; refuse every change
 --auto             let the decision model of auto mode answer plain steps
---yolo             make changes without asking in the chat
+--bypass             make changes without asking in the chat
 ```
 
 **WhatsApp** is rolling the Agents feature out gradually, so you may not have it yet.
@@ -45,7 +45,7 @@ These work for every kind of channel:
 | `yes` / `no` | Answers a question about a change (`always`: yes for the rest of the conversation). When the question is about a web site, `yes` covers that site until the answer arrives, and `always` keeps it allowed in every conversation, at the desktop too, until `omakai site remove <site>` is run on the computer; see [allowing a site](browser.md#allowing-a-site) |
 | `stop` | Cancels the request that is running |
 | `/new` or `/clear` | Starts a fresh conversation |
-| `/mode` | Shows how this channel asks. On a writable channel, `/mode ask`, `/mode auto`, or `/mode yolo` switches its approval mode and starts a fresh conversation (without editing `config.toml`). A `read-only` channel cannot be changed from chat; use `omakai channel approvals <name> <mode>` on the computer |
+| `/mode` | Shows how this channel asks. On a writable channel, `/mode ask`, `/mode auto`, or `/mode bypass` switches its approval mode and starts a fresh conversation (without editing `config.toml`). A `read-only` channel cannot be changed from chat; use `omakai channel approvals <name> <mode>` on the computer |
 | `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
 | `/screen` | Sends a scoped HTTPS live desktop and voice link (`/d/<token>`) when `[computer] enabled` and `remote_view` are on; see [below](#live-desktop-and-voice-screen) |
 
@@ -90,7 +90,7 @@ Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by defau
 
 - Each picture carries the link: an **Open browser** button on Telegram, a line under the picture on WhatsApp. While you have the page open, Omakai sends no pictures; when you close it, they come again.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
-- **Approvals and mode.** On a writable channel, the live view header lets you switch the approval mode (`Ask`, `Auto`, or `Yolo`, without editing `config.toml`), and any pending approval for that channel appears above the dock with **Allow** (with an Allow/Always dropdown when Always is permitted) and **Deny**.
+- **Approvals and mode.** On a writable channel, the live view header lets you switch the approval mode (`Ask`, `Auto`, or `Bypass`, without editing `config.toml`), and any pending approval for that channel appears above the dock with **Allow** (with an Allow/Always dropdown when Always is permitted) and **Deny**.
 - **Stop task** (shown as **Close** once a request finishes) stops any running request, ends the live view, and closes the viewer window when the browser allows it.
 - A link lasts across follow-up turns in the conversation so you can watch or guide the browser between turns. It stops working 15 minutes after your last request, and two hours after it was made at the latest, however much you write; the next request that uses the browser sends a new one. When Omakai finishes the browser task (`browser__close_live`), or when you send `/new` or `/clear`, send `stop` after a link was sent, tap **Stop task** / **Close**, or start a fresh conversation after the idle timeout, the link ends immediately and closes the viewer window when the browser allows it. It also ends when another conversation starts using the browser while yours is idle.
 - A read-only channel (`omakai channel approvals <name> read-only`) gets a link that can watch and stop, not take control, switch modes, or answer approvals.
@@ -150,7 +150,7 @@ omakai channel disable whatsapp     stop listening, keep the key
 omakai channel enable whatsapp
 omakai channel approvals whatsapp ask         ask in the chat before changes (the default)
 omakai channel approvals whatsapp auto        let the decision model answer plain steps; see auto mode in usage.md
-omakai channel approvals whatsapp yolo        make changes without asking
+omakai channel approvals whatsapp bypass      make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel send whatsapp "Backup done"    send a message to the channel's own chat
 omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture (WebP is converted to JPEG when `magick` is installed)
@@ -158,7 +158,7 @@ omakai channel send whatsapp --file <path> "<caption>"    send any file as it is
 omakai channel remove whatsapp      disconnect and delete the key
 ```
 
-`omakai yolo on` covers the channels too: while it is on, a channel in `ask` mode makes changes without asking, like the desktop. A `read-only` channel stays read-only. To skip asking in one channel only, leave yolo off and set that channel to `yolo`. The mode is the `approvals` key in the channel's file, and works the same for every kind of channel. `omakai channel yolo <name> on|off` still works as an older spelling. Changing a channel's mode starts a new conversation in it, so nothing allowed under the old mode carries over. Even with yolo on, or a channel set to yolo, once an MCP or browser tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
+`omakai bypass on` covers the channels too: while it is on, a channel in `ask` mode makes changes without asking, like the desktop. A `read-only` channel stays read-only. To skip asking in one channel only, leave bypass off and set that channel to `bypass`. This sets `approvals = "bypass"` in that channel's file. Changing a channel's mode starts a fresh conversation. A switch from a live viewer keeps the link open and lets any current turn finish under its original mode. Its reply cannot restore the old conversation. Even with bypass on, or a channel set to bypass, once an MCP or browser tool has returned output in that session, state-changing actions ask in the chat for the rest of the session (set `ask_after_untrusted = false` under `[approvals]` to turn this off).
 
 If the list says `key rejected`, get a new key from the service (a new API key in WhatsApp, a new bot token from `@BotFather` in Telegram) and run the same `omakai channel add` command again. `unreachable` means the network or the chat service is down; Omakai keeps trying.
 
@@ -169,7 +169,7 @@ If the list says `key rejected`, get a new key from the service (a new API key i
 ```toml
 kind = "whatsapp"              # or "telegram"
 enabled = true
-approvals = "ask"              # "ask", "yolo" or "read_only"
+approvals = "ask"              # "ask", "auto", "bypass" or "read_only"
 new_session_after_hours = 4
 chat_id = 123456789            # telegram only, and required there
 base_url = ""                  # another address for the service; empty for its own

@@ -80,7 +80,7 @@ Omakai itself (reads need no approval; use `call_tool` directly)
 - `call_tool: {"name": "mcp__list", "arguments": {}}`, `call_tool: {"name": "channel__list", "arguments": {}}`, `call_tool: {"name": "site__list", "arguments": {}}`
 - `call_tool: {"name": "omakai__sessions", "arguments": {"limit": 20}}` (recent conversations)
 - Send image(s) or a file into chat: `call_tool: {"name": "channel__send_image", "arguments": {"path": "<path>", "caption": "<text>"}}` (or `"paths": [...]`, up to 10; omit `channel` for the active chat; files: `channel__send_file`)
-- `shell: omakai yolo on` (stop asking for approval; `off` asks again)
+- `shell: omakai mode bypass` (skip ordinary prompts) or `shell: omakai mode ask` (ask again)
 - `shell: omakai doctor` (check that Omakai's whole setup is healthy)
 - Unload the model: you cannot, it is writing this answer. Tell the user to type `omakai model stop`.
 

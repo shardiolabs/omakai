@@ -1345,7 +1345,7 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
             if !may_control {
                 return Err("read-only".into());
             }
-            if !matches!(mode, "ask" | "auto" | "yolo") {
+            if !matches!(mode, "ask" | "auto" | "bypass") {
                 return Err(format!("unknown mode {mode}"));
             }
             *self.0.lock().unwrap() = mode.to_string();
@@ -1402,7 +1402,7 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
                 LiveApproval {
                     id: "ap-other".into(),
                     tool: "shell".into(),
-                    summary: "omakai mode yolo".into(),
+                    summary: "omakai mode bypass".into(),
                     reason: "self-control".into(),
                     always_ask: true,
                     allow_always: false,
@@ -1464,7 +1464,7 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
     let (_ro_cancel, ro_url) = live.turn("guest", false);
     let ro_m = live.http.get(format!("{ro_url}/mode")).send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(ro_m["mode"], "read-only");
-    assert_eq!(live.http.post(format!("{ro_url}/mode")).json(&json!({"mode": "yolo"})).send().await.unwrap().status(), 403);
+    assert_eq!(live.http.post(format!("{ro_url}/mode")).json(&json!({"mode": "bypass"})).send().await.unwrap().status(), 403);
     assert_eq!(
         live.http.post(format!("{ro_url}/approve")).json(&json!({"id": "ap-other", "decision": "allow"})).send().await.unwrap().status(),
         403
@@ -1500,7 +1500,7 @@ async fn live_viewer_posts_require_json_content_type() {
             .http
             .post(&endpoint)
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .body("mode=yolo")
+            .body("mode=bypass")
             .send()
             .await
             .unwrap();
@@ -1867,7 +1867,7 @@ async fn approval_mode_endpoints_work_on_both_browser_and_desktop_views_and_resp
             if !may_control {
                 return Err("read-only".into());
             }
-            if !matches!(mode, "ask" | "auto" | "yolo") {
+            if !matches!(mode, "ask" | "auto" | "bypass") {
                 return Err(format!("unknown mode {mode}"));
             }
             *self.0.lock().unwrap() = mode.to_string();
@@ -1906,20 +1906,20 @@ async fn approval_mode_endpoints_work_on_both_browser_and_desktop_views_and_resp
         .unwrap();
     assert_eq!(bad.status(), 400);
 
-    // Live desktop view (/d/<token>): /state reflects the updated mode and /mode switches to yolo.
+    // Live desktop view (/d/<token>): /state reflects the updated mode and /mode switches to bypass.
     let desktop_url = live.server.desktop_view_url_over("phone", true, true).unwrap();
     let st = live.http.get(format!("{desktop_url}/state")).send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(st["approval_mode"], "auto");
 
-    let set_yolo = live
+    let set_bypass = live
         .http
         .post(format!("{desktop_url}/mode"))
-        .json(&serde_json::json!({"mode": "yolo"}))
+        .json(&serde_json::json!({"mode": "bypass"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(set_yolo.status(), 200);
-    assert_eq!(set_yolo.json::<Value>().await.unwrap()["mode"], "yolo");
+    assert_eq!(set_bypass.status(), 200);
+    assert_eq!(set_bypass.json::<Value>().await.unwrap()["mode"], "bypass");
 
     // Read-only link cannot change mode on either view.
     let ro_desk = live.server.desktop_view_url_over("guest", false, true).unwrap();
@@ -1928,12 +1928,48 @@ async fn approval_mode_endpoints_work_on_both_browser_and_desktop_views_and_resp
     let ro_post = live
         .http
         .post(format!("{ro_desk}/mode"))
-        .json(&serde_json::json!({"mode": "yolo"}))
+        .json(&serde_json::json!({"mode": "bypass"}))
         .send()
         .await
         .unwrap();
     assert_eq!(ro_post.status(), 403);
 
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_permission_changes_revoke_the_old_link_and_lease() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+    let writable = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    desk.take_viewer_control("phone").unwrap();
+    let readonly = live.server.desktop_view_url_over("phone", false, true).unwrap();
+    assert!(!desk.is_paused());
+    assert_eq!(live.get(&writable).await, 403);
+    let replacement = live.server.desktop_view_url_over("phone", true, true).unwrap();
+    assert_eq!(live.get(&readonly).await, 403);
+    assert_eq!(live.get(&replacement).await, 200);
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_watchdog_releases_expired_takeover_without_clearing_emergency_stop() {
+    let live = start();
+    let desk = FakeDesktop::new();
+    live.server.set_desktop_provider(desk.clone());
+    for emergency in [false, true] {
+        live.server.desktop_view_url_over("phone", true, true).unwrap();
+        desk.take_viewer_control("phone").unwrap();
+        if emergency {
+            desk.emergency_stop();
+        }
+        live.server.shared.expire_desktop(Instant::now() + TOKEN_TTL, CONTROL_IDLE);
+        assert!(lock(&live.server.shared.desktop_links).is_empty());
+        assert!(!desk.can_viewer_inject("phone"));
+        assert_eq!(desk.is_paused(), emergency);
+        assert_eq!(desk.is_emergency_stopped(), emergency);
+    }
     live.server.shutdown().await;
 }
 

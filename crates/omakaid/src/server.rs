@@ -610,10 +610,6 @@ impl Daemon {
                 }
                 Ok(Reply::Model { model: result.map_err(|e| Failure::new("model_switch_failed", format!("{e:#}")))? })
             }
-            Call::Yolo { on } => {
-                p.hub.set_yolo(on).map_err(|e| Failure::new("internal", format!("cannot remember the yolo setting: {e}")))?;
-                Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
-            }
             Call::Mode { mode } => {
                 p.hub.set_mode(mode).map_err(|e| Failure::new("internal", format!("cannot remember the approval mode: {e}")))?;
                 Ok(Reply::Status { status: p.hub.status(p.models.as_ref()).await })
@@ -744,19 +740,19 @@ impl Daemon {
         }
     }
 
-    /// Handle `/mode [ask|auto|yolo]` from web views (`/d/<token>` and `/t/<token>`) without an
+    /// Handle `/mode [ask|auto|bypass]` from web views (`/d/<token>` and `/t/<token>`) without an
     /// LLM round-trip and without editing `config.toml`.
     fn handle_web_mode_command(&self, channel: Option<&str>, may_control: bool, wanted: Option<&str>) -> String {
         if !may_control {
             let ch = channel.unwrap_or("channel");
             return format!(
-                "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|bypass|read-only"
             );
         }
         let describe = |m: omakai_proto::ApprovalMode| match m {
             omakai_proto::ApprovalMode::Ask => "ask (asks before changes)",
             omakai_proto::ApprovalMode::Auto => "auto (a decision model decides when to ask)",
-            omakai_proto::ApprovalMode::Yolo => "yolo (nothing is asked)",
+            omakai_proto::ApprovalMode::Bypass => "bypass (skips ordinary prompts)",
         };
         let Some(raw) = wanted else {
             let current = match channel {
@@ -764,14 +760,14 @@ impl Daemon {
                     let s = self.web_approval_mode(ch, true);
                     if s == "read-only" {
                         return format!(
-                            "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                            "Mode: read-only (every change is refused). Change it on the computer with: omakai channel approvals {ch} ask|auto|bypass|read-only"
                         );
                     }
                     omakai_proto::ApprovalMode::parse(&s).unwrap_or(omakai_proto::ApprovalMode::Ask)
                 }
                 None => self.parts.hub.approval_mode(),
             };
-            return format!("Mode: {}. Send /mode ask, /mode auto, or /mode yolo to change it.", describe(current));
+            return format!("Mode: {}. Send /mode ask, /mode auto, or /mode bypass to change it.", describe(current));
         };
         match self.set_web_approval_mode(channel, may_control, raw) {
             Ok(next) => format!("Mode set to {}.", describe(next)),
@@ -880,7 +876,7 @@ impl Daemon {
         self.parts.hub.approval_mode().as_str().into()
     }
 
-    /// Switch approval mode (`ask`, `auto`, or `yolo`) from `/s/<token>` or `/d/<token>` without
+    /// Switch approval mode (`ask`, `auto`, or `bypass`) from `/s/<token>` or `/d/<token>` without
     /// editing `config.toml`.
     /// - When `channel` is `Some(ch)`: validates `channels/<ch>.toml` first (rejecting if
     ///   `read_only`), updates ONLY that channel's file and live runner in-place (never
@@ -896,11 +892,11 @@ impl Daemon {
         if !may_control {
             let ch = channel.unwrap_or("channel");
             return Err(format!(
-                "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|bypass|read-only"
             ));
         }
         let Some(next) = omakai_proto::ApprovalMode::parse(raw) else {
-            return Err(format!("Unknown mode `{raw}`. Use ask, auto, or yolo."));
+            return Err(format!("Unknown mode `{raw}`. Use ask, auto, or bypass."));
         };
         match channel {
             Some(ch) => {
@@ -913,7 +909,7 @@ impl Daemon {
                         .map_err(|e| format!("Could not load channel `{ch}`: {e:#}"))?;
                     if file.read_only() {
                         return Err(format!(
-                            "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|yolo|read-only"
+                            "This channel is read-only. Change it on the computer with: omakai channel approvals {ch} ask|auto|bypass|read-only"
                         ));
                     }
                     file.approvals = next.as_str().into();
@@ -942,9 +938,9 @@ impl Daemon {
         cancel: CancellationToken,
     ) -> Result<(String, bool), String> {
         let origin = Origin::Channel(channel.to_string());
-        let session_path = omakai_proto::paths::state_dir().join("channels").join(format!("{channel}.session"));
+        let channels = self.channels.get().ok_or("Channels are unavailable.")?;
 
-        // Handle `/mode [ask|auto|yolo]` and `/clear` / `/new` directly in the live desktop web
+        // Handle `/mode [ask|auto|bypass]` and `/clear` / `/new` directly in the live desktop web
         // view just like Telegram and WhatsApp (no model round-trip, never touches config.toml).
         let mut parts = text.split_whitespace();
         if let Some(cmd) = parts.next() {
@@ -955,24 +951,14 @@ impl Daemon {
                 if self.parts.hub.has_active_turn_for_channel(channel) {
                     return Err("Cannot clear the conversation while a turn is running. Wait for it to finish or stop it first.".into());
                 }
-                let old_session = std::fs::read_to_string(&session_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let _ = std::fs::remove_file(&session_path);
-                if let Some(old_sid) = old_session {
-                    self.parts.vault.end_session(&old_sid);
-                }
+                channels.forget_session(channel).map_err(|e| format!("Could not clear the conversation: {e}"))?;
                 self.parts.browser.live_session_ended(channel);
-                self.parts.browser.revoke_artifact_links(channel);
                 return Ok(("Started a new conversation.".into(), true));
             }
         }
 
-        let existing = std::fs::read_to_string(&session_path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let conversation = channels.web_session(channel).map_err(|e| format!("Could not open the conversation: {e}"))?;
+        let existing = conversation.id.clone();
 
         if let Some(ref sid) = existing {
             match self.parts.agent.steer(sid, &origin, text.clone()) {
@@ -982,16 +968,7 @@ impl Daemon {
             }
         }
 
-        let asking = Some(if may_control {
-            match self.web_approval_mode(channel, true).as_str() {
-                "read-only" => omakai_proto::Asking::ReadOnly,
-                "auto" => omakai_proto::Asking::Auto,
-                "yolo" => omakai_proto::Asking::Never,
-                _ => omakai_proto::Asking::Ask,
-            }
-        } else {
-            omakai_proto::Asking::ReadOnly
-        });
+        let asking = Some(if may_control { conversation.asking } else { omakai_proto::Asking::ReadOnly });
 
         let turn_cancel = self.shutdown_token.child_token();
         if cancel.is_cancelled() {
@@ -1037,8 +1014,7 @@ impl Daemon {
             let _ = drain.await;
             match reply {
                 Ok(Reply::Turn { session, text, .. }) => {
-                    let _ = std::fs::create_dir_all(omakai_proto::paths::state_dir().join("channels"));
-                    let _ = std::fs::write(&session_path, &session);
+                    conversation.remember(&session).map_err(|e| format!("Could not save the conversation: {e}"))?;
                     return Ok((text, false));
                 }
                 Ok(_) => return Err("unexpected daemon reply".into()),

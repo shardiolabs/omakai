@@ -137,7 +137,7 @@ fn setup(full_update: bool, all: bool) -> Result<()> {
         More::All => {
             say("This lets Omakai run any command with sudo, as the model writes it, and Omarchy commands that need root.");
             say(&format!("It adds a sudoers rule that lets {user} run anything as root without a password, always, for every program running as {user}, not only Omakai."));
-            say("With yolo on, such commands run without asking you, also from a channel. What Omakai refuses outright (erasing a disk, deleting the system, powering off) stays refused.");
+            say("With bypass mode on, such commands run without asking you, also from a channel. What Omakai refuses outright (erasing a disk, deleting the system, powering off) stays refused.");
         }
         _ => {
             say(&format!("This lets Omakai {WHAT} as root, and nothing else."));

@@ -10,7 +10,7 @@ The `omakai` binary: commands (`src/commands.rs`), one-shot `ask` (`src/oneshot.
 - The CLI is a client. It never decides risk or changes asking; it sends the request and shows what the daemon answers.
 - A step a sub-agent ran (`agent` set on `ToolStarted`/`ToolFinished`) starts with `render::agent_mark` (`agent 2 · `) wherever a step is shown: the chat, one-shot notes and a trigger's log. `ask --json` passes the field through untouched.
 - A slash command in the chat runs the matching `omakai` command (the table is in `src/tui/app.rs`), and the widget does the same. A new command should be reachable from all three.
-- A trigger is one file, `triggers/<name>.toml` in the config directory. A prompt trigger runs unattended: only the commands in its `allow` list may run, nobody is asked, and yolo does not widen the list.
+- A trigger is one file, `triggers/<name>.toml` in the config directory. A prompt trigger runs unattended: only the commands in its `allow` list may run, nobody is asked, and bypass does not widen the list.
 - `omakai model setup` (`src/setup.rs`) is the one command that installs things from outside: Keystone (formerly CapyCTL), a llama.cpp build, the model. Its rules:
   - It finds the program as the daemon does (`omakai_model::capyctl::candidates`). A CapyCTL 0.2.3 or later that is there is used as it is, with `capyctl-standalone` and its key; Keystone is installed (from `https://labs.shardio.ai/keystone/install.sh`) only when neither works, and is never offered as CapyCTL's service. CapyCTL's running service is stopped for a new Keystone only after a yes.
   - Every step looks first and does nothing when its part is there, so it can be run again at any time. `--check` changes nothing at all.

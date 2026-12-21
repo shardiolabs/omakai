@@ -24,7 +24,7 @@ A URL adds a remote server; a command line adds a local one that Omakai starts i
 
 MCP tools are not put in the model's prompt. Omakai searches them when a request needs one, so adding servers does not slow down ordinary questions. Calling an MCP tool asks for approval like any other action that can change something.
 
-Because MCP tool outputs and tool descriptions come from an external server, once an MCP tool (or `find_tools` listing MCP tools) returns data in a session, Omakai asks for approval before any further state-changing action for the rest of that session — even with `yolo` on (on the desktop or on a channel), and `s` / `always` applies once only. Triggers are unaffected (allow-listed commands still run; anything else is still refused). Note that MCP tools a server marks read-only (`read_only_hint`) still run without asking unless overridden below. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable this check.
+Because MCP tool outputs and tool descriptions come from an external server, once an MCP tool (or `find_tools` listing MCP tools) returns data in a session, Omakai asks for approval before any further state-changing action for the rest of that session — even with `bypass` on (on the desktop or on a channel), and `s` / `always` applies once only. Triggers are unaffected (allow-listed commands still run; anything else is still refused). Note that MCP tools a server marks read-only (`read_only_hint`) still run without asking unless overridden below. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to disable this check.
 
 ## Headers and secrets
 
@@ -91,7 +91,7 @@ always_ask = ["read_file"]
 deny = ["delete_file"]
 ```
 
-`deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `yolo` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
+`deny` takes precedence over `always_ask` and blocks a tool even when the server marks it read-only (`read_only_hint`). `always_ask` overrides `read_only_hint`, requires approval even with `bypass` on, and is always refused in unattended runs. After editing `mcp.toml`, run `omakai skill reload`, which re-reads the MCP servers too.
 
 ## Per-server tool description overrides
 

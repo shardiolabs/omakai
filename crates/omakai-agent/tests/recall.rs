@@ -261,12 +261,12 @@ async fn omits_images_and_vault_arguments_and_outputs() {
 }
 
 #[tokio::test]
-async fn agent_discovers_session_recall_as_deferred_tool_and_taints_yolo_session() {
+async fn agent_discovers_session_recall_as_deferred_tool_and_taints_bypass_session() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
     let model = Arc::new(Model::default());
     let approver = Arc::new(FakeApprover::default());
-    *approver.everything.lock().unwrap() = true; // yolo on
+    *approver.everything.lock().unwrap() = true; // bypass on
 
     let omarchy = FakeTool::new("omarchy", "Run an Omarchy command.", "ok");
     let hyprctl = FakeTool::new("hyprctl", "Run hyprctl.", "[]");
@@ -321,7 +321,7 @@ async fn agent_discovers_session_recall_as_deferred_tool_and_taints_yolo_session
 
     // Next turn: model calls `find_tools` -> `call_tool(session__recall)` -> mutating `shell` (`set ...`).
     // Because `session__recall` is read-only it runs without asking, returns the dropped turn,
-    // AND taints the session so the follow-up mutating `shell` call must ask even with yolo on!
+    // AND taints the session so the follow-up mutating `shell` call must ask even with bypass on!
     approver.decisions.lock().unwrap().push_back(Decision::Deny);
     model.push(vec![
         Step::Calls(vec![("c1", "find_tools", r#"{"query":"recall dropped session history"}"#)]),

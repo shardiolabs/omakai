@@ -118,6 +118,12 @@ impl Client {
 async fn emergency_stop_cancels_active_turn_pauses_computer_and_resume_restores_idle() {
     let home = tempfile::tempdir().unwrap();
     let url = fake_approval_model().await;
+    omakai_testkit::write_executable(&home.path().join("hyprctl"), "#!/bin/sh\necho '[]'\n");
+    let typed = home.path().join("typed");
+    omakai_testkit::write_executable(
+        &home.path().join("wtype"),
+        "#!/bin/sh\n/bin/cat >> \"$HOME/typed\"\nexec /bin/sleep 10\n",
+    );
     // SAFETY: this is the only test in this integration test binary.
     unsafe {
         for (key, dir) in [
@@ -130,6 +136,8 @@ async fn emergency_stop_cancels_active_turn_pauses_computer_and_resume_restores_
             std::env::set_var(key, home.path().join(dir));
         }
         std::env::set_var("HOME", home.path());
+        std::env::set_var("PATH", home.path());
+        std::env::set_var("WAYLAND_DISPLAY", "test-wayland");
     }
 
     let mut config = omakai_core::Config::default();
@@ -180,6 +188,18 @@ async fn emergency_stop_cancels_active_turn_pauses_computer_and_resume_restores_
     built.hub.take_viewer_control("phone").unwrap();
     assert!(built.hub.can_viewer_inject("phone"));
 
+    // The first wtype chunk blocks. A stop must kill it and prevent all subsequent chunks.
+    let computer = built.computer.clone();
+    let lease = built.hub.viewer_input_token("phone").unwrap();
+    let typing = tokio::spawn(async move { computer.dispatch_type("abcdefghijklmnopqrstuvwxyz", lease).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while std::fs::read(&typed).unwrap_or_default().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("remote typing never started");
+
     // Fire `Call::EmergencyStop` over the daemon socket.
     let Reply::Status { status } = ctrl_client.call(3, Call::EmergencyStop).await else {
         panic!("expected status from EmergencyStop")
@@ -188,6 +208,14 @@ async fn emergency_stop_cancels_active_turn_pauses_computer_and_resume_restores_
     assert!(status.desktop_emergency_stopped);
     assert!(built.computer.is_paused());
     assert!(!built.hub.can_viewer_inject("phone"));
+
+    let error = tokio::time::timeout(std::time::Duration::from_millis(500), typing)
+        .await
+        .expect("emergency stop did not interrupt remote typing")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(std::fs::read_to_string(&typed).unwrap(), "abcdefghij");
 
     // Releasing viewer takeover MUST NOT clear EmergencyStopped.
     assert!(built.hub.release_viewer_control("phone").is_err());

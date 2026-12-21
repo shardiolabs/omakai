@@ -87,11 +87,11 @@ pub const WORDMARK: [&str; 5] = [
     r" \___/|_| |_| |_|\__,_|_|\_\__,_|_|",
 ];
 
-pub fn yolo(on: bool) -> &'static str {
+pub fn bypass(on: bool) -> &'static str {
     if on {
-        "Yolo is on: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Turn it off with: omakai yolo off"
+        "Bypass is on: Omakai skips ordinary prompts. Protected actions still ask, denied actions stay blocked, and read-only channels stay read-only. Turn it off with: omakai mode ask"
     } else {
-        "Yolo is off: Omakai asks before anything that changes your system."
+        "Bypass is off: Omakai asks before anything that changes your system."
     }
 }
 
@@ -101,8 +101,8 @@ pub fn approval_mode(mode: omakai_proto::ApprovalMode) -> &'static str {
         omakai_proto::ApprovalMode::Auto => {
             "Mode is auto: the configured Keystone decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
         }
-        omakai_proto::ApprovalMode::Yolo => {
-            "Mode is yolo: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Switch back with: omakai mode ask"
+        omakai_proto::ApprovalMode::Bypass => {
+            "Mode is bypass: Omakai skips ordinary prompts. Protected actions still ask, denied actions stay blocked, and read-only channels stay read-only. Switch back with: omakai mode ask"
         }
     }
 }
@@ -234,14 +234,9 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         (None, Some(name)) => format!("model    {name} is asleep; it loads when you ask"),
         (None, None) => "model    none running. Choose one with: omakai model".into(),
     });
-    let effective_mode = if s.approval_mode == omakai_proto::ApprovalMode::Ask && s.yolo {
-        omakai_proto::ApprovalMode::Yolo
-    } else {
-        s.approval_mode
-    };
-    match effective_mode {
-        omakai_proto::ApprovalMode::Yolo => {
-            out.push("approve  yolo: everything is allowed without asking, also from channels".into());
+    match s.approval_mode {
+        omakai_proto::ApprovalMode::Bypass => {
+            out.push("approve  bypass: ordinary prompts are skipped".into());
         }
         omakai_proto::ApprovalMode::Auto => {
             out.push("approve  auto: decision model decides when to ask".into());
@@ -538,10 +533,10 @@ pub fn channel_rows(channels: &[omakai_proto::ChannelInfo]) -> Vec<String> {
         .iter()
         .map(|c| {
             let approvals = match c.approvals.as_str() {
-                "yolo" => "yolo, nothing is asked",
+                "bypass" => "bypass, protected actions still ask",
                 "auto" => "auto, decision model decides",
                 "read_only" => "read-only, changes are refused",
-                _ => "asks in the chat, unless yolo is on",
+                _ => "asks in the chat, unless bypass is on",
             };
             let mut state = c.state.clone();
             if let Some(detail) = &c.detail {
@@ -941,7 +936,6 @@ mod tests {
             pending_approvals: vec![],
             pending_secrets: vec![],
             busy_sessions: vec![],
-            yolo: false,
             approval_mode: Default::default(),
             keep: Default::default(),
             asleep: None,

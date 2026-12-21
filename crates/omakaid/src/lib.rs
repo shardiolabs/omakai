@@ -683,20 +683,15 @@ struct ComputerDesktopProvider {
 }
 
 impl ComputerDesktopProvider {
-    fn ensure_viewer_input_allowed(&self, owner: &str) -> std::result::Result<(), String> {
+    fn viewer_input_token(&self, owner: &str) -> std::result::Result<omakai_core::CancellationToken, String> {
         if self.computer.dry_run() {
             return Err("Desktop input is disabled while computer.dry_run is enabled.".into());
         }
-        if self.hub.is_desktop_emergency_stopped() {
-            return Err("Desktop is emergency stopped. Resume on the desktop before sending input.".into());
-        }
-        if !self.hub.can_viewer_inject(owner) {
-            return Err("Tap Take control before sending desktop input.".into());
-        }
+        let lease = self.hub.viewer_input_token(owner)?;
         if self.hub.has_other_pending_approval_or_secret(owner) {
             return Err("Desktop input is locked while another session has a pending approval or secret prompt.".into());
         }
-        Ok(())
+        Ok(lease)
     }
 }
 
@@ -749,34 +744,34 @@ impl omakai_browser::DesktopProvider for ComputerDesktopProvider {
     }
 
     async fn dispatch_click(&self, owner: &str, nx: f64, ny: f64, button: &str, double: bool) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed(owner)?;
+        let lease = self.viewer_input_token(owner)?;
         let btn = omakai_computer::MouseButton::parse(button).map_err(|e| format!("{e:#}"))?;
         let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         self.computer
-            .dispatch_click(x, y, btn, double, None)
+            .dispatch_click(x, y, btn, double, None, lease)
             .await
             .map_err(|e| format!("{e:#}"))
     }
 
     async fn dispatch_scroll(&self, owner: &str, nx: f64, ny: f64, dx: f64, dy: f64) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed(owner)?;
+        let lease = self.viewer_input_token(owner)?;
         let x = (nx.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         let y = (ny.clamp(0.0, 1.0) * 1000.0).clamp(0.0, 1000.0);
         self.computer
-            .dispatch_scroll(x, y, dx, dy, None)
+            .dispatch_scroll(x, y, dx, dy, None, lease)
             .await
             .map_err(|e| format!("{e:#}"))
     }
 
     async fn dispatch_text(&self, owner: &str, text: &str) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed(owner)?;
-        self.computer.dispatch_type(text).await.map_err(|e| format!("{e:#}"))
+        let lease = self.viewer_input_token(owner)?;
+        self.computer.dispatch_type(text, lease).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn dispatch_key(&self, owner: &str, combo: &str) -> std::result::Result<(), String> {
-        self.ensure_viewer_input_allowed(owner)?;
-        self.computer.dispatch_key(combo).await.map_err(|e| format!("{e:#}"))
+        let lease = self.viewer_input_token(owner)?;
+        self.computer.dispatch_key(combo, lease).await.map_err(|e| format!("{e:#}"))
     }
 
     fn pending_approvals(&self, owner: Option<&str>) -> Vec<omakai_browser::DesktopApproval> {
@@ -1457,7 +1452,7 @@ mod tests {
         config.approvals.timeout_secs = 0;
         config.approvals.channel_timeout_secs = 0;
         config.approvals.notify = false;
-        let hub = Hub::new(&config);
+        let hub = Hub::new_in(&config, dir.path());
         let computer = omakai_computer::ComputerHost::new(&config);
         hub.attach_computer(computer.clone());
 
@@ -1474,8 +1469,8 @@ mod tests {
         assert!(provider.can_viewer_inject("telegram"));
         assert!(!provider.can_viewer_inject("whatsapp"));
         // Another viewer cannot pass the provider-side owner check (no TOCTOU window).
-        assert!(provider.ensure_viewer_input_allowed("whatsapp").is_err());
-        assert!(provider.ensure_viewer_input_allowed("telegram").is_ok());
+        assert!(provider.viewer_input_token("whatsapp").is_err());
+        assert!(provider.viewer_input_token("telegram").is_ok());
 
         // dry_run refuses remote input inside the provider too.
         let mut dry_cfg = config.clone();
@@ -1485,7 +1480,7 @@ mod tests {
             hub: hub.clone(),
             daemon: std::sync::Weak::new(),
         };
-        assert!(dry_provider.ensure_viewer_input_allowed("telegram").is_err());
+        assert!(dry_provider.viewer_input_token("telegram").is_err());
 
         provider.emergency_stop();
         assert!(provider.is_paused());
@@ -1522,7 +1517,7 @@ mod tests {
                     tool: "computer__click".into(),
                     summary: "click button".into(),
                     reason: "desktop click".into(),
-                    always_ask: true,
+                    always_ask: false,
                     once_only: false,
                     site: None,
                     channel: None,
@@ -1537,9 +1532,9 @@ mod tests {
                 h.request(Approval {
                     id: "ap-wa".into(),
                     session: s,
-                    tool: "shell".into(),
-                    summary: "rm -rf /tmp/x".into(),
-                    reason: "shell".into(),
+                    tool: "computer__key".into(),
+                    summary: "key Enter".into(),
+                    reason: "terminal".into(),
                     always_ask: true,
                     once_only: true,
                     site: None,
@@ -1582,7 +1577,7 @@ mod tests {
         provider.take_viewer_control("telegram").unwrap();
         assert!(hub.has_other_pending_approval_or_secret("telegram"));
         assert!(
-            provider.ensure_viewer_input_allowed("telegram").is_err(),
+            provider.viewer_input_token("telegram").is_err(),
             "remote input must be refused while another session has a pending approval"
         );
 
@@ -1606,7 +1601,7 @@ mod tests {
         assert!(provider.resolve_approval(Some("telegram"), "ap-wa", Decision::Allow).is_err());
         assert!(provider.resolve_approval(Some("telegram"), "ap-desk", Decision::Allow).is_err());
 
-        // WhatsApp cannot use AllowSession on a once_only shell approval.
+        // WhatsApp cannot use AllowSession on a once_only keyboard approval.
         assert!(provider.resolve_approval(Some("whatsapp"), "ap-wa", Decision::AllowSession).is_err());
 
         // Resolve whatsapp and desktop approvals; now only telegram's own approval remains,
@@ -1616,7 +1611,7 @@ mod tests {
         assert!(hub.resolve("ap-desk", Decision::Allow));
         assert_eq!(desk_wait.await.unwrap(), Decision::Allow);
         assert!(!hub.has_other_pending_approval_or_secret("telegram"));
-        assert!(provider.ensure_viewer_input_allowed("telegram").is_ok());
+        assert!(provider.viewer_input_token("telegram").is_ok());
 
         // A pending desktop secret ALSO locks out telegram remote input until resolved.
         let sec_wait = {
@@ -1646,7 +1641,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(hub.has_other_pending_approval_or_secret("telegram"));
-        assert!(provider.ensure_viewer_input_allowed("telegram").is_err());
+        assert!(provider.viewer_input_token("telegram").is_err());
         assert!(hub.resolve_secret("sec-desk", omakai_core::SecretOutcome::Cancelled));
         let _ = sec_wait.await.unwrap();
         assert!(!hub.has_other_pending_approval_or_secret("telegram"));

@@ -54,9 +54,8 @@ stop_timeout_secs = 60
 timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
 channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
-mode = "ask"                   # "ask" (default), "auto" (decision model via Keystone), or "yolo"
-yolo = false                   # legacy alias for mode = "yolo"
-ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on (auto mode always asks you after such output, whatever this says)
+mode = "ask"                   # "ask" (default), "auto" (decision model via Keystone), or "bypass"
+ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with bypass on (auto mode always asks you after such output, whatever this says)
 
 [approvals.decision]
 model = "clef-flash-q4km-8gib" # Keystone deployment name queried at POST /v1/systemone in auto mode
@@ -161,7 +160,7 @@ When `[sandbox] write_guard = true` is set on Linux (and `[sandbox] shell = fals
 
 When `[sandbox] shell = true` is set on Linux, `shell` and `vault__exec` commands run inside `bwrap` with `--die-with-parent`, `--unshare-pid`, read-only `/`, a private `/tmp`, and `--tmpfs` masks applied last over `/run/user` (`XDG_RUNTIME_DIR`), `~/.ssh`, `~/.gnupg`, `~/.aws`, and Omakai's config and state directories (`omakai` config/state overrides included). For `vault__exec`, the injected secret is passed via the child process environment (never in `bwrap` command-line arguments). The session working directory is mounted read-write unless it is `/`, `$HOME`, or a parent of a masked path (for bar widget and channel chats, the working directory is `$HOME`, so `--chdir` is used without making `$HOME` writable). Other files under `/` and `$HOME` remain readable, network access stays enabled unless `unshare_net = true` (keep `unshare_net = false` if `vault__exec` commands need to call external APIs), system sockets outside `/run/user` (such as `/run/dbus/system_bus_socket` or `/run/docker.sock`) remain reachable, and commands that need user session sockets (`wl-copy`, `notify-send`, `wpctl`, `systemctl --user`, `hyprctl`, `omakai`) will fail while `/run/user` is masked. Non-root `shell` and `vault__exec` runs always use `bash --noprofile --norc -c` with `BASH_ENV` cleared so login and startup profiles are not sourced.
 
-`omakai model keep`, `omakai yolo` and `omakai model use` change their setting at once and remember it; they take precedence over this file.
+`omakai model keep`, `omakai mode` and `omakai model use` take effect immediately. Their saved settings take precedence over this file. If the saved approval mode is unreadable or invalid, Omakai asks before changes. Run `omakai mode ask` to reset it.
 
 Three older settings are still read, so that a file written for an earlier version keeps loading: `provider` under `[model]`, the single `[model.endpoint]` and `[cloud]`. An endpoint set there is listed with the others in `omakai model`. Use `[[model.endpoints]]` or `omakai model endpoint add` for new ones.
 

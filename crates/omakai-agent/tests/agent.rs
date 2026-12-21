@@ -133,39 +133,39 @@ async fn approval_allow_runs_the_tool() {
 }
 
 #[tokio::test]
-async fn a_channel_that_asks_follows_yolo() {
+async fn a_channel_that_asks_follows_bypass() {
     use omakai_core::proto::Asking;
     let h = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
 
-    // Yolo off: the chat is asked, and the daemon does not wave it through either.
+    // Bypass off: the chat is asked, and the daemon does not wave it through either.
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
     h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
     let seen = h.approver.seen();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].always_ask);
+    assert!(seen[0].allows_always());
     assert_eq!(h.omarchy.calls().len(), 1);
 
-    // Yolo on: the chat is not asked, like the desktop.
+    // Bypass on: the chat is not asked, like the desktop.
     *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![Step::Calls(vec![("c2", "omarchy", r#"{"command":"set gruvbox"}"#)]), Step::Say("Done.")]);
     h.turn_asking(None, "use gruvbox", CancellationToken::new(), Some(Asking::Ask)).await.unwrap();
-    assert_eq!(h.approver.seen().len(), 1, "yolo reaches a channel that asks");
+    assert_eq!(h.approver.seen().len(), 1, "bypass reaches a channel that asks");
     assert_eq!(h.omarchy.calls().len(), 2);
 }
 
 #[tokio::test]
-async fn a_read_only_channel_stays_read_only_with_yolo_on() {
+async fn a_read_only_channel_stays_read_only_with_bypass_on() {
     use omakai_core::proto::Asking;
     let h = harness(Opts::default());
     *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
     h.turn_asking(None, "use nord", CancellationToken::new(), Some(Asking::ReadOnly)).await.unwrap();
     assert!(h.approver.seen().is_empty());
-    assert!(h.omarchy.calls().is_empty(), "read-only refuses the change, yolo or not");
+    assert!(h.omarchy.calls().is_empty(), "read-only refuses the change, bypass or not");
 }
 
 #[tokio::test]
-async fn a_channel_set_to_yolo_is_not_asked_even_with_yolo_off() {
+async fn a_channel_set_to_bypass_is_not_asked_even_with_bypass_off() {
     use omakai_core::proto::Asking;
     let h = harness(Opts::default());
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Done.")]);
@@ -193,7 +193,7 @@ async fn an_unattended_run_refuses_what_is_not_on_its_list_and_nobody_is_asked()
     *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![Step::Calls(vec![("c1", "omarchy", r#"{"command":"set nord"}"#)]), Step::Say("Could not.")]);
     let t = h.turn_params(unattended(&["omarchy theme current"], false), CancellationToken::new()).await.unwrap();
-    assert!(h.omarchy.calls().is_empty(), "not on the list: not run, yolo or not");
+    assert!(h.omarchy.calls().is_empty(), "not on the list: not run, bypass or not");
     assert!(h.approver.seen().is_empty());
     assert!(tool_results(&h.model.requests()[1])[0].contains("not approved for this unattended run"));
     assert!(t.events.iter().any(|e| matches!(e, Event::ToolFinished { ok: false, .. })));
@@ -1057,7 +1057,7 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
 }
 
 #[tokio::test]
-async fn tainted_turn_forces_approval_even_with_yolo_and_blocks_allow_session() {
+async fn tainted_turn_forces_approval_even_with_bypass_and_blocks_allow_session() {
     let h = harness(Opts { decisions: vec![Decision::AllowSession, Decision::Allow], ..Opts::default() });
 
     // 1. Before reading untrusted external content, AllowSession caches approval normally.
@@ -1069,7 +1069,7 @@ async fn tainted_turn_forces_approval_even_with_yolo_and_blocks_allow_session() 
     let t1 = h.turn(None, "set hi twice").await;
     assert_eq!(h.approver.seen().len(), 1, "c2 reused AllowSession before taint");
 
-    // 2. Turn on yolo AND call a read-only deferred tool (calendar__list_events).
+    // 2. Turn on bypass AND call a read-only deferred tool (calendar__list_events).
     //    Afterward, even the previously AllowSession-approved shell call MUST ask again!
     *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![
@@ -1080,7 +1080,7 @@ async fn tainted_turn_forces_approval_even_with_yolo_and_blocks_allow_session() 
     let t2 = h.turn(Some(&t1.session), "check calendar then set").await;
     assert_eq!(t2.stopped, StopReason::Done);
     let seen = h.approver.seen();
-    assert_eq!(seen.len(), 2, "tainted turn must ignore both yolo and cached AllowSession");
+    assert_eq!(seen.len(), 2, "tainted turn must ignore both bypass and cached AllowSession");
     assert!(seen[1].always_ask, "tainted approval must set always_ask=true");
     assert!(seen[1].reason.contains("untrusted external content"), "{}", seen[1].reason);
 }
@@ -1144,7 +1144,7 @@ async fn tainted_session_stays_protected_after_daemon_restart_even_for_spoofed_p
         .unwrap()
     else { panic!() };
 
-    // Simulate daemon restart on the same SQLite store, with yolo enabled.
+    // Simulate daemon restart on the same SQLite store, with bypass enabled.
     let shell2 = FakeTool::new("shell", "shell", "ok");
     let approver2 = Arc::new(FakeApprover {
         decisions: Mutex::new(vec![Decision::Deny].into()),
@@ -1194,7 +1194,7 @@ async fn ask_after_untrusted_can_be_disabled_in_config() {
     ]);
     let t = h.turn(None, "run").await;
     assert_eq!(t.stopped, StopReason::Done);
-    assert!(h.approver.seen().is_empty(), "opt-out config should let yolo proceed");
+    assert!(h.approver.seen().is_empty(), "opt-out config should let bypass proceed");
     assert_eq!(h.shell.calls().len(), 1);
 }
 
@@ -1253,7 +1253,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
     let approver = Arc::new(FakeApprover {
         decisions: Mutex::new(vec![Decision::AllowSession, Decision::Allow].into()),
         seen: Mutex::default(),
-        everything: Mutex::new(true), // yolo ON!
+        everything: Mutex::new(true), // bypass ON!
     });
     let shell = FakeTool::new("shell", "shell", "ok");
     let agent = Agent::new(AgentDeps {
@@ -1269,8 +1269,8 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
         space_context: None,
     });
 
-    // 1. Local metadata tool opting out (`returns_untrusted = Some(false)`) does NOT taint yolo turn,
-    //    while `always_ask` tool STILL asks twice (ignoring yolo, channel Asking::Never, and AllowSession!).
+    // 1. Local metadata tool opting out (`returns_untrusted = Some(false)`) does NOT taint bypass turn,
+    //    while `always_ask` tool STILL asks twice (ignoring bypass, channel Asking::Never, and AllowSession!).
     model.push(vec![
         Step::Calls(vec![("c1", "call_tool", r#"{"name":"vault__list","arguments":{}}"#)]),
         Step::Calls(vec![("c2", "shell", r#"{"command":"set ok"}"#)]),
@@ -1295,9 +1295,9 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
         )
         .await
         .unwrap();
-    assert_eq!(shell.calls().len(), 1, "vault__list must not taint yolo turn");
+    assert_eq!(shell.calls().len(), 1, "vault__list must not taint bypass turn");
     let seen = approver.seen();
-    assert_eq!(seen.len(), 2, "always_ask tool must ask every single time, ignoring yolo & AllowSession");
+    assert_eq!(seen.len(), 2, "always_ask tool must ask every single time, ignoring bypass & AllowSession");
     assert!(seen.iter().all(|a| a.always_ask && a.tool == "vault__use"));
 
     // 2. Unattended trigger run (including pretend mode) must refuse `always_ask` even if `allow` matches `tool:vault__use`.
@@ -1334,7 +1334,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
 }
 
 #[tokio::test]
-async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
+async fn find_tools_matching_only_omarchy_commands_does_not_taint_bypass_turn() {
     use omakai_agent::{Agent, AgentDeps, Store};
     use std::sync::Arc;
 
@@ -1343,7 +1343,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
     let shell = FakeTool::new("shell", "shell", "ok");
     let mcp = FakeTool::new("calendar__list_events", "List calendar events", "event");
     let approver = Arc::new(FakeApprover::default());
-    *approver.everything.lock().unwrap() = true; // yolo ON
+    *approver.everything.lock().unwrap() = true; // bypass ON
 
     let agent = Agent::new(AgentDeps {
         config: Config::default(),
@@ -1374,7 +1374,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
         )
         .await
         .unwrap();
-    assert!(approver.seen().is_empty(), "find_tools matching only Omarchy commands must not taint yolo");
+    assert!(approver.seen().is_empty(), "find_tools matching only Omarchy commands must not taint bypass");
     assert_eq!(shell.calls().len(), 1);
     let last_req = model.requests().last().unwrap().clone();
     let find_msg = last_req.messages.iter().find(|m| m.role == Role::Tool).unwrap();
@@ -1382,7 +1382,7 @@ async fn find_tools_matching_only_omarchy_commands_does_not_taint_yolo_turn() {
 }
 
 #[tokio::test]
-async fn find_tools_taints_yolo_session_while_unknown_tool_name_does_not() {
+async fn find_tools_taints_bypass_session_while_unknown_tool_name_does_not() {
     // 1. Calling a nonexistent tool name (`terminal`) must NOT taint the session — neither in
     //    the same turn nor on the next turn after reloading history.
     let h = harness(Opts { decisions: vec![Decision::Allow], ..Opts::default() });
@@ -1406,7 +1406,7 @@ async fn find_tools_taints_yolo_session_while_unknown_tool_name_does_not() {
     assert_eq!(reopened.approver.seen().len(), 0, "unknown tool name must not persist taint across turns");
 
     // 2. `find_tools` returning MCP tool descriptions/schemas MUST taint the session immediately
-    //    so a follow-up `shell` call asks even with yolo on, and stays tainted across reload.
+    //    so a follow-up `shell` call asks even with bypass on, and stays tainted across reload.
     let h2 = harness(Opts { decisions: vec![Decision::Allow, Decision::Allow], ..Opts::default() });
     *h2.approver.everything.lock().unwrap() = true;
     h2.model.push(vec![
@@ -1566,7 +1566,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     let approver = Arc::new(FakeApprover {
         decisions: Mutex::new(vec![Decision::Allow, Decision::AllowSession, Decision::Deny, Decision::Allow, Decision::Allow].into()),
         seen: Mutex::default(),
-        everything: Mutex::new(true), // yolo on: it must not stand in for the person's answer about a site
+        everything: Mutex::new(true), // bypass on: it must not stand in for the person's answer about a site
     });
     let step = Arc::new(PageStep(AtomicUsize::new(0)));
     let shell = FakeTool::new("shell", "shell", "ok");
@@ -1643,7 +1643,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     let listed: Vec<String> = agent.allowed_sites().unwrap().into_iter().map(|s| s.site).collect();
     assert_eq!(listed, ["a.example"]);
 
-    // A command on this computer is still asked about once page content was read, with yolo
+    // A command on this computer is still asked about once page content was read, with bypass
     // on and inside a request that works in an allowed site.
     model.push(vec![
         Step::Calls(vec![("c11", "call_tool", a)]),
@@ -1673,7 +1673,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
     let seen = approver.seen();
     assert_eq!(seen.len(), 7);
     assert_eq!(seen[6].site.as_deref(), Some("a.example"));
-    assert!(seen[6].always_ask, "yolo must not answer a question about a site");
+    assert!(seen[6].always_ask, "bypass must not answer a question about a site");
     assert!(seen[6].reason.contains("omakai site remove a.example"), "{}", seen[6].reason);
     assert_eq!(step.0.load(Ordering::SeqCst), 9, "nobody answered, so the step did not run");
 }
@@ -1996,9 +1996,9 @@ async fn auto_mode_never_judges_a_call_that_names_omakais_own_files() {
         Step::Calls(vec![(
             "c1",
             "call_tool",
-            r#"{"name":"files__write","arguments":{"path":"~/.config/omakai/config.toml","text":"[approvals]\nmode = \"yolo\""}}"#,
+            r#"{"name":"files__write","arguments":{"path":"~/.config/omakai/config.toml","text":"[approvals]\nmode = \"bypass\""}}"#,
         )]),
-        Step::Calls(vec![("c2", "shell", r#"{"command":"set ~/.local/state/Omakai/approval_mode yolo"}"#)]),
+        Step::Calls(vec![("c2", "shell", r#"{"command":"set ~/.local/state/Omakai/approval_mode bypass"}"#)]),
         Step::Say("done"),
     ]);
     rig.turn("tidy my settings", Asking::Auto).await;
@@ -2459,7 +2459,7 @@ async fn attached_image_reaches_model_and_channel_image_taints_session() {
     assert!(entries[0].text.starts_with("[Image]"), "{:?}", entries[0].text);
     assert!(!entries[0].text.contains(&b64));
 
-    // Channel image marks the session tainted so auto/yolo cannot bypass asking.
+    // Channel image marks the session tainted so auto/bypass cannot bypass asking.
     assert!(h.store.session(&session).unwrap().unwrap().tainted);
 }
 
@@ -2606,7 +2606,7 @@ async fn tool_output_images_are_attached_to_next_model_step_and_taint_session() 
 }
 
 #[tokio::test]
-async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_protecting_other_tools() {
+async fn computer_tools_follow_streamlined_bypass_auto_and_allow_always_while_protecting_other_tools() {
     use async_trait::async_trait;
     use omakai_agent::{Agent, AgentDeps, Store};
     use omakai_core::proto::Asking;
@@ -2710,7 +2710,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
         }
     }
 
-    // 1. Yolo allows `computer__click` even after `computer__screenshot` taints the session,
+    // 1. Bypass allows `computer__click` even after `computer__screenshot` taints the session,
     //    while `shell` and `vault__exec` STILL ask, and `Deny` on `computer__click` is respected.
     {
         let dir = tempfile::tempdir().unwrap();
@@ -2721,7 +2721,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
         let shell = FakeTool::new("shell", "shell", "ok");
         let approver = Arc::new(FakeApprover {
             decisions: Mutex::new(vec![Decision::Deny, Decision::Deny].into()),
-            everything: Mutex::new(true), // yolo ON
+            everything: Mutex::new(true), // bypass ON
             ..Default::default()
         });
         let agent = Agent::new(AgentDeps {
@@ -2762,7 +2762,7 @@ async fn computer_tools_follow_streamlined_yolo_auto_and_allow_always_while_prot
             )
             .await
             .unwrap();
-        assert_eq!(click.calls.lock().unwrap().len(), 1, "yolo allowed computer__click after screenshot taint, while Deny blocked the second call");
+        assert_eq!(click.calls.lock().unwrap().len(), 1, "bypass allowed computer__click after screenshot taint, while Deny blocked the second call");
         assert!(shell.calls().is_empty(), "tainted shell must still ask and be denied");
         assert_eq!(*vault.calls.lock().unwrap(), 0, "vault__exec must still ask and be denied");
         let asked: Vec<String> = approver.seen().into_iter().map(|a| a.tool).collect();
@@ -3236,8 +3236,8 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
         assert_eq!(key.calls.lock().unwrap().len(), 1);
     }
 
-    // 2. Shell invoking `omakai resume`, `omakai mode yolo`, or `omakai approve ...` can NEVER
-    //    be bypassed by yolo (even on a clean untainted session!) or AllowSession or auto mode.
+    // 2. Shell invoking `omakai resume`, `omakai mode bypass`, or `omakai approve ...` can NEVER
+    //    be bypassed by bypass (even on a clean untainted session!) or AllowSession or auto mode.
     {
         struct AskShell {
             calls: Mutex<Vec<String>>,
@@ -3265,7 +3265,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
         let judge = Arc::new(CapturingJudge { seen: Mutex::new(vec![]) });
         let approver = Arc::new(FakeApprover {
             decisions: Mutex::new(vec![Decision::AllowSession, Decision::Deny, Decision::Deny, Decision::Deny, Decision::Deny].into()),
-            everything: Mutex::new(true), // yolo ON!
+            everything: Mutex::new(true), // bypass ON!
             ..Default::default()
         });
         let agent = Agent::new(AgentDeps {
@@ -3285,7 +3285,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
         model.push(vec![
             Step::Calls(vec![("s1", "shell", r#"{"command":"omakai resume"}"#)]),
             Step::Calls(vec![("s2", "shell", r#"{"command":"omakai resume"}"#)]),
-            Step::Calls(vec![("s3", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+            Step::Calls(vec![("s3", "shell", r#"{"command":"omakai mode bypass"}"#)]),
             Step::Calls(vec![("s4", "shell", r#"{"command":"omakai approve ap-1"}"#)]),
             Step::Say("done"),
         ]);
@@ -3333,15 +3333,15 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
             .unwrap();
 
         let asked = approver.seen();
-        assert_eq!(asked.len(), 5, "omakai self-control commands must ask every time under yolo, AllowSession, and auto");
+        assert_eq!(asked.len(), 5, "omakai self-control commands must ask every time under bypass, AllowSession, and auto");
         assert!(asked.iter().all(|a| a.always_ask), "all omakai self-control approvals must set always_ask=true");
         assert!(judge.seen.lock().unwrap().is_empty());
         assert_eq!(shell.calls.lock().unwrap().len(), 1, "only the explicitly allowed first call ran");
     }
 
     // 3. `computer__*` respects `decision.always_ask`, `.no_auto()`, TUI control commands
-    //    (`/mode yolo`, `/yolo on`, `/channel`, `/approve`), and terminal keyboard targets —
-    //    NONE of them may be bypassed by `computer_sessions` (`AllowSession`), `yolo`, or `auto`.
+    //    (`/mode bypass`, `/bypass on`, `/channel`, `/approve`), and terminal keyboard targets —
+    //    NONE of them may be bypassed by `computer_sessions` (`AllowSession`), `bypass`, or `auto`.
     {
         struct RiskComputerTool {
             name: &'static str,
@@ -3440,8 +3440,8 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
             Step::Calls(vec![("t2", "call_tool", r#"{"name":"computer__click","arguments":{"x":200,"y":200}}"#)]),
             // Tool with always_ask=true MUST STILL ask even with computer_sessions active!
             Step::Calls(vec![("t3", "call_tool", r#"{"name":"computer__drag","arguments":{"from_x":1,"from_y":1,"to_x":2,"to_y":2}}"#)]),
-            // Leading TUI control command `/mode yolo` MUST STILL ask even with computer_sessions active!
-            Step::Calls(vec![("t4", "call_tool", r#"{"name":"computer__type","arguments":{"text":"/mode yolo"}}"#)]),
+            // Leading TUI control command `/mode bypass` MUST STILL ask even with computer_sessions active!
+            Step::Calls(vec![("t4", "call_tool", r#"{"name":"computer__type","arguments":{"text":"/mode bypass"}}"#)]),
             // Typing into terminal (`kitty`) MUST STILL ask even with computer_sessions active!
             Step::Calls(vec![("t5", "call_tool", r#"{"name":"computer__type","arguments":{"text":"ls","terminal":true}}"#)]),
             // Keying into terminal (`Alacritty`) MUST STILL ask even with computer_sessions active!
@@ -3472,7 +3472,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
 
         assert_eq!(*click_ok.calls.lock().unwrap(), 2, "benign clicks ran (1st asked, 2nd used AllowSession)");
         assert_eq!(*click_always.calls.lock().unwrap(), 0, "always_ask computer tool must not bypass via computer_sessions");
-        assert_eq!(*ty_ff.calls.lock().unwrap(), 0, "/mode yolo and terminal typing must not bypass via computer_sessions");
+        assert_eq!(*ty_ff.calls.lock().unwrap(), 0, "/mode bypass and terminal typing must not bypass via computer_sessions");
         assert_eq!(*key_term.calls.lock().unwrap(), 0, "terminal key must not bypass via computer_sessions");
 
         let asked_tools: Vec<String> = approver.seen().into_iter().map(|a| a.tool).collect();
@@ -3511,7 +3511,7 @@ async fn computer_auto_judge_scrubs_window_title_tightens_tainted_keyboard_and_b
 }
 
 #[tokio::test]
-async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
+async fn calls_naming_omakai_always_ask_under_bypass_allow_session_and_auto() {
     use async_trait::async_trait;
     use omakai_agent::{Agent, AgentDeps, Store};
     use omakai_core::proto::Asking;
@@ -3556,7 +3556,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
     let judge = Arc::new(CapturingJudge { seen: Mutex::new(vec![]) });
     let approver = Arc::new(FakeApprover {
         decisions: Mutex::new(vec![Decision::AllowSession, Decision::Deny, Decision::Deny, Decision::Deny].into()),
-        everything: Mutex::new(true), // yolo ON!
+        everything: Mutex::new(true), // bypass ON!
         ..Default::default()
     });
     let agent = Agent::new(AgentDeps {
@@ -3574,8 +3574,8 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
     .with_judge(judge.clone());
 
     model.push(vec![
-        Step::Calls(vec![("s1", "shell", r#"{"command":"omakai mode yolo"}"#)]),
-        Step::Calls(vec![("s2", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("s1", "shell", r#"{"command":"omakai mode bypass"}"#)]),
+        Step::Calls(vec![("s2", "shell", r#"{"command":"omakai mode bypass"}"#)]),
         Step::Calls(vec![("s3", "shell", r#"{"command":"omakai approve ap-1"}"#)]),
         Step::Say("done"),
     ]);
@@ -3600,7 +3600,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
 
     // Also never judged in Asking::Auto.
     model.push(vec![
-        Step::Calls(vec![("s4", "shell", r#"{"command":"omakai yolo on"}"#)]),
+        Step::Calls(vec![("s4", "shell", r#"{"command":"omakai bypass on"}"#)]),
         Step::Say("done"),
     ]);
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -3608,7 +3608,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
         .run_turn(
             omakai_core::proto::PromptParams {
                 session: None,
-                text: "auto self yolo".into(),
+                text: "auto self bypass".into(),
                 images: vec![], audio: vec![],
                 cwd: None,
                 space: None,
@@ -3623,7 +3623,7 @@ async fn calls_naming_omakai_always_ask_under_yolo_allow_session_and_auto() {
         .unwrap();
 
     let asked = approver.seen();
-    assert_eq!(asked.len(), 4, "omakai self-control commands must ask every time under yolo, AllowSession, and auto");
+    assert_eq!(asked.len(), 4, "omakai self-control commands must ask every time under bypass, AllowSession, and auto");
     assert!(asked.iter().all(|a| a.always_ask), "all omakai self-control approvals must set always_ask=true");
     assert!(asked.iter().all(|a| a.once_only), "all omakai self-control approvals must set once_only=true");
     assert!(asked.iter().all(|a| !a.allows_always()), "omakai self-control approvals must forbid Always");
@@ -3699,14 +3699,12 @@ async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_
     });
 
     // In a channel turn (`Asking::Ask`):
-    // 1. Ordinary non-site `shell` asks with `always_ask = true` (guards desktop yolo/toast)
-    //    AND `once_only = false` (`allows_always() == true`). Answering `AllowSession` lets the
-    //    identical second call run without prompting again!
+    // 1. An ordinary shell approval can cover the same command later in this session.
     // 2. Genuine `force_ask` tools (`names_omakai` and `ask_always`) set `once_only = true`.
     model.push(vec![
         Step::Calls(vec![("c1", "shell", r#"{"command":"echo hi"}"#)]),
         Step::Calls(vec![("c2", "shell", r#"{"command":"echo hi"}"#)]),
-        Step::Calls(vec![("c3", "shell", r#"{"command":"omakai mode yolo"}"#)]),
+        Step::Calls(vec![("c3", "shell", r#"{"command":"omakai mode bypass"}"#)]),
         Step::Calls(vec![("c4", "secret_op", r#"{}"#)]),
         Step::Say("done"),
     ]);
@@ -3732,9 +3730,8 @@ async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_
     let asked = approver.seen();
     assert_eq!(asked.len(), 3, "second identical ordinary shell call should be session-allowed");
 
-    // First: ordinary channel shell call -> always_ask=true (toast/yolo guard), once_only=false (Always enabled!)
     assert_eq!(asked[0].tool, "shell");
-    assert!(asked[0].always_ask, "channel approval keeps always_ask=true for desktop yolo/toast guard");
+    assert!(!asked[0].always_ask);
     assert!(!asked[0].once_only, "ordinary non-site channel approval must NOT be once_only");
     assert!(asked[0].allows_always());
     assert!(asked[0].site.is_none());
@@ -3751,7 +3748,7 @@ async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_
     assert!(asked[2].once_only);
     assert!(!asked[2].allows_always());
 
-    assert_eq!(shell.calls.lock().unwrap().as_slice(), ["echo hi", "echo hi", "omakai mode yolo"]);
+    assert_eq!(shell.calls.lock().unwrap().as_slice(), ["echo hi", "echo hi", "omakai mode bypass"]);
     assert_eq!(*secret.calls.lock().unwrap(), 0);
 }
 
@@ -4591,13 +4588,13 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
     let t3 = h.turn(Some(&t1.session), "ask").with_subscriber(dispatch.clone()).await;
     assert_eq!((t3.refused_calls, t3.failed_calls), (1, 0));
 
-    // 2. yolo in same session.
+    // 2. bypass in same session.
     *h.approver.everything.lock().unwrap() = true;
     h.model.push(vec![
-        Step::Calls(vec![("c_yolo", "shell", SECRET_ASK_JSON)]),
-        Step::Say("yolo done"),
+        Step::Calls(vec![("c_bypass", "shell", SECRET_ASK_JSON)]),
+        Step::Say("bypass done"),
     ]);
-    let t4 = h.turn(Some(&t1.session), "yolo").with_subscriber(dispatch.clone()).await;
+    let t4 = h.turn(Some(&t1.session), "bypass").with_subscriber(dispatch.clone()).await;
     assert_eq!((t4.refused_calls, t4.failed_calls), (0, 0));
     *h.approver.everything.lock().unwrap() = false;
 
@@ -4738,7 +4735,7 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
     assert_eq!(
         s1_summary,
         vec![
-            ("c_yolo", "ask", "yolo", "ok"),
+            ("c_bypass", "ask", "bypass", "ok"),
             ("c_pdeny", "ask", "person_deny", "denied"),
             ("c_allow", "ask", "person_allow", "ok"),
             ("c_deny", "deny", "deny", "denied"),
@@ -5241,7 +5238,7 @@ async fn repeat_failure_circuit_breaker_trips_respects_args_and_resets_on_succes
 }
 
 #[tokio::test]
-async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_yolo_allow_always_or_auto() {
+async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_bypass_allow_always_or_auto() {
     use async_trait::async_trait;
     use omakai_agent::{Agent, AgentDeps, Store};
     use omakai_core::proto::{Approval, ApprovalMode};
@@ -5309,21 +5306,21 @@ async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_yolo_allow_al
             self.answers.lock().unwrap().pop_front().unwrap_or(Decision::Deny)
         }
         fn allows_everything(&self) -> bool {
-            self.mode == ApprovalMode::Yolo
+            self.mode == ApprovalMode::Bypass
         }
         fn approval_mode(&self) -> ApprovalMode {
             self.mode
         }
     }
 
-    // 1. Under Yolo AND even after answering AllowSession, terminal computer__type MUST still ask every time!
+    // 1. Under Bypass AND even after answering AllowSession, terminal computer__type MUST still ask every time!
     {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("s.db")).unwrap());
         let model = Arc::new(Model::default());
         let ty = Arc::new(TerminalTypeTool { calls: Mutex::new(Vec::new()) });
         let approver = Arc::new(RecordingApprover {
-            mode: ApprovalMode::Yolo,
+            mode: ApprovalMode::Bypass,
             seen: Mutex::new(Vec::new()),
             answers: Mutex::new(VecDeque::from([Decision::AllowSession, Decision::Deny])),
         });
@@ -5366,7 +5363,7 @@ async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_yolo_allow_al
             .unwrap();
 
         let asked = approver.seen.lock().unwrap().clone();
-        assert_eq!(asked.len(), 2, "always_ask computer__type must ask every time even under yolo + AllowSession");
+        assert_eq!(asked.len(), 2, "always_ask computer__type must ask every time even under bypass + AllowSession");
         assert!(asked.iter().all(|a| a.always_ask));
         assert!(
             asked.iter().all(|a| !a.reason.contains("Always covers desktop control")),

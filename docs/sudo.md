@@ -43,7 +43,7 @@ omakai sudo remove    remove the program and the rules (asks for your password)
 
 ## What to know before turning it on
 
-- **It follows yolo.** A root command is asked about like any other shell command: at the desktop, or in the chat for a channel. With `omakai yolo on`, or a channel set to yolo, it runs without asking. If you also set `ask_after_untrusted = false`, text on a web page the model has just read can get a package installed or a service restarted with nobody asked.
+- **It follows bypass.** A root command is asked about like any other shell command: at the desktop, or in the chat for a channel. With `omakai bypass on`, or a channel set to bypass, it runs without asking. If you also set `ask_after_untrusted = false`, text on a web page the model has just read can get a package installed or a service restarted with nobody asked.
 - **The rule is for your user, not for Omakai alone.** Any program running as you can call `omakai-root` and install a package from your configured repositories, update the system or restart a service, without a password. It cannot do anything else as root through it.
 - **A root command cannot be stopped.** Once `pacman` is running as root, `stop` in a chat or Esc in the terminal ends the turn but not the command. It runs for at most `timeout_secs` as far as Omakai waits, then Omakai reports it as still running.
 - `pacman` runs with `--noconfirm`: it does not ask which provider or whether to replace a package, it takes the default.
@@ -77,7 +77,7 @@ What this means:
 
 - **While an update runs, your user is root.** Every program running as you can use `sudo` without a password until the rule is removed, not only the updater.
 - **Any program running as you can start that**, by calling the root program, without Omakai and without being asked. On a machine with the full update allowed, your user account is as good as root. Allow it only where that is acceptable: a laptop only you use, not a shared machine.
-- It follows yolo like the other root commands, never runs from a trigger or a read-only channel, and is asked about with those words: "until it ends this user can run anything as root".
+- It follows bypass like the other root commands, never runs from a trigger or a read-only channel, and is asked about with those words: "until it ends this user can run anything as root".
 - Stopping the turn stops the update like closing its terminal would: packages can be left half updated. Run `omarchy update` in a terminal to finish.
 - The update does not reboot. When it says a reboot is needed, that is yours to do.
 - Running `omakai sudo setup` again without `--full-update` takes the permission away and sets `full_update = false`; so does `omakai sudo remove`.
@@ -107,8 +107,8 @@ all = true
 What this means:
 
 - **Your user is root, always.** Every program running as you can use `sudo` without a password, with or without Omakai. This is the same as writing `NOPASSWD: ALL` for yourself.
-- **It follows yolo.** With yolo on, or a channel set to yolo, a root command runs without asking you. If `ask_after_untrusted` is also off, text on a web page the model has just read can end in a command run as root. Keep one of the two on unless you accept that.
-- It never runs from a trigger or a read-only channel, and `auto` mode never answers for it: you are asked, or yolo decides. The same holds for a command that opens a new window (`omarchy launch ...`) and for one started through `systemd-run` or `uwsm app`, because what runs there could use `sudo` without the word being in the command.
+- **It follows bypass.** With bypass on, or a channel set to bypass, a root command runs without asking you. If `ask_after_untrusted` is also off, text on a web page the model has just read can end in a command run as root. Keep one of the two on unless you accept that.
+- It never runs from a trigger or a read-only channel, and `auto` mode never answers for it: you are asked, or bypass decides. The same holds for a command that opens a new window (`omarchy launch ...`) and for one started through `systemd-run` or `uwsm app`, because what runs there could use `sudo` without the word being in the command.
 - A command started as root cannot be stopped from the chat. Omakai tells the model it may still be running, so it is not started twice.
 - Running `omakai sudo setup` again without `--all` takes the rule away and sets `all = false`; so does `omakai sudo remove`.
 
@@ -128,7 +128,7 @@ With or without `sudo`, however the command is quoted or wrapped:
 
 As root these rules look at every word of the command, not only at the program, so a harmless line that names one (`sudo man mkfs`) is refused too. Run that one yourself.
 
-These rules stop the obvious. They are not a sandbox: a script or a program run as root can do anything, and with yolo on nobody reads it first.
+These rules stop the obvious. They are not a sandbox: a script or a program run as root can do anything, and with bypass on nobody reads it first.
 
 ## Settings
 

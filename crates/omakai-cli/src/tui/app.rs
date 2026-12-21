@@ -38,8 +38,8 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("sessions", "open an earlier session", Runs::Native),
     ("quit", "leave the chat", Runs::Native),
     ("status", "what is running", Runs::Cli),
-    ("mode", "/mode ask, /mode auto, or /mode yolo: choose how approvals work", Runs::Cli),
-    ("yolo", "/yolo on or /yolo off: stop or resume asking for approval", Runs::Cli),
+    ("mode", "/mode ask, /mode auto, or /mode bypass: choose how approvals work", Runs::Cli),
+    ("bypass", "/bypass on or /bypass off: stop or resume asking for approval", Runs::Cli),
     ("keep", "/keep always or /keep smart: keep the model loaded, or let it sleep", Runs::Alias(&["model", "keep"])),
     ("skill", "/skill list, show, enable, disable, install, remove, new, reload", Runs::Cli),
     ("skills", "manage skills; or /skills <subcommand>", Runs::Native),
@@ -52,7 +52,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("spaces", "browse and switch Spaces", Runs::Native),
     ("artifacts", "browse artifacts in the active Space (Ctrl+A toggles pane)", Runs::Native),
     ("artifact", "/artifact list, show, diff, history, open, remove", Runs::Cli),
-    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|yolo|read-only", Runs::Cli),
+    ("channel", "/channel list, enable, disable, remove, approvals <name> ask|auto|bypass|read-only", Runs::Cli),
     ("voice", "/voice <audio-file>: transcribe an audio file and send it", Runs::Native),
     ("site", "/site list, remove <site>: web sites the browser works in without asking", Runs::Cli),
     ("audit", "/audit [session] [--limit N]: recent tool approval decisions", Runs::Cli),
@@ -135,10 +135,10 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("ask", "ask before every state-changing action"),
             ("auto", "let the Keystone decision model decide when to ask"),
-            ("yolo", "stop asking for approval"),
+            ("bypass", "stop asking for approval"),
         ],
     ),
-    ("yolo", &[("on", "stop asking for approval"), ("off", "ask again")]),
+    ("bypass", &[("on", "stop asking for approval"), ("off", "ask again")]),
     ("keep", &[("always", "keep the model loaded"), ("smart", "let it sleep while unused")]),
     ("skill", SKILL_WORDS),
     ("skills", SKILL_WORDS),
@@ -158,7 +158,7 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("enable", "enable <name>"),
             ("disable", "disable <name>"),
             ("remove", "remove <name>: disconnect and delete its key"),
-            ("approvals", "approvals <name> ask, auto, yolo or read-only"),
+            ("approvals", "approvals <name> ask, auto, bypass or read-only"),
         ],
     ),
     ("daemon", &[("status", "is the service running"), ("restart", "restart the service")]),
@@ -291,7 +291,6 @@ pub struct App {
     /// Tokens the conversation holds after the last model call: what was sent and the answer.
     pub context_used: Option<u32>,
     /// The rest of the daemon's status, for the header.
-    pub yolo: bool,
     pub approval_mode: omakai_proto::ApprovalMode,
     pub keep: omakai_proto::KeepMode,
     pub asleep: Option<String>,
@@ -1663,12 +1662,7 @@ impl App {
     fn on_status(&mut self, status: Status) {
         self.state = Some(status.state);
         self.model = status.model;
-        self.yolo = status.yolo;
-        self.approval_mode = if status.approval_mode == omakai_proto::ApprovalMode::Ask && status.yolo {
-            omakai_proto::ApprovalMode::Yolo
-        } else {
-            status.approval_mode
-        };
+        self.approval_mode = status.approval_mode;
         self.keep = status.keep;
         self.asleep = status.asleep;
         if status.artifacts_url.is_some() {
@@ -2011,7 +2005,7 @@ impl App {
         };
         let mut second = vec![
             match self.approval_mode {
-                omakai_proto::ApprovalMode::Yolo => "approvals: yolo, nothing is asked".to_string(),
+                omakai_proto::ApprovalMode::Bypass => "approvals: bypass, protected actions still ask".to_string(),
                 omakai_proto::ApprovalMode::Auto => "approvals: auto (decision model)".to_string(),
                 omakai_proto::ApprovalMode::Ask => "approvals: asks first".to_string(),
             },
@@ -2153,10 +2147,10 @@ impl App {
         };
         // A question about a web site can be answered for good; any other question that
         // is once-only is for this once.
-        let choices = if approval.site.is_some() {
-            "[y]es  [s] always  [n]o"
-        } else if !approval.allows_always() {
+        let choices = if !approval.allows_always() {
             "[y]es (once)  [n]o"
+        } else if approval.site.is_some() || approval.tool.starts_with("computer__") {
+            "[y]es  [s] always  [n]o"
         } else {
             "[y]es  [s]ession  [n]o"
         };
@@ -2250,7 +2244,6 @@ mod tests {
             pending_secrets: vec![],
             busy_sessions: vec![],
             keep: Default::default(),
-            yolo: false,
             approval_mode: Default::default(),
             asleep: None,
             model_problem: None,
@@ -2289,10 +2282,10 @@ mod tests {
         assert_eq!(calls, [Call::Status, Call::Subscribe, Call::Prime { session: None }, Call::SkillsList, Call::McpList]);
         assert_eq!(app.header(), ["Omakai · not connected to the daemon".to_string(), "approvals: asks first · model: sleeps while unused · new session".to_string()]);
         assert_eq!(app.status_line(), format!("no model · disconnected · {HELP}"));
-        app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: Status { yolo: true, ..status(State::Idle) } } });
+        app.on_frame(Frame::Result { id: 1, result: Reply::Status { status: Status { approval_mode: omakai_proto::ApprovalMode::Bypass, ..status(State::Idle) } } });
         assert_eq!(app.status_line(), format!("fast · idle · {HELP}"));
         app.on_frame(Frame::Result { id: 4, result: Reply::Skills { skills: vec![], disabled: vec![] } });
-        assert_eq!(app.header(), ["Omakai · fast · 32k context · local".to_string(), "approvals: yolo, nothing is asked · model: sleeps while unused · 0 skills · new session".to_string()]);
+        assert_eq!(app.header(), ["Omakai · fast · 32k context · local".to_string(), "approvals: bypass, protected actions still ask · model: sleeps while unused · 0 skills · new session".to_string()]);
     }
 
     #[test]
@@ -2724,15 +2717,15 @@ mod tests {
     #[test]
     fn a_slash_command_runs_the_omakai_command_of_that_name() {
         let mut app = App::new(false, None);
-        assert!(type_text(&mut app, "/yolo on").is_empty());
+        assert!(type_text(&mut app, "/bypass on").is_empty());
         assert!(type_text(&mut app, "/keep always").is_empty());
         assert!(type_text(&mut app, "/triggers list").is_empty());
         assert!(type_text(&mut app, "/model use fast").is_empty());
         let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        assert_eq!(app.to_run, [argv(&["yolo", "on"]), argv(&["model", "keep", "always"]), argv(&["trigger", "list"]), argv(&["model", "use", "fast"])]);
-        assert_eq!(app.entries.first(), Some(&Entry::User("/yolo on".into())));
-        app.on_command_output("Yolo is on.\n".into());
-        assert_eq!(app.entries.last(), Some(&Entry::Output("Yolo is on.".into())));
+        assert_eq!(app.to_run, [argv(&["bypass", "on"]), argv(&["model", "keep", "always"]), argv(&["trigger", "list"]), argv(&["model", "use", "fast"])]);
+        assert_eq!(app.entries.first(), Some(&Entry::User("/bypass on".into())));
+        app.on_command_output("Bypass is on.\n".into());
+        assert_eq!(app.entries.last(), Some(&Entry::Output("Bypass is on.".into())));
         // Unknown ones run nothing.
         let before = app.to_run.len();
         type_text(&mut app, "/rm -rf");
@@ -2751,13 +2744,13 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         assert_eq!(app.input, "");
         type_text(&mut app, "first");
-        type_text(&mut app, "/yolo on");
-        type_text(&mut app, "/yolo on");
+        type_text(&mut app, "/bypass on");
+        type_text(&mut app, "/bypass on");
         for c in "half".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
         app.on_key(key(KeyCode::Up));
-        assert_eq!(app.input, "/yolo on");
+        assert_eq!(app.input, "/bypass on");
         // A command brought back opens the menu, and the arrows still walk the history.
         assert!(app.menu().is_some());
         app.on_key(key(KeyCode::Up));
@@ -2765,7 +2758,7 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         assert_eq!(app.input, "first", "the oldest is where it stops");
         app.on_key(key(KeyCode::Down));
-        assert_eq!(app.input, "/yolo on");
+        assert_eq!(app.input, "/bypass on");
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.input, "half");
         app.on_key(key(KeyCode::Down));
@@ -2776,7 +2769,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('!')));
         assert_eq!(app.input, "first!");
         app.on_key(key(KeyCode::Up));
-        assert_eq!(app.input, "/yolo on");
+        assert_eq!(app.input, "/bypass on");
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.input, "first!");
     }
@@ -2814,9 +2807,9 @@ mod tests {
         app.on_key(key(KeyCode::Char('i')));
         assert_eq!(app.menu().unwrap().selected, Some(0));
 
-        app.input = "/yo".into();
+        app.input = "/by".into();
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/yolo ");
+        assert_eq!(app.input, "/bypass ");
         app.input.clear();
         type_text(&mut app, "/help");
         assert!(matches!(app.entries.last(), Some(Entry::Output(text)) if text.contains("/doctor") && text.contains("/keep")));
@@ -2830,12 +2823,12 @@ mod tests {
     #[test]
     fn after_a_command_the_menu_offers_its_words() {
         let mut app = App::new(false, None);
-        app.input = "/yolo ".into();
-        assert_eq!(menu_names(&app), ["/yolo on", "/yolo off"]);
+        app.input = "/bypass ".into();
+        assert_eq!(menu_names(&app), ["/bypass on", "/bypass off"]);
         // Nothing is highlighted yet, so Enter still runs the command alone.
         assert_eq!(app.menu().unwrap().selected, None);
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.to_run, [vec!["yolo".to_string()]]);
+        assert_eq!(app.to_run, [vec!["bypass".to_string()]]);
         app.to_run.clear();
 
         app.input = "/trigger r".into();
@@ -2913,7 +2906,7 @@ mod tests {
                 _ => vec![*name],
             };
             let command = path.iter().fold(&cli, |at, word| at.find_subcommand(word).unwrap_or_else(|| panic!("omakai has no `{}`", path.join(" "))));
-            // `yolo on` and `keep always` are values, not commands of their own.
+            // `bypass on` and `keep always` are values, not commands of their own.
             if command.has_subcommands() {
                 for (word, _) in *words {
                     assert!(command.find_subcommand(word).is_some(), "omakai {} has no `{word}`", path.join(" "));
@@ -3121,6 +3114,17 @@ mod tests {
         let Overlay::Mcp(modal) = &app.overlay else { panic!() };
         assert_eq!(modal.tab, super::super::mcp::McpTab::Configured);
         assert!(modal.footer().contains("omakai mcp login linear"), "{}", modal.footer());
+    }
+
+    #[test]
+    fn protected_keyboard_input_cannot_be_allowed_for_the_session() {
+        let (mut app, id) = running();
+        let approval = Approval { tool: "computer__key".into(), always_ask: true, ..approval("key") };
+        event(&mut app, id, Event::ApprovalRequested { approval });
+        assert_eq!(app.approval_prompt().unwrap().1, "[y]es (once)  [n]o");
+        assert!(app.on_key(key(KeyCode::Char('s'))).is_empty());
+        assert!(app.on_key(key(KeyCode::Char('a'))).is_empty());
+        assert_eq!(app.approvals.len(), 1);
     }
 
     #[test]
@@ -3527,22 +3531,22 @@ mod tests {
             result: Reply::Turn { session: "resumed-s1".into(), text: String::new(), stopped: StopReason::Cancelled, refused_calls: 0, failed_calls: 0 },
         }).is_empty());
 
-        // Queued CLI command (`/yolo off`) waits for on_command_output before starting a prompt queued behind it.
+        // Queued CLI command (`/bypass off`) waits for on_command_output before starting a prompt queued behind it.
         let reqs2 = type_text(&mut app, "second question");
         let turn2_id = reqs2[0].id;
-        assert!(type_text(&mut app, "/yolo off").is_empty());
-        assert!(type_text(&mut app, "after yolo").is_empty());
+        assert!(type_text(&mut app, "/bypass off").is_empty());
+        assert!(type_text(&mut app, "after bypass").is_empty());
         let after_turn = app.on_frame(Frame::Result {
             id: turn2_id,
             result: Reply::Turn { session: "resumed-s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 },
         });
         assert!(after_turn.is_empty(), "must wait for queued CLI command before starting prompt");
-        assert_eq!(app.to_run.pop(), Some(vec!["yolo".into(), "off".into()]));
+        assert_eq!(app.to_run.pop(), Some(vec!["bypass".into(), "off".into()]));
 
         // Once CLI command finishes, the follow-up prompt starts.
-        let resumed = app.on_command_output("Yolo is off.".into());
+        let resumed = app.on_command_output("Bypass is off.".into());
         assert_eq!(resumed.len(), 1);
-        assert!(matches!(resumed[0].call, Call::Prompt(ref p) if p.text == "after yolo"));
+        assert!(matches!(resumed[0].call, Call::Prompt(ref p) if p.text == "after bypass"));
     }
 
     #[test]
@@ -3551,10 +3555,10 @@ mod tests {
         let steer = type_text(&mut app, "one more thing");
         assert!(matches!(steer[0].call, Call::Steer { .. }));
         // A command and a message behind it are queued, so the next turn starts by itself.
-        assert!(type_text(&mut app, "/yolo off").is_empty());
+        assert!(type_text(&mut app, "/bypass off").is_empty());
         assert!(type_text(&mut app, "after the command").is_empty());
         app.on_frame(Frame::Result { id, result: Reply::Turn { session: "s1".into(), text: "ok".into(), stopped: StopReason::Done, refused_calls: 0, failed_calls: 0 } });
-        let next = app.on_command_output("Yolo is off.".into());
+        let next = app.on_command_output("Bypass is off.".into());
         let Call::Prompt(p) = &next[0].call else { panic!("{:?}", next[0].call) };
         assert_eq!(p.text, "after the command");
 
@@ -3609,11 +3613,11 @@ mod tests {
     fn a_command_past_the_queue_limit_stays_in_the_input() {
         let (mut app, _) = running();
         for _ in 0..MAX_QUEUED {
-            assert!(type_text(&mut app, "/yolo off").is_empty());
+            assert!(type_text(&mut app, "/bypass off").is_empty());
             assert_eq!(app.input, "");
         }
-        assert!(type_text(&mut app, "/yolo on").is_empty());
-        assert_eq!(app.input, "/yolo on", "what did not fit is still there to send");
+        assert!(type_text(&mut app, "/bypass on").is_empty());
+        assert_eq!(app.input, "/bypass on", "what did not fit is still there to send");
         assert!(matches!(app.entries.last(), Some(Entry::Notice(m)) if m.contains("too many are waiting")));
         assert_eq!(app.queued_commands.len(), MAX_QUEUED);
     }

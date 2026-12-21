@@ -6,7 +6,7 @@ use omakai_channels::{
     Channel, ChannelError, Host, Inbound, Preview, Runner, split_message, store,
 };
 use omakai_core::CancellationToken;
-use omakai_proto::{Approval, Asking, Decision, Event, PromptParams, Reply, SecretRequest, StopReason};
+use omakai_proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams, Reply, SecretRequest, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -230,7 +230,7 @@ impl Host for Daemon {
         }
         if params.text.contains("change") {
             let once_only = !params.text.contains("session");
-            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: true, once_only, site: params.text.contains("site").then(|| "shop.example".to_string()), channel: None };
+            let approval = Approval { id: "a1".into(), session: session.clone(), tool: "shell".into(), summary: "rm x".into(), reason: "deletes a file".into(), always_ask: once_only, once_only, site: params.text.contains("site").then(|| "shop.example".to_string()), channel: None };
             let _ = events.send(Event::ApprovalRequested { approval }).await;
             self.answered.notified().await;
             let decision = self.answers.lock().unwrap().last().map(|a| a.1).unwrap_or(Decision::Deny);
@@ -387,15 +387,15 @@ impl Setup {
     }
 }
 
-fn start(yolo: bool) -> Setup {
-    start_with(yolo, true)
+fn start(bypass: bool) -> Setup {
+    start_with(bypass, true)
 }
 
-fn start_with(yolo: bool, previews: bool) -> Setup {
-    start_runner(yolo, previews, false)
+fn start_with(bypass: bool, previews: bool) -> Setup {
+    start_runner(bypass, previews, false)
 }
 
-fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
+fn start_runner(bypass: bool, previews: bool, read_only: bool) -> Setup {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
@@ -407,15 +407,13 @@ fn start_runner(yolo: bool, previews: bool, read_only: bool) -> Setup {
         name: "test".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo,
-        auto: false,
+        mode: if bypass { ApprovalMode::Bypass } else { ApprovalMode::Ask },
         read_only,
         previews,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -433,7 +431,7 @@ async fn a_message_is_answered_and_the_conversation_continues() {
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts[0].session, None);
     assert_eq!(prompts[1].session.as_deref(), Some("s1"), "the second message continues the first one's session");
-    assert_eq!(prompts[0].asking, Some(Asking::Ask), "a channel asks; whether yolo skips that is decided per turn by the daemon");
+    assert_eq!(prompts[0].asking, Some(Asking::Ask), "a channel asks; whether bypass skips that is decided per turn by the daemon");
     assert_eq!(prompts[0].unattended, None);
     assert_eq!(*s.daemon.channels.lock().unwrap(), ["test", "test"], "every turn says which channel it is for");
     assert_eq!(s.state(), "connected");
@@ -588,7 +586,7 @@ async fn new_starts_a_fresh_conversation() {
     let prompts = s.daemon.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "/new is not a question for the model");
     assert_eq!(prompts[1].session, None);
-    assert_eq!(prompts[1].asking, Some(Asking::Never), "set to yolo, nothing is asked");
+    assert_eq!(prompts[1].asking, Some(Asking::Never), "set to bypass, nothing is asked");
 }
 
 #[tokio::test]
@@ -891,7 +889,7 @@ fn channel_files_round_trip_and_the_key_is_private() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].0, "whatsapp");
     let loaded = all[0].1.as_ref().unwrap();
-    assert_eq!((loaded.approvals.as_str(), loaded.enabled, loaded.yolo()), ("ask", true, false), "a channel asks by default");
+    assert_eq!((loaded.approvals.as_str(), loaded.enabled, loaded.mode()), ("ask", true, ApprovalMode::Ask), "a channel asks by default");
     assert_eq!(store::read_key(dir.path(), "whatsapp").unwrap(), "secret-key");
     let mode = std::fs::metadata(store::key_path(dir.path(), "whatsapp")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -994,15 +992,13 @@ async fn failed_approval_prompt_send_does_not_auto_deny_desktop_approval() {
         name: "test".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo: false,
-        auto: false,
+        mode: ApprovalMode::Ask,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -1063,15 +1059,13 @@ async fn stale_yes_during_prompt_send_is_ignored_while_queued_stop_cancels() {
         name: "test".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo: false,
-        auto: false,
+        mode: ApprovalMode::Ask,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -1124,15 +1118,13 @@ async fn read_only_channel_denies_all_approvals_automatically() {
         name: "ro".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo: false,
-        auto: false,
+        mode: ApprovalMode::Ask,
         read_only: true,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -1250,15 +1242,13 @@ async fn stale_or_orphan_inline_approval_callback_never_approves_another_prompt(
         name: "tg".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo: false,
-        auto: false,
+        mode: ApprovalMode::Ask,
         read_only: false,
         previews: true,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -1301,15 +1291,13 @@ async fn a_question_about_a_site_says_what_each_answer_covers() {
         name: "wa".into(),
         channel: chat.clone(),
         host: daemon.clone(),
-        yolo: false,
-        auto: false,
+        mode: ApprovalMode::Ask,
         read_only: false,
         previews: false,
         session_file: dir.path().join("s"),
         new_session_after: Duration::from_secs(3600),
         live: Arc::new(Mutex::new(Live::default())),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: None,
     };
     tokio::spawn(runner.run(stop.clone()));
@@ -1803,15 +1791,13 @@ impl Typing {
             name: "test".into(),
             channel: chat.clone(),
             host: daemon.clone(),
-            yolo: false,
-            auto: false,
+            mode: ApprovalMode::Ask,
             read_only: false,
             previews: false,
             session_file: dir.path().join("s"),
             new_session_after: Duration::from_secs(3600),
             live: Arc::new(Mutex::new(Live::default())),
             max_backoff: Duration::from_millis(20),
-            live_mode: None,
             on_mode: None,
         };
         tokio::spawn(runner.run(stop.clone()));
@@ -2186,7 +2172,7 @@ impl Channel for Wide {
 }
 
 /// A runner in the given mode whose `/mode` saves are recorded instead of written to a file.
-fn start_in_mode(yolo: bool, auto: bool, read_only: bool) -> (Setup, Arc<AtomicUsize>) {
+fn start_in_mode(mode: ApprovalMode, read_only: bool) -> (Setup, Arc<AtomicUsize>) {
     let (write, inbox) = mpsc::unbounded_channel();
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let chat = Arc::new(Chat { inbox: tokio::sync::Mutex::new(inbox), sent: sent_tx, polls: Mutex::new(0), buttons: Default::default() });
@@ -2200,15 +2186,13 @@ fn start_in_mode(yolo: bool, auto: bool, read_only: bool) -> (Setup, Arc<AtomicU
         name: "test".into(),
         channel: Arc::new(Wide(chat.clone())),
         host: daemon.clone(),
-        yolo,
-        auto,
+        mode,
         read_only,
         previews: false,
         session_file: dir.path().join("state/test.session"),
         new_session_after: Duration::from_secs(3600),
         live: live.clone(),
         max_backoff: Duration::from_millis(20),
-        live_mode: None,
         on_mode: Some(Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -2227,8 +2211,8 @@ async fn asking_of_next_turn(s: &mut Setup, text: &str) -> Option<Asking> {
 
 #[tokio::test]
 async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
-    // From ask: can switch to auto, yolo, and back to ask (case-insensitive).
-    let (mut s, saved) = start_in_mode(false, false, false);
+    // From ask: can switch to auto, bypass, and back to ask (case-insensitive).
+    let (mut s, saved) = start_in_mode(ApprovalMode::Ask, false);
     s.say("/mode");
     let shown = s.next().await;
     assert!(shown.contains("Mode: ask") && shown.contains("/mode ask"), "{shown}");
@@ -2237,8 +2221,8 @@ async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
     assert_eq!(saved.load(Ordering::SeqCst), 1);
     assert_eq!(asking_of_next_turn(&mut s, "hello").await, Some(Asking::Auto));
 
-    s.say("/MODE YOLO");
-    assert!(s.next().await.contains("Mode set to yolo"));
+    s.say("/MODE BYPASS");
+    assert!(s.next().await.contains("Mode set to bypass"));
     assert_eq!(saved.load(Ordering::SeqCst), 2);
     assert_eq!(asking_of_next_turn(&mut s, "again").await, Some(Asking::Never));
 
@@ -2262,10 +2246,10 @@ async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
     s.stop.cancel();
 
     // Read-only: nothing moves it, not even `ask`, which would let changes be approved.
-    let (mut s, saved) = start_in_mode(false, false, true);
+    let (mut s, saved) = start_in_mode(ApprovalMode::Ask, true);
     s.say("/mode");
     assert!(s.next().await.contains("Mode: read-only"));
-    for text in ["/mode ask", "/mode auto", "/mode yolo"] {
+    for text in ["/mode ask", "/mode auto", "/mode bypass"] {
         s.say(text);
         let reply = s.next().await;
         assert!(reply.contains("read-only") && reply.contains("omakai channel approvals test"), "{text}: {reply}");
@@ -2277,8 +2261,8 @@ async fn mode_command_switches_writable_channels_and_never_leaves_read_only() {
 
 #[tokio::test]
 async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_way() {
-    // A yolo channel whose daemon would take any message into the running turn.
-    let (mut s, saved) = start_in_mode(true, false, false);
+    // A bypass channel whose daemon would take any message into the running turn.
+    let (mut s, saved) = start_in_mode(ApprovalMode::Bypass, false);
     *s.daemon.accept_steers.lock().unwrap() = true;
     s.say("browse first");
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2306,12 +2290,57 @@ async fn mode_sent_while_a_turn_runs_waits_its_turn_and_the_next_turn_asks_that_
 }
 
 #[tokio::test]
+async fn web_mode_rotates_the_session_without_restarting_the_runner() {
+    use omakai_channels::{Manager, store::ChannelFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("channels");
+    let state = dir.path().join("state");
+    let (base_url, _) = fake_service(|_| r#"{"next_offset":1,"entry":[]}"#.into()).await;
+    let file = ChannelFile { kind: "whatsapp".into(), base_url, ..ChannelFile::default() };
+    store::save(&config, "wa", &file).unwrap();
+    store::save_key(&config, "wa", "the-key").unwrap();
+    let host = Arc::new(Daemon::default());
+    let manager = Manager::in_dirs(host.clone(), config.clone(), state.clone());
+    manager.reload();
+    let old = manager.web_session("wa").unwrap();
+    old.remember("old").unwrap();
+    manager.set_channel_approvals("wa", ApprovalMode::Auto).unwrap();
+    manager.reload();
+    old.remember("late").unwrap();
+    let fresh = manager.web_session("wa").unwrap();
+    assert!(fresh.id.is_none());
+    assert_eq!(fresh.asking, Asking::Auto);
+    assert!(host.revoked_artifact_links.lock().unwrap().is_empty());
+    fresh.remember("fresh").unwrap();
+    manager.forget_session("wa").unwrap();
+    fresh.remember("late").unwrap();
+    assert_eq!(*host.forgotten_sessions.lock().unwrap(), ["old", "fresh"]);
+    assert!(!state.join("wa.session").exists());
+
+    // Session removal failures must not leave bypass enabled.
+    std::fs::create_dir(state.join("wa.session")).unwrap();
+    assert!(manager.forget_session("wa").is_err());
+    assert!(manager.set_channel_approvals("wa", ApprovalMode::Bypass).is_err());
+    std::fs::remove_dir(state.join("wa.session")).unwrap();
+    assert_eq!(store::load(&config.join("wa.toml")).unwrap().approvals, "auto");
+    let before_restart = manager.web_session("wa").unwrap();
+    assert_eq!(before_restart.asking, Asking::Auto);
+    store::save_key(&config, "wa", "replacement").unwrap();
+    manager.reload();
+    manager.web_session("wa").unwrap().remember("replacement-session").unwrap();
+    before_restart.remember("late").unwrap();
+    assert_eq!(manager.web_session("wa").unwrap().id.as_deref(), Some("replacement-session"));
+    manager.stop();
+}
+
+#[tokio::test]
 async fn mode_changes_from_chat_are_written_to_the_channel_file_except_read_only() {
     use omakai_channels::Manager;
     use omakai_channels::store::ChannelFile;
 
     // One channel per starting mode; each receives the same five messages ending on `/mode auto`.
-    for (start, end) in [("ask", "auto"), ("auto", "auto"), ("yolo", "auto"), ("read_only", "read_only")] {
+    for (start, end) in [("ask", "auto"), ("auto", "auto"), ("bypass", "auto"), ("read_only", "read_only")] {
         let polls = Arc::new(AtomicUsize::new(0));
         let poll_c = polls.clone();
         let sends = Arc::new(AtomicUsize::new(0));
@@ -2321,7 +2350,7 @@ async fn mode_changes_from_chat_are_written_to_the_channel_file_except_read_only
                 if poll_c.fetch_add(1, Ordering::SeqCst) > 0 {
                     return (200, r#"{"next_offset":1,"entry":[]}"#.into());
                 }
-                let messages: Vec<String> = ["/mode yolo", "/mode auto", "/mode ask", "/mode yolo", "/mode auto"]
+                let messages: Vec<String> = ["/mode bypass", "/mode auto", "/mode ask", "/mode bypass", "/mode auto"]
                     .iter()
                     .enumerate()
                     .map(|(i, text)| {

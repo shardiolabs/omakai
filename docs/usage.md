@@ -8,7 +8,7 @@
 
 ## Slash commands
 
-A line that starts with `/` is a command, in the chat and in the widget. Every `omakai` command works this way: `/yolo on` runs `omakai yolo on` and shows what it printed. In the chat, typing `/` opens a list of the commands that fit, each with what it does, and after a command the words that may follow it. `↑` and `↓` choose, `Tab` fills in the highlighted one, and `Enter` runs it, or fills it in when it takes more words. `/help` lists them all.
+A line that starts with `/` is a command, in the chat and in the widget. Every `omakai` command works this way: `/bypass on` runs `omakai bypass on` and shows what it printed. In the chat, typing `/` opens a list of the commands that fit, each with what it does, and after a command the words that may follow it. `↑` and `↓` choose, `Tab` fills in the highlighted one, and `Enter` runs it, or fills it in when it takes more words. `/help` lists them all.
 
 With no list open, `↑` brings back what you sent before, newest first, and `↓` goes forward again, ending at what you were typing. A conversation opened again starts with its own prompts.
 
@@ -22,16 +22,18 @@ With no list open, `↑` brings back what you sent before, newest first, and `�
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/audit` | recent tool approval decisions (`/audit [session] [--limit N]`) |
 | `/status` | what is running |
-| `/mode ask` / `auto` / `yolo` | choose how changes are approved; see [auto mode](#auto-mode) |
-| `/yolo on` / `/yolo off` | stop or resume asking for approval |
+| `/mode ask` / `auto` / `bypass` | choose how changes are approved; see [auto mode](#auto-mode) |
+| `/bypass on` / `/bypass off` | stop or resume asking for approval |
 | `/keep always` / `/keep smart` | keep the model loaded, or let it sleep |
 | `/skills` | browse and toggle skills in the chat, or list in the widget (`/skills` or `/skill` with `list`, `show`, `enable`, `disable`, `install`, `remove`, `new`, `reload`) |
 | `/spaces` / `/space <name>` | switch, create, or detach the active Space (`/space off`; `/space list`, `new`, `show`, `instructions`, `remove`) |
 | `/artifacts` | browse artifacts in the active Space and open them in the preview panel (`/artifact list`, `show`, `history`, `diff`, `open`, `remove`) |
 | `/triggers` / `/schedule` | a window with the triggers in the chat, to pause, run or remove one; the list in the widget (`/trigger run <name>`, `log`, `show`, `enable`, `disable`, `remove`) |
 | `/mcp` / `/connectors` | MCP servers: a window to manage them in the chat, the list in the widget (`/mcp list`, `/mcp catalog`, `/mcp add --preset <id>`, `/mcp secret list <name>`, `/mcp secret clear <name> <key>`; storing a secret needs a terminal: `omakai mcp secret set <name> <key>`) |
-| `/vault` | open the credential vault overlay (`/vault add [name]`, `list`, `check`, `remove`) |
-| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|auto\|yolo\|read-only`) |
+| `/vault` | open the credential vault in chat (`/vault add [name]`, `list`, `check`, `remove`). Use `/vault list` in the widget to list entries |
+| `/site list` | list allowed sites. Use `/site remove <site>` to revoke access |
+| `/sudo status` | show which root commands are enabled (widget only) |
+| `/channel list` | chats that reach Omakai (`/channel enable`, `disable`, `remove`, `approvals <name> ask\|auto\|bypass\|read-only`) |
 | `/voice <file>` | transcribe an audio file with `superwhisper` and send it (dropping or pasting an audio file path works too) |
 | `/doctor` | check the setup |
 | `/stop` | emergency stop: pause desktop control and cancel running turns |
@@ -49,17 +51,17 @@ When you ask Omakai about itself in plain language (status, models, MCP connecto
 
 - **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `capyctl__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
 - **Changing** asks first: `model__keep`, `model__use` (the switch runs after the answer; see [Models](models.md#ask-omakai-to-do-it)), `recipe__add`, `recipe__create`, `site__remove`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
-- **Asked every time, even with yolo on:** `trigger__add`, `trigger__run`, `skill__write` (a new skill or a replacement), removing a skill, a trigger or an MCP server, and `channel__send_image` and `channel__send_file`.
+- **Asked every time, even with bypass on:** `trigger__add`, `trigger__run`, `skill__write` (a new skill or a replacement), removing a skill, a trigger or an MCP server, and `channel__send_image` and `channel__send_file`.
 
 The question shows everything the call will do. For a trigger that is its schedule, its action, its whole `when` command, its condition, the commands it may run unattended, its Space, the channel it sends to, its description, its time limit, and whether it replaces a trigger you already have. A trigger whose `when` or `command` the shell rules refuse (anything as root, for example) is not added. For a skill it is the name, the whole description and the body; a body longer than 1,500 characters is cut there, the question says how many characters are not shown, and that skill is marked as not read in full (see [skills](skills.md#teach-it-something)). For a file or an image it is the full path of the file that will be uploaded and the chat it goes to.
 
 A file is sent only under its real path. A path that is a link, or goes through a linked folder, is refused, and the refusal names the real path to ask for instead: a link could be pointed at another file while you decide. What is uploaded is the file that was checked when you answered.
 
-`omakai__status` reports how approvals are set (`ask`, `auto` or `yolo`).
+`omakai__status` reports how approvals are set (`ask`, `auto` or `bypass`).
 
 Some files are never sent to a chat: anything in Omakai's own config and state directories, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, keyrings, browser profiles, a key file named in the configuration, and any file named `.env` or ending in `.pem` or `.key`. Send those yourself if you mean to.
 
-None of the changing tools runs from a trigger or from a read-only channel. Actions that stop the answering model or change what is asked (`omakai model use`, `omakai daemon restart`, `omakai yolo`, `omakai channel add/approvals`, `omakai mcp add/login/secret`) stay yours to run.
+None of the changing tools runs from a trigger or from a read-only channel. Actions that stop the answering model or change what is asked (`omakai model use`, `omakai daemon restart`, `omakai bypass`, `omakai channel add/approvals`, `omakai mcp add/login/secret`) stay yours to run.
 
 ## Approvals
 
@@ -73,9 +75,9 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup (Allow, Always, or Deny), in the chat (`y`, `s` or `a` for Always / rest of the session, `n`), from the notification, or with `omakai approve <id>` (`--always` or `--session` to allow for the session or remember a site, `--deny` to refuse). An unanswered request at the desktop counts as a no after two minutes. One asked in a [channel](channels.md) (WhatsApp, Telegram) waits until you answer it or send `stop`. Both waits are set under `[approvals]` in [`config.toml`](configuration.md).
 
-Some requests always ask, even with yolo on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai yolo`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
+Some requests always ask, even with bypass on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai bypass`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
-After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if yolo or session-allow is on, and `s` applies once only. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off. Built-in desktop control (`computer__*`) has its own streamlined approval rules (`ask`, `auto`, `yolo`, and session-scoped `Allow always`), described in [Computer use](computer-use.md#approvals-and-safety).
+After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if bypass or session-allow is on, and single-use questions have no Always option. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off. Built-in desktop control (`computer__*`) has its own streamlined approval rules (`ask`, `auto`, `bypass`, and session-scoped `Allow always`), described in [Computer use](computer-use.md#approvals-and-safety).
 
 A question about a web page names its site. There, `s` means always: Omakai works on that site without asking, in this and every later conversation, until you take it back. [Allowing a site](browser.md#allowing-a-site) says what that covers and what still asks.
 
@@ -86,30 +88,30 @@ omakai audit                # recent tool approval decisions (argument hashes on
 omakai audit <id> --json    # decisions for one session, one JSON object per line
 ```
 
-Every tool decision is recorded locally in Omakai's SQLite `tool_audit` table with the tool name, risk level, who authorized or refused it (`read_only`, `person_allow`, `person_allow_session`, `person_deny`, `yolo`, `auto_judge_allow` with probability, `site_grant`, `session_allow`, `computer_session`, `unattended_allow`, `unattended_refuse`, `read_only_channel`, `deny`, `cancelled`), taint state, outcome, duration, and a SHA-256 hash of the serialized arguments. Raw command bodies, typed text, and secret values are never written to `tool_audit` or daemon approval logs.
+Every tool decision is recorded locally in Omakai's SQLite `tool_audit` table with the tool name, risk level, who authorized or refused it (`read_only`, `person_allow`, `person_allow_session`, `person_deny`, `bypass`, `auto_judge_allow` with probability, `site_grant`, `session_allow`, `computer_session`, `unattended_allow`, `unattended_refuse`, `read_only_channel`, `deny`, `cancelled`), taint state, outcome, duration, and a SHA-256 hash of the serialized arguments. Raw command bodies, typed text, and secret values are never written to `tool_audit` or daemon approval logs.
 
 Commands that need `sudo` open in a terminal window, where you type the password yourself. You can let Omakai install packages, update the system and restart services as root by itself: see [Commands as root](sudo.md).
 
 A request that comes in over a channel is asked about in that chat: reply `yes` or `no` there.
 
-## Yolo
+## Bypass
 
 ```
-omakai yolo on     # allow everything that would ask
-omakai yolo off    # ask again
-omakai yolo        # show which
+omakai bypass on     # skip ordinary approval prompts
+omakai bypass off    # ask again
+omakai bypass        # show which
 ```
 
-The same choice is in the widget's Settings. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
+Choose **Bypass** in the widget's Settings or run `omakai mode bypass`. Actions marked `always_ask` still need your approval. Only a question that names an eligible website can grant lasting access. What Omakai refuses outright stays refused. Once an MCP or browser tool has returned output in a session, changes ask again for the rest of that session unless `ask_after_untrusted = false` is set under `[approvals]`. The setting survives restarts.
 
-Yolo covers the [channels](channels.md) too: while it is on, a request from a chat is not asked about either. A channel set to `read-only` still refuses every change. Each channel also has its own mode: `omakai channel approvals <name> yolo` (skip asking in that chat only), `ask` (ask, unless yolo is on), or `read-only` (refuse all changes).
+A [channel](channels.md) set to `ask` follows the desktop's approval mode. To skip ordinary prompts in just one chat, leave the desktop in `ask` and run `omakai channel approvals <name> bypass`. A channel set to `auto` uses its decision model. A `read-only` channel still refuses every change.
 
 ## Auto mode
 
 ```
 omakai mode auto   # let a decision model answer plain steps
 omakai mode ask    # ask about every change (the default)
-omakai mode yolo   # the same as: omakai yolo on
+omakai mode bypass   # the same as: omakai bypass on
 omakai mode        # show which
 ```
 
@@ -117,7 +119,7 @@ Between asking about everything and asking about nothing. In auto mode a second,
 
 You are always asked yourself, never the decision model, about:
 
-- anything that always asks even with yolo on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, an MCP tool set to `always_ask`
+- anything that always asks even with bypass on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, an MCP tool set to `always_ask`
 - every change once the conversation has read a web page or MCP output
 - anything run as root
 - a change to Omakai itself made through its own tools (a trigger, a skill, an MCP server, an allowed site, the model's sleep setting), sending a file or picture to a chat, and filling a saved login into a page
@@ -125,7 +127,7 @@ You are always asked yourself, never the decision model, about:
 
 What Omakai refuses outright stays refused. Triggers and read-only channels never use the decision model. You can give it rules of your own: see [a skill as the rules for auto mode](skills.md#a-skill-as-the-rules-for-auto-mode).
 
-The widget's Settings list the three modes; pick one. On a writable [channel](channels.md), you can also switch modes with `/mode ask`, `/mode auto`, or `/mode yolo` in the chat or from the live browser view; a `read-only` channel can only be changed on the computer with `omakai channel approvals <name> <mode>`.
+The widget's Settings list the three modes; pick one. On a writable [channel](channels.md), you can also switch modes with `/mode ask`, `/mode auto`, or `/mode bypass` in the chat or from the live browser view; a `read-only` channel can only be changed on the computer with `omakai channel approvals <name> <mode>`.
 
 ## Desktop control, overlay, and voice
 

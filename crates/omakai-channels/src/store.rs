@@ -13,9 +13,9 @@ pub const KINDS: [&str; 2] = ["whatsapp", "telegram"];
 pub struct ChannelFile {
     pub kind: String,
     pub enabled: bool,
-    /// `ask`: anything that changes the system is asked about in the chat, whatever the
-    /// desktop's yolo setting. `auto`: the configured decision model decides when to ask.
-    /// `yolo`: nothing is asked for messages from this channel.
+    /// `ask`: ask in chat unless the desktop mode answers.
+    /// `auto`: the configured decision model decides when to ask.
+    /// `bypass`: skip ordinary prompts for this channel.
     /// `read_only`: every state-changing tool call is denied automatically.
     pub approvals: String,
     /// Telegram: numeric chat/user ID allowed to talk to this computer. Ignored for WhatsApp.
@@ -47,12 +47,8 @@ impl Default for ChannelFile {
 }
 
 impl ChannelFile {
-    pub fn yolo(&self) -> bool {
-        self.approvals == "yolo"
-    }
-
-    pub fn auto(&self) -> bool {
-        self.approvals == "auto"
+    pub fn mode(&self) -> omakai_proto::ApprovalMode {
+        omakai_proto::ApprovalMode::parse(&self.approvals).unwrap_or_default()
     }
 
     pub fn read_only(&self) -> bool {
@@ -81,8 +77,8 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if !KINDS.contains(&file.kind.as_str()) {
         bail!("Unknown channel kind `{}`. Known: {}.", file.kind, KINDS.join(", "));
     }
-    if !["ask", "auto", "yolo", "read_only"].contains(&file.approvals.as_str()) {
-        bail!("`approvals` is `ask`, `auto`, `yolo`, or `read_only`, not `{}`.", file.approvals);
+    if !["ask", "auto", "bypass", "read_only"].contains(&file.approvals.as_str()) {
+        bail!("`approvals` is `ask`, `auto`, `bypass`, or `read_only`, not `{}`.", file.approvals);
     }
     if file.kind == "telegram" && !file.chat_id.is_some_and(|id| id > 0) {
         bail!("A Telegram channel requires a positive `--chat-id <ID>` (your numeric Telegram user ID for a private chat) so nobody else can control this computer.");

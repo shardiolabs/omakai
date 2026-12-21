@@ -237,7 +237,7 @@ async fn a_model_that_asks_to_be_replaced_is_replaced_after_its_answer_and_the_w
     let mut client = Client::connect(&socket).await;
     assert_eq!(client.model().await.as_deref(), Some("current"));
     // `model__use` asks like any change; nobody is here to answer, so the desktop allows all.
-    client.call(Call::Yolo { on: true }).await;
+    client.call(Call::Mode { mode: omakai_proto::ApprovalMode::Bypass }).await;
 
     // 1. The switch runs after the answer, and one more turn in the same session goes on.
     let session = client.turn(None, "please switch to target and then summarize").await;

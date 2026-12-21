@@ -226,18 +226,18 @@ async fn channel_web_mode_switch_is_channel_scoped_and_keeps_live_session_and_tu
     // 4b. Even an explicit `Call::Reload` (`start_channels` / `Manager::reload`) after a writable
     //     mode change on disk updates in-place without restarting the runner or killing `/s/<token>`.
     let mut edited = store::load(&ch_dir.join("phone.toml")).unwrap();
-    edited.approvals = "yolo".into();
+    edited.approvals = "bypass".into();
     store::save(&ch_dir, "phone", &edited).unwrap();
     built.daemon.start_channels();
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(built.daemon.web_approval_mode("phone", true), "yolo");
+    assert_eq!(built.daemon.web_approval_mode("phone", true), "bypass");
     assert_eq!(built.hub.approval_mode(), ApprovalMode::Ask);
     assert!(!turn_cancel.is_cancelled());
     assert_eq!(http_req(live_addr, "GET", &live_path, None).await.status, 200);
 
     // 5. Read-only channel rejects mode switches BEFORE mutating disk or global Hub, even if
     //    `may_control` were somehow stale/true.
-    let ro_err = built.daemon.set_web_approval_mode(Some("readonly"), true, "yolo").unwrap_err();
+    let ro_err = built.daemon.set_web_approval_mode(Some("readonly"), true, "bypass").unwrap_err();
     assert!(ro_err.contains("read-only"), "{ro_err}");
     assert_eq!(store::load(&ch_dir.join("readonly.toml")).unwrap().approvals, "read_only");
     assert_eq!(built.daemon.web_approval_mode("readonly", true), "read-only");
@@ -247,7 +247,7 @@ async fn channel_web_mode_switch_is_channel_scoped_and_keeps_live_session_and_tu
     //    the channel's own mode.
     assert_eq!(built.daemon.set_web_approval_mode(None, true, "auto").unwrap(), ApprovalMode::Auto);
     assert_eq!(built.hub.approval_mode(), ApprovalMode::Auto);
-    assert_eq!(built.daemon.web_approval_mode("phone", true), "yolo");
+    assert_eq!(built.daemon.web_approval_mode("phone", true), "bypass");
 
     built.browser.shutdown().await;
     built.daemon.channels().unwrap().stop();

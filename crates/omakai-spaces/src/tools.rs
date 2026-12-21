@@ -230,7 +230,7 @@ impl Tool for SpaceCreateTool {
         let exists = self.spaces.space_info(name).ok().flatten().is_some();
         match args.get("instructions").and_then(Value::as_str) {
             // The instructions go into every later turn bound to this Space, so the
-            // person is shown the text and asked every time, yolo or not.
+            // person is shown the text and asked every time, bypass or not.
             Some(inst) => {
                 let replaces = if self.spaces.instructions(name).trim().is_empty() {
                     ""

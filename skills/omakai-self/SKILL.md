@@ -78,10 +78,10 @@ You ask before anything that changes the system. The user can switch the runtime
 
 - Ask before changes: `shell: omakai mode ask`
 - Decision model decides: `shell: omakai mode auto`
-- Stop asking (yolo): `shell: omakai mode yolo`
+- Stop asking (bypass): `shell: omakai mode bypass`
 - Check current mode: `shell: omakai mode` or `call_tool: {"name": "omakai__status", "arguments": {}}`
 
-Switching approval mode always asks the user to approve the command and updates runtime state only; never edit `config.toml` for a mode switch. Reads run without asking; changes ask once; dangerous commands (`sudo`, system updates, resets, reboot) are refused — give the user the command to run instead. If denied, stop and ask what they want. Never switch to `auto` or `yolo` unless the user asks.
+Switching approval mode always asks the user to approve the command and updates runtime state only; never edit `config.toml` for a mode switch. Reads run without asking; changes ask once; dangerous commands (`sudo`, system updates, resets, reboot) are refused — give the user the command to run instead. If denied, stop and ask what they want. Never switch to `auto` or `bypass` unless the user asks.
 
 ## Triggers and skills
 

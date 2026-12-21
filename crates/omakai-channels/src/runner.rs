@@ -6,8 +6,8 @@ use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuIte
 use omakai_core::CancellationToken;
 use omakai_proto::{Approval, ApprovalMode, Asking, AudioInput, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
@@ -18,18 +18,60 @@ pub struct Live {
     pub state: String,
     pub detail: Option<String>,
     pub messages: u64,
+    pub(crate) mode_override: Option<ApprovalMode>,
+    // A web command can start a new conversation while a chat or web turn is still running.
+    pub(crate) generation: u64,
 }
 
-/// Callback that persists a channel's updated approval mode (`ask`, `auto`, or `yolo`).
+impl Live {
+    pub(crate) fn asking(&self, read_only: bool, initial: ApprovalMode) -> Asking {
+        if read_only {
+            return Asking::ReadOnly;
+        }
+        match self.mode_override.unwrap_or(initial) {
+            ApprovalMode::Ask => Asking::Ask,
+            ApprovalMode::Auto => Asking::Auto,
+            ApprovalMode::Bypass => Asking::Never,
+        }
+    }
+
+    pub(crate) fn forget_session(&mut self, path: &Path, host: &dyn Host) -> std::io::Result<()> {
+        let id = match std::fs::read_to_string(path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        self.generation += 1;
+        if !id.trim().is_empty() {
+            host.session_ended(id.trim());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember(&self, path: &Path, generation: u64, session: &str) -> std::io::Result<()> {
+        if self.generation == generation {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, session)?;
+        }
+        Ok(())
+    }
+}
+
+/// Callback that persists a channel's updated approval mode (`ask`, `auto`, or `bypass`).
 pub type OnModeFn = Arc<dyn Fn(ApprovalMode) -> Result<(), String> + Send + Sync>;
 
 pub struct Runner {
     pub name: String,
     pub channel: Arc<dyn Channel>,
     pub host: Arc<dyn Host>,
-    pub yolo: bool,
-    /// When true, the configured decision model decides whether `Ask` tool calls run automatically.
-    pub auto: bool,
+    pub mode: ApprovalMode,
     /// When true, every state-changing approval is denied automatically without prompting.
     pub read_only: bool,
     /// Send a picture of the page while the agent works in the browser.
@@ -40,10 +82,7 @@ pub struct Runner {
     pub live: Arc<Mutex<Live>>,
     /// Longest wait between attempts while the service cannot be reached.
     pub max_backoff: Duration,
-    /// Shared live approval mode handle owned by `Manager`, so `/mode` in chat and `/s/<token>`
-    /// web mode switches stay in sync in-place without restarting the runner.
-    pub live_mode: Option<Arc<RwLock<ApprovalMode>>>,
-    /// Writes the updated approval mode (`ask`, `auto`, or `yolo`) to the channel's file when
+    /// Writes the updated approval mode (`ask`, `auto`, or `bypass`) to the channel's file when
     /// `/mode <mode>` is sent in a writable chat. Read-only channels are never changed here.
     pub on_mode: Option<OnModeFn>,
 }
@@ -81,9 +120,6 @@ struct Conversation {
     live_link_sent: bool,
     /// Whether this conversation's chat was sent a link to the live desktop (`/d/<token>`).
     desktop_link_sent: bool,
-    /// Approval mode set via `/mode ask|auto|yolo` in this chat, overriding what the
-    /// channel's file held when the loop started.
-    mode_override: Option<ApprovalMode>,
     /// What was sent after `stop`, while the stopped turn was still ending. It runs once
     /// the turn is gone: a stop clears what waited before it, not what was said after it.
     after_stop: VecDeque<QueuedItem>,
@@ -97,6 +133,7 @@ enum Note {
 }
 
 struct Turn {
+    generation: u64,
     cancel: CancellationToken,
     /// Session id of this turn once `Event::Session` arrives (used for live steering).
     session: Option<String>,
@@ -283,29 +320,13 @@ impl Runner {
         Ok(())
     }
 
-    /// How this channel asks now: from the live shared handle (when managed), `/mode` in
-    /// chat, or as its file said at start. Every turn start reads it here, so one started
-    /// from the queue or after a `/s/<token>` or `/d/<token>` switch asks the same way.
-    fn mode(&self, conv: &Conversation) -> ApprovalMode {
-        if let Some(live) = &self.live_mode {
-            *live.read().unwrap_or_else(|p| p.into_inner())
-        } else if let Some(m) = conv.mode_override {
-            m
-        } else if self.yolo {
-            ApprovalMode::Yolo
-        } else if self.auto {
-            ApprovalMode::Auto
-        } else {
-            ApprovalMode::Ask
-        }
-    }
-
-    /// Answer `/mode [ask|auto|yolo]` sent in the chat. Writable channels can switch freely
-    /// between `ask`, `auto`, and `yolo` (persisted to the channel's file and starting a new
+    /// Answer `/mode [ask|auto|bypass]` sent in the chat. Writable channels can switch freely
+    /// between `ask`, `auto`, and `bypass` (persisted to the channel's file and starting a new
     /// conversation). Read-only channels stay read-only and must be changed on the computer.
     fn mode_command(&self, wanted: Option<&str>, conv: &mut Conversation) -> String {
-        let mode = self.mode(conv);
-        let on_the_computer = format!("omakai channel approvals {} ask|auto|yolo|read-only", self.name);
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mode = live.mode_override.unwrap_or(self.mode);
+        let on_the_computer = format!("omakai channel approvals {} ask|auto|bypass|read-only", self.name);
         let Some(raw) = wanted else {
             if self.read_only {
                 return format!("Mode: read-only (every change is refused). Change it on the computer with: {on_the_computer}");
@@ -313,7 +334,7 @@ impl Runner {
             let desc = match mode {
                 ApprovalMode::Ask => "ask (asks before changes)",
                 ApprovalMode::Auto => "auto (a decision model decides when to ask)",
-                ApprovalMode::Yolo => "yolo (nothing is asked)",
+                ApprovalMode::Bypass => "bypass (skips ordinary prompts)",
             };
             let global = self.host.approval_mode();
             let note = if mode == ApprovalMode::Ask && global != ApprovalMode::Ask {
@@ -321,10 +342,10 @@ impl Runner {
             } else {
                 String::new()
             };
-            return format!("Mode: {desc}.{note} Send /mode ask, /mode auto, or /mode yolo to change it.");
+            return format!("Mode: {desc}.{note} Send /mode ask, /mode auto, or /mode bypass to change it.");
         };
         let Some(next) = ApprovalMode::parse(raw) else {
-            return format!("Unknown mode `{raw}`. Send /mode ask, /mode auto, or /mode yolo.");
+            return format!("Unknown mode `{raw}`. Send /mode ask, /mode auto, or /mode bypass.");
         };
         if self.read_only {
             return format!("This channel is read-only, and a chat message cannot change that. Change it on the computer with: {on_the_computer}");
@@ -341,16 +362,20 @@ impl Runner {
                 next.as_str()
             );
         }
-        if let Some(live) = &self.live_mode {
-            *live.write().unwrap_or_else(|p| p.into_inner()) = next;
-        } else {
-            conv.mode_override = Some(next);
+        if let Err(e) = live.forget_session(&self.session_file, self.host.as_ref()) {
+            if let Some(save) = &self.on_mode
+                && let Err(restore) = save(mode)
+            {
+                return format!("Could not clear the conversation ({e}) or restore the old mode ({restore}). Check with: {on_the_computer}");
+            }
+            return format!("Could not clear the conversation: {e}. Send /new to retry.");
         }
+        live.mode_override = Some(next);
+        drop(live);
         // A fresh conversation, as `/new` makes one: nothing allowed under the previous
         // mode carries over.
         self.host.revoke_artifact_links(&self.name);
         self.host.revoke_desktop_links(&self.name);
-        self.forget_session();
         if self.previews {
             self.host.browser_session_ended(&self.name);
         }
@@ -359,7 +384,7 @@ impl Runner {
         let desc = match next {
             ApprovalMode::Ask => "ask (asks before changes)",
             ApprovalMode::Auto => "auto (a decision model decides when to ask)",
-            ApprovalMode::Yolo => "yolo (nothing is asked)",
+            ApprovalMode::Bypass => "bypass (skips ordinary prompts)",
         };
         format!("Mode set to {desc}. Started a new conversation.")
     }
@@ -551,7 +576,12 @@ impl Runner {
         if !has_media && matches!(word, "/new" | "new" | "/clear") {
             self.host.revoke_artifact_links(&self.name);
             self.host.revoke_desktop_links(&self.name);
-            self.forget_session();
+            let cleared = self.live.lock().unwrap_or_else(|p| p.into_inner())
+                .forget_session(&self.session_file, self.host.as_ref());
+            if let Err(e) = cleared {
+                let _ = self.say(&format!("Could not clear the conversation: {e}. Send /new to retry.")).await;
+                return;
+            }
             if self.previews {
                 self.host.browser_session_ended(&self.name);
             }
@@ -689,11 +719,17 @@ impl Runner {
         conv.pending_menu = None;
         self.channel.begin_turn();
         let cancel = CancellationToken::new();
-        let session = self.session();
-        if session.is_none() {
-            // Quiet for too long: the old conversation is over as surely as after `/new`.
-            self.forget_session();
-        }
+        let (session, asking, generation) = {
+            let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            let session = self.session();
+            if session.is_none() && self.session_file.exists() {
+                // Quiet for too long: the old conversation is over as surely as after `/new`.
+                if let Err(e) = live.forget_session(&self.session_file, self.host.as_ref()) {
+                    tracing::warn!(channel = %self.name, "cannot clear the old conversation: {e}");
+                }
+            }
+            (session, live.asking(self.read_only, self.mode), live.generation)
+        };
         // Only a channel that shows the page gets a way to watch it, and a read-only one
         // can watch and stop but not act: taking control changes things. A fresh conversation
         // drops any previous live-view link first.
@@ -714,15 +750,7 @@ impl Runner {
             space: None,
             audio_path: None,
             unattended: None,
-            asking: Some(if self.read_only {
-                Asking::ReadOnly
-            } else {
-                match self.mode(conv) {
-                    ApprovalMode::Ask => Asking::Ask,
-                    ApprovalMode::Auto => Asking::Auto,
-                    ApprovalMode::Yolo => Asking::Never,
-                }
-            }),
+            asking: Some(asking),
         };
         let (events_tx, mut events) = mpsc::channel::<Event>(256);
         let forward = {
@@ -755,6 +783,7 @@ impl Runner {
             let _ = notes.send(Note::Done(result)).await;
         });
         let mut running = Turn {
+            generation,
             cancel,
             session: None,
             pending_steers: Vec::new(),
@@ -799,8 +828,8 @@ impl Runner {
                 }
             }
             Note::Event(Event::Session { session }) => {
-                self.remember(&session);
                 if let Some(running) = turn {
+                    self.remember(running.generation, &session);
                     running.session = Some(session.clone());
                     // These were accepted when they arrived, so they are kept whatever the
                     // queue holds: at most as many again as the cap.
@@ -1039,6 +1068,7 @@ impl Runner {
             }
             Note::Event(_) => {}
             Note::Done(result) => {
+                let Some(generation) = turn.as_ref().map(|t| t.generation) else { return };
                 let was_cancelled = turn.as_ref().is_some_and(|t| t.cancel.is_cancelled());
                 let close_live = turn.as_ref().is_some_and(|t| t.close_live);
                 if self.previews {
@@ -1094,11 +1124,11 @@ impl Runner {
                     // was never meant as one. The chat is told the turn is gone, whether
                     // it or the computer stopped it.
                     Ok(Reply::Turn { session, .. }) if was_cancelled || stopped_cancelled => {
-                        self.remember(&session);
+                        self.remember(generation, &session);
                         let _ = self.say("Stopped.").await;
                     }
                     Ok(Reply::Turn { session, text, .. }) => {
-                        self.remember(&session);
+                        self.remember(generation, &session);
                         let text = text.trim();
                         let reply_text = if text.is_empty() { "Done." } else { text };
                         let _ = self.say(reply_text).await;
@@ -1401,22 +1431,9 @@ impl Runner {
         (!id.is_empty()).then(|| id.to_string())
     }
 
-    /// End the stored conversation: the next message starts a new one, and the host drops
-    /// what it kept for the old one alone (a secret given "for this session").
-    fn forget_session(&self) {
-        if let Ok(id) = std::fs::read_to_string(&self.session_file)
-            && !id.trim().is_empty()
-        {
-            self.host.session_ended(id.trim());
-        }
-        let _ = std::fs::remove_file(&self.session_file);
-    }
-
-    fn remember(&self, session: &str) {
-        if let Some(dir) = self.session_file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&self.session_file, session) {
+    fn remember(&self, generation: u64, session: &str) {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = live.remember(&self.session_file, generation, session) {
             tracing::warn!(channel = %self.name, "cannot remember the session: {e}");
         }
     }

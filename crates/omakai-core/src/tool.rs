@@ -22,18 +22,18 @@ pub struct RiskDecision {
     pub summary: String,
     /// Why this tier applies. Shown with the approval and returned to the model on deny.
     pub reason: String,
-    /// When true on `Risk::Ask`, this call can never be bypassed by `yolo`, `AllowSession`,
-    /// channel yolo, or unattended trigger allow-lists.
+    /// When true on `Risk::Ask`, this call can never be bypassed by `bypass`, `AllowSession`,
+    /// channel bypass, or unattended trigger allow-lists.
     pub always_ask: bool,
     /// The web site this call stays inside, when a person may allow the site as a whole
     /// instead of each step. Once they have, an attended turn runs the call without asking,
     /// `always_ask` or not. Nothing else is loosened: unattended runs, read-only channels and
-    /// yolo treat the call as if this were unset.
+    /// bypass treat the call as if this were unset.
     pub site: Option<String>,
     /// Whether `auto` approval mode may ask the decision model about this `Risk::Ask` call
     /// instead of the person. Set only by the tool: `true` for a plain `Ask`, `false` for
     /// `ask_always` and for anything [`Self::no_auto`] marks. It never loosens `always_ask`:
-    /// what even yolo asks about is asked of the person in `auto` mode too.
+    /// what even bypass asks about is asked of the person in `auto` mode too.
     pub auto_judgeable: bool,
 }
 
@@ -212,10 +212,10 @@ pub trait Approver: Send + Sync {
     fn allows_everything(&self) -> bool {
         false
     }
-    /// Current global approval mode (`ask`, `auto`, or `yolo`).
+    /// Current global approval mode (`ask`, `auto`, or `bypass`).
     fn approval_mode(&self) -> omakai_proto::ApprovalMode {
         if self.allows_everything() {
-            omakai_proto::ApprovalMode::Yolo
+            omakai_proto::ApprovalMode::Bypass
         } else {
             omakai_proto::ApprovalMode::Ask
         }

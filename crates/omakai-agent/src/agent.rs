@@ -1350,10 +1350,10 @@ impl Agent {
                 // display summaries so arguments past a truncation boundary cannot bypass approval.
                 let key = (name.to_string(), full_args);
                 // Built-in desktop control (`computer__*`, reserved in `omakai-mcp` so no external
-                // MCP server can register it): yolo and auto (decision model) apply even after
+                // MCP server can register it): bypass and auto (decision model) apply even after
                 // `computer__screenshot` taints the session, EXCEPT when the tool itself marked
                 // `always_ask` / `no_auto`, when arguments name Omakai's CLI/files or TUI control
-                // commands (`/yolo`, `/mode`, `/channel`, `/approve`), or when keyboard input
+                // commands (`/bypass`, `/mode`, `/channel`, `/approve`), or when keyboard input
                 // targets a terminal emulator or Omakai window.
                 let is_computer = name.starts_with("computer__");
                 let is_computer_keyboard = matches!(name, "computer__type" | "computer__key");
@@ -1441,10 +1441,10 @@ impl Agent {
                         decision.summary
                     )));
                 } else {
-                    let yolo_would_allow = match turn.asking {
+                    let bypass_would_allow = match turn.asking {
                         Some(Asking::ReadOnly) | Some(Asking::Auto) => false,
                         Some(Asking::Never) => true,
-                        // Yolo covers a channel that asks as it covers the desktop.
+                        // Bypass covers a channel that asks as it covers the desktop.
                         Some(Asking::Ask) | None => self.deps.approver.allows_everything(),
                     };
                     let auto_would_judge = match turn.asking {
@@ -1454,7 +1454,7 @@ impl Agent {
                     };
                     // Respect `decision.always_ask`, `names_omakai`, TUI control commands, and
                     // terminal keyboard input (`hard_ask`) on ALL tools, including `computer__*`.
-                    let yolo_allowed = !hard_ask && (!tainted || is_computer) && yolo_would_allow;
+                    let bypass_allowed = !hard_ask && (!tainted || is_computer) && bypass_would_allow;
                     let session_would_allow = self.is_allowed(turn.approval_session(), &key);
                     let session_allowed = !force_ask && session_would_allow;
                     // The one thing that outlasts `force_ask`: the person was asked about this
@@ -1466,7 +1466,7 @@ impl Agent {
                         && !hard_ask
                         && self.is_computer_session_allowed(turn.approval_session());
                     // For non-computer tools, the decision model stands in for the person only
-                    // where yolo could have: never for a call that always asks or marks `.no_auto()`,
+                    // where bypass could have: never for a call that always asks or marks `.no_auto()`,
                     // and never once the session has read untrusted text, whatever `ask_after_untrusted`
                     // says. For built-in `computer__*` tools, respect `always_ask` and `auto_judgeable`:
                     // pointer/focus calls with `auto_judgeable=true` and `always_ask=false` may still
@@ -1481,7 +1481,7 @@ impl Agent {
                             !tainted_at_decision
                         };
                     let mut auto_note: Option<String> = None;
-                    let auto_allowed = if !yolo_allowed
+                    let auto_allowed = if !bypass_allowed
                         && !site_allowed
                         && !computer_session_allowed
                         && !session_allowed
@@ -1551,16 +1551,16 @@ impl Agent {
                     } else {
                         false
                     };
-                    if yolo_allowed {
+                    if bypass_allowed {
                         tracing::info!(
                             tool = name,
                             risk = risk_str,
-                            decided_by = "yolo",
+                            decided_by = "bypass",
                             args_sha256 = %args_sha256,
                             tainted = tainted_at_decision,
                             "allowed without asking"
                         );
-                        decided_by = "yolo";
+                        decided_by = "bypass";
                     } else if site_allowed {
                         tracing::info!(
                             tool = name,
@@ -1607,9 +1607,9 @@ impl Agent {
                                 decision.reason.clone()
                             };
                             format!("{base} (Always covers desktop control for the rest of this session.)")
-                        } else if tainted && !hard_ask && (yolo_would_allow || session_would_allow) {
+                        } else if tainted && !hard_ask && (bypass_would_allow || session_would_allow) {
                             format!(
-                                "{} (This session read untrusted external content; asking even with yolo or session-allow on.)",
+                                "{} (This session read untrusted external content; asking even with bypass or session-allow on.)",
                                 decision.reason
                             )
                         } else if let Some(note) = auto_note {
@@ -1653,19 +1653,9 @@ impl Agent {
                             tool: name.to_string(),
                             summary: decision.summary.clone(),
                             reason,
-                            // A question about a site is for a person: nothing that answers
-                            // in their place (yolo) may be what allows the site. Normal
-                            // `computer__*` calls keep `always_ask = false` even after screenshot
-                            // taint so desktop notifications and Always behave consistently, while
-                            // hard-ask computer actions (Omakai self-control, terminal typing, or
-                            // tool `always_ask`) set `always_ask = true`.
-                            always_ask: if is_computer {
-                                hard_ask || matches!(turn.asking, Some(Asking::Ask | Asking::Auto))
-                            } else {
-                                force_ask
-                                    || decision.site.is_some()
-                                    || matches!(turn.asking, Some(Asking::Ask | Asking::Auto))
-                            },
+                            // A site can be remembered only by the person's explicit answer.
+                            // The Hub separately protects channel prompts from desktop toasts.
+                            always_ask: once_only || decision.site.is_some(),
                             once_only,
                             site: decision.site.clone(),
                             channel: None,
@@ -1904,9 +1894,9 @@ impl Agent {
 }
 
 /// True when `computer__type` arguments contain a leading Omakai TUI/channel slash control
-/// command (`/yolo`, `/mode`, `/channel`, `/approve`) on any line.
+/// command (`/bypass`, `/mode`, `/channel`, `/approve`) on any line.
 fn computer_args_have_tui_control(args: &Value) -> bool {
-    const CONTROL_CMDS: &[&str] = &["/yolo", "/mode", "/channel", "/approve"];
+    const CONTROL_CMDS: &[&str] = &["/bypass", "/mode", "/channel", "/approve"];
     let Some(text) = args.get("text").and_then(Value::as_str) else {
         return false;
     };
@@ -1922,7 +1912,7 @@ fn computer_args_have_tui_control(args: &Value) -> bool {
 }
 
 /// True when a `computer__type`/`computer__key` summary's `" in <window>"` suffix identifies
-/// a terminal emulator or an Omakai window, so `computer_sessions`/`yolo`/`auto` cannot bypass
+/// a terminal emulator or an Omakai window, so `computer_sessions`/`bypass`/`auto` cannot bypass
 /// explicit human confirmation.
 fn summary_targets_terminal_or_omakai(summary: &str) -> bool {
     const TERMINAL_CLASSES: &[&str] = &[
@@ -3011,9 +3001,9 @@ mod tests {
 
     #[test]
     fn detects_tui_control_commands_and_terminal_summaries() {
-        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "/mode yolo"})));
-        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "  /yolo on\n"})));
-        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "hello\n/channel approvals tg yolo"})));
+        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "/mode bypass"})));
+        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "  /bypass on\n"})));
+        assert!(computer_args_have_tui_control(&serde_json::json!({"text": "hello\n/channel approvals tg bypass"})));
         assert!(computer_args_have_tui_control(&serde_json::json!({"text": "/approve ap-1"})));
         assert!(!computer_args_have_tui_control(&serde_json::json!({"text": "/etc/hosts"})));
         assert!(!computer_args_have_tui_control(&serde_json::json!({"text": "/mode/config.toml"})));

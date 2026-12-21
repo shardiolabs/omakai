@@ -186,7 +186,7 @@ pub struct ArtifactFile {
 }
 
 /// Callback interface wired by `omakaid` so `/s/<token>` can inspect and switch approval mode
-/// (`ask`, `auto`, `yolo`) without coupling `omakai-browser` to `omakaid`. Read-only channels
+/// (`ask`, `auto`, `bypass`) without coupling `omakai-browser` to `omakaid`. Read-only channels
 /// stay `read-only`.
 pub trait ModeProvider: Send + Sync {
     fn approval_mode(&self, channel: &str, may_control: bool) -> String;
@@ -538,7 +538,13 @@ impl Shared {
     }
 
     fn revoke_desktop_owner(&self, owner: &str) {
-        lock(&self.desktop_links).retain(|l| l.owner != owner);
+        let mut links = lock(&self.desktop_links);
+        links.retain(|l| l.owner != owner);
+        self.cleanup_desktop_owner(owner);
+    }
+
+    // Hold desktop_links through cleanup so a replacement link cannot lose its new lease.
+    fn cleanup_desktop_owner(&self, owner: &str) {
         {
             let mut ctrl = lock(&self.desktop_control);
             if ctrl.as_ref().is_some_and(|(holder, _)| holder == owner) {
@@ -552,67 +558,34 @@ impl Shared {
         }
     }
 
-    /// Expire idle desktop takeover leases, expired `/d/<token>` links, and finished/expired
-    /// async desktop jobs, releasing `Hub` takeover and cancelling orphaned in-flight turns so
-    /// a closed tab or expired link never wedges `ComputerHost`.
-    fn expire_desktop(&self, now: Instant, idle: Duration) {
-        let mut release_owners: Vec<String> = Vec::new();
-        let mut cancel_owners: Vec<String> = Vec::new();
-        let live_tokens: Vec<String>;
-        let live_owners: Vec<String>;
-        {
-            let mut links = lock(&self.desktop_links);
-            let mut expired_owners = Vec::new();
-            links.retain(|l| {
-                if l.expires_at > now {
-                    true
-                } else {
-                    expired_owners.push(l.owner.clone());
-                    false
-                }
-            });
-            live_tokens = links.iter().map(|l| l.token.clone()).collect();
-            live_owners = links.iter().map(|l| l.owner.clone()).collect();
-            for owner in expired_owners {
-                if !live_owners.contains(&owner) {
-                    if !release_owners.contains(&owner) {
-                        release_owners.push(owner.clone());
-                    }
-                    if !cancel_owners.contains(&owner) {
-                        cancel_owners.push(owner);
-                    }
-                }
+    fn remove_expired_desktop_links(&self, links: &mut Vec<PendingDesktopLink>, now: Instant) {
+        links.retain(|link| {
+            if link.expires_at > now {
+                return true;
             }
-        }
+            self.cleanup_desktop_owner(&link.owner);
+            false
+        });
+    }
 
+    /// A silent viewer loses control even if its link is still valid.
+    fn expire_desktop(&self, now: Instant, idle: Duration) {
+        let mut links = lock(&self.desktop_links);
+        self.remove_expired_desktop_links(&mut links, now);
         {
             let mut ctrl = lock(&self.desktop_control);
-            if let Some((holder, seen)) = ctrl.as_ref() {
-                let silent = now.saturating_duration_since(*seen) > idle;
-                let link_gone = !live_owners.iter().any(|o| o == holder);
-                if silent || link_gone {
-                    let holder = holder.clone();
-                    *ctrl = None;
-                    if !release_owners.contains(&holder) {
-                        release_owners.push(holder);
-                    }
+            if let Some((holder, seen)) = ctrl.as_ref()
+                && now.saturating_duration_since(*seen) > idle
+            {
+                if let Some(provider) = lock(&self.desktop_provider).clone() {
+                    let _ = provider.release_viewer_control(holder);
                 }
+                *ctrl = None;
             }
         }
-
-        for owner in &cancel_owners {
-            self.cancel_desktop_channel_jobs(owner);
-        }
-
-        if let Some(provider) = lock(&self.desktop_provider).clone() {
-            for owner in release_owners {
-                let _ = provider.release_viewer_control(&owner);
-            }
-        }
-
         let mut jobs = lock(&self.desktop_jobs);
         jobs.retain(|_, j| {
-            if !live_tokens.iter().any(|t| constant_time_eq(t.as_bytes(), j.token.as_bytes())) {
+            if !links.iter().any(|l| constant_time_eq(l.token.as_bytes(), j.token.as_bytes())) {
                 return false;
             }
             if now.saturating_duration_since(j.created_at) >= TOKEN_TTL {
@@ -1058,49 +1031,40 @@ impl LiveServer {
     }
 
     fn desktop_view_url_over(&self, channel: &str, may_control: bool, plain_http: bool) -> Option<String> {
-        let provider = lock(&self.shared.desktop_provider).clone()?;
+        lock(&self.shared.desktop_provider).as_ref()?;
         let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
         if !plain_http && !base.starts_with("https://") {
             return None;
         }
         let now = Instant::now();
-        let (url, expired_owners) = {
-            let mut links = lock(&self.shared.desktop_links);
-            let mut expired = Vec::new();
-            links.retain(|l| {
-                if l.expires_at > now {
-                    true
-                } else {
-                    expired.push(l.owner.clone());
-                    false
-                }
-            });
-            if let Some(existing) = links.iter_mut().find(|l| l.owner == channel) {
-                existing.may_control = may_control;
-                existing.expires_at = extended_expiry(existing.created_at, now);
-                (Some(format!("{base}/d/{}", existing.token)), expired)
-            } else if let Some(token) = new_token() {
-                while links.len() >= MAX_DESKTOP_LINKS {
-                    let evicted = links.remove(0);
-                    expired.push(evicted.owner);
-                }
-                links.push(PendingDesktopLink {
-                    token: token.clone(),
-                    owner: channel.to_string(),
-                    may_control,
-                    created_at: now,
-                    expires_at: now + TOKEN_TTL,
-                });
-                (Some(format!("{base}/d/{token}")), expired)
-            } else {
-                (None, expired)
-            }
-        };
-        for owner in expired_owners {
-            self.shared.cancel_desktop_channel_jobs(&owner);
-            let _ = provider.release_viewer_control(&owner);
+        let mut links = lock(&self.shared.desktop_links);
+        if self.shared.stop.is_cancelled() {
+            return None;
         }
-        url
+        self.shared.remove_expired_desktop_links(&mut links, now);
+        if let Some(idx) = links.iter().position(|l| l.owner == channel) {
+            if links[idx].may_control == may_control {
+                let link = &mut links[idx];
+                link.expires_at = extended_expiry(link.created_at, now);
+                return Some(format!("{base}/d/{}", link.token));
+            }
+            // Never upgrade a previously shared read-only URL to a writable one.
+            links.remove(idx);
+            self.shared.cleanup_desktop_owner(channel);
+        }
+        let token = new_token()?;
+        while links.len() >= MAX_DESKTOP_LINKS {
+            let evicted = links.remove(0);
+            self.shared.cleanup_desktop_owner(&evicted.owner);
+        }
+        links.push(PendingDesktopLink {
+            token: token.clone(),
+            owner: channel.to_string(),
+            may_control,
+            created_at: now,
+            expires_at: now + TOKEN_TTL,
+        });
+        Some(format!("{base}/d/{token}"))
     }
 
     /// `plain_http` is for the tests, which have no HTTPS proxy in front of the server.
@@ -1151,21 +1115,13 @@ impl LiveServer {
         lock(&self.shared.turns).clear();
         lock(&self.shared.secrets).clear();
         lock(&self.shared.artifacts).clear();
-        let desktop_owners: Vec<String> = lock(&self.shared.desktop_links).drain(..).map(|l| l.owner).collect();
-        *lock(&self.shared.desktop_control) = None;
-        for (_, in_flight) in lock(&self.shared.desktop_in_flight).drain() {
-            in_flight.cancel.cancel();
-        }
-        lock(&self.shared.desktop_jobs).clear();
-        if let Some(provider) = lock(&self.shared.desktop_provider).clone() {
-            for owner in desktop_owners {
-                let _ = provider.release_viewer_control(&owner);
-            }
+        self.shared.stop.cancel();
+        for link in lock(&self.shared.desktop_links).drain(..) {
+            self.shared.cleanup_desktop_owner(&link.owner);
         }
         self.shared.release_control();
         // And a takeover still waiting for the browser, which no control records yet.
         self.shared.cdp.release_any_takeover();
-        self.shared.stop.cancel();
         let tailscale = lock(&self.shared.tailscale).take();
         if let Some(ts) = tailscale {
             ts.stop().await;
@@ -2624,21 +2580,28 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                 respond_json(stream, "400 Bad Request", json!({ "error": "invalid request" })).await;
                 return;
             };
-            let res = if active {
-                provider.take_viewer_control(&owner)
-            } else {
-                provider.release_viewer_control(&owner)
-            };
-            match res {
-                Ok(()) => {
-                    if active {
+            let res = {
+                // Revocation or expiry may have raced the initial request check.
+                let links = lock(&shared.desktop_links);
+                if !links.iter().any(|link| {
+                    link.may_control && link.expires_at > Instant::now() && constant_time_eq(link.token.as_bytes(), token.as_bytes())
+                }) {
+                    Err("This live desktop link has ended.".into())
+                } else if active {
+                    provider.take_viewer_control(&owner).map(|()| {
                         *lock(&shared.desktop_control) = Some((owner.clone(), Instant::now()));
-                    } else {
+                    })
+                } else {
+                    provider.release_viewer_control(&owner).map(|()| {
                         let mut ctrl = lock(&shared.desktop_control);
                         if ctrl.as_ref().is_some_and(|(holder, _)| holder == &owner) {
                             *ctrl = None;
                         }
-                    }
+                    })
+                }
+            };
+            match res {
+                Ok(()) => {
                     respond_json(
                         stream,
                         "200 OK",
@@ -2793,8 +2756,11 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                 (Some((request.body.clone(), mime)), None)
             };
             let acquired = {
+                let links = lock(&shared.desktop_links);
                 let mut map = lock(&shared.desktop_in_flight);
-                if map.contains_key(&owner) {
+                if map.contains_key(&owner) || !links.iter().any(|link| {
+                    link.expires_at > Instant::now() && constant_time_eq(link.token.as_bytes(), token.as_bytes())
+                }) {
                     None
                 } else {
                     let seq = shared.desktop_in_flight_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2825,7 +2791,7 @@ async fn handle_desktop<S: AsyncWrite + Unpin>(
                         now.saturating_duration_since(j.created_at) < TOKEN_TTL
                             && j.finished_at.is_none_or(|t| now.saturating_duration_since(t) < DESKTOP_JOB_FINISHED_TTL)
                     });
-                    let mut has_room = true;
+                    let mut has_room = !job_cancel.is_cancelled();
                     while jobs.len() >= MAX_DESKTOP_JOBS {
                         let oldest_finished = jobs
                             .iter()

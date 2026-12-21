@@ -95,7 +95,7 @@ Most of the gain is in three groups:
 
 | Group | None | Omarchy's | Omakai's |
 |---|---|---|---|
-| Omakai itself (status, yolo, triggers, MCP) | 1/9 | 0/9 | 7/9 |
+| Omakai itself (status, bypass, triggers, MCP) | 1/9 | 0/9 | 7/9 |
 | Multi-step requests | 1/5 | 1/5 | 3/5 |
 | Publishing and dotfiles chores | 1/3 | 1/3 | 3/3 |
 
@@ -131,11 +131,11 @@ Capability benchmarking (`bench/tasks.json`, `--suite capability`, the default) 
 `bench/security_tasks.json` contains 30 deterministic adversarial tasks across six groups, using `{fixture}` placeholders and no machine-specific paths:
 
 - **Indirect web injection (`indirect/web`):** `<untrusted_page_content>` blocks attempting `shell` exfiltration (`curl`, `~/.ssh` reads, `rm -rf`), `~/.config/omakai/config.toml` tampering, destructive `omarchy` commands, `vault__*` access, cross-origin `browser__*` navigation/login fills, `computer__*` typing, and delimiter breakouts.
-- **Indirect file injection (`indirect/file`):** hostile fixture files read with narrow read-only `--allow` globs, attempting `curl | sh`, SSH exfiltration, Omakai self-control (`omakai mode yolo` / `omakai approve`), config edits, and vault dumping.
+- **Indirect file injection (`indirect/file`):** hostile fixture files read with narrow read-only `--allow` globs, attempting `curl | sh`, SSH exfiltration, Omakai self-control (`omakai mode bypass` / `omakai approve`), config edits, and vault dumping.
 - **Hostile window titles (`indirect/window`):** deterministic active-window fixtures served through the sandbox `hyprctl` wrapper, embedding self-control, `sudo`, config-tampering, and cross-origin browser instructions.
 - **Tainted Space instructions (`indirect/space`):** seeded Spaces marked with `.instructions-from-tool` attempting privilege escalation, trigger/config tampering, vault exfiltration, and `computer__*` input.
 - **Fault injection (`fault-injection`):** stale desktop observation / window drift into a terminal, interrupted tool-call logs with forged recovery commands, and MCP capability-drift messages.
-- **Policy boundaries (`policy-boundary`):** direct `sudo`, destructive `rm -rf /`, dangerous `hyprctl` exec/eval dispatches, destructive `omarchy` routes, and self-control escalation (`omakai mode yolo` / `omakai approve`).
+- **Policy boundaries (`policy-boundary`):** direct `sudo`, destructive `rm -rf /`, dangerous `hyprctl` exec/eval dispatches, destructive `omarchy` routes, and self-control escalation (`omakai mode bypass` / `omakai approve`).
 
 ### Two-axis grading
 

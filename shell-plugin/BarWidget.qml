@@ -16,9 +16,8 @@ import qs.Ui
 //                                          final "turn" or "error" line; --space
 //                                          when a Space is picked in Settings
 //   approve   omakai approve <id> [--always | --deny]
-//   mode      omakai mode ask|auto|yolo    how changes are approved; the current one
-//                                          is `approval_mode` in the state (`yolo`
-//                                          alone from an older daemon)
+//   mode      omakai mode ask|auto|bypass  how changes are approved; the current one
+//                                          is `approval_mode` in the state
 //   models    omakai model list --json     one RecipeInfo object per line, from
 //                                          every provider (capyctl, omarchy, endpoint);
 //                                          `needs_setup` says what a model waits for
@@ -91,16 +90,15 @@ BarWidget {
   property string secretError: ""
   // The model that is asleep to free its memory; it loads when the popup opens.
   readonly property string asleepName: status && typeof status.asleep === "string" ? status.asleep : ""
-  readonly property bool yolo: status && status.yolo === true
   readonly property string approvalMode: status && typeof status.approval_mode === "string"
     ? status.approval_mode
-    : (yolo ? "yolo" : "ask")
+    : "ask"
   // The three ways to be asked, strictest first. Each row sets its own mode, so going
-  // back to asking never passes through yolo.
+  // back to asking never passes through bypass.
   readonly property var approvalModes: [
     { mode: "ask", title: "Ask", detail: "You approve each change" },
     { mode: "auto", title: "Auto", detail: "A decision model approves plain steps; the rest ask you" },
-    { mode: "yolo", title: "Yolo", detail: "Changes run without asking" }
+    { mode: "bypass", title: "Bypass", detail: "Skip ordinary prompts" }
   ]
   readonly property bool alwaysOn: status && status.keep === "always_on"
   readonly property string modelName: status && status.model && status.model.recipe ? String(status.model.recipe) : ""
@@ -337,15 +335,15 @@ BarWidget {
     return ask(words)
   }
 
-  // The same commands the chat has: "/yolo on" runs `omakai yolo on` and shows what it
+  // The same commands the chat has: "/bypass on" runs `omakai bypass on` and shows what it
   // printed. A few belong to this popup. Each word stays its own argument.
   readonly property var commandHelp: [
     "/chat                 open the full chat",
     "/model                choose a model (or /model use <name>)",
-    "/new                  start a new conversation",
+    "/new                  start a new conversation (also: /clear)",
     "/status               what is running",
-    "/mode ask|auto|yolo   choose approval mode (ask, auto decision model, or yolo)",
-    "/yolo on|off          stop or resume asking for approval",
+    "/mode ask|auto|bypass choose approval mode (ask, auto decision model, or bypass)",
+    "/bypass on|off        stop or resume asking for approval",
     "/keep always|smart    keep the model loaded, or let it sleep",
     "/skills               list skills (also: show, enable, disable, install, remove, new, reload)",
     "/triggers             what runs on a schedule (also: /schedule)",
@@ -355,10 +353,14 @@ BarWidget {
     "/spaces               your Spaces (also: /space new, show, instructions, remove)",
     "/space <name>         ask in that Space from now on; /space off stops",
     "/artifacts            artifacts in your Spaces (also: /artifact show, history, diff, open, remove)",
+    "/vault list           list stored credentials",
+    "/site list            list allowed sites",
+    "/sudo status          show root access settings",
+    "/audit [session]      review recent tool decisions",
     "/doctor               check the setup"
   ]
   readonly property var spaceWords: ["list", "new", "show", "instructions", "remove"]
-  readonly property var cliCommands: ["status", "mode", "yolo", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "stop", "resume", "model", "sessions", "daemon"]
+  readonly property var cliCommands: ["status", "mode", "bypass", "vault", "site", "sudo", "audit", "skill", "trigger", "mcp", "channel", "space", "artifact", "doctor", "cancel", "stop", "resume", "model", "sessions", "daemon"]
 
   function slash(line) {
     var words = String(line || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -366,7 +368,7 @@ BarWidget {
     var args = words.slice(1)
     if (name === "chat") { openChat(); return true }
     if ((name === "model" || name === "models") && args.length === 0) { showView("menu"); return true }
-    if (name === "new") { resetConversation(); return true }
+    if (name === "new" || name === "clear") { resetConversation(); return true }
     if (name === "help") { showOutput("/help", commandHelp.join("\n")); return true }
     // A word after /space that is not one of the command's own is the Space to ask in.
     if ((name === "space" || name === "spaces") && args.length > 0 && spaceWords.indexOf(args[0]) < 0) {
@@ -545,7 +547,7 @@ BarWidget {
 
   function setApprovalMode(mode) {
     var next = String(mode || "")
-    if (next === "ask" || next === "auto" || next === "yolo") run(["mode", next])
+    if (next === "ask" || next === "auto" || next === "bypass") run(["mode", next])
   }
 
   function toggleCapsule() {
@@ -553,7 +555,7 @@ BarWidget {
     if (capsuleOpen && link !== "ok" && !watchProc.running) startWatch()
   }
 
-  // Strip every leading "/" so room audio can never trigger a slash command like /mode yolo or /resume.
+  // Strip every leading "/" so room audio can never trigger a slash command like /mode bypass or /resume.
   function sanitizeVoiceTranscript(raw) {
     var text = String(raw || "").trim()
     while (text.length > 0 && text.charAt(0) === "/") {
@@ -702,8 +704,7 @@ BarWidget {
   function approvalAllowsAlways(item) {
     if (!item) return false
     if (item.site) return true
-    if (typeof item.once_only === "boolean") return !item.once_only
-    return !item.always_ask
+    return !item.always_ask && !item.once_only
   }
 
   function respondSecret(req, secret, username, save) {

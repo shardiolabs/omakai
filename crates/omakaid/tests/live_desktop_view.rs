@@ -366,7 +366,7 @@ async fn desktop_mode_switch_is_channel_scoped_and_revoke_cancels_voice_turn_and
     // Read-only channel `/d/<token>/mode` is rejected with 403 and leaves Hub & disk untouched.
     let ro_url = built.browser.desktop_view_url("readonly", false).expect("ro desktop URL minted");
     let ro_path = ro_url.strip_prefix(&public_origin).unwrap().to_string();
-    let ro_sw = http_req(live_addr, &public_origin, "POST", &format!("{ro_path}/mode"), Some(r#"{"mode":"yolo"}"#)).await;
+    let ro_sw = http_req(live_addr, &public_origin, "POST", &format!("{ro_path}/mode"), Some(r#"{"mode":"bypass"}"#)).await;
     assert_eq!(ro_sw.status, 403);
     assert_eq!(built.hub.approval_mode(), ApprovalMode::Ask);
     assert_eq!(store::load(&ch_dir.join("readonly.toml")).unwrap().approvals, "read_only");

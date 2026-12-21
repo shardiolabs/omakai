@@ -535,7 +535,7 @@ impl Tool for ClickTool {
             .and_then(Value::as_u64)
             .and_then(|n| self.cdp.cached_ref_for_active(n))
             .and_then(|(url, item)| site_of_element(&self.cdp, ExpectedRef::from_cached(&url, &item)));
-        // Never allow session-wide approval or yolo: bare ref/selector args are not bound to one site.
+        // Never allow session-wide approval or bypass: bare ref/selector args are not bound to one site.
         in_site(RiskDecision::ask_always(format!("browser click {target}"), "it clicks an element on the current web page"), site)
     }
 

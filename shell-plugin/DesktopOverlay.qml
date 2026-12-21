@@ -145,7 +145,7 @@ Scope {
   readonly property var approvalModes: [
     { mode: "ask", title: "Ask", detail: "You approve each change" },
     { mode: "auto", title: "Auto", detail: "Decision model approves plain steps" },
-    { mode: "yolo", title: "Yolo", detail: "Changes run without asking" }
+    { mode: "bypass", title: "Bypass", detail: "Skip ordinary prompts" }
   ]
 
   readonly property string replyBody: {
@@ -220,8 +220,7 @@ Scope {
   function approvalAllowsAlways(item) {
     if (!item) return false
     if (item.site) return true
-    if (typeof item.once_only === "boolean") return !item.once_only
-    return !item.always_ask
+    return !item.always_ask && !item.once_only
   }
 
   function formatApprovalNarration(item) {
@@ -256,7 +255,7 @@ Scope {
 
   function modeTitle(mode) {
     if (mode === "auto") return "Auto"
-    if (mode === "yolo") return "Yolo"
+    if (mode === "bypass") return "Bypass"
     return "Ask"
   }
 
@@ -1160,7 +1159,7 @@ Scope {
           anchors.verticalCenter: parent.verticalCenter
           spacing: 6
 
-          // Mode pill (Ask / Auto / Yolo) opens a 3-option popover; hidden during acting and paused.
+          // Mode pill (Ask / Auto / Bypass) opens a 3-option popover; hidden during acting and paused.
           Rectangle {
             id: modePill
             visible: overlayRoot.visualState !== "acting" && overlayRoot.visualState !== "paused"
@@ -1177,7 +1176,7 @@ Scope {
               ? Qt.rgba(69 / 255, 169 / 255, 192 / 255, 0.65)
               : overlayRoot.approvalMode === "auto"
                 ? Qt.rgba(69 / 255, 169 / 255, 192 / 255, 0.48)
-                : overlayRoot.approvalMode === "yolo"
+                : overlayRoot.approvalMode === "bypass"
                   ? Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.50)
                   : Qt.rgba(1, 1, 1, 0.14)
 
@@ -1186,7 +1185,7 @@ Scope {
               anchors.centerIn: parent
               text: overlayRoot.modeTitle(overlayRoot.approvalMode)
               color: overlayRoot.approvalMode === "auto" ? "#7dd3e8"
-                : overlayRoot.approvalMode === "yolo" ? "#FBBF24"
+                : overlayRoot.approvalMode === "bypass" ? "#FBBF24"
                 : "#c9d3df"
               font.family: "monospace"
               font.pixelSize: 11
@@ -1600,12 +1599,12 @@ Scope {
             id: modeRow
             required property var modelData
             readonly property bool isSelected: overlayRoot.approvalMode === modelData.mode
-            readonly property bool isYolo: modelData.mode === "yolo"
+            readonly property bool isBypass: modelData.mode === "bypass"
 
             width: modePopoverCol.width
             height: modeRowCol.implicitHeight + 12
             radius: 8
-            color: isYolo
+            color: isBypass
               ? (modeRowMouse.containsMouse
                   ? Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.22)
                   : Qt.rgba(245 / 255, 158 / 255, 11 / 255, isSelected ? 0.16 : 0.08))
@@ -1613,7 +1612,7 @@ Scope {
                   ? Qt.rgba(1, 1, 1, 0.10)
                   : (isSelected ? Qt.rgba(69 / 255, 169 / 255, 192 / 255, 0.14) : "transparent"))
             border.width: 1
-            border.color: isYolo
+            border.color: isBypass
               ? Qt.rgba(245 / 255, 158 / 255, 11 / 255, isSelected ? 0.65 : 0.38)
               : (isSelected ? Qt.rgba(69 / 255, 169 / 255, 192 / 255, 0.48) : Qt.rgba(1, 1, 1, 0.08))
 
@@ -1631,21 +1630,21 @@ Scope {
 
                 PlainText {
                   text: modeRow.modelData.title
-                  color: modeRow.isYolo ? "#FBBF24" : "#eef3f8"
+                  color: modeRow.isBypass ? "#FBBF24" : "#eef3f8"
                   font.pixelSize: 12
                   font.bold: true
                 }
 
                 Rectangle {
-                  visible: modeRow.isYolo
+                  visible: modeRow.isBypass
                   anchors.verticalCenter: parent.verticalCenter
-                  width: yoloWarnLabel.implicitWidth + 10
+                  width: bypassWarnLabel.implicitWidth + 10
                   height: 16
                   radius: 8
                   color: Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.18)
 
                   PlainText {
-                    id: yoloWarnLabel
+                    id: bypassWarnLabel
                     anchors.centerIn: parent
                     text: "NO PROMPTS"
                     color: "#FBBF24"
@@ -1659,7 +1658,7 @@ Scope {
               PlainText {
                 width: parent.width
                 text: modeRow.modelData.detail
-                color: modeRow.isYolo ? "#fde68a" : "#9ba7b4"
+                color: modeRow.isBypass ? "#fde68a" : "#9ba7b4"
                 font.pixelSize: 11
                 elide: Text.ElideRight
               }
@@ -1671,7 +1670,7 @@ Scope {
               anchors.rightMargin: 9
               anchors.verticalCenter: parent.verticalCenter
               text: modeRow.isSelected ? "✓" : ""
-              color: modeRow.isYolo ? "#FBBF24" : "#45A9C0"
+              color: modeRow.isBypass ? "#FBBF24" : "#45A9C0"
               font.family: "monospace"
               font.pixelSize: 12
               font.bold: true
