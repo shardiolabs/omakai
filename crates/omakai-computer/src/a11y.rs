@@ -173,6 +173,102 @@ fn clean_label(raw: &str) -> String {
     }
 }
 
+/// Tolerance in logical pixels when verifying an AT-SPI2 element center lies within the
+/// active window's Hyprland bounds (absorbs sub-pixel rounding and thin window borders).
+const WINDOW_BOUNDS_TOLERANCE_PX: f64 = 4.0;
+
+/// True when `elem`'s center lies within `active_window`'s logical bounds (with a small border tolerance).
+pub fn element_within_window(elem: &A11yElement, active_window: &WindowInfo) -> bool {
+    if active_window.width <= 0 || active_window.height <= 0 {
+        return true;
+    }
+    let cx = elem.x + elem.width.max(0.0) / 2.0;
+    let cy = elem.y + elem.height.max(0.0) / 2.0;
+    let wx0 = active_window.x as f64 - WINDOW_BOUNDS_TOLERANCE_PX;
+    let wy0 = active_window.y as f64 - WINDOW_BOUNDS_TOLERANCE_PX;
+    let wx1 = (active_window.x + active_window.width) as f64 + WINDOW_BOUNDS_TOLERANCE_PX;
+    let wy1 = (active_window.y + active_window.height) as f64 + WINDOW_BOUNDS_TOLERANCE_PX;
+    cx >= wx0 && cx <= wx1 && cy >= wy0 && cy <= wy1
+}
+
+/// Convert native-Wayland window-relative AT-SPI2 coordinates into Hyprland global compositor
+/// coordinates using `active_window`'s origin, without double-offsetting XWayland apps that
+/// already report global screen coordinates.
+pub fn normalize_a11y_coords(
+    elements: &mut [A11yElement],
+    active_window: &WindowInfo,
+    root_origin: Option<(f64, f64)>,
+) {
+    if elements.is_empty() || (active_window.x == 0 && active_window.y == 0) {
+        return;
+    }
+    let wx = active_window.x as f64;
+    let wy = active_window.y as f64;
+    let ww = active_window.width.max(0) as f64;
+    let wh = active_window.height.max(0) as f64;
+
+    let offset = if let Some((rx, ry)) = root_origin.filter(|(x, y)| x.is_finite() && y.is_finite()) {
+        // Native Wayland apps report toplevel window extents starting near (0, 0), whereas
+        // XWayland apps already report global screen coordinates near (wx, wy).
+        let dist_to_zero = rx.hypot(ry);
+        let dist_to_window = (rx - wx).hypot(ry - wy);
+        if dist_to_zero < dist_to_window {
+            Some((wx - rx, wy - ry))
+        } else {
+            None
+        }
+    } else if ww > 0.0 && wh > 0.0 {
+        // Fallback when AT-SPI2 root has no Component extents: compare how many element centers
+        // already land in global window bounds vs after shifting by (wx, wy).
+        let in_box = |cx: f64, cy: f64| {
+            cx >= wx - WINDOW_BOUNDS_TOLERANCE_PX
+                && cx <= wx + ww + WINDOW_BOUNDS_TOLERANCE_PX
+                && cy >= wy - WINDOW_BOUNDS_TOLERANCE_PX
+                && cy <= wy + wh + WINDOW_BOUNDS_TOLERANCE_PX
+        };
+        let mut in_global = 0usize;
+        let mut in_shifted = 0usize;
+        for el in elements.iter() {
+            let cx = el.x + el.width.max(0.0) / 2.0;
+            let cy = el.y + el.height.max(0.0) / 2.0;
+            if in_box(cx, cy) {
+                in_global += 1;
+            }
+            if in_box(cx + wx, cy + wy) {
+                in_shifted += 1;
+            }
+        }
+        if in_shifted > in_global {
+            Some((wx, wy))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((ox, oy)) = offset {
+        for el in elements.iter_mut() {
+            el.x += ox;
+            el.y += oy;
+        }
+    }
+}
+
+/// Enforce all security scrubbing, coordinate normalization (for native Wayland window-relative
+/// AT-SPI2 extents), bounding, and window-address invariants on an [`A11ySnapshot`].
+pub fn sanitize_snapshot_for_window(
+    snap: A11ySnapshot,
+    active_window: Option<&WindowInfo>,
+    root_origin: Option<(f64, f64)>,
+) -> A11ySnapshot {
+    let mut clean = sanitize_snapshot(snap, active_window.map(|w| w.address.as_str()));
+    if let Some(win) = active_window {
+        normalize_a11y_coords(&mut clean.elements, win, root_origin);
+    }
+    clean
+}
+
 /// Enforce all security scrubbing, bounding, coordinate sanity, and window-address invariants
 /// on any [`A11ySnapshot`] regardless of which backend produced it.
 pub fn sanitize_snapshot(mut snap: A11ySnapshot, active_address: Option<&str>) -> A11ySnapshot {
@@ -385,12 +481,17 @@ def is_sensitive(role, label):
     return any(t in SENSITIVE_TOKENS for t in tokens)
 
 def empty(addr, note):
-    print(json.dumps({"window_address": addr, "app_name": "", "elements": [], "truncated": False, "note": note}))
+    print(json.dumps({"window_address": addr, "app_name": "", "elements": [], "truncated": False, "note": note, "root_origin": None}))
     sys.exit(0)
 
 win_addr = sys.argv[1] if len(sys.argv) > 1 else ""
-win_class = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
-win_title = (sys.argv[3] if len(sys.argv) > 3 else "").lower()
+win_class = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+win_title = (sys.argv[3] if len(sys.argv) > 3 else "").strip().lower()
+win_x = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+win_y = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
+win_w = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
+win_h = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0
+_ = (win_x, win_y, win_w, win_h)
 
 Atspi = None
 try:
@@ -442,9 +543,32 @@ def has_state(node, st):
     except Exception:
         return False
 
+def score_candidate(app_name, w_name, is_active, target_class, target_title):
+    app_low = (app_name or "").strip().lower()
+    win_low = (w_name or "").strip().lower()
+    title_exact = bool(target_title and win_low and win_low == target_title)
+    title_match = bool(target_title and win_low and (target_title in win_low or win_low in target_title))
+    class_match = bool(target_class and app_low and (target_class == app_low or target_class in app_low or app_low in target_class))
+
+    if target_class or target_title:
+        if not title_match and not class_match:
+            return 0
+        score = 0
+        if is_active:
+            score += 4
+        if title_exact:
+            score += 4
+        elif title_match:
+            score += 2
+        if class_match:
+            score += 2
+        return score
+    return 1 if is_active else 0
+
 def find_target_root():
     best = None
     best_app = ""
+    best_score = 0
     try:
         n_apps = desktop.get_child_count()
     except Exception:
@@ -459,7 +583,6 @@ def find_target_root():
         if app is None:
             continue
         app_name = safe_name(app)
-        app_low = app_name.lower()
         try:
             n_wins = app.get_child_count()
         except Exception:
@@ -473,18 +596,27 @@ def find_target_root():
                 continue
             if w is None:
                 continue
-            if has_state(w, Atspi.StateType.ACTIVE):
-                return w, app_name
-            w_name = safe_name(w).lower()
-            if win_title and win_title in w_name:
-                best, best_app = w, app_name
-            elif win_class and (win_class in app_low or app_low in win_class) and best is None:
-                best, best_app = w, app_name
+            is_active = has_state(w, Atspi.StateType.ACTIVE)
+            score = score_candidate(app_name, safe_name(w), is_active, win_class, win_title)
+            if score > best_score:
+                best_score = score
+                best = w
+                best_app = app_name
     return best, best_app
 
 root, app_name = find_target_root()
 if root is None:
     empty(win_addr, "No focused AT-SPI2 application window found; fall back to computer__screenshot.")
+
+root_origin = None
+try:
+    rcomp = root.get_component_iface()
+    if rcomp is not None:
+        rext = rcomp.get_extents(Atspi.CoordType.SCREEN)
+        if rext.width > 0 and rext.height > 0:
+            root_origin = [float(rext.x), float(rext.y)]
+except Exception:
+    root_origin = None
 
 elements = []
 truncated = False
@@ -554,8 +686,17 @@ print(json.dumps({
     "elements": elements,
     "truncated": truncated,
     "note": None,
+    "root_origin": root_origin,
 }))
 "#;
+
+#[derive(Debug, Deserialize)]
+struct RawAtSpi2Snapshot {
+    #[serde(flatten)]
+    snapshot: A11ySnapshot,
+    #[serde(default)]
+    root_origin: Option<[f64; 2]>,
+}
 
 #[async_trait]
 impl A11yBackend for AtSpi2Backend {
@@ -563,10 +704,14 @@ impl A11yBackend for AtSpi2Backend {
         let win_addr = active_window.map(|w| w.address.clone()).unwrap_or_default();
         let win_class = active_window.map(|w| w.class.clone()).unwrap_or_default();
         let win_title = active_window.map(|w| w.title.clone()).unwrap_or_default();
+        let win_x = active_window.map(|w| w.x.to_string()).unwrap_or_else(|| "0".into());
+        let win_y = active_window.map(|w| w.y.to_string()).unwrap_or_else(|| "0".into());
+        let win_w = active_window.map(|w| w.width.to_string()).unwrap_or_else(|| "0".into());
+        let win_h = active_window.map(|w| w.height.to_string()).unwrap_or_else(|| "0".into());
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (&self.python_bin, self.timeout, win_class, win_title);
+            let _ = (&self.python_bin, self.timeout, win_class, win_title, win_x, win_y, win_w, win_h);
             return Ok(A11ySnapshot {
                 window_address: win_addr,
                 app_name: String::new(),
@@ -581,7 +726,17 @@ impl A11yBackend for AtSpi2Backend {
         #[cfg(target_os = "linux")]
         {
             let mut cmd = Command::new(&self.python_bin);
-            cmd.args(["-c", ATSPI2_COLLECTOR_SCRIPT, &win_addr, &win_class, &win_title])
+            cmd.args([
+                "-c",
+                ATSPI2_COLLECTOR_SCRIPT,
+                &win_addr,
+                &win_class,
+                &win_title,
+                &win_x,
+                &win_y,
+                &win_w,
+                &win_h,
+            ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -625,7 +780,7 @@ impl A11yBackend for AtSpi2Backend {
                 });
             }
 
-            let parsed: A11ySnapshot = match serde_json::from_slice(&out.stdout) {
+            let parsed: RawAtSpi2Snapshot = match serde_json::from_slice(&out.stdout) {
                 Ok(s) => s,
                 Err(_) => {
                     return Ok(A11ySnapshot {
@@ -640,7 +795,8 @@ impl A11yBackend for AtSpi2Backend {
                 }
             };
 
-            Ok(sanitize_snapshot(parsed, active_window.map(|w| w.address.as_str())))
+            let root_origin = parsed.root_origin.map(|[x, y]| (x, y));
+            Ok(sanitize_snapshot_for_window(parsed.snapshot, active_window, root_origin))
         }
     }
 }
@@ -779,5 +935,121 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(400));
         assert!(snap2.elements.is_empty());
         assert!(snap2.truncated);
+    }
+
+    #[test]
+    fn normalizes_native_wayland_window_relative_coords_without_double_offsetting_xwayland() {
+        // Right-half tiled window on a 1920x1080 display below a 26px bar.
+        let right_half = WindowInfo {
+            address: "0xabc".into(),
+            class: "firefox".into(),
+            title: "Docs".into(),
+            workspace: "1".into(),
+            x: 960,
+            y: 26,
+            width: 960,
+            height: 1054,
+            focused: true,
+        };
+
+        // 1. Native Wayland with root_origin (0, 0): element at (40, 60) shifts to (1000, 86).
+        let mut wayland_els = vec![A11yElement {
+            r#ref: 1,
+            role: "push button".into(),
+            label: "Save".into(),
+            x: 40.0,
+            y: 60.0,
+            width: 80.0,
+            height: 30.0,
+            window_address: "0xabc".into(),
+        }];
+        normalize_a11y_coords(&mut wayland_els, &right_half, Some((0.0, 0.0)));
+        assert_eq!((wayland_els[0].x, wayland_els[0].y), (1000.0, 86.0));
+        assert!(element_within_window(&wayland_els[0], &right_half));
+
+        // 2. Native Wayland without root_origin: x=40 < 960 still detects window-relative and shifts.
+        let mut wayland_no_root = vec![A11yElement {
+            r#ref: 1,
+            role: "push button".into(),
+            label: "Save".into(),
+            x: 40.0,
+            y: 60.0,
+            width: 80.0,
+            height: 30.0,
+            window_address: "0xabc".into(),
+        }];
+        normalize_a11y_coords(&mut wayland_no_root, &right_half, None);
+        assert_eq!((wayland_no_root[0].x, wayland_no_root[0].y), (1000.0, 86.0));
+
+        // 3. XWayland already reporting global coords (root_origin=(960, 26)): MUST NOT double-offset!
+        let mut xwayland_els = vec![A11yElement {
+            r#ref: 1,
+            role: "push button".into(),
+            label: "Save".into(),
+            x: 1000.0,
+            y: 86.0,
+            width: 80.0,
+            height: 30.0,
+            window_address: "0xabc".into(),
+        }];
+        normalize_a11y_coords(&mut xwayland_els, &right_half, Some((960.0, 26.0)));
+        assert_eq!((xwayland_els[0].x, xwayland_els[0].y), (1000.0, 86.0));
+
+        // 4. XWayland without root_origin: already in global bounds, MUST NOT double-offset!
+        normalize_a11y_coords(&mut xwayland_els, &right_half, None);
+        assert_eq!((xwayland_els[0].x, xwayland_els[0].y), (1000.0, 86.0));
+
+        // 5. Multi-monitor second monitor at x=1920, y=0 AND negative left monitor at x=-1920, y=0.
+        let second_mon_win = WindowInfo { x: 1920, y: 0, width: 1920, height: 1080, ..right_half.clone() };
+        let mut mon2_els = vec![A11yElement { x: 100.0, y: 200.0, ..wayland_els[0].clone() }];
+        normalize_a11y_coords(&mut mon2_els, &second_mon_win, Some((0.0, 0.0)));
+        assert_eq!((mon2_els[0].x, mon2_els[0].y), (2020.0, 200.0));
+        assert!(element_within_window(&mon2_els[0], &second_mon_win));
+
+        let neg_mon_win = WindowInfo { x: -1920, y: 0, width: 1920, height: 1080, ..right_half };
+        let mut neg_els = vec![A11yElement { x: 100.0, y: 200.0, ..wayland_els[0].clone() }];
+        normalize_a11y_coords(&mut neg_els, &neg_mon_win, Some((0.0, 0.0)));
+        assert_eq!((neg_els[0].x, neg_els[0].y), (-1820.0, 200.0));
+        assert!(element_within_window(&neg_els[0], &neg_mon_win));
+
+        // Element completely outside active window bounds is rejected by element_within_window.
+        let outside = A11yElement { x: 50.0, y: 50.0, width: 40.0, height: 20.0, ..wayland_els[0].clone() };
+        assert!(!element_within_window(&outside, &second_mon_win));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn python_score_candidate_matches_target_window_and_rejects_empty_app_name() {
+        // Extract and directly exercise `score_candidate` from `ATSPI2_COLLECTOR_SCRIPT`
+        // so regressions in the embedded Python collector are caught by `cargo test`.
+        let start = ATSPI2_COLLECTOR_SCRIPT
+            .find("def score_candidate(")
+            .expect("score_candidate missing from collector script");
+        let end = ATSPI2_COLLECTOR_SCRIPT[start..]
+            .find("\ndef find_target_root(")
+            .expect("find_target_root missing from collector script");
+        let fn_src = &ATSPI2_COLLECTOR_SCRIPT[start..start + end];
+        let test_script = format!(
+            "{fn_src}\n\
+             # Empty app_name must NEVER match a non-empty win_class (no `\"\" in win_class` bug).\n\
+             assert score_candidate(\"\", \"Random\", False, \"firefox\", \"Docs\") == 0\n\
+             assert score_candidate(\"\", \"Random\", True, \"firefox\", \"Docs\") == 0\n\
+             # Unrelated stale ACTIVE app must NEVER beat the Hyprland-active window.\n\
+             s_other_active = score_candidate(\"discord\", \"General\", True, \"firefox\", \"Docs\")\n\
+             s_target_inactive = score_candidate(\"firefox\", \"Docs - Mozilla Firefox\", False, \"firefox\", \"Docs\")\n\
+             assert s_other_active == 0\n\
+             assert s_target_inactive > s_other_active\n\
+             # Active target window outscores inactive target window.\n\
+             s_target_active = score_candidate(\"firefox\", \"Docs\", True, \"firefox\", \"Docs\")\n\
+             assert s_target_active > s_target_inactive\n\
+             # With no win_class/win_title hints, ACTIVE window still gets selected.\n\
+             assert score_candidate(\"app\", \"win\", True, \"\", \"\") == 1\n\
+             assert score_candidate(\"app\", \"win\", False, \"\", \"\") == 0\n"
+        );
+        let status = std::process::Command::new("python3")
+            .args(["-c", &test_script])
+            .status()
+            .expect("python3 should be available to test embedded AT-SPI2 collector");
+        assert!(status.success(), "embedded Python score_candidate assertions failed");
     }
 }

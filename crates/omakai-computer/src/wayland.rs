@@ -450,6 +450,7 @@ pub(crate) mod wire {
     pub const VP_AXIS: u16 = 3;
     pub const VP_FRAME: u16 = 4;
     pub const VP_AXIS_SOURCE: u16 = 5;
+    pub const VP_AXIS_DISCRETE: u16 = 7;
     pub const VP_DESTROY: u16 = 8;
 
     pub const BUTTON_RELEASED: u32 = 0;
@@ -556,6 +557,17 @@ pub struct AbsPoint {
     pub y: u32,
     pub extent_x: u32,
     pub extent_y: u32,
+}
+
+/// Convert a continuous wheel scroll delta (logical pixels; 15px = 1 standard wheel click)
+/// into a non-zero discrete wheel detent count for `zwlr_virtual_pointer_v1::axis_discrete`.
+fn discrete_wheel_steps(delta: f64) -> i32 {
+    let steps = (delta / 15.0).round() as i32;
+    if steps == 0 {
+        if delta > 0.0 { 1 } else { -1 }
+    } else {
+        steps
+    }
 }
 
 #[cfg(unix)]
@@ -872,20 +884,46 @@ pub(crate) mod unix_client {
             self.stream.write_all(&src).context("Failed to send Wayland axis_source.")?;
 
             if dy.abs() > f64::EPSILON {
+                let ts = self.time_ms();
+                let fixed = wire::encode_fixed(dy);
                 let mut payload = Vec::with_capacity(12);
-                payload.extend_from_slice(&self.time_ms().to_ne_bytes());
+                payload.extend_from_slice(&ts.to_ne_bytes());
                 payload.extend_from_slice(&wire::AXIS_VERTICAL.to_ne_bytes());
-                payload.extend_from_slice(&wire::encode_fixed(dy).to_ne_bytes());
+                payload.extend_from_slice(&fixed.to_ne_bytes());
                 let msg = wire::encode_message(self.pointer_id, wire::VP_AXIS, &payload);
                 self.stream.write_all(&msg).context("Failed to send vertical scroll.")?;
+
+                let discrete = super::discrete_wheel_steps(dy);
+                let mut disc_payload = Vec::with_capacity(16);
+                disc_payload.extend_from_slice(&ts.to_ne_bytes());
+                disc_payload.extend_from_slice(&wire::AXIS_VERTICAL.to_ne_bytes());
+                disc_payload.extend_from_slice(&fixed.to_ne_bytes());
+                disc_payload.extend_from_slice(&discrete.to_ne_bytes());
+                let disc_msg = wire::encode_message(self.pointer_id, wire::VP_AXIS_DISCRETE, &disc_payload);
+                self.stream
+                    .write_all(&disc_msg)
+                    .context("Failed to send vertical discrete scroll.")?;
             }
             if dx.abs() > f64::EPSILON {
+                let ts = self.time_ms();
+                let fixed = wire::encode_fixed(dx);
                 let mut payload = Vec::with_capacity(12);
-                payload.extend_from_slice(&self.time_ms().to_ne_bytes());
+                payload.extend_from_slice(&ts.to_ne_bytes());
                 payload.extend_from_slice(&wire::AXIS_HORIZONTAL.to_ne_bytes());
-                payload.extend_from_slice(&wire::encode_fixed(dx).to_ne_bytes());
+                payload.extend_from_slice(&fixed.to_ne_bytes());
                 let msg = wire::encode_message(self.pointer_id, wire::VP_AXIS, &payload);
                 self.stream.write_all(&msg).context("Failed to send horizontal scroll.")?;
+
+                let discrete = super::discrete_wheel_steps(dx);
+                let mut disc_payload = Vec::with_capacity(16);
+                disc_payload.extend_from_slice(&ts.to_ne_bytes());
+                disc_payload.extend_from_slice(&wire::AXIS_HORIZONTAL.to_ne_bytes());
+                disc_payload.extend_from_slice(&fixed.to_ne_bytes());
+                disc_payload.extend_from_slice(&discrete.to_ne_bytes());
+                let disc_msg = wire::encode_message(self.pointer_id, wire::VP_AXIS_DISCRETE, &disc_payload);
+                self.stream
+                    .write_all(&disc_msg)
+                    .context("Failed to send horizontal discrete scroll.")?;
             }
             self.send_frame()?;
             self.roundtrip()
@@ -1425,5 +1463,102 @@ mod tests {
         let err = guard.check().unwrap_err();
         assert_eq!(err.to_string(), INTERFERENCE_ERROR_MSG);
         assert!(paused.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scroll_emits_axis_discrete_alongside_axis_for_wheel_events() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("wayland-scroll");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum WireEvent {
+            AxisSource(u32),
+            Axis { axis: u32, fixed: i32 },
+            AxisDiscrete { axis: u32, fixed: i32, discrete: i32 },
+            Frame,
+        }
+
+        let events: Arc<Mutex<Vec<WireEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_srv = events.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut pointer_id = 0u32;
+            let mut hdr = [0u8; 8];
+            while stream.read_exact(&mut hdr).is_ok() {
+                let obj = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let size_op = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let size = (size_op >> 16) as usize;
+                let op = (size_op & 0xffff) as u16;
+                let mut payload = vec![0u8; size - 8];
+                if !payload.is_empty() && stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if obj == wire::WL_DISPLAY_ID && op == wire::WL_DISPLAY_GET_REGISTRY {
+                    let registry_id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                    let mut gp = Vec::new();
+                    gp.extend_from_slice(&1u32.to_ne_bytes());
+                    wire::encode_string(&mut gp, wire::VP_MGR_INTERFACE);
+                    gp.extend_from_slice(&2u32.to_ne_bytes());
+                    let _ = stream.write_all(&wire::encode_message(
+                        registry_id,
+                        wire::WL_REGISTRY_GLOBAL_EVENT,
+                        &gp,
+                    ));
+                } else if obj == wire::WL_DISPLAY_ID && op == wire::WL_DISPLAY_SYNC {
+                    let cb_id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                    let _ = stream.write_all(&wire::encode_message(
+                        cb_id,
+                        wire::WL_CALLBACK_DONE_EVENT,
+                        &0u32.to_ne_bytes(),
+                    ));
+                } else if obj == 4 && op == wire::VP_MGR_CREATE_VIRTUAL_POINTER {
+                    pointer_id = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                } else if obj == pointer_id && op == wire::VP_AXIS_SOURCE {
+                    let src = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                    events_srv.lock().unwrap().push(WireEvent::AxisSource(src));
+                } else if obj == pointer_id && op == wire::VP_AXIS {
+                    let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                    let fixed = i32::from_ne_bytes(payload[8..12].try_into().unwrap());
+                    events_srv.lock().unwrap().push(WireEvent::Axis { axis, fixed });
+                } else if obj == pointer_id && op == wire::VP_AXIS_DISCRETE {
+                    let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                    let fixed = i32::from_ne_bytes(payload[8..12].try_into().unwrap());
+                    let discrete = i32::from_ne_bytes(payload[12..16].try_into().unwrap());
+                    events_srv.lock().unwrap().push(WireEvent::AxisDiscrete { axis, fixed, discrete });
+                } else if obj == pointer_id && op == wire::VP_FRAME {
+                    events_srv.lock().unwrap().push(WireEvent::Frame);
+                }
+            }
+        });
+
+        let pt = AbsPoint { x: 400, y: 300, extent_x: 1280, extent_y: 800 };
+        {
+            let mut vp = unix_client::VirtualPointer::connect_path(&sock_path).unwrap();
+            vp.scroll(None, pt, (0.0, 0.0), -15.0, 45.0, PointerSpeed::Instant, &StopToken::never())
+                .unwrap();
+        }
+        server.join().unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert!(recorded.contains(&WireEvent::AxisSource(wire::AXIS_SOURCE_WHEEL)));
+        assert!(recorded.contains(&WireEvent::Axis { axis: wire::AXIS_VERTICAL, fixed: 45 * 256 }));
+        assert!(recorded.contains(&WireEvent::AxisDiscrete {
+            axis: wire::AXIS_VERTICAL,
+            fixed: 45 * 256,
+            discrete: 3,
+        }));
+        assert!(recorded.contains(&WireEvent::Axis { axis: wire::AXIS_HORIZONTAL, fixed: -15 * 256 }));
+        assert!(recorded.contains(&WireEvent::AxisDiscrete {
+            axis: wire::AXIS_HORIZONTAL,
+            fixed: -15 * 256,
+            discrete: -1,
+        }));
+        assert!(recorded.contains(&WireEvent::Frame));
     }
 }

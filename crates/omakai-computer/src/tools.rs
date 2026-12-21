@@ -2,13 +2,13 @@
 
 use crate::a11y::{
     A11yBackend, A11yElement, A11ySnapshot, AtSpi2Backend, element_center_to_abs,
-    format_snapshot_for_model, sanitize_snapshot,
+    element_within_window, format_snapshot_for_model, sanitize_snapshot_for_window,
 };
 use crate::capture::{
     self, CaptureRect, CapturedScreen, DEFAULT_CROP_QUALITY, DEFAULT_SCREENSHOT_QUALITY,
-    DesktopState, OverlayRect, WindowInfo, crop_region_bounds, desktop_bounds,
-    normalized_box_to_rect, normalized_to_abs, render_crop_512, select_monitor,
-    validate_window_address, window_monitor_bounds,
+    DesktopState, MonitorInfo, OverlayRect, WindowInfo, clamp_window_capture_rect,
+    crop_region_bounds, desktop_bounds, normalized_box_to_rect, normalized_to_abs,
+    render_crop_512, select_monitor, validate_window_address, window_monitor_bounds,
 };
 use crate::keyboard::{self, KeyCombo, parse_key_combo, validate_type_text};
 use crate::wayland::{
@@ -30,9 +30,120 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Refusal message returned when an agent-initiated pointer target lands on Omakai's own
-/// desktop overlay, capsule, or approval surface.
+/// desktop overlay, capsule, bar widget, or approval surface.
 pub const OWN_OVERLAY_ERROR_MSG: &str =
     "Refused: target falls on Omakai's own desktop overlay. Target the underlying application instead.";
+
+/// Refusal message returned when an agent attempts mutating desktop input targeting Omakai's own
+/// chat TUI, Spaces Preview Panel, or daemon-launched terminal window.
+pub const OWN_WINDOW_ERROR_MSG: &str =
+    "Refused: target or active window is an Omakai surface. Focus a different application window first.";
+
+/// True when `win` identifies one of Omakai's own windows (the `org.omakai.chat` TUI,
+/// `org.omakai.*` managed terminals, or loopback Spaces Preview Panel / live viewer windows).
+pub fn is_omakai_window(win: &WindowInfo) -> bool {
+    let class_low = win.class.trim().to_ascii_lowercase();
+    if class_low == "org.omakai.chat"
+        || class_low.starts_with("org.omakai.")
+        || class_low == "omakai"
+        || class_low.starts_with("omakai-")
+    {
+        return true;
+    }
+    let title_low = win.title.trim().to_ascii_lowercase();
+    if title_low == "omakai"
+        || title_low == "omakai chat"
+        || title_low == "omakai spaces"
+        || title_low.starts_with("omakai · ")
+        || title_low.starts_with("omakai - ")
+        || title_low.starts_with("omakai — ")
+        || title_low.contains("omakai preview")
+    {
+        return true;
+    }
+    let is_loopback = title_low.contains("127.0.0.1") || title_low.contains("localhost");
+    is_loopback
+        && (title_low.contains("/t/")
+            || title_low.contains("/d/")
+            || title_low.contains("/open/"))
+}
+
+/// Known Wayland/X11 terminal emulator window classes where arbitrary typing can execute shell
+/// commands or control Omakai directly.
+const TERMINAL_CLASSES: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "foot",
+    "footclient",
+    "wezterm",
+    "wezterm-gui",
+    "org.wezfurlong.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "konsole",
+    "org.kde.konsole",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "org.gnome.terminal",
+    "org.gnome.console",
+    "kgx",
+    "xterm",
+    "uxterm",
+    "rxvt",
+    "urxvt",
+    "urxvtc",
+    "st",
+    "st-256color",
+    "tilix",
+    "terminator",
+    "xfce4-terminal",
+    "lxterminal",
+    "mate-terminal",
+    "sakura",
+    "rio",
+    "contour",
+    "zutty",
+    "warp",
+    "warpterminal",
+    "dev.warp.warp",
+    "hyper",
+    "tabby",
+    "tmux",
+    "screen",
+    "blackbox",
+    "com.raggesilver.blackbox",
+    "ptyxis",
+    "org.gnome.ptyxis",
+    "org.omakai.chat",
+];
+
+/// True when `win` is a terminal emulator (or an Omakai window) where keyboard input can
+/// execute arbitrary commands or toggle Omakai approval modes.
+pub fn is_terminal_window(win: &WindowInfo) -> bool {
+    if is_omakai_window(win) {
+        return true;
+    }
+    let class_low = win.class.trim().to_ascii_lowercase();
+    if class_low.is_empty() {
+        return false;
+    }
+    TERMINAL_CLASSES.contains(&class_low.as_str()) || class_low.contains("terminal")
+}
+
+/// True when any line of `text` begins with an Omakai TUI/channel slash control command
+/// (`/yolo`, `/mode`, `/channel`, `/approve`) that could self-escalate approval settings.
+pub fn contains_tui_control_command(text: &str) -> bool {
+    const CONTROL_CMDS: &[&str] = &["/yolo", "/mode", "/channel", "/approve"];
+    text.split(['\n', '\r']).any(|line| {
+        let trimmed = line.trim_start().to_ascii_lowercase();
+        CONTROL_CMDS.iter().any(|cmd| {
+            trimmed == *cmd
+                || trimmed
+                    .strip_prefix(cmd)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+    })
+}
 
 /// Refusal message returned when an agent attempts desktop input while any approval or secret
 /// prompt is waiting for the user (prevents another session from clicking Allow/Always or typing
@@ -53,6 +164,7 @@ pub struct OverlayMarkerSpec {
     pub y: f64,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    pub monitor: Option<String>,
 }
 
 /// Overlay lifecycle signals emitted around screenshots, Show-Me guidance, and pointer actions.
@@ -70,6 +182,7 @@ pub enum OverlaySignal {
         markers: Vec<OverlayMarkerSpec>,
         label: Option<String>,
         clear_after_secs: u64,
+        monitor: Option<String>,
     },
     CaptureHide(bool),
     Clear,
@@ -334,7 +447,8 @@ struct ComputerInner {
     paused: Arc<AtomicBool>,
     approval_pending: Arc<AtomicBool>,
     pause_notify: Arc<Notify>,
-    last_window: RwLock<Option<String>>,
+    last_active_window: RwLock<Option<WindowInfo>>,
+    last_monitors: RwLock<Vec<MonitorInfo>>,
     last_snapshot: RwLock<Option<A11ySnapshot>>,
 }
 
@@ -367,7 +481,8 @@ impl ComputerHost {
                 paused: Arc::new(AtomicBool::new(false)),
                 approval_pending: Arc::new(AtomicBool::new(false)),
                 pause_notify: Arc::new(Notify::new()),
-                last_window: RwLock::new(None),
+                last_active_window: RwLock::new(None),
+                last_monitors: RwLock::new(Vec::new()),
                 last_snapshot: RwLock::new(None),
             }),
         })
@@ -428,9 +543,18 @@ impl ComputerHost {
         }
     }
 
-    fn overlay_trail_origin(&self) -> Option<(f64, f64)> {
-        (self.cursor_sampler())()
+    async fn sample_cursor_async(&self) -> Option<(f64, f64)> {
+        let sampler = self.cursor_sampler();
+        tokio::task::spawn_blocking(move || sampler())
+            .await
+            .ok()
+            .flatten()
             .filter(|(x, y)| x.is_finite() && y.is_finite())
+    }
+
+    async fn overlay_trail_origin(&self) -> Option<(f64, f64)> {
+        self.sample_cursor_async()
+            .await
             .or_else(|| self.inner.last_overlay_pos.lock().ok().and_then(|g| *g))
     }
 
@@ -444,14 +568,14 @@ impl ComputerHost {
         InterferenceScope::enter(self.inner.last_virtual.clone(), None)
     }
 
-    fn enter_keyboard_interference_scope(&self) -> InterferenceScope {
-        let live = (self.cursor_sampler())();
+    async fn enter_keyboard_interference_scope(&self) -> InterferenceScope {
+        let live = self.sample_cursor_async().await;
         InterferenceScope::enter(self.inner.last_virtual.clone(), live)
     }
 
     /// Check whether any logical target coordinate lands inside Omakai's own interactive
-    /// desktop overlay, capsule, approval card, or mode menu surfaces. Fails closed if the
-    /// compositor layer query errors so input is never injected with unknown overlay bounds.
+    /// desktop overlay, capsule, bar widget, approval card, or mode menu surfaces. Fails closed
+    /// if the compositor layer query errors so input is never injected with unknown overlay bounds.
     async fn check_own_overlay_targets(&self, points: &[(f64, f64)]) -> Option<ToolOutput> {
         let rects = match self.inner.backend.own_overlay_rects().await {
             Ok(rects) => rects,
@@ -464,6 +588,62 @@ impl ComputerHost {
         for &(lx, ly) in points {
             if rects.iter().any(|r| r.contains(lx, ly)) {
                 return Some(ToolOutput::error(OWN_OVERLAY_ERROR_MSG));
+            }
+        }
+        None
+    }
+
+    fn check_own_focus_target(&self, addr: &str, state: &DesktopState) -> Option<ToolOutput> {
+        let target = state
+            .windows
+            .iter()
+            .find(|w| w.address.eq_ignore_ascii_case(addr))
+            .or_else(|| {
+                state
+                    .active_window
+                    .as_ref()
+                    .filter(|w| w.address.eq_ignore_ascii_case(addr))
+            });
+        if target.is_some_and(is_omakai_window) {
+            return Some(ToolOutput::error(OWN_WINDOW_ERROR_MSG));
+        }
+        None
+    }
+
+    fn check_own_active_window(&self, state: &DesktopState) -> Option<ToolOutput> {
+        if state.active_window.as_ref().is_some_and(is_omakai_window) {
+            return Some(ToolOutput::error(OWN_WINDOW_ERROR_MSG));
+        }
+        None
+    }
+
+    fn check_own_pointer_targets(&self, points: &[(f64, f64)], state: &DesktopState) -> Option<ToolOutput> {
+        if let Some(refused) = self.check_own_active_window(state) {
+            return Some(refused);
+        }
+        let active_ws = state
+            .active_window
+            .as_ref()
+            .map(|w| w.workspace.as_str())
+            .filter(|ws| !ws.is_empty());
+        for w in &state.windows {
+            if !is_omakai_window(w) || w.width <= 0 || w.height <= 0 {
+                continue;
+            }
+            if let Some(aws) = active_ws
+                && !w.workspace.is_empty()
+                && w.workspace != aws
+            {
+                continue;
+            }
+            let rect = OverlayRect {
+                x: w.x,
+                y: w.y,
+                width: w.width as u32,
+                height: w.height as u32,
+            };
+            if points.iter().any(|&(lx, ly)| rect.contains(lx, ly)) {
+                return Some(ToolOutput::error(OWN_WINDOW_ERROR_MSG));
             }
         }
         None
@@ -554,13 +734,22 @@ impl ComputerHost {
         .with_interference(guard)
     }
 
+    pub fn last_active_window(&self) -> Option<WindowInfo> {
+        self.inner.last_active_window.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn last_window_label(&self) -> Option<String> {
-        self.inner.last_window.read().ok().and_then(|g| g.clone())
+        self.last_active_window().map(|w| w.label())
     }
 
     fn record_window(&self, state: &DesktopState) {
-        if let Ok(mut guard) = self.inner.last_window.write() {
-            *guard = state.active_window.as_ref().map(|w| w.label());
+        if let Ok(mut guard) = self.inner.last_active_window.write() {
+            *guard = state.active_window.clone();
+        }
+        if !state.monitors.is_empty()
+            && let Ok(mut guard) = self.inner.last_monitors.write()
+        {
+            *guard = state.monitors.clone();
         }
     }
 
@@ -581,16 +770,21 @@ impl ComputerHost {
         }
     }
 
-    /// Look up normalized `0..1000` center coordinates of a cached snapshot ref for UI overlays.
-    pub fn cached_ref_coords(&self, ref_id: u32) -> Option<(f64, f64)> {
+    /// Look up normalized `0..=1000` center coordinates and monitor name of a cached snapshot ref
+    /// for UI overlays (matching [`Self::resolve_ref_normalized`]). Returns `None` if no snapshot
+    /// or monitor geometry is cached.
+    pub fn cached_ref_coords(&self, ref_id: u32) -> Option<(f64, f64, String)> {
         let guard = self.inner.last_snapshot.read().ok()?;
         let snap = guard.as_ref()?;
         let el = snap.elements.iter().find(|e| e.r#ref == ref_id)?;
-        Some((el.x, el.y))
+        let monitors = self.inner.last_monitors.read().ok()?;
+        let (nx, ny, _, _, mon_name) = element_center_normalized(el, &monitors)?;
+        Some((nx, ny, mon_name))
     }
 
     /// Resolve a cached AT-SPI2 element `ref` into virtual-desktop coordinates while enforcing
-    /// the wrong-window guard (active window address must still match the snapshot).
+    /// the wrong-window guard (active window address must still match the snapshot and the
+    /// element center must fall within `active_window`'s bounds).
     fn resolve_ref(&self, ref_id: u32, state: &DesktopState) -> Result<(AbsPoint, A11yElement, String)> {
         let snap = self
             .inner
@@ -602,7 +796,8 @@ impl ComputerHost {
                 anyhow::anyhow!("No cached accessibility snapshot. Call `computer__snapshot` first.")
             })?;
 
-        let live_addr = state.active_window.as_ref().map(|w| w.address.as_str());
+        let active_win = state.active_window.as_ref();
+        let live_addr = active_win.map(|w| w.address.as_str());
         let same_window = match live_addr {
             Some(addr) if !addr.is_empty() && !snap.window_address.is_empty() => {
                 addr.eq_ignore_ascii_case(&snap.window_address)
@@ -632,38 +827,38 @@ impl ComputerHost {
                 )
             })?;
 
+        if let Some(win) = active_win
+            && !element_within_window(&elem, win)
+        {
+            let cx = elem.x + elem.width.max(0.0) / 2.0;
+            let cy = elem.y + elem.height.max(0.0) / 2.0;
+            bail!(
+                "Ref #{ref_id} resolved to ({cx:.0}, {cy:.0}), outside active window {} bounds ({},{} {}x{}). Fall back to `computer__screenshot`.",
+                win.address,
+                win.x,
+                win.y,
+                win.width,
+                win.height
+            );
+        }
+
         let (pt, mon_name) = element_center_to_abs(&elem, &state.monitors)?;
         Ok((pt, elem, mon_name))
     }
 
     /// Resolve a cached AT-SPI2 element `ref` into normalized `0..=1000` monitor coordinates
-    /// `(center_x, center_y, width, height)` for Show-Me markers, enforcing the wrong-window guard
-    /// and clamping bounding box extents to `10..=400` so markers cannot imitate dialogs.
-    fn resolve_ref_normalized(&self, ref_id: u32, state: &DesktopState) -> Result<(f64, f64, f64, f64, A11yElement)> {
+    /// `(center_x, center_y, width, height, monitor_name, elem)` for Show-Me markers, enforcing
+    /// the wrong-window guard and clamping bounding box extents to `10..=400` so markers cannot
+    /// imitate dialogs.
+    fn resolve_ref_normalized(
+        &self,
+        ref_id: u32,
+        state: &DesktopState,
+    ) -> Result<(f64, f64, f64, f64, String, A11yElement)> {
         let (_, elem, _) = self.resolve_ref(ref_id, state)?;
-        if state.monitors.is_empty() {
-            bail!("No active monitors reported by Hyprland.");
-        }
-        let cx = elem.x + elem.width.max(0.0) / 2.0;
-        let cy = elem.y + elem.height.max(0.0) / 2.0;
-        let mon = state
-            .monitors
-            .iter()
-            .find(|m| {
-                let mx = m.x as f64;
-                let my = m.y as f64;
-                cx >= mx && cx < mx + m.logical_width() && cy >= my && cy < my + m.logical_height()
-            })
-            .or_else(|| state.monitors.iter().find(|m| m.focused))
-            .or_else(|| state.monitors.first())
+        let (norm_x, norm_y, norm_w, norm_h, mon_name) = element_center_normalized(&elem, &state.monitors)
             .ok_or_else(|| anyhow::anyhow!("No active monitors reported by Hyprland."))?;
-        let mw = mon.logical_width().max(1.0);
-        let mh = mon.logical_height().max(1.0);
-        let norm_x = ((cx - mon.x as f64) / mw * 1000.0).clamp(0.0, 1000.0);
-        let norm_y = ((cy - mon.y as f64) / mh * 1000.0).clamp(0.0, 1000.0);
-        let norm_w = (elem.width / mw * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
-        let norm_h = (elem.height / mh * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
-        Ok((norm_x, norm_y, norm_w, norm_h, elem))
+        Ok((norm_x, norm_y, norm_w, norm_h, mon_name, elem))
     }
 
     /// Capture a raw JPEG frame of the desktop (used by the live desktop viewer `/d/<token>/frame`).
@@ -865,6 +1060,38 @@ impl ToolProvider for ComputerHost {
     }
 }
 
+fn element_center_normalized(
+    elem: &A11yElement,
+    monitors: &[MonitorInfo],
+) -> Option<(f64, f64, f64, f64, String)> {
+    if monitors.is_empty()
+        || !elem.x.is_finite()
+        || !elem.y.is_finite()
+        || !elem.width.is_finite()
+        || !elem.height.is_finite()
+    {
+        return None;
+    }
+    let cx = elem.x + elem.width.max(0.0) / 2.0;
+    let cy = elem.y + elem.height.max(0.0) / 2.0;
+    let mon = monitors
+        .iter()
+        .find(|m| {
+            let mx = m.x as f64;
+            let my = m.y as f64;
+            cx >= mx && cx < mx + m.logical_width() && cy >= my && cy < my + m.logical_height()
+        })
+        .or_else(|| monitors.iter().find(|m| m.focused))
+        .or_else(|| monitors.first())?;
+    let mw = mon.logical_width().max(1.0);
+    let mh = mon.logical_height().max(1.0);
+    let norm_x = ((cx - mon.x as f64) / mw * 1000.0).clamp(0.0, 1000.0);
+    let norm_y = ((cy - mon.y as f64) / mh * 1000.0).clamp(0.0, 1000.0);
+    let norm_w = (elem.width / mw * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
+    let norm_h = (elem.height / mh * 1000.0).clamp(MIN_MARKER_EXTENT, MAX_MARKER_EXTENT);
+    Some((norm_x, norm_y, norm_w, norm_h, mon.name.clone()))
+}
+
 fn clean_single_line(s: &str, max_chars: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let compact = flat.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -885,8 +1112,17 @@ fn coord_arg(args: &Value, key: &str) -> std::result::Result<f64, String> {
     Ok(val)
 }
 
+fn is_valid_monitor_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn monitor_arg(args: &Value) -> Option<&str> {
-    args.get("monitor").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    args.get("monitor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_monitor_name(s))
 }
 
 fn window_arg(args: &Value) -> Option<&str> {
@@ -1011,17 +1247,11 @@ impl Tool for ScreenshotTool {
                     }
                 }
             };
-            if target_win.width <= 0 || target_win.height <= 0 {
+            let Some(rect) = clamp_window_capture_rect(target_win, &st.monitors) else {
                 return ToolOutput::error(format!(
-                    "Window {} has empty bounds and cannot be captured.",
+                    "Window {} has empty or off-screen bounds and cannot be captured.",
                     target_win.address
                 ));
-            }
-            let rect = CaptureRect {
-                x: target_win.x,
-                y: target_win.y,
-                width: target_win.width as u32,
-                height: target_win.height as u32,
             };
             let shot = match self
                 .0
@@ -1228,7 +1458,7 @@ impl Tool for SnapshotTool {
                 ));
             }
         };
-        let clean = sanitize_snapshot(raw_snap, active_window.map(|w| w.address.as_str()));
+        let clean = sanitize_snapshot_for_window(raw_snap, active_window, None);
         let text = format_snapshot_for_model(&clean, active_window);
         self.0.store_snapshot(clean);
         ToolOutput::untrusted(text)
@@ -1351,16 +1581,22 @@ impl Tool for FocusTool {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e.to_string()),
         };
+        let state = match self.0.backend().desktop_state().await {
+            Ok(s) => s,
+            Err(e) => {
+                return ToolOutput::error(format!(
+                    "Blocked desktop focus: could not verify target window identity ({e:#})."
+                ));
+            }
+        };
+        self.0.record_window(&state);
+        if let Some(refused) = self.0.check_own_focus_target(&addr, &state) {
+            return refused;
+        }
         if self.0.dry_run() {
             return ToolOutput::ok(format!("[dry_run] Would focus window {addr}."));
         }
-        let before = self
-            .0
-            .backend()
-            .desktop_state()
-            .await
-            .ok()
-            .and_then(|s| s.active_window);
+        let before = state.active_window;
         // Clear any Show-Me markers and stale virtual-cursor baseline as the action begins.
         self.0.clear_virtual_cursor();
         self.0.overlay_sink().emit(OverlaySignal::Clear);
@@ -1480,6 +1716,9 @@ impl Tool for ClickTool {
 
         let lx = min_x + pt.x as f64;
         let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_pointer_targets(&[(lx, ly)], &state) {
+            return refused;
+        }
         if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
             return refused;
         }
@@ -1493,7 +1732,7 @@ impl Tool for ClickTool {
             ));
         }
 
-        let prev = self.0.overlay_trail_origin();
+        let prev = self.0.overlay_trail_origin().await;
         let _acting = ActingGuard::enter(
             self.0.overlay_sink(),
             lx,
@@ -1597,6 +1836,9 @@ impl Tool for MoveTool {
         };
         let lx = min_x + pt.x as f64;
         let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_pointer_targets(&[(lx, ly)], &state) {
+            return refused;
+        }
         if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
             return refused;
         }
@@ -1607,7 +1849,7 @@ impl Tool for MoveTool {
             ));
         }
 
-        let prev = self.0.overlay_trail_origin();
+        let prev = self.0.overlay_trail_origin().await;
         let _acting = ActingGuard::enter(
             self.0.overlay_sink(),
             lx,
@@ -1737,6 +1979,9 @@ impl Tool for DragTool {
         let fly = min_y + from_pt.y as f64;
         let tlx = min_x + to_pt.x as f64;
         let tly = min_y + to_pt.y as f64;
+        if let Some(refused) = self.0.check_own_pointer_targets(&[(flx, fly), (tlx, tly)], &state) {
+            return refused;
+        }
         if let Some(refused) = self
             .0
             .check_own_overlay_targets(&[(flx, fly), (tlx, tly)])
@@ -1863,6 +2108,9 @@ impl Tool for ScrollTool {
         };
         let lx = min_x + pt.x as f64;
         let ly = min_y + pt.y as f64;
+        if let Some(refused) = self.0.check_own_pointer_targets(&[(lx, ly)], &state) {
+            return refused;
+        }
         if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
             return refused;
         }
@@ -1872,7 +2120,7 @@ impl Tool for ScrollTool {
             ));
         }
 
-        let prev = self.0.overlay_trail_origin();
+        let prev = self.0.overlay_trail_origin().await;
         let _acting = ActingGuard::enter(
             self.0.overlay_sink(),
             lx,
@@ -1974,8 +2222,25 @@ impl Tool for TypeTool {
         } else {
             format!(" ({})", extras.join(", "))
         };
+        let summary = format!("computer type {:?}{extra_str}{}", preview, self.0.window_suffix());
+        if contains_tui_control_command(text) || omakai_core::names_omakai(text) {
+            return RiskDecision::ask_always(
+                summary,
+                "types an Omakai control command or self-reference into the focused window",
+            );
+        }
+        let targets_terminal_or_unknown = match self.0.last_active_window() {
+            Some(win) => is_terminal_window(&win),
+            None => true,
+        };
+        if targets_terminal_or_unknown {
+            return RiskDecision::ask_always(
+                summary,
+                "types keystrokes into a terminal emulator or unverified window",
+            );
+        }
         RiskDecision::ask(
-            format!("computer type {:?}{extra_str}{}", preview, self.0.window_suffix()),
+            summary,
             "types keystrokes into the currently focused desktop window",
         )
     }
@@ -2004,17 +2269,22 @@ impl Tool for TypeTool {
             Err(e) => return ToolOutput::error(e),
         };
 
-        let before_state = self.0.backend().desktop_state().await.ok();
-        if let Some(ref st) = before_state {
-            self.0.record_window(st);
+        let before_state = match self.0.backend().desktop_state().await {
+            Ok(st) => st,
+            Err(e) => {
+                return ToolOutput::error(format!(
+                    "Blocked keyboard input: could not verify active window identity ({e:#})."
+                ));
+            }
+        };
+        self.0.record_window(&before_state);
+        if let Some(refused) = self.0.check_own_active_window(&before_state) {
+            return refused;
         }
 
         let resolved_ref = if let Some(id) = ref_id {
-            let Some(ref st) = before_state else {
-                return ToolOutput::error("Could not read desktop state to validate snapshot ref.");
-            };
-            let (min_x, min_y, _, _) = desktop_bounds(&st.monitors);
-            match self.0.resolve_ref(id, st) {
+            let (min_x, min_y, _, _) = desktop_bounds(&before_state.monitors);
+            match self.0.resolve_ref(id, &before_state) {
                 Ok((pt, el, _mon)) => Some((pt, (min_x, min_y), el)),
                 Err(e) => return ToolOutput::error(e.to_string()),
             }
@@ -2025,6 +2295,9 @@ impl Tool for TypeTool {
         if let Some((pt, origin, _)) = resolved_ref.as_ref() {
             let lx = origin.0 + pt.x as f64;
             let ly = origin.1 + pt.y as f64;
+            if let Some(refused) = self.0.check_own_pointer_targets(&[(lx, ly)], &before_state) {
+                return refused;
+            }
             if let Some(refused) = self.0.check_own_overlay_targets(&[(lx, ly)]).await {
                 return refused;
             }
@@ -2054,8 +2327,8 @@ impl Tool for TypeTool {
         if let Some((pt, origin, el)) = resolved_ref {
             let lx = origin.0 + pt.x as f64;
             let ly = origin.1 + pt.y as f64;
-            let prev = self.0.overlay_trail_origin();
-            let app = before_state.as_ref().and_then(ComputerHost::active_app_name);
+            let prev = self.0.overlay_trail_origin().await;
+            let app = ComputerHost::active_app_name(&before_state);
             let _acting = ActingGuard::enter(
                 self.0.overlay_sink(),
                 lx,
@@ -2085,7 +2358,7 @@ impl Tool for TypeTool {
 
         // Re-baseline interference detection to the current live cursor before typing so
         // pre-action mouse movement never trips, while mouse movement during typing still aborts.
-        interference.rebaseline((self.0.cursor_sampler())());
+        interference.rebaseline(self.0.sample_cursor_async().await);
 
         if clear {
             let select_all = match parse_key_combo("ctrl+a") {
@@ -2114,7 +2387,7 @@ impl Tool for TypeTool {
             return ToolOutput::error(format!("Trailing key {} failed: {e:#}", combo.canonical));
         }
 
-        let before_win = before_state.as_ref().and_then(|s| s.active_window.as_ref());
+        let before_win = before_state.active_window.as_ref();
         let delta = self.0.post_action_delta(before_win).await;
         let key_note = trailing_key
             .as_ref()
@@ -2154,10 +2427,24 @@ impl Tool for KeyTool {
     fn risk(&self, args: &Value) -> RiskDecision {
         let raw = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
         match parse_key_combo(raw) {
-            Ok(combo) => RiskDecision::ask(
-                format!("computer key {}{}", combo.canonical, self.0.window_suffix()),
-                "sends a key combination to the currently focused desktop window",
-            ),
+            Ok(combo) => {
+                let summary = format!("computer key {}{}", combo.canonical, self.0.window_suffix());
+                let targets_terminal_or_unknown = match self.0.last_active_window() {
+                    Some(win) => is_terminal_window(&win),
+                    None => true,
+                };
+                if targets_terminal_or_unknown {
+                    RiskDecision::ask_always(
+                        summary,
+                        "sends a key combination to a terminal emulator or unverified window",
+                    )
+                } else {
+                    RiskDecision::ask(
+                        summary,
+                        "sends a key combination to the currently focused desktop window",
+                    )
+                }
+            }
             Err(e) => RiskDecision::deny(format!("computer key {raw}"), e.to_string()),
         }
     }
@@ -2171,20 +2458,26 @@ impl Tool for KeyTool {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(e.to_string()),
         };
+        let state = match self.0.backend().desktop_state().await {
+            Ok(st) => st,
+            Err(e) => {
+                return ToolOutput::error(format!(
+                    "Blocked keyboard input: could not verify active window identity ({e:#})."
+                ));
+            }
+        };
+        self.0.record_window(&state);
+        if let Some(refused) = self.0.check_own_active_window(&state) {
+            return refused;
+        }
         if self.0.dry_run() {
             return ToolOutput::ok(format!("[dry_run] Would press {}{}.", combo.canonical, self.0.window_suffix()));
         }
-        let before = self
-            .0
-            .backend()
-            .desktop_state()
-            .await
-            .ok()
-            .and_then(|s| s.active_window);
+        let before = state.active_window;
         // Clear any Show-Me markers the moment a keystroke action begins, and re-baseline
         // interference detection to the current live cursor so pre-action mouse movement never trips.
         self.0.overlay_sink().emit(OverlaySignal::Clear);
-        let _interference = self.0.enter_keyboard_interference_scope();
+        let _interference = self.0.enter_keyboard_interference_scope().await;
         let stop = self.0.stop_token(ctx);
         if let Err(e) = self.0.backend().send_key(&combo, stop).await {
             return ToolOutput::error(format!("Key press failed: {e:#}"));
@@ -2357,10 +2650,18 @@ impl Tool for AnnotateTool {
                                     "minimum": 10,
                                     "maximum": 400,
                                     "description": "Optional bounding box height in 10..400 normalized units."
+                                },
+                                "monitor": {
+                                    "type": "string",
+                                    "description": "Optional monitor name."
                                 }
                             },
                             "additionalProperties": false
                         }
+                    },
+                    "monitor": {
+                        "type": "string",
+                        "description": "Optional monitor name for all coordinate targets."
                     },
                     "duration_secs": {
                         "type": "integer",
@@ -2465,13 +2766,14 @@ impl Tool for AnnotateTool {
                     return ToolOutput::error("Could not read desktop geometry.");
                 };
                 match self.0.resolve_ref_normalized(id, state) {
-                    Ok((x, y, w, h, _el)) => {
+                    Ok((x, y, w, h, mon_name, _el)) => {
                         markers.push(OverlayMarkerSpec {
                             index: number,
                             x,
                             y,
                             width: Some(w),
                             height: Some(h),
+                            monitor: Some(mon_name),
                         });
                     }
                     Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
@@ -2493,21 +2795,37 @@ impl Tool for AnnotateTool {
                     Ok(v) => v,
                     Err(e) => return ToolOutput::error(format!("Target #{number}: {e}")),
                 };
+                let mon = monitor_arg(item)
+                    .or_else(|| monitor_arg(&args))
+                    .map(str::to_string);
                 markers.push(OverlayMarkerSpec {
                     index: number,
                     x,
                     y,
                     width,
                     height,
+                    monitor: mon,
                 });
             }
         }
+
+        let top_monitor = monitor_arg(&args)
+            .map(str::to_string)
+            .or_else(|| {
+                let first = markers.first().and_then(|m| m.monitor.as_ref())?;
+                if markers.iter().all(|m| m.monitor.as_ref() == Some(first)) {
+                    Some(first.clone())
+                } else {
+                    None
+                }
+            });
 
         let count = markers.len();
         self.0.overlay_sink().emit(OverlaySignal::ShowMe {
             markers,
             label: None,
             clear_after_secs: duration_secs,
+            monitor: top_monitor,
         });
 
         let range_note = if count == 1 {

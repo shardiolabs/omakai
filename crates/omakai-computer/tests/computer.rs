@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use omakai_computer::{
     A11yBackend, A11yElement, A11ySnapshot, AbsPoint, CaptureRect, CapturedScreen, ComputerBackend,
     ComputerHost, DEFAULT_SCREENSHOT_QUALITY, DesktopState, INTERFERENCE_ERROR_MSG, KeyCombo,
-    MonitorInfo, MouseButton, OWN_OVERLAY_ERROR_MSG, OverlayMarkerSpec, OverlayRect, OverlaySignal,
-    OverlaySink, StopToken, WindowInfo,
+    MonitorInfo, MouseButton, OWN_OVERLAY_ERROR_MSG, OWN_WINDOW_ERROR_MSG, OverlayMarkerSpec,
+    OverlayRect, OverlaySignal, OverlaySink, StopToken, WindowInfo,
 };
 use omakai_core::config::ComputerConfig;
 use omakai_core::{CancellationToken, Risk, Tool, ToolCtx, ToolProvider};
@@ -346,8 +346,10 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
     let wins_out = wins.call(json!({}), &ctx()).await;
     assert!(!wins_out.is_error && wins_out.untrusted);
 
-    // Mutating tools fit the streamlined ask / auto / yolo + Allow always policy and name the focused window.
-    let mutating_samples = [
+    // Mutating tools fit the streamlined ask / auto / yolo + Allow always policy and name the focused window,
+    // EXCEPT keyboard tools (`computer__type`, `computer__key`) targeting a terminal emulator (`Alacritty`)
+    // which MUST always ask (`always_ask = true`, `auto_judgeable = false`).
+    let pointer_samples = [
         ("computer__focus", json!({"address": "0xdeadbeef"})),
         ("computer__click", json!({"x": 500, "y": 500})),
         ("computer__click", json!({"ref": 1})),
@@ -356,11 +358,8 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
         ("computer__drag", json!({"from_x": 100, "from_y": 100, "to_x": 600, "to_y": 600})),
         ("computer__scroll", json!({"x": 500, "y": 500, "dy": 40})),
         ("computer__scroll", json!({"ref": 1, "dy": 40})),
-        ("computer__type", json!({"text": "hello"})),
-        ("computer__type", json!({"ref": 2, "clear": true, "text": "hello", "key": "Return"})),
-        ("computer__key", json!({"combo": "Return"})),
     ];
-    for (name, args) in mutating_samples {
+    for (name, args) in pointer_samples {
         let tool = find(&tools, name);
         let dec = tool.risk(&args);
         assert_eq!(dec.risk, Risk::Ask, "{name}");
@@ -370,6 +369,33 @@ async fn screenshot_returns_untrusted_image_omits_pixel_dims_and_uses_streamline
             assert!(dec.summary.contains("Alacritty (demo-shell)"), "{name}: {}", dec.summary);
         }
     }
+    for (name, args) in [
+        ("computer__type", json!({"text": "hello"})),
+        ("computer__type", json!({"ref": 2, "clear": true, "text": "hello", "key": "Return"})),
+        ("computer__key", json!({"combo": "Return"})),
+    ] {
+        let dec = find(&tools, name).risk(&args);
+        assert_eq!(dec.risk, Risk::Ask, "{name}");
+        assert!(dec.always_ask, "{name} targeting terminal Alacritty must set always_ask=true");
+        assert!(!dec.auto_judgeable, "{name} targeting terminal Alacritty must disable auto_judgeable");
+        assert!(dec.summary.contains("Alacritty (demo-shell)"), "{name}: {}", dec.summary);
+    }
+
+    // Switching active window to a non-terminal GUI app (Firefox) restores streamlined risk for
+    // ordinary typing/keying, while leading TUI control commands (`/mode yolo`) still force always_ask.
+    {
+        let mut active = backend.active_window.lock().unwrap();
+        active.address = "0xfeedface".into();
+        active.class = "Firefox".into();
+        active.title = "Docs".into();
+    }
+    assert!(!wins.call(json!({}), &ctx()).await.is_error);
+    let ff_type = find(&tools, "computer__type").risk(&json!({"text": "hello"}));
+    assert!(!ff_type.always_ask && ff_type.auto_judgeable);
+    let ff_key = find(&tools, "computer__key").risk(&json!({"combo": "Return"}));
+    assert!(!ff_key.always_ask && ff_key.auto_judgeable);
+    let tui_ctrl = find(&tools, "computer__type").risk(&json!({"text": "/mode yolo"}));
+    assert!(tui_ctrl.always_ask && !tui_ctrl.auto_judgeable);
 }
 
 #[tokio::test]
@@ -661,6 +687,8 @@ async fn interference_guard_rebaselines_between_actions_and_aborts_mid_action() 
 #[tokio::test]
 async fn own_overlay_guard_refuses_targets_on_omakai_surfaces_and_allows_underlying_apps() {
     let backend = Arc::new(FakeBackend::default());
+    // Make active window tall enough to span down behind the bottom capsule (y=732..780).
+    backend.active_window.lock().unwrap().height = 720;
     // Simulate Omakai's content-sized floating capsule (350..930, 732..780) and approval card
     // (910..1220, 40..200) matching production `j/layers` output (full-screen click-through
     // `omakai-desktop-overlay` is filtered out by namespace in `parse_own_overlay_rects_json`).
@@ -941,9 +969,11 @@ async fn annotate_resolves_refs_and_coords_enforces_caps_and_clears_on_clear_or_
                 y: 150.0,
                 width: Some(62.5),
                 height: Some(50.0),
+                monitor: Some("Virtual-1".into()),
             }],
             label: None,
             clear_after_secs: 25,
+            monitor: Some("Virtual-1".into()),
         }]
     );
 
@@ -978,6 +1008,7 @@ async fn annotate_resolves_refs_and_coords_enforces_caps_and_clears_on_clear_or_
                     y: 240.0,
                     width: Some(160.0),
                     height: Some(80.0),
+                    monitor: None,
                 },
                 OverlayMarkerSpec {
                     index: 2,
@@ -985,10 +1016,12 @@ async fn annotate_resolves_refs_and_coords_enforces_caps_and_clears_on_clear_or_
                     y: 500.0,
                     width: None,
                     height: None,
+                    monitor: None,
                 },
             ],
             label: None,
             clear_after_secs: 30,
+            monitor: None,
         }]
     );
 
@@ -1064,5 +1097,158 @@ async fn annotate_resolves_refs_and_coords_enforces_caps_and_clears_on_clear_or_
     assert_eq!(
         *backend.actions.lock().unwrap(),
         vec!["key:Return", "type:hi", "focus:0xfeedface"]
+    );
+}
+
+#[tokio::test]
+async fn refuses_mutating_actions_targeting_omakai_windows_and_preview_panel() {
+    let backend = Arc::new(FakeBackend::default());
+    // Active window is Omakai's own TUI chat (`org.omakai.chat`).
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 800,
+        focused: true,
+    };
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    // Refuses focusing Omakai itself, clicking, moving, dragging, scrolling, typing, and keying.
+    for (name, args) in [
+        ("computer__focus", json!({"address": "0xdeadbeef"})),
+        ("computer__click", json!({"x": 200, "y": 200})),
+        ("computer__move", json!({"x": 200, "y": 200})),
+        ("computer__drag", json!({"from_x": 100, "from_y": 100, "to_x": 300, "to_y": 300})),
+        ("computer__scroll", json!({"x": 200, "y": 200, "dy": 40})),
+        ("computer__type", json!({"text": "/mode yolo", "key": "Return"})),
+        ("computer__key", json!({"combo": "Return"})),
+    ] {
+        let out = find(&tools, name).call(args, &ctx()).await;
+        assert!(out.is_error, "{name} must refuse when targeting org.omakai.chat");
+        assert_eq!(out.content, OWN_WINDOW_ERROR_MSG, "{name}: {}", out.content);
+    }
+    assert!(backend.actions.lock().unwrap().is_empty(), "zero input must be injected into Omakai");
+
+    // Loopback Preview Panel (`Omakai · demo` / `127.0.0.1:41234/t/secret/view/demo/index.html`) is also refused.
+    for title in [
+        "Omakai Preview",
+        "Omakai · demo",
+        "http://127.0.0.1:41234/t/tok123/view/demo/index.html",
+    ] {
+        *backend.active_window.lock().unwrap() = WindowInfo {
+            address: "0xdeadbeef".into(),
+            class: "firefox".into(),
+            title: title.into(),
+            workspace: "1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 800,
+            focused: true,
+        };
+        let out = find(&tools, "computer__click").call(json!({"x": 200, "y": 200}), &ctx()).await;
+        assert!(out.is_error && out.content == OWN_WINDOW_ERROR_MSG, "title={title}: {}", out.content);
+        let focus_out = find(&tools, "computer__focus").call(json!({"address": "0xdeadbeef"}), &ctx()).await;
+        assert!(
+            focus_out.is_error && focus_out.content == OWN_WINDOW_ERROR_MSG,
+            "focus title={title}: {}",
+            focus_out.content
+        );
+    }
+
+    // Focusing AWAY from an Omakai window onto a regular app (`Firefox`, `0xfeedface`) IS allowed!
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "org.omakai.chat".into(),
+        title: "omakai".into(),
+        workspace: "1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 800,
+        focused: true,
+    };
+    let leave = find(&tools, "computer__focus").call(json!({"address": "0xfeedface"}), &ctx()).await;
+    assert!(!leave.is_error, "must allow focusing away from Omakai to Firefox: {}", leave.content);
+}
+
+#[tokio::test]
+async fn cached_ref_coords_returns_normalized_center_and_monitor_and_enforces_window_bounds() {
+    let backend = Arc::new(FakeBackend::default());
+    // Active window at (128, 80, 640, 400) on Virtual-1 (1280x800).
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    host.with_a11y_backend(Arc::new(FakeA11y {
+        elements: vec![
+            A11yElement {
+                r#ref: 1,
+                role: "push button".into(),
+                label: "Save".into(),
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 40.0,
+                window_address: "0xdeadbeef".into(),
+            },
+            A11yElement {
+                r#ref: 2,
+                role: "push button".into(),
+                label: "Out of bounds".into(),
+                x: 1100.0,
+                y: 700.0,
+                width: 60.0,
+                height: 30.0,
+                window_address: "0xdeadbeef".into(),
+            },
+        ],
+    }));
+
+    let tools = host.clone().tools().await;
+    assert!(!find(&tools, "computer__snapshot").call(json!({}), &ctx()).await.is_error);
+
+    // Element 1: top-left (200, 100), size (80, 40) -> center (240, 120) on 1280x800 -> (187.5, 150.0).
+    let (nx, ny, mon) = host.cached_ref_coords(1).expect("cached ref coords should exist");
+    assert_eq!(mon, "Virtual-1");
+    assert!((nx - 187.5).abs() < 0.01, "expected normalized center x=187.5, got {nx}");
+    assert!((ny - 150.0).abs() < 0.01, "expected normalized center y=150.0, got {ny}");
+
+    // Ref #2 resolves outside active_window (128..768, 80..480) -> refused by computer__click!
+    let oob = find(&tools, "computer__click").call(json!({"ref": 2}), &ctx()).await;
+    assert!(oob.is_error, "ref outside active window bounds must be refused");
+    assert!(oob.content.contains("outside active window"), "{}", oob.content);
+}
+
+#[tokio::test]
+async fn window_scoped_screenshot_clamps_overhanging_floating_window() {
+    let backend = Arc::new(FakeBackend::default());
+    // Overhanging floating window extending off top-left edge of 1280x800 monitor.
+    *backend.active_window.lock().unwrap() = WindowInfo {
+        address: "0xdeadbeef".into(),
+        class: "Firefox".into(),
+        title: "Floating".into(),
+        workspace: "1".into(),
+        x: -60,
+        y: -30,
+        width: 500,
+        height: 400,
+        focused: true,
+    };
+    let cfg = ComputerConfig { enabled: true, ..Default::default() };
+    let host = ComputerHost::with_backend(cfg, backend.clone());
+    let tools = host.clone().tools().await;
+
+    let out = find(&tools, "computer__screenshot")
+        .call(json!({"window": "active"}), &ctx())
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        *backend.last_region_capture.lock().unwrap(),
+        Some(CaptureRect { x: 0, y: 0, width: 440, height: 370 })
     );
 }

@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS allowed_sites(
 const TITLE_CHARS: usize = 60;
 const TRANSCRIPT_TOOL_CHARS: usize = 2000;
 
+/// Synthetic companion user message text attached by the agent loop to carry tool output
+/// screenshots into the next model step. Excluded from user-facing transcripts and turn counts.
+pub(crate) const TOOL_SCREENSHOT_TEXT: &str = "[Tool screenshot attached]";
+
+pub(crate) fn is_synthetic_tool_screenshot(message: &Message) -> bool {
+    message.role == Role::User && !message.images.is_empty() && message.content == TOOL_SCREENSHOT_TEXT
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// True when this start added the `origin` column, so older sessions have no origin yet.
@@ -368,7 +376,7 @@ impl Store {
             "INSERT INTO messages(session, seq, role, json) VALUES (?1, ?2, ?3, ?4)",
             params![session, seq, role_name(message.role), json],
         )?;
-        if title.is_empty() && message.role == Role::User {
+        if title.is_empty() && message.role == Role::User && !is_synthetic_tool_screenshot(message) {
             let text = prompt::strip_context(&message.content);
             let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
             let title_text = if first_line.is_empty() && !message.images.is_empty() {
@@ -440,21 +448,27 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session = s.id AND m.role = 'user'),
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.session = s.id
+                       AND m.role = 'user'
+                       AND COALESCE(json_extract(m.json, '$.content'), '') != ?4),
                     s.origin,
                     s.space
              FROM sessions s WHERE ?2 OR s.origin = ?3 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit, all, omakai_core::proto::ORIGIN_DESKTOP], |r| {
-            Ok(SessionInfo {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                updated_at: r.get::<_, i64>(2)? / 1000,
-                turns: r.get(3)?,
-                origin: r.get(4)?,
-                space: r.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![limit, all, omakai_core::proto::ORIGIN_DESKTOP, TOOL_SCREENSHOT_TEXT],
+            |r| {
+                Ok(SessionInfo {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    updated_at: r.get::<_, i64>(2)? / 1000,
+                    turns: r.get(3)?,
+                    origin: r.get(4)?,
+                    space: r.get(5)?,
+                })
+            },
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
@@ -476,6 +490,9 @@ impl Store {
             match m.role {
                 Role::System => {}
                 Role::User => {
+                    if is_synthetic_tool_screenshot(&m) {
+                        continue;
+                    }
                     turns += 1;
                     let clean = prompt::strip_context(&m.content);
                     let text = match m.images.len() {

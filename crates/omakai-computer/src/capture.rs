@@ -7,6 +7,7 @@ use image::GenericImageView;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -151,6 +152,47 @@ impl CaptureRect {
     pub fn to_grim_geometry(self) -> String {
         format!("{},{} {}x{}", self.x, self.y, self.width.max(1), self.height.max(1))
     }
+}
+
+/// Intersect a window's logical geometry with the compositor's active desktop bounds so
+/// overhanging floating windows never pass out-of-bounds geometry to `grim -g`.
+/// Returns `None` if the window has empty bounds or lies completely outside the desktop.
+pub fn clamp_window_capture_rect(win: &WindowInfo, monitors: &[MonitorInfo]) -> Option<CaptureRect> {
+    if win.width <= 0 || win.height <= 0 {
+        return None;
+    }
+    if monitors.is_empty() {
+        return Some(CaptureRect {
+            x: win.x,
+            y: win.y,
+            width: win.width as u32,
+            height: win.height as u32,
+        });
+    }
+    let (min_x, min_y, extent_x, extent_y) = desktop_bounds(monitors);
+    let dx0 = min_x.floor() as i64;
+    let dy0 = min_y.floor() as i64;
+    let dx1 = dx0 + i64::from(extent_x);
+    let dy1 = dy0 + i64::from(extent_y);
+
+    let wx0 = i64::from(win.x);
+    let wy0 = i64::from(win.y);
+    let wx1 = wx0 + i64::from(win.width);
+    let wy1 = wy0 + i64::from(win.height);
+
+    let ix0 = wx0.max(dx0);
+    let iy0 = wy0.max(dy0);
+    let ix1 = wx1.min(dx1);
+    let iy1 = wy1.min(dy1);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return None;
+    }
+    Some(CaptureRect {
+        x: ix0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y: iy0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        width: (ix1 - ix0).min(i64::from(u32::MAX)) as u32,
+        height: (iy1 - iy0).min(i64::from(u32::MAX)) as u32,
+    })
 }
 
 /// Logical desktop rectangle of one of Omakai's own layer-shell overlay surfaces
@@ -366,27 +408,69 @@ pub fn parse_cursor_pos_json(
     Some(AbsPoint { x, y, extent_x, extent_y })
 }
 
-/// Resolve the Hyprland command Unix socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`).
+/// Candidate Hyprland command Unix sockets in priority order:
+/// 1. `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock` if present,
+/// 2. Any `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` sorted newest-modified first so a stale
+///    `HYPRLAND_INSTANCE_SIGNATURE` falls back to the live compositor instance.
+pub fn resolve_hyprland_socket_candidates_in(
+    runtime_dir: &Path,
+    instance_sig: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let hypr_dir = runtime_dir.join("hypr");
+    let mut env_sock = None;
+    if let Some(sig) = instance_sig.filter(|v| !v.is_empty()) {
+        let sock = hypr_dir.join(sig).join(".socket.sock");
+        if sock.exists() {
+            env_sock = Some(sock.clone());
+            out.push(sock);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&hypr_dir) {
+        let mut scanned: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path().join(".socket.sock"))
+            .filter(|p| p.exists() && env_sock.as_ref() != Some(p))
+            .map(|p| {
+                let mtime = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (mtime, p)
+            })
+            .collect();
+        scanned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out.extend(scanned.into_iter().map(|(_, p)| p));
+    }
+    out
+}
+
+/// Resolve the preferred Hyprland command Unix socket in `runtime_dir`, falling back from a
+/// stale or unset `instance_sig` to the newest socket under `runtime_dir/hypr/*/.socket.sock`.
+pub fn resolve_hyprland_socket_in(runtime_dir: &Path, instance_sig: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_hyprland_socket_candidates_in(runtime_dir, instance_sig)
+        .into_iter()
+        .next()
+}
+
+/// Resolve the Hyprland command Unix socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`),
+/// falling back to scanning `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` if the env signature is stale or unset.
 pub fn resolve_hyprland_socket() -> Option<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())?;
-    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty()) {
-        let sock = runtime_dir.join("hypr").join(sig).join(".socket.sock");
-        if sock.exists() {
-            return Some(sock);
-        }
-        return None;
-    }
-    let hypr_dir = runtime_dir.join("hypr");
-    let entries = std::fs::read_dir(&hypr_dir).ok()?;
-    let mut socks: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path().join(".socket.sock"))
-        .filter(|p| p.exists())
-        .collect();
-    socks.sort();
-    socks.into_iter().next()
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
+    resolve_hyprland_socket_in(&runtime_dir, sig.as_deref())
+}
+
+fn resolve_hyprland_socket_candidates() -> Vec<PathBuf> {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Vec::new();
+    };
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
+    resolve_hyprland_socket_candidates_in(&runtime_dir, sig.as_deref())
 }
 
 /// Query a Hyprland Unix socket synchronously with a short timeout (`<= 100 ms`).
@@ -449,14 +533,31 @@ pub async fn query_cursor_pos(min_x: f64, min_y: f64, extent_x: u32, extent_y: u
     parse_cursor_pos_json(&raw, min_x, min_y, extent_x, extent_y)
 }
 
-/// Parse Hyprland `j/layers` JSON into logical [`OverlayRect`]s for Omakai's own
-/// interactive layer-shell namespaces (`"omakai-desktop-capsule"`, `"omakai-desktop-approval"`,
-/// `"omakai-desktop-mode-menu"`, or any other namespace starting with `"omakai-"`).
+/// True when a Hyprland layer-shell namespace belongs to Omakai's interactive overlay surfaces
+/// or the Omarchy bar/popups hosting Omakai's bar widget (which includes a 1-click `yolo` toggle).
 ///
 /// The visual-only full-screen click-through surface (`"omakai-desktop-overlay"`, which always
 /// uses an empty input mask and `WlrKeyboardFocus.None`) is intentionally excluded so it does
-/// not block clicks on underlying applications. Interactive `omakai-*` surfaces are never
-/// skipped, even if full-screen, so the guard fails closed.
+/// not block clicks on underlying applications.
+pub fn is_protected_layer_namespace(ns: &str) -> bool {
+    let ns_lower = ns.trim().to_ascii_lowercase();
+    if ns_lower.is_empty() || ns_lower == "omakai-desktop-overlay" {
+        return false;
+    }
+    ns_lower == "omakai"
+        || ns_lower.starts_with("omakai-")
+        || ns_lower == "omarchy-bar"
+        || ns_lower.starts_with("omarchy-bar-")
+        || ns_lower.starts_with("omarchy-bar_")
+        || ns_lower.starts_with("omarchy-popup")
+        || ns_lower.starts_with("omarchy-panel")
+        || ns_lower.starts_with("quickshell-omakai")
+}
+
+/// Parse Hyprland `j/layers` JSON into logical [`OverlayRect`]s for protected interactive
+/// layer-shell surfaces (`"omarchy-bar"`, bar popups, `"omakai-desktop-capsule"`,
+/// `"omakai-desktop-approval"`, `"omakai-desktop-mode-menu"`, and any other `"omakai-*"`
+/// surface except click-through `"omakai-desktop-overlay"`).
 pub fn parse_own_overlay_rects_json(raw: &str) -> Result<Vec<OverlayRect>> {
     let val: serde_json::Value =
         serde_json::from_str(raw).context("Invalid JSON returned by Hyprland `j/layers`.")?;
@@ -476,8 +577,7 @@ pub fn parse_own_overlay_rects_json(raw: &str) -> Result<Vec<OverlayRect>> {
                 let Some(ns) = surface.get("namespace").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let ns_lower = ns.to_ascii_lowercase();
-                if !ns_lower.starts_with("omakai-") || ns_lower == "omakai-desktop-overlay" {
+                if !is_protected_layer_namespace(ns) {
                     continue;
                 }
                 let Some(x) = surface.get("x").and_then(|v| v.as_i64()) else {
@@ -546,14 +646,47 @@ pub async fn query_own_overlay_rects_from_socket(path: &Path) -> Result<Vec<Over
     }
 }
 
-/// Fast async query of Omakai's own interactive layer-shell rects via Hyprland's command Unix
-/// socket (`j/layers`, `<= 80 ms` timeout). Returns `Ok(Vec::new())` when no Hyprland socket is
-/// present (non-Hyprland environments) and `Err` when Hyprland is present but the query fails.
+/// Query protected layer-shell rects in a given `runtime_dir` and optional `instance_sig`.
+/// Falls back across `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` if `instance_sig` is stale, and
+/// fails CLOSED (`Err`) when no live Hyprland socket can be resolved or queried.
+pub async fn query_own_overlay_rects_in(
+    runtime_dir: &Path,
+    instance_sig: Option<&OsStr>,
+) -> Result<Vec<OverlayRect>> {
+    let candidates = resolve_hyprland_socket_candidates_in(runtime_dir, instance_sig);
+    if candidates.is_empty() {
+        bail!(
+            "No Hyprland command socket found under `{}` (cannot verify protected overlay bounds).",
+            runtime_dir.join("hypr").display()
+        );
+    }
+    let mut last_err = None;
+    for path in candidates {
+        match query_own_overlay_rects_from_socket(&path).await {
+            Ok(rects) => return Ok(rects),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not query any live Hyprland socket.")))
+}
+
+/// Fast async query of protected layer-shell rects via Hyprland's command Unix socket
+/// (`j/layers`, `<= 80 ms` timeout). Falls back from a stale `HYPRLAND_INSTANCE_SIGNATURE` to
+/// live sockets under `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` and fails CLOSED (`Err`) when no
+/// live Hyprland socket can be resolved.
 pub async fn query_own_overlay_rects() -> Result<Vec<OverlayRect>> {
-    let Some(path) = resolve_hyprland_socket() else {
-        return Ok(Vec::new());
-    };
-    query_own_overlay_rects_from_socket(&path).await
+    let candidates = resolve_hyprland_socket_candidates();
+    if candidates.is_empty() {
+        bail!("Could not resolve a live Hyprland command socket to verify protected overlay bounds.");
+    }
+    let mut last_err = None;
+    for path in candidates {
+        match query_own_overlay_rects_from_socket(&path).await {
+            Ok(rects) => return Ok(rects),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not query any live Hyprland socket.")))
 }
 
 /// Decode raw image bytes (JPEG or PNG), downscale in pure Rust so width is `<= max_width`
@@ -844,21 +977,21 @@ async fn run_hyprctl(args: &[&str]) -> Result<String> {
 }
 
 fn apply_hyprland_env(cmd: &mut Command) {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty()).is_some() {
-        return;
-    }
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) else {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
         return;
     };
-    let hypr_dir = runtime_dir.join("hypr");
-    let Ok(entries) = std::fs::read_dir(&hypr_dir) else { return };
-    let mut sigs: Vec<std::ffi::OsString> = entries
-        .flatten()
-        .filter(|e| e.path().join(".socket.sock").exists())
-        .map(|e| e.file_name())
-        .collect();
-    sigs.sort();
-    if let Some(sig) = sigs.into_iter().next() {
+    let current = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty());
+    if let Some(ref sig) = current
+        && runtime_dir.join("hypr").join(sig).join(".socket.sock").exists()
+    {
+        return;
+    }
+    if let Some(sock) = resolve_hyprland_socket_in(&runtime_dir, current.as_deref())
+        && let Some(sig) = sock.parent().and_then(|p| p.file_name())
+    {
         cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
     }
 }
@@ -1173,7 +1306,11 @@ mod tests {
 
         let rects = query_own_overlay_rects_from_socket(&sock_path).await.unwrap();
         server.join().unwrap();
-        assert_eq!(rects.len(), 3, "{rects:?}");
+        assert_eq!(rects.len(), 4, "{rects:?}");
+        assert!(
+            rects.contains(&OverlayRect { x: 0, y: 0, width: 1280, height: 26 }),
+            "omarchy-bar hosting BarWidget.qml must be protected: {rects:?}"
+        );
         assert!(rects.contains(&OverlayRect { x: 350, y: 732, width: 580, height: 48 }));
         assert!(rects.contains(&OverlayRect { x: 910, y: 40, width: 310, height: 160 }));
         assert!(rects.contains(&OverlayRect { x: 610, y: 514, width: 264, height: 210 }));
@@ -1186,6 +1323,78 @@ mod tests {
         // Missing socket fails closed (Err) so callers refuse input when surface bounds cannot be verified.
         let missing = dir.path().join("no-such.sock");
         assert!(query_own_overlay_rects_from_socket(&missing).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_own_overlay_rects_fails_closed_when_missing_and_recovers_from_stale_signature() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. No hypr socket at all -> fails CLOSED (Err), never Ok(vec![]).
+        let err = query_own_overlay_rects_in(dir.path(), Some(OsStr::new("stale-sig")))
+            .await
+            .expect_err("missing Hyprland socket must fail closed");
+        assert!(err.to_string().contains("Hyprland"), "{err}");
+
+        // 2. Stale HYPRLAND_INSTANCE_SIGNATURE pointing to a dead socket file falls back to live socket.
+        let stale_dir = dir.path().join("hypr").join("old-crashed-sig");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        // Create a bound-then-dropped socket file so `.exists()` is true but connect fails with ECONNREFUSED.
+        let stale_sock = stale_dir.join(".socket.sock");
+        {
+            let _dead = UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.exists());
+
+        let live_dir = dir.path().join("hypr").join("live-sig");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_sock = live_dir.join(".socket.sock");
+        let listener = UnixListener::bind(&live_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"j/layers");
+            let payload = r#"{"Virtual-1":{"levels":{"2":[{"x":0,"y":0,"w":1280,"h":26,"namespace":"omarchy-bar"}]}}}"#;
+            stream.write_all(payload.as_bytes()).unwrap();
+        });
+
+        let rects = query_own_overlay_rects_in(dir.path(), Some(OsStr::new("old-crashed-sig")))
+            .await
+            .expect("stale signature must fall back to live socket");
+        server.join().unwrap();
+        assert_eq!(rects, vec![OverlayRect { x: 0, y: 0, width: 1280, height: 26 }]);
+    }
+
+    #[test]
+    fn clamps_overhanging_window_capture_rect_to_desktop_bounds() {
+        let mons = vec![mon("DP-1", (0, 0), (1280, 800), 1.0, 0, true)];
+        let overhang_tl = WindowInfo {
+            address: "0x1".into(),
+            class: "App".into(),
+            title: "Floating".into(),
+            workspace: "1".into(),
+            x: -100,
+            y: -40,
+            width: 500,
+            height: 400,
+            focused: true,
+        };
+        assert_eq!(
+            clamp_window_capture_rect(&overhang_tl, &mons),
+            Some(CaptureRect { x: 0, y: 0, width: 400, height: 360 })
+        );
+
+        let overhang_br = WindowInfo { x: 1000, y: 600, width: 500, height: 400, ..overhang_tl.clone() };
+        assert_eq!(
+            clamp_window_capture_rect(&overhang_br, &mons),
+            Some(CaptureRect { x: 1000, y: 600, width: 280, height: 200 })
+        );
+
+        let offscreen = WindowInfo { x: 2000, y: 100, width: 300, height: 200, ..overhang_tl };
+        assert_eq!(clamp_window_capture_rect(&offscreen, &mons), None);
     }
 
     #[test]
