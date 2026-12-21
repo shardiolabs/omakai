@@ -97,7 +97,7 @@ pub fn approval_mode(mode: omakai_proto::ApprovalMode) -> &'static str {
     match mode {
         omakai_proto::ApprovalMode::Ask => "Mode is ask: Omakai asks before anything that changes your system.",
         omakai_proto::ApprovalMode::Auto => {
-            "Mode is auto: the configured CapyCTL decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
+            "Mode is auto: the configured Keystone decision model decides when a change can run automatically and when to ask. Hard-denied and always-ask actions stay protected. Switch back with: omakai mode ask"
         }
         omakai_proto::ApprovalMode::Yolo => {
             "Mode is yolo: Omakai runs everything without asking, also what is asked from a channel. What it refuses outright is still refused, and a read-only channel stays read-only. Switch back with: omakai mode ask"
@@ -388,7 +388,7 @@ pub fn recipe_list(recipes: &[RecipeInfo], all: bool) -> Vec<ListLine> {
     if !recipes.iter().any(usable_now) {
         lines.push(ListLine::plain(format!("No model can be used yet. Set one up with: {MODEL_SETUP}")));
     } else if recipes.iter().any(|r| r.needs_setup.is_some() && (all || r.active || r.unfit_reason.is_none())) {
-        lines.push(ListLine::plain(format!("To use a model that needs CapyCTL, run: {MODEL_SETUP}")));
+        lines.push(ListLine::plain(format!("To use a model that needs Keystone, run: {MODEL_SETUP}")));
     }
     // Someone who has added a recipe knows where they come from; the others are told.
     if !recipes.iter().any(|r| r.provider == "capyctl" && matches!(r.source.as_str(), "user" | "community")) {
@@ -424,7 +424,7 @@ fn offered_cells(o: &Offered) -> Vec<String> {
     };
     let about = match (&r.unfit_reason, &r.needs_setup) {
         (Some(reason), _) => format!("does not fit: {reason}"),
-        // Without CapyCTL every row would open with the same words: the state says it,
+        // Without Keystone every row would open with the same words: the state says it,
         // and one line under the table names the command.
         (None, Some(needs)) if !needs.contains("engine") => r.description.clone(),
         (None, Some(needs)) if r.description.is_empty() => needs.clone(),
@@ -448,8 +448,11 @@ pub fn offer_list(offers: &[Offered], all: bool, source: &str, again: &str, note
     let by_name = |r: &RecipeInfo| offers.iter().find(|o| o.info.name == r.name).map(offered_cells).unwrap_or_default();
     let mut lines = vec![ListLine { text: format!("Recipes in {source}. None is measured by Omakai."), dim: true }];
     lines.extend(model_table(&recipes, all, &["  MODEL", "ENGINE", "CONTEXT", "MEMORY", "STATE", "ABOUT"], by_name, &format!("{again} --all")));
-    if recipes.iter().any(|r| r.unfit_reason.is_none() && r.needs_setup.as_deref().is_some_and(|n| n.contains("CapyCTL") && !n.contains("engine"))) {
-        lines.push(ListLine::plain(format!("These need CapyCTL. Set it up with: {MODEL_SETUP}")));
+    // Keystone itself, or its server; an engine has its own words in each row. A server is
+    // named as the program found, so either name counts.
+    let needs_program = |n: &str| (n.contains("Keystone") || n.contains("CapyCTL")) && !n.contains("engine");
+    if recipes.iter().any(|r| r.unfit_reason.is_none() && r.needs_setup.as_deref().is_some_and(needs_program)) {
+        lines.push(ListLine::plain(format!("These need Keystone. Set it up with: {MODEL_SETUP}")));
     }
     lines.extend(notes.iter().cloned().map(ListLine::plain));
     lines.push(ListLine::plain(format!("Add one with: omakai model add {source} <NAME>")));
@@ -748,7 +751,7 @@ mod tests {
         let rows = [
             RecipeInfo { unfit_reason: Some("too big".into()), ..named("a-unfit") },
             RecipeInfo { downloaded: false, ..named("b-to-download") },
-            RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), ..named("c-waiting") },
+            RecipeInfo { needs_setup: Some("needs Keystone (formerly CapyCTL), which is not installed".into()), ..named("c-waiting") },
             named("e-ready"),
             named("d-ready"),
             RecipeInfo { recommended: true, downloaded: false, ..named("y-recommended") },
@@ -788,7 +791,7 @@ mod tests {
     #[test]
     fn a_model_that_needs_setup_says_so_and_the_list_names_the_command() {
         let waiting = RecipeInfo {
-            needs_setup: Some("needs CapyCTL, which is not installed".into()),
+            needs_setup: Some("needs Keystone (formerly CapyCTL), which is not installed".into()),
             recommended: true,
             downloaded: false,
             description: "Quick.".into(),
@@ -800,9 +803,9 @@ mod tests {
             texts(&lines),
             [
                 "  MODEL    SOURCE  CONTEXT  SPEED  TOOLS  SIZE  STATE        ABOUT",
-                "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs CapyCTL, which is not installed. Quick.",
+                "  qwen     -       -        -      -      -     needs setup  recommended for this machine. needs Keystone (formerly CapyCTL), which is not installed. Quick.",
                 "  inkling  -       -        -      -      -     downloaded",
-                "To use a model that needs CapyCTL, run: omakai model setup",
+                "To use a model that needs Keystone, run: omakai model setup",
                 "Find more models with: omakai model browse",
             ]
         );
@@ -861,11 +864,11 @@ mod tests {
         assert_eq!(lines[5], ListLine { text: "  c-big           llamacpp  -        not stated             does not fit  does not fit: needs 24 GB".into(), dim: true });
         assert_eq!(lines[6].text, "Add one with: omakai model add URL <NAME>");
 
-        // Without CapyCTL the command that sets it up is named once.
+        // Without Keystone the command that sets it up is named once.
         let waiting: &'static [RecipeInfo] =
-            Vec::leak(vec![RecipeInfo { downloaded: false, needs_setup: Some("needs CapyCTL, which is not installed".into()), ..info("w") }]);
+            Vec::leak(vec![RecipeInfo { downloaded: false, needs_setup: Some("needs Keystone (formerly CapyCTL), which is not installed".into()), ..info("w") }]);
         let lines = offer_list(&offers(waiting), false, "URL", "omakai model browse URL", &[]);
-        assert_eq!(texts(&lines)[2..], ["  w      llamacpp  -        not stated  needs setup", "These need CapyCTL. Set it up with: omakai model setup", "Add one with: omakai model add URL <NAME>"]);
+        assert_eq!(texts(&lines)[2..], ["  w      llamacpp  -        not stated  needs setup", "These need Keystone. Set it up with: omakai model setup", "Add one with: omakai model add URL <NAME>"]);
 
         assert_eq!(texts(&offer_list(&[], false, "URL", "omakai model browse URL --match x", &[])), ["No recipe in URL matches. See them all with: omakai model browse URL"]);
     }

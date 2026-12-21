@@ -18,7 +18,7 @@ command_hints = true           # hand the model the Omarchy commands that may fi
 [model]
 default_recipe = "my-recipe"   # used when no model was chosen yet; without it, the recommended one if downloaded
 autostart = true
-recipe_dirs = []               # extra CapyCTL recipe directories
+recipe_dirs = []               # extra Keystone recipe directories
 keep = "smart"                 # or "always_on"
 sleep_after_secs = 900         # smart: unload after this long unused, on mains power; 0 never
 sleep_after_secs_on_battery = 180
@@ -32,10 +32,10 @@ model = "qwen"
 api_key_env = "DESK_API_KEY"   # or api_key_file = "/path/to/key"
 context_tokens = 32768
 
-[capyctl]
-binary = "capyctl"
-server_config = "/path/to/server.yaml"   # unset by default: CapyCTL finds the running server
-base_url = "http://127.0.0.1:8443/v1"    # where the CapyCTL server answers
+[capyctl]                      # Keystone, formerly CapyCTL; the old name keeps old files loading
+binary = "keystone"            # a path, or a name looked for on PATH and in ~/.local/bin; keystone also finds capyctl
+server_config = "/path/to/server.yaml"   # unset by default: Keystone finds the running server
+base_url = "http://127.0.0.1:8443/v1"    # where the Keystone server answers
 api_key_file = "/path/to/key"
 start_timeout_secs = 300       # how long a model may take to load
 stop_timeout_secs = 60         # how long to wait for a stopped model to be gone
@@ -50,14 +50,14 @@ stop_timeout_secs = 60
 timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
 channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
 notify = true                  # also ask through a desktop notification (one that always asks can only be denied there)
-mode = "ask"                   # "ask" (default), "auto" (decision model via CapyCTL), or "yolo"
+mode = "ask"                   # "ask" (default), "auto" (decision model via Keystone), or "yolo"
 yolo = false                   # legacy alias for mode = "yolo"
 ask_after_untrusted = true     # keep asking after reading MCP or browser tool output, even with yolo on (auto mode always asks you after such output, whatever this says)
 
 [approvals.decision]
-model = "clef-flash-q4km-8gib" # CapyCTL deployment name queried at POST /v1/systemone in auto mode
+model = "clef-flash-q4km-8gib" # Keystone deployment name queried at POST /v1/systemone in auto mode
 base_url = ""                  # optional inference URL override; empty uses [capyctl] base_url
-# api_key_file = "~/.local/state/capyctl/identity/credentials"  # empty uses [capyctl] api_key_file
+# api_key_file = "~/.local/state/keystone/identity/credentials"  # empty uses [capyctl] api_key_file
 min_allow_probability = 0.85   # minimum calibrated P(allow) to run without asking (always fails closed)
 timeout_secs = 15              # timeout per decision call; timeouts fall back to asking
 policy_skill = ""              # a skill of yours whose rules guide auto mode; no other skill is used. Over 800 bytes, every step asks instead

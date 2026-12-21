@@ -145,25 +145,73 @@ async fn management_unavailable_names_the_fix() {
 
 #[tokio::test]
 async fn what_is_missing_is_the_program_or_its_server_and_nothing_when_it_answers() {
-    use omakai_model::capyctl::Missing;
+    use omakai_model::capyctl::{Missing, Program};
     let stub = Stub::new();
     assert_eq!(capyctl(&stub).missing().await, None);
     stub.flag("unavailable", "");
-    assert_eq!(capyctl(&stub).missing().await, Some(Missing::Server));
+    assert_eq!(capyctl(&stub).missing().await, Some(Missing::Server(Program::Capyctl)));
     let config = omakai_core::config::CapyctlConfig { binary: "/nonexistent/capyctl".into(), ..Default::default() };
     assert_eq!(Capyctl::new(&config).missing().await, Some(Missing::Program));
-    // The words a listing shows, and the command each one names.
-    assert_eq!(Missing::Program.needs(), "needs CapyCTL, which is not installed");
-    assert_eq!(Missing::Server.needs(), "needs CapyCTL's server, which is not running");
+    // The words a listing shows, and the command each one names. A new user meets the
+    // program by its new name; a server that is down is named as the program found.
+    assert_eq!(Missing::Program.needs(), "needs Keystone (formerly CapyCTL), which is not installed");
+    assert_eq!(Missing::Server(Program::Keystone).needs(), "needs Keystone's server, which is not running");
+    assert_eq!(Missing::Server(Program::Capyctl).needs(), "needs CapyCTL's server, which is not running");
     assert!(Missing::Program.fix().contains("omakai model setup"));
-    assert!(Missing::Server.fix().contains("omakai model setup") && Missing::Server.fix().contains("capyctl-standalone"));
+    let keystone = Missing::Server(Program::Keystone).fix();
+    assert!(keystone.contains("omakai model setup") && keystone.contains("systemctl --user enable --now keystone-standalone"), "{keystone}");
+    let capyctl = Missing::Server(Program::Capyctl).fix();
+    assert!(capyctl.contains("omakai model setup") && capyctl.contains("systemctl --user enable --now capyctl-standalone"), "{capyctl}");
+}
+
+#[tokio::test]
+async fn a_keystone_is_named_keystone_in_what_it_is_told_and_what_is_said() {
+    use omakai_model::capyctl::{Missing, Program};
+    let stub = Stub::new();
+    // The same stub under the new name, beside its files.
+    let keystone = Path::new(&stub.binary()).with_file_name("keystone");
+    std::fs::copy(stub.binary(), &keystone).unwrap();
+    let c = Capyctl::new(&CapyctlConfig { binary: keystone.display().to_string(), ..Default::default() });
+    assert_eq!(c.program(), Program::Keystone);
+    stub.flag("unavailable", "");
+    assert_eq!(c.missing().await, Some(Missing::Server(Program::Keystone)));
+    let err = format!("{:#}", c.list().await.unwrap_err());
+    assert!(err.starts_with("Keystone's server is not running") && err.contains("systemctl --user enable --now keystone-standalone"), "{err}");
+}
+
+#[test]
+fn the_program_is_looked_for_as_keystone_first_then_capyctl() {
+    use omakai_model::capyctl::{Program, candidates};
+    let home = Path::new("/h");
+    let on_path = |names: &'static [&'static str]| move |name: &str| names.contains(&name).then(|| Path::new("/usr/bin").join(name));
+    let shown = |found: Vec<std::path::PathBuf>| found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+
+    // The default: Keystone on PATH, then where its installer puts it, then the same for CapyCTL.
+    assert_eq!(
+        shown(candidates("keystone", home, on_path(&["keystone", "capyctl"]))),
+        ["/usr/bin/keystone", "/h/.local/bin/keystone", "/usr/bin/capyctl", "/h/.local/bin/capyctl"]
+    );
+    // A machine with only CapyCTL still finds it.
+    assert_eq!(shown(candidates("keystone", home, on_path(&["capyctl"]))), ["/h/.local/bin/keystone", "/usr/bin/capyctl", "/h/.local/bin/capyctl"]);
+    // `capyctl` written in the settings keeps CapyCTL first; Keystone is found after it.
+    assert_eq!(shown(candidates("capyctl", home, on_path(&[]))), ["/h/.local/bin/capyctl", "/h/.local/bin/keystone"]);
+    // A path is used as it is (with leading `~/` expanded); another name is only that name.
+    assert_eq!(shown(candidates("/opt/capyctl/bin/capyctl", home, on_path(&["keystone"]))), ["/opt/capyctl/bin/capyctl"]);
+    assert_eq!(shown(candidates("~/.local/bin/keystone", home, on_path(&["capyctl"]))), ["/h/.local/bin/keystone"]);
+    assert_eq!(shown(candidates("ks", home, on_path(&["keystone"]))), ["/h/.local/bin/ks"]);
+
+    assert_eq!(Program::of(Path::new("/h/.local/bin/keystone")), Program::Keystone);
+    assert_eq!(Program::of(Path::new("/usr/bin/capyctl")), Program::Capyctl);
+    assert_eq!((Program::Keystone.unit(), Program::Capyctl.unit()), ("keystone-standalone", "capyctl-standalone"));
+    assert_eq!(Program::Keystone.credentials(home), Path::new("/h/.local/state/keystone/identity/credentials"));
+    assert_eq!(Program::Capyctl.credentials(home), Path::new("/h/.local/state/capyctl/identity/credentials"));
 }
 
 #[tokio::test]
 async fn missing_binary_says_how_to_fix_it() {
     let c = Capyctl::new(&CapyctlConfig { binary: "/nonexistent/capyctl".into(), ..Default::default() });
     let err = format!("{:#}", c.list().await.unwrap_err());
-    assert!(err.contains("not found") && err.contains("[capyctl] binary"), "{err}");
+    assert!(err.contains("Keystone (formerly CapyCTL) was not found (looked for `/nonexistent/capyctl`)") && err.contains("[capyctl] binary"), "{err}");
 }
 
 #[tokio::test]

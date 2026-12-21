@@ -2,12 +2,26 @@
 //! Follows XDG; every directory can be overridden with its `OMAKAI_*` variable (tests use this).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The user's home directory. The one place that reads `HOME`, so a `~` in a setting and
 /// the default directories below always agree.
 pub fn home_dir() -> PathBuf {
     PathBuf::from(env::var_os("HOME").filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into()))
+}
+
+/// Expand a leading `~/` against `home`. Anything else (`~other/...`, `/a/~/b`, bare `~`)
+/// is returned unchanged.
+pub fn expand_tilde_in(path: &Path, home: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) if !rest.as_os_str().is_empty() => home.join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Expand a leading `~/` against [`home_dir`].
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    expand_tilde_in(path, &home_dir())
 }
 
 fn dir(override_var: &str, xdg_var: &str, home_default: &str) -> PathBuf {
@@ -66,4 +80,20 @@ pub fn system_share_dir() -> PathBuf {
     }
     let beside_data = data_dir().join("share");
     if beside_data.is_dir() { beside_data } else { PathBuf::from("/usr/share/omakai") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_only_expands_leading_home_prefix() {
+        let home = Path::new("/srv/me");
+        assert_eq!(expand_tilde_in(Path::new("~/.local/bin/keystone"), home), Path::new("/srv/me/.local/bin/keystone"));
+        assert_eq!(expand_tilde_in(Path::new("~"), home), Path::new("~"));
+        assert_eq!(expand_tilde_in(Path::new("~/"), home), Path::new("~/"));
+        assert_eq!(expand_tilde_in(Path::new("~other/file"), home), Path::new("~other/file"));
+        assert_eq!(expand_tilde_in(Path::new("/abs/~/file"), home), Path::new("/abs/~/file"));
+        assert_eq!(expand_tilde_in(Path::new("relative/file"), home), Path::new("relative/file"));
+    }
 }

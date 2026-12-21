@@ -76,10 +76,17 @@ fn no_model_leaves_the_model_out_and_contradicts_with_capyctl() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--no-model and --with-capyctl contradict each other"));
     assert!(log.is_empty());
 
-    // The new option is one the installer knows, and the help names it.
-    let (out, _) = install(&["--check", "--with-capyctl"], MISSING);
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"));
+    let (out, log) = install(&["--no-model", "--with-keystone"], MISSING);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--no-model and --with-keystone contradict each other"));
+    assert!(log.is_empty());
+
+    // Both spellings are accepted, and the help names them.
+    for flag in ["--with-keystone", "--with-capyctl"] {
+        let (out, _) = install(&["--check", flag], MISSING);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"), "{flag}");
+    }
     let (out, _) = install(&["--help"], MISSING);
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("--with-capyctl") && help.contains("omakai model setup") && help.contains("--no-model"), "{help}");
+    assert!(help.contains("--with-keystone") && help.contains("--with-capyctl") && help.contains("omakai model setup") && help.contains("--no-model"), "{help}");
 }

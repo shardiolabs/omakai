@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Install the Omakai assistant: daemon, CLI, bar widget, menu entry and keybinding
-# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model|--with-capyctl]
+# omarchy:args=[--check|--now] [--from-dir <path>|--from-release <url>] [--bind <keys>|--no-bind] [--no-model|--with-keystone]
 # omarchy:examples=install.sh | install.sh --check | install.sh --from-dir target/release
 # omarchy:requires-sudo=true
 
@@ -25,7 +25,8 @@
 #   5. a window rule and a keybinding in ~/.config/hypr/bindings.lua
 #   6. omakai doctor, then a model: omakai model to pick one where one can be
 #      used, else the offer of omakai model setup, which sets up a local one
-#      (CapyCTL, a llama.cpp engine, the model) and asks before each of its steps
+#      (Keystone, formerly CapyCTL, a llama.cpp engine, the model) and asks
+#      before each of its steps
 #
 # Your files are never clobbered. A file this script edits (the menu, the
 # Hyprland bindings, shell.json) only gains a marked block or one entry, and is
@@ -68,6 +69,7 @@ KEYS="$DEFAULT_KEYS"
 BIND="yes"
 RUN_MODEL="yes"
 WITH_CAPYCTL="no"
+WITH_KEYSTONE_FLAG=""
 
 ASSETS=""
 MISSING=0
@@ -99,9 +101,10 @@ Where the binaries come from:
 Desktop:
   --bind <keys>         Keys that open the chat (default: "$DEFAULT_KEYS").
   --no-bind             Do not add a keybinding.
-  --with-capyctl        When no model can be used yet, run 'omakai model setup' without
-                        offering it first. It still asks before each of its steps:
-                        installing CapyCTL, building llama.cpp, downloading the model.
+  --with-keystone       When no model can be used yet, run 'omakai model setup' without
+                        offering it first (also accepted as --with-capyctl). It still
+                        asks before each of its steps: installing Keystone (formerly
+                        CapyCTL), building llama.cpp, downloading the model.
   --no-model            Skip choosing or setting up a model at the end.
 USAGE
 }
@@ -303,7 +306,10 @@ parse_args() {
       ;;
     --no-bind) BIND="no" ;;
     --no-model) RUN_MODEL="no" ;;
-    --with-capyctl) WITH_CAPYCTL="yes" ;;
+    --with-keystone | --with-capyctl)
+      WITH_CAPYCTL="yes"
+      WITH_KEYSTONE_FLAG="$1"
+      ;;
     -h | --help)
       usage
       exit 0
@@ -313,7 +319,7 @@ parse_args() {
     shift
   done
 
-  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and --with-capyctl contradict each other; pass one"
+  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and $WITH_KEYSTONE_FLAG contradict each other; pass one"
 
   # The keys end up inside a Lua string and a Hyprland config line.
   [[ $KEYS =~ ^[A-Za-z0-9_:\ +]+$ && $KEYS == *+* ]] || die "--bind takes key names joined by +, for example \"SUPER + ALT + O\""
@@ -967,8 +973,9 @@ step_first_run() {
     return 0
   fi
   if [[ $WITH_CAPYCTL == "no" ]]; then
-    say "Omakai can set up a local one: CapyCTL, a llama.cpp engine and the model for"
-    say "this machine. It asks before each step, and installs nothing where no model fits."
+    say "Omakai can set up a local one: Keystone (formerly CapyCTL), a llama.cpp engine"
+    say "and the model for this machine. It asks before each step, and installs nothing"
+    say "where no model fits."
     printf 'Set one up now (omakai model setup)? [Y/n] '
     read -r answer </dev/tty || answer="n"
     case "$answer" in

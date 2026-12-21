@@ -134,7 +134,7 @@ async fn recipes_are_listed_without_capyctl_and_say_what_they_wait_for() {
     let list = m.list().await.unwrap();
     assert_eq!(list.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [FAST, LONG, "tiny-indexed"]);
     for row in &list {
-        assert_eq!(row.needs_setup.as_deref(), Some("needs CapyCTL, which is not installed"), "{}", row.name);
+        assert_eq!(row.needs_setup.as_deref(), Some("needs Keystone (formerly CapyCTL), which is not installed"), "{}", row.name);
         assert_eq!(row.unfit_reason, None, "the machine can run it: that is another matter");
     }
     // The shipped recipe is still the one to suggest, and it is never started unasked.
@@ -149,7 +149,7 @@ async fn recipes_are_listed_without_capyctl_and_say_what_they_wait_for() {
     let (out, progress) = switch(&m, "tiny-indexed").await;
     let err = format!("{:#}", out.unwrap_err());
     assert!(!err.contains("There is no model named"), "{err}");
-    assert!(err.contains("tiny-indexed needs CapyCTL, which is not installed") && err.contains("omakai model setup"), "{err}");
+    assert!(err.contains("tiny-indexed needs Keystone (formerly CapyCTL), which is not installed") && err.contains("omakai model setup"), "{err}");
     assert!(progress.is_empty() && !shipped.join("model.gguf").exists(), "nothing was downloaded for a model that cannot run yet");
 }
 
@@ -411,7 +411,7 @@ async fn a_start_that_runs_out_of_time_while_capyctl_downloads_says_so() {
     std::fs::write(dir.join("deployment.yaml"), "name: fetched\nengine: llamacpp\nmodel: {hf: org/model@abc}\n").unwrap();
     w.stub.flag("start-sleeps-fetched", "4");
     let m = w.manager().await;
-    assert!(m.list().await.unwrap().iter().any(|r| r.name == "fetched" && r.description == "CapyCTL downloads the model the first time it starts."));
+    assert!(m.list().await.unwrap().iter().any(|r| r.name == "fetched" && r.description == "Keystone downloads the model the first time it starts."));
 
     let (out, progress) = switch(&m, "fetched").await;
     let err = format!("{:#}", out.unwrap_err());

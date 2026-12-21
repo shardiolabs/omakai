@@ -3868,8 +3868,10 @@ mod tests {
     async fn capyctl_status_says_what_is_missing_and_what_runs() {
         let f = fixture().await;
         let tool = f.tool("capyctl__status");
+        let desc = tool.spec().description.to_ascii_lowercase();
+        assert!(desc.contains("keystone") && desc.contains("capyctl"), "{desc}");
         let out = tool.call(json!({}), &f.ctx).await;
-        assert!(!out.is_error && out.content.contains("CapyCTL: not installed") && out.content.contains("omakai model setup"), "{}", out.content);
+        assert!(!out.is_error && out.content.contains("Keystone (formerly CapyCTL): not installed") && out.content.contains("omakai model setup"), "{}", out.content);
         assert!(out.content.contains("GPU memory: unknown"), "{}", out.content);
 
         let root = f.home.parent().unwrap();

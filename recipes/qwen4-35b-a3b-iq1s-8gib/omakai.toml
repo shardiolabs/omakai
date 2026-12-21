@@ -1,5 +1,5 @@
 # What Omakai's model picker shows for this recipe, and how to fetch its model.
-description = "Qwen4 35B-A3B for an 8 GB NVIDIA GPU: about 40 tokens a second. Needs CapyCTL 0.2.3 or later with a llamacpp engine."
+description = "Qwen4 35B-A3B for an 8 GB NVIDIA GPU: about 40 tokens a second. Needs Keystone (formerly CapyCTL, 0.2.3 or later) with a llamacpp engine."
 context_tokens = 32768
 # Measured through Omakai on an 8 GB laptop GPU; see docs/benchmark.md.
 tokens_per_second = 40

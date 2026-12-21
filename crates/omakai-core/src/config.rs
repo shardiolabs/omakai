@@ -162,6 +162,9 @@ impl Default for OmarchyModelsConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapyctlConfig {
+    /// The program that runs model servers: Keystone, formerly CapyCTL. A path is used as it
+    /// is; a bare name is looked for on `PATH` and in `~/.local/bin`, and `keystone` or
+    /// `capyctl` also finds the other one when it is not there.
     pub binary: String,
     /// The CapyCTL server role document, passed as `--config`. `None`: let CapyCTL find the running role.
     pub server_config: Option<PathBuf>,
@@ -178,7 +181,7 @@ pub struct CapyctlConfig {
 impl Default for CapyctlConfig {
     fn default() -> Self {
         Self {
-            binary: "capyctl".into(),
+            binary: "keystone".into(),
             server_config: None,
             base_url: "http://127.0.0.1:8443/v1".into(),
             api_key_file: None,

@@ -12,7 +12,7 @@ Omakai puts a model you own in charge of everyday desktop work — switching the
 
 ## Why Omakai
 
-- **Runs on your hardware.** Drive a local model through [CapyCTL](https://github.com/edurdias/capyctl), Omarchy's built-in models, or any OpenAI-compatible endpoint — or ask Omakai to find, add, write, or switch to a local model. Nothing leaves your computer unless you point it at a remote model or connect a chat channel.
+- **Runs on your hardware.** Drive a local model through [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's built-in models, or any OpenAI-compatible endpoint — or ask Omakai to find, add, write, or switch to a local model. Nothing leaves your computer unless you point it at a remote model or connect a chat channel.
 - **Operates your desktop and browser.** Native `omarchy`, `hyprctl`, and sandboxed `shell` tools cover system tasks, while optional CDP browser navigation handles web pages, snapshots, and form filling.
 - **Control from your phone — live.** Chat over Telegram or WhatsApp, steer active turns mid-flight, browse Spaces, or watch Omakai's browser live over Tailscale HTTPS with inline approvals and one-tap human takeover.
 - **Spaces & versioned Artifacts.** Organize ongoing work into persistent project Spaces with versioned HTML, Markdown, CSV, JSON, and SVG artifacts viewed in a sandboxed live preview panel.
@@ -28,7 +28,7 @@ On an Omarchy desktop, as your user:
 curl -fsSL https://raw.githubusercontent.com/alvaroinckot/omakai/main/install/get.sh | bash
 ```
 
-The installer downloads the latest release (or builds from source with `git` and Rust), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget and menu entries, and binds `SUPER + ALT + O` to the chat window. Then pick or download a local model with:
+The installer downloads the latest release (or builds from source with `git` and Rust), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget and menu entries, and binds `SUPER + ALT + O` to the chat window. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
 
 ```bash
 omakai model setup
@@ -72,7 +72,7 @@ omakai doctor                     verify your installation
 |---|---|
 | [Install and remove](docs/install.md) | Release install, building from source, uninstalling |
 | [Using Omakai](docs/usage.md) | Chat TUI, approvals, auto mode, yolo, sessions |
-| [Models](docs/models.md) | CapyCTL, Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
+| [Models](docs/models.md) | Keystone (formerly CapyCTL), Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
 | [Browser navigation](docs/browser.md) | Headless/managed Chrome, snapshots, site permissions, live takeover |
 | [Channels](docs/channels.md) | Telegram bots, WhatsApp Agents, steering, `/mode`, `/spaces`, live browser view |
 | [Spaces and Artifacts](docs/spaces.md) | Persistent workspaces, versioned artifacts, live preview panel |

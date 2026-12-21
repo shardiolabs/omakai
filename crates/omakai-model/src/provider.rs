@@ -41,9 +41,15 @@ impl KeySource {
 }
 
 /// An API key file: the bare key, JSON with an `api_key` field, or a `key: value` file
-/// (such as CapyCTL's `~/.local/state/capyctl/identity/credentials` containing `api_key: ...`).
+/// (such as Keystone's `~/.local/state/keystone/identity/credentials` or CapyCTL's
+/// `~/.local/state/capyctl/identity/credentials` containing `api_key: ...`).
 pub fn read_key_file(path: &Path) -> Result<String> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the API key file {}", path.display()))?;
+    read_key_file_in(path, &omakai_proto::paths::home_dir())
+}
+
+fn read_key_file_in(path: &Path, home: &Path) -> Result<String> {
+    let path = omakai_proto::paths::expand_tilde_in(path, home);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read the API key file {}", path.display()))?;
     let text = text.trim();
     let key = if text.starts_with('{') {
         let v: Value = serde_json::from_str(text).with_context(|| format!("{} looks like JSON but does not parse", path.display()))?;
@@ -216,4 +222,19 @@ pub(crate) async fn run_command(
         }
     };
     Ok((output.status.code(), String::from_utf8_lossy(&output.stdout).to_string(), String::from_utf8_lossy(&output.stderr).to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_key_file_expands_leading_tilde() {
+        let home = tempfile::tempdir().unwrap();
+        let cred = home.path().join(".local/state/keystone/identity/credentials");
+        std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+        std::fs::write(&cred, "api_key: ks-secret-123\n").unwrap();
+        let got = read_key_file_in(Path::new("~/.local/state/keystone/identity/credentials"), home.path()).unwrap();
+        assert_eq!(got, "ks-secret-123");
+    }
 }

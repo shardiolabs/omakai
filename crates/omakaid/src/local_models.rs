@@ -88,9 +88,10 @@ impl ModelUseTool {
         let Some(recipe) = self.0.recipe(name) else {
             return format!("model use {name}: switch to it after this answer");
         };
+        let program = self.0.capyctl().program().name();
         let download = match (&recipe.weights, recipe.downloaded(), recipe.download_mib) {
-            (Weights::Capyctl, _, Some(mib)) => format!("CapyCTL downloads about {} on its first start unless it has it", gb(mib)),
-            (Weights::Capyctl, _, None) => "CapyCTL downloads it on its first start unless it has it".to_string(),
+            (Weights::Capyctl, _, Some(mib)) => format!("{program} downloads about {} on its first start unless it has it", gb(mib)),
+            (Weights::Capyctl, _, None) => format!("{program} downloads it on its first start unless it has it"),
             (_, true, _) => "already downloaded".to_string(),
             (_, false, Some(mib)) => format!("downloads about {}", gb(mib)),
             (_, false, None) => "downloads its model first".to_string(),
@@ -191,7 +192,7 @@ impl Tool for ModelUseTool {
         let download = match self.0.recipe(&row.name) {
             Some(recipe) if recipe.weights == Weights::Capyctl => {
                 let size = recipe.download_mib.map(|m| format!(" (about {})", gb(m))).unwrap_or_default();
-                format!(" CapyCTL downloads the model{size} on its first start if it is not there, which can take a long while.")
+                format!(" {} downloads the model{size} on its first start if it is not there, which can take a long while.", self.0.capyctl().program().name())
             }
             Some(recipe) if !recipe.downloaded() => recipe.download_mib.map(|m| format!(" The download is about {}.", gb(m))).unwrap_or_default(),
             _ => String::new(),
@@ -213,7 +214,13 @@ async fn machine(deps: &LocalDeps) -> Machine {
     let capyctl = deps.capyctl();
     let missing = capyctl.missing().await;
     let engines = if missing.is_none() { capyctl.engines().await } else { None };
-    Machine { hardware: deps.hardware(), capyctl: missing, engines, have: deps.recipes().into_iter().map(|r| r.name).collect() }
+    Machine {
+        hardware: deps.hardware(),
+        capyctl: missing,
+        program: capyctl.program(),
+        engines,
+        have: deps.recipes().into_iter().map(|r| r.name).collect(),
+    }
 }
 
 #[async_trait]
@@ -221,11 +228,11 @@ impl Tool for RecipeBrowseTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "recipe__browse".into(),
-            description: "List model recipes in a recipe repository (default: the CapyCTL recipes), those that fit this machine first. Read-only. None is measured by Omakai.".into(),
+            description: "List model recipes in a recipe repository (default: the Keystone recipes), those that fit this machine first. Read-only. None is measured by Omakai.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "source": { "type": "string", "description": "A git URL or directory of recipes (default: the CapyCTL recipes repository)" },
+                    "source": { "type": "string", "description": "A git URL or directory of recipes (default: the Keystone recipes repository)" },
                     "engine": { "type": "string", "description": "Only this engine, for example llamacpp" },
                     "match": { "type": "string", "description": "A word in the name, engine or description" }
                 },
@@ -324,11 +331,11 @@ impl Tool for RecipeAddTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "recipe__add".into(),
-            description: "Add named recipes from a recipe repository to the model list (default repository: the CapyCTL recipes). Runs nothing from it. Use names from recipe__browse.".into(),
+            description: "Add named recipes from a recipe repository to the model list (default repository: the Keystone recipes). Runs nothing from it. Use names from recipe__browse.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "source": { "type": "string", "description": "A git URL or directory of recipes (default: the CapyCTL recipes repository)" },
+                    "source": { "type": "string", "description": "A git URL or directory of recipes (default: the Keystone recipes repository)" },
                     "names": { "type": "array", "items": { "type": "string" }, "description": "The recipes to add, as recipe__browse lists them" }
                 },
                 "required": ["names"],
@@ -518,7 +525,7 @@ impl Tool for RecipeCreateTool {
                     dest.join("deployment.yaml").display(),
                     excerpt(&plan.deployment, QUESTION_TEXT_CHARS)
                 ),
-                "it adds a model recipe that CapyCTL would download and run",
+                format!("it adds a model recipe that {} would download and run", self.0.capyctl().program().name()),
             ),
         }
     }
@@ -536,9 +543,10 @@ impl Tool for RecipeCreateTool {
             Err(why) => return ToolOutput::error(format!("Not written: {why}")),
         };
         let capyctl = self.0.capyctl();
-        // CapyCTL keeps a deployment by name: one of the same name would be used in its place.
+        let program = capyctl.program().name();
+        // Keystone keeps a deployment by name: one of the same name would be used in its place.
         if capyctl.list().await.is_ok_and(|known| known.iter().any(|d| d.name == new.name)) {
-            return ToolOutput::error(format!("Not written: CapyCTL already has a deployment named {}. Choose another name.", new.name));
+            return ToolOutput::error(format!("Not written: {program} already has a deployment named {}. Choose another name.", new.name));
         }
         let recipe = match create::write(&self.0.dirs, &self.0.config.model.recipe_dirs, &new.name, &plan) {
             Ok(recipe) => recipe,
@@ -548,13 +556,13 @@ impl Tool for RecipeCreateTool {
             Ok(None) => {}
             Ok(Some(why)) => {
                 let _ = std::fs::remove_dir_all(&recipe.dir);
-                return ToolOutput::error(format!("Not written: CapyCTL refused the deployment:\n{why}"));
+                return ToolOutput::error(format!("Not written: {program} refused the deployment:\n{why}"));
             }
-            Err(e) => tracing::debug!("could not ask CapyCTL to check {}: {e:#}", recipe.name),
+            Err(e) => tracing::debug!("could not ask {program} to check {}: {e:#}", recipe.name),
         }
         let offload = plan.cpu_moe_layers.map_or(String::new(), |n| format!(" The experts of {n} layers stay in RAM, so it is slower than a model that fits the GPU."));
         ToolOutput::ok(format!(
-            "Wrote the recipe {name} in {dir}: {gpu} MiB of GPU and {ram} MiB of RAM by Omakai's rule, not measured.{offload} CapyCTL downloads about {size} the first time it starts. To switch to it after this answer, call model__use with name {name}; if it cannot call tools, the current model comes back.",
+            "Wrote the recipe {name} in {dir}: {gpu} MiB of GPU and {ram} MiB of RAM by Omakai's rule, not measured.{offload} {program} downloads about {size} the first time it starts. To switch to it after this answer, call model__use with name {name}; if it cannot call tools, the current model comes back.",
             name = recipe.name,
             dir = recipe.dir.display(),
             gpu = plan.gpu_mib,
@@ -592,7 +600,7 @@ impl Tool for CapyctlStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "capyctl__status".into(),
-            description: "Show CapyCTL, the program that runs local models: version, whether its server answers, engines, deployments and their states, GPU memory. Read-only.".into(),
+            description: "Show Keystone (formerly CapyCTL), the program that runs local models: version, whether its server answers, engines, deployments and their states, GPU memory. Read-only.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
@@ -607,16 +615,17 @@ impl Tool for CapyctlStatusTool {
 
     async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
         let capyctl = self.0.capyctl();
+        let program = capyctl.program().name();
         let mut lines = vec![];
         let gpu = gpu_memory(&self.0.nvidia_smi).await;
         let gpu_line = gpu.map_or("GPU memory: unknown (nvidia-smi did not answer)".to_string(), |(used, total)| format!("GPU memory: {used} MiB used of {total} MiB"));
         match capyctl.version().await {
             None => {
-                lines.push("CapyCTL: not installed (or it does not answer). Tell the user to run `omakai model setup` in a terminal.".into());
+                lines.push("Keystone (formerly CapyCTL): not installed (or it does not answer). Tell the user to run `omakai model setup` in a terminal.".into());
                 lines.push(gpu_line);
                 return ToolOutput::ok(lines.join("\n"));
             }
-            Some(version) => lines.push(format!("CapyCTL: {version}")),
+            Some(version) => lines.push(format!("{program}: {version}")),
         }
         match capyctl.list().await {
             Err(e) if omakai_model::provider::is_server_down(&e) => {

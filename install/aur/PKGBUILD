@@ -39,7 +39,7 @@ license=('MIT')
 # jq               install.sh and uninstall.sh edit the shell and menu JSON with it
 depends=('glibc' 'gcc-libs' 'systemd' 'bash' 'jq')
 optdepends=(
-  'capyctl: provisions and switches the local model recipes'
+  'keystone: provisions and switches the local model recipes'
   'hyprland: the desktop the assistant drives (window rule, keybinding, hyprctl)'
   'libsecret: keeps MCP OAuth tokens in the keyring (secret-tool)'
   'git: fetches community model recipes'
