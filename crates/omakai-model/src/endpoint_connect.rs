@@ -32,6 +32,63 @@ pub struct ProbeOutcome {
     pub note: Option<String>,
 }
 
+/// Failure category returned by [`probe_endpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeErrorKind {
+    InvalidUrl,
+    Unauthorized,
+    Unreachable,
+    HttpStatus(u16),
+}
+
+/// Typed error from probing an OpenAI-compatible server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeError {
+    pub kind: ProbeErrorKind,
+    pub message: String,
+}
+
+impl ProbeError {
+    fn new(kind: ProbeErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+/// Strip terminal control characters from untrusted server text before displaying it.
+pub fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            if c == '\t' {
+                Some(' ')
+            } else if c.is_control() {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect()
+}
+
+/// True when `url` uses plain `http://` to a non-loopback host (so a Bearer key would
+/// cross the network unencrypted).
+pub fn is_cleartext_remote(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false };
+    let bare = host.trim_matches(['[', ']']);
+    !(bare.eq_ignore_ascii_case("localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
 /// Check that `name` is safe as an endpoint name and as a key filename.
 pub fn validate_endpoint_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -124,18 +181,19 @@ pub fn candidate_base_urls(normalized: &str) -> Vec<String> {
 }
 
 /// Probe `raw_url` to detect the working OpenAI base URL and discover advertised models.
-pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> Result<ProbeOutcome> {
-    let normalized = normalize_base_url(raw_url)?;
+pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result::Result<ProbeOutcome, ProbeError> {
+    let normalized = normalize_base_url(raw_url).map_err(|e| ProbeError::new(ProbeErrorKind::InvalidUrl, format!("{e:#}")))?;
     let candidates = candidate_base_urls(&normalized);
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
         .build()
-        .context("cannot set up the HTTP client")?;
+        .map_err(|e| ProbeError::new(ProbeErrorKind::Unreachable, format!("cannot set up the HTTP client: {e}")))?;
     let key = api_key.map(str::trim).filter(|k| !k.is_empty());
 
     let mut saw_non_json = false;
     let mut saw_not_found = false;
+    let mut last_http_err: Option<ProbeError> = None;
 
     for base in &candidates {
         let url = format!("{base}/models");
@@ -146,18 +204,26 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> Result<Prob
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(e) => {
-                bail!(
-                    "Cannot reach {base} ({}). Check the URL and that the server is running.",
-                    root_cause(&e)
-                );
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Unreachable,
+                    format!(
+                        "Cannot reach {base} ({}). Check the URL and that the server is running.",
+                        sanitize_display(&root_cause(&e))
+                    ),
+                ));
             }
         };
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            bail!("The server at {base} returned HTTP {} — check the API key.", status.as_u16());
+            return Err(ProbeError::new(
+                ProbeErrorKind::Unauthorized,
+                format!("The server at {base} returned HTTP {} — check the API key.", status.as_u16()),
+            ));
         }
         if status.is_success() {
-            let body = read_bounded(resp).await?;
+            let body = read_bounded(resp)
+                .await
+                .map_err(|e| ProbeError::new(ProbeErrorKind::Unreachable, format!("{e:#}")))?;
             if let Some(models) = parse_models_json(&body) {
                 let note = models
                     .is_empty()
@@ -173,10 +239,19 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> Result<Prob
         }
         let detail = read_bounded(resp).await.unwrap_or_default();
         let summary = short_error(&detail);
-        if summary.is_empty() {
-            bail!("The server at {url} returned HTTP {}.", status.as_u16());
-        }
-        bail!("The server at {url} returned HTTP {}: {summary}", status.as_u16());
+        let msg = if summary.is_empty() {
+            format!("The server at {url} returned HTTP {}.", status.as_u16())
+        } else {
+            format!("The server at {url} returned HTTP {}: {summary}", status.as_u16())
+        };
+        last_http_err = Some(ProbeError::new(ProbeErrorKind::HttpStatus(status.as_u16()), msg));
+    }
+
+    if let Some(err) = last_http_err
+        && !saw_not_found
+        && !saw_non_json
+    {
+        return Err(err);
     }
 
     let preferred = candidates.into_iter().next().unwrap_or(normalized);
@@ -211,16 +286,18 @@ fn root_cause(e: &reqwest::Error) -> String {
 }
 
 fn short_error(text: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(text)
+    let raw = if let Ok(v) = serde_json::from_str::<Value>(text)
         && let Some(msg) = v
             .get("error")
             .and_then(|e| e.get("message").or(Some(e)))
             .or_else(|| v.get("message"))
             .and_then(Value::as_str)
     {
-        return msg.trim().chars().take(160).collect();
-    }
-    text.trim().lines().next().unwrap_or_default().chars().take(160).collect()
+        msg.trim().to_string()
+    } else {
+        text.trim().lines().next().unwrap_or_default().to_string()
+    };
+    sanitize_display(&raw).chars().take(160).collect()
 }
 
 /// Parse an OpenAI-compatible `/models` response (`{data: [...]}`, `{models: [...]}`, or `[...]`).
@@ -245,7 +322,7 @@ pub fn parse_models_json(text: &str) -> Option<Vec<DiscoveredModel>> {
                 .unwrap_or_default(),
             _ => continue,
         };
-        if id.is_empty() || !seen.insert(id.to_string()) {
+        if id.is_empty() || id.chars().any(char::is_control) || !seen.insert(id.to_string()) {
             continue;
         }
         let context_tokens = extract_context_tokens(item);
@@ -359,18 +436,60 @@ pub fn write_managed_key(config_dir: &Path, name: &str, api_key: &str) -> Result
         return Err(e).with_context(|| format!("cannot write {}", path.display()));
     }
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("cannot write {}", path.display()));
+    // Atomic create-without-overwrite so a duplicate endpoint name can never clobber an
+    // existing endpoint's key file.
+    match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            bail!(
+                "A managed API key for `{name}` already exists. Remove the existing endpoint with `omakai model endpoint remove {name}` or pick another name."
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            let _ = std::fs::remove_file(&tmp);
+            let mut direct = std::fs::OpenOptions::new();
+            direct.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                direct.mode(0o600);
+            }
+            let mut df = match direct.open(&path) {
+                Ok(df) => df,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    bail!(
+                        "A managed API key for `{name}` already exists. Remove the existing endpoint with `omakai model endpoint remove {name}` or pick another name."
+                    );
+                }
+                Err(err) => return Err(err).with_context(|| format!("cannot write {}", path.display())),
+            };
+            if let Err(err) = df.write_all(format!("{key}\n").as_bytes()).and_then(|()| df.sync_all()) {
+                drop(df);
+                let _ = std::fs::remove_file(&path);
+                return Err(err).with_context(|| format!("cannot write {}", path.display()));
+            }
+            Ok(path)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e).with_context(|| format!("cannot write {}", path.display()))
+        }
     }
-    Ok(path)
 }
 
 /// Remove a key file only if it is a regular file inside `<config_dir>/endpoint-keys/`.
 /// Never touches external user-supplied key files or follows symlinks.
 pub fn remove_managed_key(config_dir: &Path, key_file: &Path) {
     let dir = managed_keys_dir(config_dir);
-    if key_file.parent() != Some(dir.as_path()) {
+    let Some(parent) = key_file.parent() else { return };
+    let same_dir = parent == dir.as_path()
+        || (std::fs::canonicalize(parent).ok().is_some()
+            && std::fs::canonicalize(parent).ok() == std::fs::canonicalize(&dir).ok());
+    if !same_dir {
         return;
     }
     if let Ok(meta) = std::fs::symlink_metadata(key_file)
@@ -505,6 +624,11 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(managed_keys_dir(dir.path())).unwrap().permissions().mode() & 0o777, 0o700);
         }
+        // Refuses to overwrite an existing managed key (H1).
+        let err = write_managed_key(dir.path(), "my-api", "sk-different").unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(crate::provider::read_key_file(&path).unwrap(), "sk-test-123");
+
         // External file outside endpoint-keys/ is untouched by remove_managed_key.
         let external = dir.path().join("external.key");
         std::fs::write(&external, "keep-me\n").unwrap();
@@ -513,5 +637,19 @@ mod tests {
 
         remove_managed_key(dir.path(), &path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleartext_remote_and_control_char_sanitization() {
+        assert!(!is_cleartext_remote("http://127.0.0.1:8080/v1"));
+        assert!(!is_cleartext_remote("http://localhost:11434/v1"));
+        assert!(!is_cleartext_remote("http://[::1]:8080/v1"));
+        assert!(!is_cleartext_remote("https://api.openai.com/v1"));
+        assert!(is_cleartext_remote("http://192.168.1.50:8080/v1"));
+        assert!(is_cleartext_remote("http://example.com/v1"));
+
+        let evil = r#"{"data":[{"id":"bad\u001b[31mmodel"},{"id":"good-model"}]}"#;
+        let models = parse_models_json(evil).unwrap();
+        assert_eq!(models, vec![DiscoveredModel { id: "good-model".into(), context_tokens: None }]);
     }
 }

@@ -415,6 +415,40 @@ fn model_connect_auto_discovers_v1_models_saves_key_and_switches() {
 }
 
 #[test]
+fn model_connect_with_unset_key_env_and_explicit_model_proceeds_for_daemon() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let fake = Fake::start(|r| match &r.call {
+        Call::ModelList | Call::ModelEndpointAdd(_) => vec![ok(r.id, Reply::Models { models: recipes() })],
+        Call::ModelUse { name, .. } => vec![ok(
+            r.id,
+            Reply::Model { model: ActiveModel { recipe: name.clone(), model: name.clone(), context_tokens: 32768, location: "local".into() } },
+        )],
+        other => panic!("unexpected call: {other:?}"),
+    });
+
+    let raw_url = format!("127.0.0.1:{}", addr.port());
+    let run = fake.run(&["model", "connect", &raw_url, "--model", "remote-1", "--key-env", "OMAKAI_UNSET_DAEMON_KEY"]);
+    server.join().unwrap();
+    assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, run.stdout);
+    let calls = fake.calls();
+    let Call::ModelEndpointAdd(params) = &calls[1] else { panic!("expected ModelEndpointAdd: {calls:?}") };
+    assert_eq!(params.api_key_env.as_deref(), Some("OMAKAI_UNSET_DAEMON_KEY"));
+    assert_eq!(params.api_key_file, None);
+}
+
+#[test]
 fn model_list_json_is_one_recipe_per_line() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
     let run = fake.run(&["model", "list", "--json"]);

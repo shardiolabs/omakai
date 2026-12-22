@@ -774,8 +774,10 @@ step_desktop_entry() {
     return 0
   fi
 
-  local omakai_cmd entry icon_changed=0 desktop_changed=0
+  local omakai_cmd omakai_exec entry icon_changed=0 desktop_changed=0
   omakai_cmd=$(omakai_bin omakai 2>/dev/null) || omakai_cmd="$BIN_DIR/omakai"
+  # Desktop Entry Exec= quoting for paths that may contain spaces or quotes.
+  omakai_exec=$(printf '%s' "$omakai_cmd" | sed 's/\\/\\\\/g; s/"/\\"/g')
 
   work_dir
   entry="$WORK_DIR/omakai.desktop"
@@ -784,7 +786,7 @@ step_desktop_entry() {
 Version=1.0
 Name=Omakai
 Comment=Local-first desktop assistant
-Exec=omarchy-launch-or-focus-tui --app-id=org.omakai.chat $omakai_cmd
+Exec=omarchy-launch-or-focus-tui --app-id=org.omakai.chat "$omakai_exec"
 Icon=omakai
 StartupWMClass=org.omakai.chat
 Terminal=false
@@ -799,8 +801,12 @@ DESKTOP
     else
       missing "the app launcher entry is missing or outdated in $DESKTOP_FILE"
     fi
-    if [[ -n $ASSETS && -f $ICON_FILE ]] && cmp -s -- "$ASSETS/shell-plugin/logo.svg" "$ICON_FILE"; then
-      ok "the app icon is in $ICON_FILE"
+    if [[ -n $ASSETS ]]; then
+      if [[ -f $ICON_FILE ]] && cmp -s -- "$ASSETS/shell-plugin/logo.svg" "$ICON_FILE"; then
+        ok "the app icon is in $ICON_FILE"
+      else
+        missing "the app icon is missing or outdated in $ICON_FILE"
+      fi
     elif [[ -f $ICON_FILE ]]; then
       ok "the app icon is in $ICON_FILE"
     else

@@ -440,7 +440,7 @@ pub fn connect_modal(frame: &mut Frame, area: Rect, modal: &ConnectModal) {
             let masked = if api_key.is_empty() {
                 "optional (paste or type; saved to 0600 file)".to_string()
             } else {
-                "•".repeat(api_key.chars().count().min(28))
+                "•".repeat(api_key.char_count().min(28))
             };
             let url_style = if url_focused {
                 Style::new().add_modifier(Modifier::BOLD)
@@ -517,7 +517,13 @@ pub fn connect_modal(frame: &mut Frame, area: Rect, modal: &ConnectModal) {
             frame.render_widget(Paragraph::new(lines), body);
         }
     }
-    let foot_style = if modal.error.is_some() { Style::new().fg(Color::Red) } else { dim() };
+    let foot_style = if modal.error.is_some() {
+        Style::new().fg(Color::Red)
+    } else if modal.cleartext_warning() {
+        Style::new().fg(Color::Yellow)
+    } else {
+        dim()
+    };
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(&modal.footer(), usize::from(footer.width)), foot_style)), footer);
 }
 
@@ -1498,15 +1504,22 @@ mod tests {
             assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
         }
 
-        modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE));
-        modal.on_probed(Ok(omakai_model::endpoint_connect::ProbeOutcome {
-            base_url: "https://api.openai.com/v1".into(),
-            models: vec![omakai_model::endpoint_connect::DiscoveredModel {
-                id: "gpt-4o".into(),
-                context_tokens: Some(128_000),
-            }],
-            note: None,
-        }));
+        let crate::tui::connect::ConnectOutcome::Probe { seq, .. } =
+            modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE))
+        else {
+            panic!("expected Probe");
+        };
+        modal.on_probed(
+            seq,
+            Ok(omakai_model::endpoint_connect::ProbeOutcome {
+                base_url: "https://api.openai.com/v1".into(),
+                models: vec![omakai_model::endpoint_connect::DiscoveredModel {
+                    id: "gpt-4o".into(),
+                    context_tokens: Some(128_000),
+                }],
+                note: None,
+            }),
+        );
         app.overlay = Overlay::Connect(modal);
         let list = screen(&mut app, 96, 24).join("\n");
         assert!(list.contains("gpt-4o") && list.contains("128k"), "{list}");

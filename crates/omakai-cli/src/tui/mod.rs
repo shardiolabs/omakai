@@ -142,11 +142,9 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
 
 async fn run_connect_action(action: ConnectAction) -> ConnectEvent {
     match action {
-        ConnectAction::Probe { url, api_key } => {
-            let result = omakai_model::endpoint_connect::probe_endpoint(&url, api_key.as_deref())
-                .await
-                .map_err(|e| format!("{e:#}"));
-            ConnectEvent::Probed(result)
+        ConnectAction::Probe { seq, url, api_key } => {
+            let result = omakai_model::endpoint_connect::probe_endpoint(&url, api_key.as_ref().map(|k| k.as_str())).await;
+            ConnectEvent::Probed { seq, result }
         }
     }
 }
@@ -350,9 +348,9 @@ async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
             })
             .context("Drawing the picker failed")?;
         tokio::select! {
-            Some(ConnectEvent::Probed(res)) = connect_rx.recv() => {
+            Some(ConnectEvent::Probed { seq, result }) = connect_rx.recv() => {
                 if let Some(modal) = &mut connect {
-                    modal.on_probed(res);
+                    modal.on_probed(seq, result);
                 }
             }
             frame = client.next_frame() => match frame? {
@@ -367,12 +365,15 @@ async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 }
                 Some(Frame::Result { id, result: Reply::Models { models } }) if connect_add.as_ref().is_some_and(|(req, _, _)| *req == id) => {
                     let (_, name, _) = connect_add.take().unwrap_or_default();
+                    let names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
                     picker.set_recipes(models);
                     if let Some(modal) = &mut connect {
-                        modal.on_progress("check", "Checking tool calls…");
+                        modal.existing_names = names;
+                        modal.note_saved_name(name.clone());
+                        modal.on_progress("switch", &format!("Starting {name}…"));
+                        let req = client.send(Call::ModelUse { name: name.clone(), download_ok: None, engine_ok: None }).await?;
+                        connect_use = Some((req, name));
                     }
-                    let req = client.send(Call::ModelUse { name: name.clone(), download_ok: None, engine_ok: None }).await?;
-                    connect_use = Some((req, name));
                 }
                 Some(Frame::Result { id, result: Reply::Model { model } }) if Some(id) == switch || connect_use.as_ref().is_some_and(|(req, _)| *req == id) => {
                     return Ok(Some(model));
@@ -387,12 +388,17 @@ async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                     }
                     if let Some(modal) = &mut connect {
                         modal.on_connect_error(error.message);
+                    } else {
+                        picker.on_error(error.message);
                     }
                 }
                 Some(Frame::Error { id, error }) if connect_use.as_ref().is_some_and(|(req, _)| *req == id) => {
                     let (_, name) = connect_use.take().unwrap_or_default();
+                    let msg = format!("Saved `{name}`, but switching failed: {}", error.message);
                     if let Some(modal) = &mut connect {
-                        modal.on_connect_error(format!("Saved `{name}`, but switching failed: {}", error.message));
+                        modal.on_connect_error(msg);
+                    } else {
+                        picker.on_error(msg);
                     }
                 }
                 Some(_) => {}
@@ -408,21 +414,20 @@ async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                         match modal.on_key(key) {
                             ConnectOutcome::Stay => {}
                             ConnectOutcome::Close => {
+                                // Keep `connect_add`/`connect_use` tracked so late replies stay handled.
                                 connect = None;
-                                connect_add = None;
-                                connect_use = None;
                             }
-                            ConnectOutcome::Probe { url, api_key } => {
+                            ConnectOutcome::Probe { seq, url, api_key } => {
                                 let tx = connect_tx.clone();
                                 tokio::spawn(async move {
-                                    let _ = tx.send(run_connect_action(ConnectAction::Probe { url, api_key }).await).await;
+                                    let _ = tx.send(run_connect_action(ConnectAction::Probe { seq, url, api_key }).await).await;
                                 });
                             }
                             ConnectOutcome::Connect { name, base_url, model, api_key, context_tokens } => {
                                 let cfg_dir = omakai_proto::paths::config_dir();
                                 let mut managed_key = None;
                                 let api_key_file = if let Some(secret) = api_key {
-                                    match omakai_model::endpoint_connect::write_managed_key(&cfg_dir, &name, &secret) {
+                                    match omakai_model::endpoint_connect::write_managed_key(&cfg_dir, &name, secret.as_str()) {
                                         Ok(path) => {
                                             managed_key = Some(path.clone());
                                             Some(path.to_string_lossy().to_string())

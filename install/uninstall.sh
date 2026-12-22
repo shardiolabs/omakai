@@ -385,6 +385,9 @@ step_files() {
   done <"$STATE_DIR/created"
 
   say "  done     removed $removed installed files"
+  if ((removed > 0)) && [[ -d $DATA_HOME/applications ]] && have update-desktop-database; then
+    update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+  fi
   if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
   fi

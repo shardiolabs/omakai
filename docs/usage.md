@@ -17,7 +17,8 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/image <file> [question]` | send a local PNG, JPEG, WebP or GIF image to a vision-capable model (you can also drop or paste a local image file path directly) |
 | `/audio <file> [question]` | send a local WAV, OGG/Opus, MP3, M4A, FLAC or WebM audio clip to a native-audio model (such as Fish Audio Realtime1-Mini Thinker) |
 | `/speak <text>` | synthesize speech through `[voice.tts]` (such as Fish Audio S2-Pro) |
-| `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
+| `/model` | pick another model, or press `a` to connect an endpoint (`/model use <name>`, `/model connect [url]`, `/model stop`; `/model setup` lists what a local model still needs) |
+| `/connect [url]` | connect to any OpenAI-compatible endpoint (auto-detects `/v1` and `/models`, masks the API key, switches right away) |
 | `/new` or `/clear` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/audit` | recent tool approval decisions (`/audit [session] [--limit N]`) |

@@ -82,3 +82,53 @@ fn no_model_leaves_the_model_out_and_contradicts_with_keystone() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--with-keystone") && help.contains("omakai model setup") && help.contains("--no-model"), "{help}");
 }
+
+#[test]
+fn check_reports_desktop_entry_and_icon_state_on_omarchy() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    omakai_testkit::write_executable(&bin.join("omakai"), "#!/bin/sh\nexit 0\n");
+    omakai_testkit::write_executable(&bin.join("omakaid"), "#!/bin/sh\nexit 0\n");
+    omakai_testkit::write_executable(&bin.join("omarchy"), "#!/bin/sh\nexit 0\n");
+
+    let run = |home: &Path| {
+        Command::new("bash")
+            .arg(INSTALLER)
+            .args(["--check", "--no-model", "--from-dir"])
+            .arg(&repo_root)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("OMARCHY_PATH")
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+
+    // Missing both desktop entry and icon.
+    let out = run(&home);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("App launcher entry"), "{stdout}");
+    assert!(stdout.contains("the app launcher entry is missing or outdated"), "{stdout}");
+    assert!(stdout.contains("the app icon is missing or outdated"), "{stdout}");
+
+    // Outdated icon is flagged as missing/outdated rather than ok.
+    let icon_path = home.join(".local/share/icons/hicolor/scalable/apps/omakai.svg");
+    std::fs::create_dir_all(icon_path.parent().unwrap()).unwrap();
+    std::fs::write(&icon_path, "<svg>old</svg>").unwrap();
+    let out = run(&home);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("the app icon is missing or outdated"), "{stdout}");
+
+    // Matching icon passes.
+    std::fs::copy(repo_root.join("shell-plugin/logo.svg"), &icon_path).unwrap();
+    let out = run(&home);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ok       the app icon is in"), "{stdout}");
+}

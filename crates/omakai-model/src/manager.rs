@@ -56,7 +56,14 @@ pub fn preferred_recipe(config: &Config, dirs: &Dirs) -> Option<String> {
             .ok()?;
         let recipe = table.get("recipe")?.as_str().filter(|r| !r.is_empty())?;
         Some(match table.get("provider").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
-            Some(provider) => format!("{provider}:{recipe}"),
+            Some(provider @ ("keystone" | "omarchy" | "endpoint")) => format!("{provider}:{recipe}"),
+            Some(unknown) => {
+                tracing::warn!(
+                    "ignoring unknown provider `{unknown}` in {}; resolving `{recipe}` by name",
+                    dirs.model_toml().display()
+                );
+                recipe.to_string()
+            }
             None => recipe.to_string(),
         })
     });

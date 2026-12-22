@@ -28,10 +28,11 @@ import qs.Ui
 //   chat      omarchy-launch-or-focus-tui --app-id=org.omakai.chat omakai
 //   /command  omakai <command> <words>     a line typed with a leading slash; its
 //                                          output is shown as plain text
-//                                          (/keep, /skills, /triggers and /connectors
-//                                          are shorter names: omakai model keep,
-//                                          skill, trigger list and mcp; /schedule is
-//                                          /triggers, or omakai trigger <words>)
+//                                          (/keep, /connect, /skills, /triggers and
+//                                          /connectors are shorter names: omakai model
+//                                          keep, model connect, skill, trigger list and
+//                                          mcp; /schedule is /triggers, or omakai
+//                                          trigger <words>)
 //                                          (/spaces and /artifacts are omakai space
 //                                          list and artifact list; /space <name> and
 //                                          /space off pick the Space that ask uses)
@@ -340,6 +341,7 @@ BarWidget {
   readonly property var commandHelp: [
     "/chat                 open the full chat",
     "/model                choose a model (or /model use <name>)",
+    "/connect <url>        connect to an OpenAI-compatible endpoint",
     "/new                  start a new conversation (also: /clear)",
     "/status               what is running",
     "/mode ask|auto|bypass choose approval mode (ask, auto decision model, or bypass)",
@@ -379,6 +381,7 @@ BarWidget {
       return true
     }
     var argv = name === "keep" ? ["model", "keep"].concat(args)
+      : name === "connect" ? ["model", "connect"].concat(args)
       : name === "skills" ? (args.length === 0 ? ["skill", "list"] : ["skill"].concat(args))
       : name === "triggers" ? ["trigger", "list"]
       : (name === "schedule" || name === "schedules") ? (args.length === 0 ? ["trigger", "list"] : ["trigger"].concat(args))

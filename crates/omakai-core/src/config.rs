@@ -671,7 +671,17 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("invalid config {}", path.display())),
+            Ok(text) => toml::from_str(&text).with_context(|| {
+                let hint = if toml::from_str::<Self>(&text)
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("unknown field"))
+                {
+                    " (if you upgraded from an older release, rename any old model-runner table to `[keystone]` and run `omakai daemon restart`)"
+                } else {
+                    ""
+                };
+                format!("invalid config {}{hint}", path.display())
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -972,5 +982,10 @@ model = "c"
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.keystone.base_url, "http://127.0.0.1:9000/v1");
         assert_eq!(c.keystone.start_timeout_secs, 420);
+
+        // Unknown top-level table gives an actionable hint naming `[keystone]`.
+        std::fs::write(&p, "[legacy_runner]\nbase_url = \"http://127.0.0.1:9000/v1\"\n").unwrap();
+        let err = Config::load_from(&p).unwrap_err().to_string();
+        assert!(err.contains("[keystone]") && err.contains("omakai daemon restart"), "{err}");
     }
 }

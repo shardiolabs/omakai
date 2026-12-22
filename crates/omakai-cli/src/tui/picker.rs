@@ -103,10 +103,10 @@ impl Picker {
             return error.clone();
         }
         if self.recipes.is_empty() {
-            return "No models found · a connect endpoint · Esc close".into();
+            return "No models · a connect endpoint · Esc close · or run: omakai model setup / add".into();
         }
         if let Some(reason) = self.recipes.get(self.selected).and_then(|r| r.unfit_reason.as_deref()) {
-            return format!("Does not fit: {reason} · ↑↓ move · a connect endpoint · Esc close");
+            return format!("↑↓ move · a connect endpoint · Esc close · Does not fit: {reason}");
         }
         "↑↓ move · Enter use · a connect endpoint · Esc close".into()
     }

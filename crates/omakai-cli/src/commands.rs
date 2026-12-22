@@ -377,7 +377,10 @@ fn read_line_prompt(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).context("could not read input")?;
+    let n = std::io::stdin().lock().read_line(&mut line).context("could not read input")?;
+    if n == 0 {
+        anyhow::bail!("Cancelled.");
+    }
     Ok(line.trim().to_string())
 }
 
@@ -422,8 +425,23 @@ async fn model_connect(
     use_now: bool,
 ) -> Result<()> {
     use omakai_model::endpoint_connect::{
-        normalize_base_url, probe_endpoint, remove_managed_key, suggest_name, validate_endpoint_name, write_managed_key,
+        ProbeErrorKind, ProbeOutcome, candidate_base_urls, is_cleartext_remote, normalize_base_url, probe_endpoint,
+        remove_managed_key, sanitize_display, suggest_name, validate_endpoint_name, write_managed_key,
     };
+
+    // Validate explicit flags before prompting or making network requests.
+    if let Some(n) = &name {
+        validate_endpoint_name(n)?;
+    }
+    if let Some(m) = &model {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            return Err(Usage("The model id cannot be empty.".into()).into());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(Usage("The model id must not contain control characters.".into()).into());
+        }
+    }
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
@@ -444,8 +462,8 @@ async fn model_connect(
     let mut inline_key: Option<String> = None;
     let mut probe_key: Option<String> = None;
 
-    if let Some(path) = key_file {
-        let abs = std::path::absolute(&path).unwrap_or(path);
+    if let Some(path) = &key_file {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.clone());
         probe_key = Some(omakai_model::provider::read_key_file(&abs)?);
         api_key_file = Some(abs.to_string_lossy().to_string());
     } else if let Some(var) = &key_env {
@@ -462,43 +480,67 @@ async fn model_connect(
         }
     }
 
+    if probe_key.is_some() && is_cleartext_remote(&normalized) {
+        note("Warning: sending API key over unencrypted http:// to a non-loopback host.");
+    }
+
     note(&format!("Checking {normalized}..."));
     let outcome = match probe_endpoint(&normalized, probe_key.as_deref()).await {
         Ok(outcome) => outcome,
-        Err(e) if interactive && probe_key.is_none() && (e.to_string().contains("HTTP 401") || e.to_string().contains("HTTP 403")) => {
-            note(&format!("{e:#}"));
+        Err(e) if e.kind == ProbeErrorKind::Unauthorized && key_env.is_some() && probe_key.is_none() => {
+            let var = key_env.as_deref().unwrap_or_default();
+            if model.is_some() {
+                let preferred = candidate_base_urls(&normalized).into_iter().next().unwrap_or_else(|| normalized.clone());
+                note(&format!(
+                    "Note: `{var}` is not set in this shell, so /models could not be probed; continuing because omakaid reads `{var}` from its own environment."
+                ));
+                ProbeOutcome { base_url: preferred, models: vec![], note: None }
+            } else {
+                anyhow::bail!(
+                    "Cannot probe {normalized}/models because `{var}` is not set in this shell. Export `{var}` here to discover models, or pass `--model <id>`."
+                );
+            }
+        }
+        Err(e)
+            if interactive
+                && e.kind == ProbeErrorKind::Unauthorized
+                && key_env.is_none()
+                && key_file.is_none()
+                && probe_key.is_none() =>
+        {
+            note(&e.message);
             let secret = ask_key("API key (not shown): ")?;
             if secret.is_empty() {
-                return Err(e);
+                return Err(e.into());
+            }
+            if is_cleartext_remote(&normalized) {
+                note("Warning: sending API key over unencrypted http:// to a non-loopback host.");
             }
             probe_key = Some(secret.clone());
             inline_key = Some(secret);
             probe_endpoint(&normalized, probe_key.as_deref()).await?
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
 
     if let Some(msg) = &outcome.note {
-        note(msg);
+        note(&sanitize_display(msg));
     }
 
     let (chosen_model, discovered_context): (String, Option<u32>) = match model {
         Some(m) => {
             let trimmed = m.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(Usage("The model id cannot be empty.".into()).into());
-            }
             let ctx = outcome.models.iter().find(|d| d.id == trimmed).and_then(|d| d.context_tokens);
             (trimmed, ctx)
         }
         None if outcome.models.len() == 1 => {
             let only = &outcome.models[0];
-            note(&format!("Found model: {}", only.id));
+            note(&format!("Found model: {}", sanitize_display(&only.id)));
             (only.id.clone(), only.context_tokens)
         }
         None if !outcome.models.is_empty() => {
             if !interactive {
-                let sample: Vec<&str> = outcome.models.iter().take(10).map(|m| m.id.as_str()).collect();
+                let sample: Vec<String> = outcome.models.iter().take(10).map(|m| sanitize_display(&m.id)).collect();
                 let more = if outcome.models.len() > sample.len() {
                     format!(" (and {} more)", outcome.models.len() - sample.len())
                 } else {
@@ -510,7 +552,7 @@ async fn model_connect(
                     outcome.base_url,
                     sample.join(", "),
                     outcome.base_url,
-                    outcome.models[0].id
+                    sanitize_display(&outcome.models[0].id)
                 );
             }
             let picked = prompt_pick_model(&outcome.models)?;
@@ -524,6 +566,9 @@ async fn model_connect(
             if typed.is_empty() {
                 return Err(Usage("A model ID is required.".into()).into());
             }
+            if typed.chars().any(char::is_control) {
+                return Err(Usage("The model id must not contain control characters.".into()).into());
+            }
             (typed, None)
         }
     };
@@ -535,7 +580,11 @@ async fn model_connect(
 
     let endpoint_name = match name {
         Some(n) => {
-            validate_endpoint_name(&n)?;
+            if existing_names.iter().any(|existing| existing == &n) {
+                anyhow::bail!(
+                    "An endpoint or model named `{n}` already exists. Remove it first with `omakai model endpoint remove {n}`, or pick another name."
+                );
+            }
             n
         }
         None => suggest_name(&outcome.base_url, &chosen_model, &existing_names),
@@ -590,7 +639,7 @@ fn prompt_pick_model(models: &[omakai_model::endpoint_connect::DiscoveredModel])
         } else {
             for (i, m) in shown.iter().take(PAGE).enumerate() {
                 let ctx = m.context_tokens.map(|c| format!(" ({}k)", c / 1000)).unwrap_or_default();
-                eprintln!("  {:>2}. {}{ctx}", i + 1, m.id);
+                eprintln!("  {:>2}. {}{ctx}", i + 1, omakai_model::endpoint_connect::sanitize_display(&m.id));
             }
             if shown.len() > PAGE {
                 note(&format!("Showing {PAGE} of {} models. Type a filter word to narrow down.", shown.len()));

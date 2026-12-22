@@ -172,6 +172,9 @@ impl Endpoints {
         if entry.model.trim().is_empty() {
             bail!("The endpoint needs a model: pass `--model <id>`, the name the server knows the model by.");
         }
+        if entry.model.chars().any(char::is_control) {
+            bail!("The endpoint model id must not contain control characters.");
+        }
         if !entry.api_key_env.is_empty() && entry.api_key_file.is_some() {
             bail!("Give the key as an environment variable (--key-env) or as a file (--key-file), not both.");
         }
@@ -206,10 +209,18 @@ impl Endpoints {
             }
             bail!("There is no endpoint named `{name}`. `omakai model list` shows them.");
         }
-        self.write(added)?;
+        let still_used = |key_file: &std::path::Path| {
+            added
+                .iter()
+                .chain(self.config.model.endpoints.iter())
+                .any(|e| e.api_key_file.as_deref() == Some(key_file))
+        };
+        self.write(added.clone())?;
         if let Some(config_dir) = self.file.parent() {
             for key_file in removed_keys {
-                crate::endpoint_connect::remove_managed_key(config_dir, &key_file);
+                if !still_used(&key_file) {
+                    crate::endpoint_connect::remove_managed_key(config_dir, &key_file);
+                }
             }
         }
         Ok(())
