@@ -601,9 +601,19 @@ pub fn always_ask_reason(command: &str) -> Option<&'static str> {
     if omakai_core::names_omakai(command) {
         return Some(OWN_FILES);
     }
+    always_ask_desktop_reason(command)
+}
+
+/// Non-`names_omakai` portion of [`always_ask_reason`]: high-impact reversible desktop
+/// actions (`omarchy hyprland window close all`, `omarchy system lock`, `hyprlock`,
+/// `loginctl lock-session`/`lock-sessions`), including hyphenated subcommands, attached
+/// `-c` shell strings (`bash -c"omarchy system lock"`), and `flag=value` forms.
+pub fn always_ask_desktop_reason(command: &str) -> Option<&'static str> {
     for seg in plain_segments(command) {
         for (i, word) in seg.words.iter().enumerate() {
-            match base(word) {
+            let token = word.rsplit('=').next().unwrap_or(word.as_str());
+            let candidate = strip_attached_c_flag(token).unwrap_or(token);
+            match base(candidate) {
                 "omarchy-hyprland-window-close-all" => {
                     return Some("it closes every window and can lose unsaved work");
                 }
@@ -616,8 +626,15 @@ pub fn always_ask_reason(command: &str) -> Option<&'static str> {
                     return Some("locking the screen is the user's call");
                 }
                 "omarchy" => {
-                    let rest = &seg.words[i + 1..];
+                    // Omarchy accepts both space- and hyphen-separated subcommand words
+                    // (`omarchy system-lock`, `omarchy hyprland window-close-all`).
+                    let rest: Vec<&str> = seg.words[i + 1..]
+                        .iter()
+                        .flat_map(|w| w.split('-'))
+                        .filter(|p| !p.is_empty())
+                        .collect();
                     for (pattern, why) in ALWAYS_ASK_ROUTES {
+                        let pattern = pattern.strip_suffix(" *").unwrap_or(pattern);
                         let expected: Vec<&str> = pattern.split(' ').collect();
                         if rest.len() >= expected.len()
                             && rest.iter().zip(expected.iter()).all(|(a, b)| a == b)
@@ -631,6 +648,20 @@ pub fn always_ask_reason(command: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Extract the attached command tail from a short shell `-c` flag with no separating space
+/// (e.g. `bash -c"omarchy system lock"` -> `"-comarchy"` -> `Some("omarchy")`,
+/// `sh -lc'hyprlock'` -> `"-lchyprlock"` -> `Some("hyprlock")`).
+fn strip_attached_c_flag(word: &str) -> Option<&str> {
+    let flags = word.strip_prefix('-').filter(|s| !s.starts_with('-'))?;
+    let c_pos = flags.find('c')?;
+    let before_c = &flags[..c_pos];
+    if !before_c.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let tail = &flags[c_pos + 1..];
+    (!tail.is_empty()).then_some(tail)
 }
 
 /// Convert a shell [`Verdict`] into a [`RiskDecision`], promoting `Ask` commands that name

@@ -93,26 +93,85 @@ fn stricter(a: Verdict, b: Verdict) -> Verdict {
 /// starts is outside the limits put on the shell tool. A line that hides the word, or a
 /// script that calls it, would then run as root, so a launch is never for `auto` mode
 /// there and its line is read the way a root line is.
-/// Non-wrapper routes that can execute an argument, open an arbitrary config file for
-/// editing, or install/restart an app. Arguments naming Omakai's CLI or files on these
-/// routes always ask the person directly.
-const EXEC_OR_EDIT_ROUTES: &[&str] = &[
-    "launch config editor",
-    "launch editor",
-    "menu select",
-    "notification send",
-    "restart app",
-    "tui install",
-    "webapp install",
+/// Pure UI/URL navigation routes that may mention `"omakai"` as a plain app/menu label or
+/// `http(s)://` URL without running `omakai` CLI or touching Omakai's config/state files.
+/// All other `omarchy` routes fail closed and treat any `names_omakai` argument as `always_ask`.
+const BENIGN_UI_ROUTES: &[&str] = &[
+    "menu",
+    "hyprland focus app",
+    "launch browser",
+    "launch webapp",
 ];
 
-fn has_exec_flag(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        matches!(a.as_str(), "--exec" | "--action" | "--on-change")
-            || a.starts_with("--exec=")
-            || a.starts_with("--action=")
-            || a.starts_with("--on-change=")
-    })
+fn is_http_url(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// True only when `route` is a pure UI/URL route and every argument is a safe label or
+/// `http(s)://` URL (never a flag, local path, tilde path, or env-var expansion).
+fn is_benign_ui_call(route: &str, args: &[String]) -> bool {
+    if !BENIGN_UI_ROUTES.contains(&route) {
+        return false;
+    }
+    if args.iter().any(|a| a.starts_with('-')) {
+        return false;
+    }
+    match route {
+        "menu" | "hyprland focus app" => args.iter().all(|a| !a.contains(['/', '~', '$', '\\'])),
+        "launch browser" | "launch webapp" => args.iter().all(|a| !omakai_core::names_omakai(a) || is_http_url(a)),
+        _ => false,
+    }
+}
+
+fn is_plain_app_id(val: &str) -> bool {
+    !val.is_empty() && val.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn is_ascii_digits(val: &str) -> bool {
+    !val.is_empty() && val.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Strip only the wrapper's own documented leading options (`--app-id=...` on TUI wrappers,
+/// `--pid=...` on `launch terminal`, and at most one `--`), never unknown flags such as
+/// Ghostty's `--command=...` which can execute commands directly.
+fn strip_wrapper_flags<'a>(wrapper: &Wrapper, args: &'a [String]) -> Vec<&'a String> {
+    let mut i = wrapper.skip.min(args.len());
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        let accepts_app_id = matches!(wrapper.route, "launch tui" | "launch or focus tui");
+        let accepts_pid = wrapper.route == "launch terminal";
+        if accepts_app_id {
+            if let Some(val) = arg.strip_prefix("--app-id=")
+                && is_plain_app_id(val)
+            {
+                i += 1;
+                continue;
+            }
+            if arg == "--app-id" && args.get(i + 1).is_some_and(|v| is_plain_app_id(v)) {
+                i += 2;
+                continue;
+            }
+        }
+        if accepts_pid {
+            if let Some(val) = arg.strip_prefix("--pid=")
+                && is_ascii_digits(val)
+            {
+                i += 1;
+                continue;
+            }
+            if arg == "--pid" && args.get(i + 1).is_some_and(|v| is_ascii_digits(v)) {
+                i += 2;
+                continue;
+            }
+        }
+        break;
+    }
+    args[i..].iter().collect()
 }
 
 fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: usize, all_root: bool) -> Verdict {
@@ -121,29 +180,38 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
         return verdict;
     }
     let route = bare_route(entry);
+    let joined = args.join(" ");
+    // Every argument list gets shell screening (including wrapper flags like `--command=...`).
+    if let Some(why) = screened(&joined, all_root) {
+        return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false };
+    }
     match WRAPPERS.iter().find(|w| w.route == route) {
         Some(wrapper) => {
             let verdict = stricter(verdict, inner_verdict(catalog, wrapper, args, depth, all_root));
             if all_root { verdict.without_auto() } else { verdict }
         }
-        // Other commands may still run what an argument says (`notification send --exec
-        // <program>`, `restart app <name>`), so every argument list gets the shell screening.
-        // Only routes/flags that can execute commands or edit files trigger `always_ask` or
-        // `never_auto` on mentions of Omakai (so `omarchy menu apps omakai` stays a plain Ask).
+        // Fail closed: every non-wrapper route enforces `always_ask_reason` and
+        // `kept_for_the_person`, except the small explicit allowlist of pure UI/URL
+        // routes with non-path, non-flag arguments (such as `omarchy menu apps omakai`).
         None => {
-            let joined = args.join(" ");
-            if let Some(why) = screened(&joined, all_root) {
-                return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false };
-            }
-            if EXEC_OR_EDIT_ROUTES.contains(&route) || has_exec_flag(args) {
+            if is_benign_ui_call(route, args) {
+                let verdict = if let Some(why) = policy::always_ask_desktop_reason(&joined) {
+                    stricter(verdict, Verdict::ask_always(why))
+                } else {
+                    verdict
+                };
+                if omakai_core::names_omakai(&joined) {
+                    verdict
+                } else {
+                    kept_for_the_person(verdict, &joined)
+                }
+            } else {
                 let verdict = if let Some(why) = policy::always_ask_reason(&joined) {
                     stricter(verdict, Verdict::ask_always(why))
                 } else {
                     verdict
                 };
                 kept_for_the_person(verdict, &joined)
-            } else {
-                verdict
             }
         }
     }
@@ -164,8 +232,7 @@ fn kept_for_the_person(verdict: Verdict, text: &str) -> Verdict {
 /// Classify the command a wrapper route would run. Never below `Ask`.
 fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: usize, all_root: bool) -> Verdict {
     let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into(), auto_judgeable: true, always_ask: false };
-    // Options of the wrapper itself come first (`--app-id=...`, `--pid=...`, `--`).
-    let inner: Vec<&String> = args.iter().skip(wrapper.skip).skip_while(|a| a.starts_with('-')).collect();
+    let inner = strip_wrapper_flags(wrapper, args);
     if inner.is_empty() {
         return ask;
     }
@@ -317,9 +384,13 @@ impl OmarchyTool {
             let as_root = policy::omarchy_route_risk_as_root(&entry.bare_routes(), entry.requires_sudo, entry.hidden);
             if as_root.risk == Risk::Ask {
                 root = true;
-                verdict = match policy::shell_deny_reason_as_root(&args.join(" ")) {
+                let joined = args.join(" ");
+                verdict = match policy::shell_deny_reason_as_root(&joined) {
                     Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false },
-                    None => as_root,
+                    None => match policy::always_ask_reason(&joined) {
+                        Some(why) => stricter(as_root, Verdict::ask_always(why)),
+                        None => as_root,
+                    },
                 };
             }
         }

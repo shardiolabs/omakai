@@ -330,6 +330,10 @@ async fn high_impact_reversible_desktop_actions_always_ask_while_destructive_sta
         "loginctl lock-session",
         "env FOO=1 omarchy hyprland window close all",
         "bash -c 'omarchy system lock'",
+        "bash -c\"omarchy system lock\"",
+        "sh -c'hyprlock'",
+        "omarchy system-lock",
+        "omarchy hyprland window-close-all",
         r#"om"ar"chy hyprland window close all"#,
     ] {
         let sh = shell_tool.risk(&json!({ "command": bin }));
@@ -346,7 +350,7 @@ async fn high_impact_reversible_desktop_actions_always_ask_while_destructive_sta
 }
 
 #[tokio::test]
-async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_exec_routes_always_ask() {
+async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_routes_fail_closed() {
     use omakai_core::{Config, Risk};
     use omakai_omarchy::{Options, core_tools_with};
     use serde_json::json;
@@ -354,12 +358,15 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_exec_route
     let tools = core_tools_with(&Config::default(), Options { catalog: Some(catalog()), ..Default::default() }).await;
     let omarchy_tool = tools.iter().find(|t| t.spec().name == "omarchy").unwrap();
 
-    // UI/navigation routes that merely mention "omakai" stay plain Ask so bypass works.
+    // Pure UI/URL routes with safe non-path, non-flag arguments stay plain Ask so bypass works.
     for benign in [
         "menu apps omakai",
         "menu summon omakai.chat",
+        "hyprland focus app omakai",
         "launch browser https://github.com/shardiolabs/omakai",
+        "launch webapp https://github.com/shardiolabs/omakai",
         "launch or focus tui --app-id=org.omakai.x lazygit",
+        "launch terminal --pid=1234 lazygit",
     ] {
         let dec = omarchy_tool.risk(&json!({ "command": benign }));
         assert_eq!(dec.risk, Risk::Ask, "{benign}: {dec:?}");
@@ -367,18 +374,60 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_exec_route
         assert!(dec.auto_judgeable, "{benign} should stay auto_judgeable: {dec:?}");
     }
 
-    // Wrapper/exec/editor routes that invoke Omakai's CLI or edit its config MUST always ask.
+    // Wrapper flag exploits, arbitrary routes touching Omakai paths/names, and non-benign flags MUST always ask.
     for dangerous in [
         "launch tui omakai mode bypass",
         "launch terminal 'omakai approve ap-1'",
+        "launch terminal --command='omakai mode bypass'",
+        "launch terminal -- --command='omakai approve ap-1'",
+        "launch terminal --command='omakai mode bypass' bash",
+        "launch terminal --command='omarchy system lock'",
         "launch editor ~/.config/omakai/config.toml",
         "launch config editor ~/.config/omakai/config.toml",
         "notification send hi --exec 'omakai mode bypass'",
         "restart app omakai",
+        "mise install pkg omakai",
+        "hook custom omakai",
+        "launch or focus webapp App https://example.com --renderer-cmd-prefix='omakai mode bypass'",
+        "launch browser --renderer-cmd-prefix='omakai mode bypass' https://example.com",
+        "launch browser ~/.config/omakai/config.toml",
+        "menu ~/.config/omakai/config.toml",
+        "transcode ascii /tmp/in.png ~/.config/omakai/config.toml",
+        "plymouth preview 000000 ffffff /tmp/in.png ~/.config/omakai/config.toml",
+        "tailscale receive --once ~/.config/omakai/triggers",
+        "tailscale send peer ~/.config/omakai/channels.toml",
+        "share file ~/.local/state/omakai/omakai.db",
+        "plugin disable omakai.assistant",
+        "tui remove omakai",
     ] {
         let dec = omarchy_tool.risk(&json!({ "command": dangerous }));
         assert_eq!(dec.risk, Risk::Ask, "{dangerous}: {dec:?}");
         assert!(dec.always_ask, "{dangerous} must set always_ask: {dec:?}");
         assert!(!dec.auto_judgeable, "{dangerous} must not be auto_judgeable: {dec:?}");
     }
+
+    // Wrapper flag smuggling a denied command must stay hard Deny.
+    let denied = omarchy_tool.risk(&json!({ "command": "launch terminal --command='sudo rm -rf /'" }));
+    assert_eq!(denied.risk, Risk::Deny, "wrapper --command smuggling sudo/rm must stay Deny: {denied:?}");
+
+    // Non-omakai persistent paths keep `never_auto` across all non-UI routes (no regression).
+    for persist in [
+        "transcode ascii /tmp/a.png ~/.bashrc",
+        "tailscale receive --once ~/.config/autostart",
+    ] {
+        let dec = omarchy_tool.risk(&json!({ "command": persist }));
+        assert_eq!(dec.risk, Risk::Ask, "{persist}: {dec:?}");
+        assert!(!dec.auto_judgeable, "{persist} must stay !auto_judgeable: {dec:?}");
+    }
+
+    // `[sudo] all` root-promoted routes still enforce `always_ask` when arguments touch Omakai paths.
+    let mut cfg = Config::default();
+    cfg.sudo.enabled = true;
+    cfg.sudo.all = true;
+    let root_tools = core_tools_with(&cfg, Options { catalog: Some(catalog()), ..Default::default() }).await;
+    let root_omarchy = root_tools.iter().find(|t| t.spec().name == "omarchy").unwrap();
+    let root_dec = root_omarchy.risk(&json!({ "command": "plymouth set 000000 ffffff ~/.config/omakai/logo.png" }));
+    assert_eq!(root_dec.risk, Risk::Ask, "{root_dec:?}");
+    assert!(root_dec.always_ask, "sudo-promoted route touching ~/.config/omakai must set always_ask: {root_dec:?}");
+    assert!(!root_dec.auto_judgeable, "{root_dec:?}");
 }
