@@ -105,11 +105,17 @@ const BENIGN_UI_ROUTES: &[&str] = &[
 
 fn is_http_url(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+    has_scheme
+        && !arg.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\'' | '"' | '\\' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+        })
 }
 
 /// True only when `route` is a pure UI/URL route and every argument is a safe label or
-/// `http(s)://` URL (never a flag, local path, tilde path, or env-var expansion).
+/// validated `http(s)://` URL (never a flag, local path, tilde path, or shell metachar).
 fn is_benign_ui_call(route: &str, args: &[String]) -> bool {
     if !BENIGN_UI_ROUTES.contains(&route) {
         return false;
@@ -119,7 +125,7 @@ fn is_benign_ui_call(route: &str, args: &[String]) -> bool {
     }
     match route {
         "menu" | "hyprland focus app" => args.iter().all(|a| !a.contains(['/', '~', '$', '\\'])),
-        "launch browser" | "launch webapp" => args.iter().all(|a| !omakai_core::names_omakai(a) || is_http_url(a)),
+        "launch browser" | "launch webapp" => args.len() <= 1 && args.iter().all(|a| is_http_url(a)),
         _ => false,
     }
 }
@@ -135,8 +141,23 @@ fn is_ascii_digits(val: &str) -> bool {
 /// Strip only the wrapper's own documented leading options (`--app-id=...` on TUI wrappers,
 /// `--pid=...` on `launch terminal`, and at most one `--`), never unknown flags such as
 /// Ghostty's `--command=...` which can execute commands directly.
+///
+/// For `launch or focus`, upstream `omarchy-launch-or-focus` falls back to running `$1`
+/// (`LAUNCH_COMMAND="${2:-"uwsm-app -- $WINDOW_PATTERN"}"`) whenever `$2` is omitted or
+/// empty, so `args[0]` is skipped only when a non-empty `$2` is present AND `args[0]` is a
+/// plain window/app pattern.
 fn strip_wrapper_flags<'a>(wrapper: &Wrapper, args: &'a [String]) -> Vec<&'a String> {
-    let mut i = wrapper.skip.min(args.len());
+    let mut i = if wrapper.route == "launch or focus" {
+        if args.get(1).is_some_and(|s| !s.trim().is_empty())
+            && args.first().is_some_and(|p| is_plain_app_id(p))
+        {
+            1
+        } else {
+            0
+        }
+    } else {
+        wrapper.skip.min(args.len())
+    };
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
@@ -192,7 +213,7 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
         }
         // Fail closed: every non-wrapper route enforces `always_ask_reason` and
         // `kept_for_the_person`, except the small explicit allowlist of pure UI/URL
-        // routes with non-path, non-flag arguments (such as `omarchy menu apps omakai`).
+        // routes with validated non-path, non-flag arguments (such as `omarchy menu apps omakai`).
         None => {
             if is_benign_ui_call(route, args) {
                 let verdict = if let Some(why) = policy::always_ask_desktop_reason(&joined) {
@@ -200,10 +221,10 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
                 } else {
                     verdict
                 };
-                if omakai_core::names_omakai(&joined) {
-                    verdict
+                if verdict.risk == Risk::Ask && policy::never_auto_non_omakai_reason(&joined).is_some() {
+                    verdict.without_auto()
                 } else {
-                    kept_for_the_person(verdict, &joined)
+                    verdict
                 }
             } else {
                 let verdict = if let Some(why) = policy::always_ask_reason(&joined) {
@@ -250,43 +271,68 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
         verdict = stricter(verdict, Verdict::ask_always(why));
     }
     verdict = kept_for_the_person(verdict, &line);
-    for command in policy::shell_commands(&line) {
-        // An Omarchy command inside: `omarchy pkg add foo`, `omarchy-pkg-add foo`.
-        let Some(at) = command.iter().position(|w| {
-            let name = w.rsplit('/').next().unwrap_or(w);
-            name == "omarchy" || name.starts_with("omarchy-")
-        }) else {
-            continue;
-        };
-        let name = command[at].rsplit('/').next().unwrap_or(&command[at]);
-        let mut route: Vec<String> = command[at..].to_vec();
-        if name == "omarchy" {
-            route.remove(0);
-        } else {
-            route[0] = name.to_string();
-        }
-        let Some((inner_entry, used)) = catalog.resolve(&route) else { continue };
-        let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
-        if own.risk == Risk::Deny {
-            return Verdict {
-                risk: Risk::Deny,
-                reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
-                auto_judgeable: false,
-                always_ask: false,
+    for command in policy::plain_shell_commands(&line) {
+        // Inspect every normalized word position so `omarchy` / `omarchy-*` hidden inside
+        // `--command=omarchy ...` or `bash -c'omarchy ...'` is still resolved against the catalog.
+        for (at, raw) in command.iter().enumerate() {
+            let token = raw.rsplit('=').next().unwrap_or(raw.as_str());
+            let cand = policy::strip_attached_c_flag(token).unwrap_or(token);
+            let name = cand.rsplit('/').next().unwrap_or(cand);
+            if name != "omarchy" && !name.starts_with("omarchy-") {
+                continue;
+            }
+            let mut route: Vec<String> = if name == "omarchy" {
+                command[at + 1..].to_vec()
+            } else {
+                std::iter::once(name.to_string()).chain(command[at + 1..].iter().cloned()).collect()
             };
-        }
-        verdict = stricter(verdict, own);
-        // A wrapper inside a wrapper: look one level further, but not forever.
-        if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
-            if depth >= 3 {
+            // Resolve as written first, then fall back to hyphen-split subcommand tokens
+            // (`omarchy setup factory-reset`) so mixed hyphen/space spellings cannot dodge Deny.
+            let resolved = if let Some(hit) = catalog.resolve(&route) {
+                Some(hit)
+            } else if name == "omarchy" {
+                let expanded: Vec<String> = route
+                    .iter()
+                    .flat_map(|w| {
+                        if w.starts_with('-') {
+                            vec![w.clone()]
+                        } else {
+                            w.split('-').filter(|p| !p.is_empty()).map(str::to_string).collect()
+                        }
+                    })
+                    .collect();
+                if expanded != route {
+                    route = expanded;
+                    catalog.resolve(&route)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some((inner_entry, used)) = resolved else { continue };
+            let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
+            if own.risk == Risk::Deny {
                 return Verdict {
                     risk: Risk::Deny,
-                    reason: "blocked: too many nested launch commands".into(),
+                    reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
                     auto_judgeable: false,
                     always_ask: false,
                 };
             }
-            verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1, all_root));
+            verdict = stricter(verdict, own);
+            // A wrapper inside a wrapper: look one level further, but not forever.
+            if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
+                if depth >= 3 {
+                    return Verdict {
+                        risk: Risk::Deny,
+                        reason: "blocked: too many nested launch commands".into(),
+                        auto_judgeable: false,
+                        always_ask: false,
+                    };
+                }
+                verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1, all_root));
+            }
         }
     }
     verdict
@@ -388,7 +434,14 @@ impl OmarchyTool {
                 verdict = match policy::shell_deny_reason_as_root(&joined) {
                     Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false },
                     None => match policy::always_ask_reason(&joined) {
-                        Some(why) => stricter(as_root, Verdict::ask_always(why)),
+                        Some(why) => {
+                            let reason = if as_root.reason.contains("as root") {
+                                format!("{}; {why}", as_root.reason)
+                            } else {
+                                why.to_string()
+                            };
+                            stricter(as_root, Verdict::ask_always(reason))
+                        }
                         None => as_root,
                     },
                 };

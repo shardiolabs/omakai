@@ -382,6 +382,13 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_rout
         "launch terminal -- --command='omakai approve ap-1'",
         "launch terminal --command='omakai mode bypass' bash",
         "launch terminal --command='omarchy system lock'",
+        "launch or focus 'omakai mode bypass'",
+        "launch or focus 'omakai mode bypass' ''",
+        "launch or focus 'omarchy system lock'",
+        "launch or focus hyprlock",
+        "launch webapp \"https://example.com --renderer-cmd-prefix='omakai mode bypass'\"",
+        "launch browser \"https://example.com; omakai mode bypass\"",
+        "launch browser https://github.com/shardiolabs/omakai ~/.bashrc",
         "launch editor ~/.config/omakai/config.toml",
         "launch config editor ~/.config/omakai/config.toml",
         "notification send hi --exec 'omakai mode bypass'",
@@ -406,9 +413,20 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_rout
         assert!(!dec.auto_judgeable, "{dangerous} must not be auto_judgeable: {dec:?}");
     }
 
-    // Wrapper flag smuggling a denied command must stay hard Deny.
-    let denied = omarchy_tool.risk(&json!({ "command": "launch terminal --command='sudo rm -rf /'" }));
-    assert_eq!(denied.risk, Risk::Deny, "wrapper --command smuggling sudo/rm must stay Deny: {denied:?}");
+    // Wrapper flags, single-arg `launch or focus`, and hyphenated/attached-`-c` forms smuggling a denied command stay hard Deny.
+    for smuggled in [
+        "launch terminal --command='sudo rm -rf /'",
+        "launch terminal --command='omarchy setup factory reset'",
+        "launch terminal --command='omarchy network password'",
+        "launch terminal --command='omarchy-snapshot restore'",
+        "launch terminal \"bash -c'omarchy refresh hyprland'\"",
+        "launch terminal 'omarchy setup factory-reset'",
+        "launch or focus 'omarchy system factory reset'",
+        "launch or focus 'omarchy refresh hyprland'",
+    ] {
+        let denied = omarchy_tool.risk(&json!({ "command": smuggled }));
+        assert_eq!(denied.risk, Risk::Deny, "smuggled denied command must stay Deny ({smuggled}): {denied:?}");
+    }
 
     // Non-omakai persistent paths keep `never_auto` across all non-UI routes (no regression).
     for persist in [
@@ -420,14 +438,24 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_rout
         assert!(!dec.auto_judgeable, "{persist} must stay !auto_judgeable: {dec:?}");
     }
 
-    // `[sudo] all` root-promoted routes still enforce `always_ask` when arguments touch Omakai paths.
+    // `[sudo] all` root-promoted routes still enforce `always_ask` when arguments touch Omakai paths,
+    // and preserve the "as root" warning in the approval reason for both `omarchy` and `shell`.
     let mut cfg = Config::default();
     cfg.sudo.enabled = true;
     cfg.sudo.all = true;
     let root_tools = core_tools_with(&cfg, Options { catalog: Some(catalog()), ..Default::default() }).await;
     let root_omarchy = root_tools.iter().find(|t| t.spec().name == "omarchy").unwrap();
+    let root_shell = root_tools.iter().find(|t| t.spec().name == "shell").unwrap();
     let root_dec = root_omarchy.risk(&json!({ "command": "plymouth set 000000 ffffff ~/.config/omakai/logo.png" }));
     assert_eq!(root_dec.risk, Risk::Ask, "{root_dec:?}");
     assert!(root_dec.always_ask, "sudo-promoted route touching ~/.config/omakai must set always_ask: {root_dec:?}");
     assert!(!root_dec.auto_judgeable, "{root_dec:?}");
+    assert!(root_dec.reason.contains("as root"), "root reason must stay visible: {}", root_dec.reason);
+
+    for root_cmd in ["sudo systemctl restart omakaid", "sudo hyprlock"] {
+        let dec = root_shell.risk(&json!({ "command": root_cmd }));
+        assert_eq!(dec.risk, Risk::Ask, "{root_cmd}: {dec:?}");
+        assert!(dec.always_ask, "{root_cmd} must set always_ask: {dec:?}");
+        assert!(dec.reason.contains("as root"), "{root_cmd} must preserve root warning: {}", dec.reason);
+    }
 }

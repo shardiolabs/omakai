@@ -653,7 +653,7 @@ pub fn always_ask_desktop_reason(command: &str) -> Option<&'static str> {
 /// Extract the attached command tail from a short shell `-c` flag with no separating space
 /// (e.g. `bash -c"omarchy system lock"` -> `"-comarchy"` -> `Some("omarchy")`,
 /// `sh -lc'hyprlock'` -> `"-lchyprlock"` -> `Some("hyprlock")`).
-fn strip_attached_c_flag(word: &str) -> Option<&str> {
+pub(crate) fn strip_attached_c_flag(word: &str) -> Option<&str> {
     let flags = word.strip_prefix('-').filter(|s| !s.starts_with('-'))?;
     let c_pos = flags.find('c')?;
     let before_c = &flags[..c_pos];
@@ -673,7 +673,13 @@ pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
         Risk::Deny => RiskDecision::deny(command, verdict.reason),
         Risk::Ask => {
             if let Some(why) = always_ask_reason(command) {
-                let reason = if verdict.always_ask { verdict.reason } else { why.to_string() };
+                let reason = if verdict.always_ask {
+                    verdict.reason
+                } else if !verdict.auto_judgeable && verdict.reason.contains("as root") {
+                    format!("{}; {why}", verdict.reason)
+                } else {
+                    why.to_string()
+                };
                 RiskDecision::ask_always(command, reason)
             } else if verdict.always_ask {
                 RiskDecision::ask_always(command, verdict.reason)
@@ -716,10 +722,9 @@ const PERSISTENT: &[&str] = &[
     "xdg_config_home", "xdg_state_home", "xdg_data_home", "xdg_runtime_dir",
 ];
 
-fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> Option<&'static str> {
-    if omakai_core::names_omakai_in(command, dirs, home) {
-        return Some(OWN_FILES);
-    }
+/// The non-`names_omakai` portion of [`never_auto_reason`]: persistent startup/key paths,
+/// settings-directory globs, and scheduling commands (`crontab`, `at`, `systemd-run`, etc.).
+pub(crate) fn never_auto_non_omakai_reason(command: &str) -> Option<&'static str> {
     let plain: String = command.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect::<String>().to_lowercase();
     if PERSISTENT.iter().any(|name| plain.contains(name)) {
         return Some(RUNS_LATER);
@@ -737,6 +742,13 @@ fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::
                 && seg.mentions(&["enable", "reenable", "edit", "link", "preset", "set-property", "set-environment", "import-environment"]))
     });
     later.then_some(RUNS_LATER)
+}
+
+fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> Option<&'static str> {
+    if omakai_core::names_omakai_in(command, dirs, home) {
+        return Some(OWN_FILES);
+    }
+    never_auto_non_omakai_reason(command)
 }
 
 pub fn mentions_root(command: &str) -> bool {
@@ -1141,6 +1153,11 @@ fn split(command: &str, plain: bool) -> Vec<Segment> {
 /// The words of each simple command in a shell line (`a; b | c` gives three).
 pub fn shell_commands(command: &str) -> Vec<Vec<String>> {
     segments(command).into_iter().map(|s| s.words).filter(|w| !w.is_empty()).collect()
+}
+
+/// Like [`shell_commands`], with quotes and backslashes stripped as the shell runs each word.
+pub(crate) fn plain_shell_commands(command: &str) -> Vec<Vec<String>> {
+    plain_segments(command).into_iter().map(|s| s.words).filter(|w| !w.is_empty()).collect()
 }
 
 /// The small list of things the shell tool refuses outright. Each rule names one way to
