@@ -70,7 +70,7 @@ pub struct SwitchProgress {
 pub struct Agreement {
     /// The recipe's download command, exactly as shown.
     pub download: Option<String>,
-    /// The digest of the custom engine the recipe registers with CapyCTL (its program and
+    /// The digest of the custom engine the recipe registers with Keystone (its program and
     /// its manifest), as shown.
     pub engine: Option<String>,
 }

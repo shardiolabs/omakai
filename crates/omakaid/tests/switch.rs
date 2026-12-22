@@ -1,6 +1,6 @@
 //! A model that asks to be replaced (`model__use`): the switch runs after its answer, and
 //! the conversation goes on. Over the daemon's real socket, with a scripted model endpoint
-//! and a stand-in for CapyCTL that keeps its deployments in files.
+//! and a stand-in for Keystone that keeps its deployments in files.
 
 use omakai_proto::{Call, Frame, PromptParams, Reply, Request, TranscriptEntry};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,8 +109,8 @@ async fn fake_model(model: Arc<Model>) -> String {
     url
 }
 
-/// CapyCTL as far as a switch uses it: a file per deployment holds its state.
-const CAPYCTL: &str = r#"#!/bin/sh
+/// Keystone as far as a switch uses it: a file per deployment holds its state.
+const KEYSTONE: &str = r#"#!/bin/sh
 dir="$(dirname "$0")/deployments"
 case "$1 $2" in
   "list deployments")
@@ -218,12 +218,12 @@ async fn a_model_that_asks_to_be_replaced_is_replaced_after_its_answer_and_the_w
     std::fs::create_dir_all(bin.join("deployments")).unwrap();
     std::fs::write(bin.join("deployments/current"), "running\n").unwrap();
     std::fs::write(bin.join("deployments/target"), "stopped\n").unwrap();
-    omakai_testkit::write_executable(&bin.join("capyctl"), CAPYCTL);
+    omakai_testkit::write_executable(&bin.join("keystone"), KEYSTONE);
     let state = |name: &str| std::fs::read_to_string(bin.join("deployments").join(name)).unwrap().trim().to_string();
 
     let mut config = omakai_core::Config::default();
-    config.capyctl.binary = bin.join("capyctl").to_string_lossy().to_string();
-    config.capyctl.base_url = model_url;
+    config.keystone.binary = bin.join("keystone").to_string_lossy().to_string();
+    config.keystone.base_url = model_url;
     config.approvals.notify = false;
     config.omarchy_models.binary = home.path().join("no-omarchy-models").to_string_lossy().to_string();
 

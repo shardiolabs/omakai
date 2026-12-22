@@ -41,7 +41,7 @@ fn left_alone(home: &Path) -> bool {
     std::fs::read_dir(home).unwrap().next().is_none()
 }
 
-const MISSING: &str = "echo 'ok  hardware  NVIDIA GPU with 8192 MiB; qwen fits'\necho '--  capyctl   not installed. Install it with: omakai model setup'\necho ''\necho 'Set up what is missing with: omakai model setup'\nexit 1";
+const MISSING: &str = "echo 'ok  hardware  NVIDIA GPU with 8192 MiB; qwen fits'\necho '--  keystone  not installed. Install it with: omakai model setup'\necho ''\necho 'Set up what is missing with: omakai model setup'\nexit 1";
 
 #[test]
 fn check_reports_what_omakai_model_setup_check_reports() {
@@ -50,7 +50,7 @@ fn check_reports_what_omakai_model_setup_check_reports() {
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     let model = stdout.split("\nModel\n").nth(1).unwrap_or_else(|| panic!("no Model section:\n{stdout}"));
     assert!(model.starts_with("  missing  no model can be used yet. Set one up with: omakai model setup\n"), "{model}");
-    assert!(model.contains("\n           ok  hardware  NVIDIA GPU with 8192 MiB; qwen fits\n           --  capyctl   not installed. Install it with: omakai model setup\n\n"), "{model}");
+    assert!(model.contains("\n           ok  hardware  NVIDIA GPU with 8192 MiB; qwen fits\n           --  keystone  not installed. Install it with: omakai model setup\n\n"), "{model}");
     // It asked, and set nothing up.
     assert_eq!(log, "omakai model setup --check\n");
 
@@ -66,27 +66,19 @@ fn check_reports_what_omakai_model_setup_check_reports() {
 }
 
 #[test]
-fn no_model_leaves_the_model_out_and_contradicts_with_capyctl() {
+fn no_model_leaves_the_model_out_and_contradicts_with_keystone() {
     let (out, log) = install(&["--check", "--no-model"], MISSING);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("\nModel\n") && log.is_empty(), "{stdout}\n{log}");
-
-    let (out, log) = install(&["--no-model", "--with-capyctl"], MISSING);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--no-model and --with-capyctl contradict each other"));
-    assert!(log.is_empty());
 
     let (out, log) = install(&["--no-model", "--with-keystone"], MISSING);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--no-model and --with-keystone contradict each other"));
     assert!(log.is_empty());
 
-    // Both spellings are accepted, and the help names them.
-    for flag in ["--with-keystone", "--with-capyctl"] {
-        let (out, _) = install(&["--check", flag], MISSING);
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"), "{flag}");
-    }
+    let (out, _) = install(&["--check", "--with-keystone"], MISSING);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"));
     let (out, _) = install(&["--help"], MISSING);
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("--with-keystone") && help.contains("--with-capyctl") && help.contains("omakai model setup") && help.contains("--no-model"), "{help}");
+    assert!(help.contains("--with-keystone") && help.contains("omakai model setup") && help.contains("--no-model"), "{help}");
 }

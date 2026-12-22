@@ -5,7 +5,7 @@
 //! found in; only text is read from it, bounded in size and number; nothing in it is run;
 //! and a link is never followed, in the listing or in a copy.
 
-use crate::capyctl::{Capyctl, Missing, Program};
+use crate::keystone::{Keystone, Missing};
 use crate::recipe::{Dirs, Hardware, MAX_TEXT_BYTES, Recipe, Weights, discover, printable, yaml_scalars};
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::Config;
@@ -15,10 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The public recipe repository kept by the makers of Keystone: what `omakai model browse`
-/// shows when no source is named. Its recipes are measured through Keystone (formerly
-/// CapyCTL) on the hardware each one names; none is measured by Omakai. It moved from
-/// `edurdias/capyctl-recipes` with the rename; GitHub sends the old address here, so a
-/// source given by the old address still works.
+/// shows when no source is named. Its recipes are measured through Keystone on the
+/// hardware each one names; none is measured by Omakai.
 pub const DEFAULT_SOURCE: &str = "https://github.com/shardiolabs/recipes";
 
 /// A source with more recipes than this is not added whole unless `--all` says so: a
@@ -293,9 +291,7 @@ fn relative(root: &Path, dir: &Path) -> String {
 pub struct Machine {
     pub hardware: Hardware,
     /// What Keystone lacks to run anything, if it is known to lack something.
-    pub capyctl: Option<Missing>,
-    /// Which program it is (Keystone or CapyCTL), for the commands a message names.
-    pub program: Program,
+    pub keystone: Option<Missing>,
     /// The engines registered with it; `None` when that cannot be told.
     pub engines: Option<Vec<String>>,
     /// The recipes already there, by name.
@@ -306,13 +302,12 @@ impl Machine {
     /// Ask the machine. Never fails: what cannot be learned stays unknown, and unknown
     /// never rules a recipe out.
     pub async fn detect(config: &Config, dirs: &Dirs) -> Self {
-        let capyctl = Capyctl::new(&config.capyctl);
-        let missing = capyctl.missing().await;
-        let engines = if missing.is_none() { capyctl.engines().await } else { None };
+        let keystone = Keystone::new(&config.keystone);
+        let missing = keystone.missing().await;
+        let engines = if missing.is_none() { keystone.engines().await } else { None };
         Self {
             hardware: Hardware::detect().await,
-            capyctl: missing,
-            program: capyctl.program(),
+            keystone: missing,
             engines,
             have: discover(dirs, &config.model.recipe_dirs).into_iter().map(|r| r.name).collect(),
         }
@@ -320,7 +315,7 @@ impl Machine {
 
     /// What `recipe` waits for that is not the hardware: Keystone itself, or its engine.
     pub fn lacks(&self, recipe: &Recipe) -> Option<String> {
-        if let Some(missing) = self.capyctl {
+        if let Some(missing) = self.keystone {
             return Some(missing.needs().to_string());
         }
         let engine = recipe.engine.as_deref()?;
@@ -329,7 +324,7 @@ impl Machine {
         if recipe.manifest.is_some() || registered.iter().any(|e| e == engine) {
             return None;
         }
-        Some(format!("needs the engine `{engine}`, which is not registered with {}", self.program.name()))
+        Some(format!("needs the engine `{engine}`, which is not registered with Keystone"))
     }
 }
 
@@ -345,7 +340,7 @@ pub struct Row {
     /// Where it is in the source.
     pub path: String,
     /// How its model is fetched: `command` (Omakai runs the recipe's download command,
-    /// after asking), `capyctl` (CapyCTL downloads it), `by_hand` or `unknown`.
+    /// after asking), `keystone` (Keystone downloads it), `by_hand` or `unknown`.
     pub weights: String,
     /// A recipe of this name is in the model list already: added before, or shipped.
     pub in_list: bool,
@@ -407,7 +402,7 @@ pub async fn add(dirs: &Dirs, source: &str, names: &[String], all: bool) -> Resu
     let found = scan(&checkout.root, kind);
     if found.offers.is_empty() {
         let why = found.skipped.first().map(|(path, why)| format!(" ({path}: {why})")).unwrap_or_default();
-        bail!("No recipe found in {source}{why}: a recipe is a directory with a Keystone (or CapyCTL) deployment.yaml, at most three directories down.");
+        bail!("No recipe found in {source}{why}: a recipe is a directory with a Keystone deployment.yaml, at most three directories down.");
     }
 
     let chosen: Vec<&Offer> = if !names.is_empty() {
@@ -490,7 +485,7 @@ pub async fn add_recipes(dirs: &Dirs, source: &str) -> Result<Vec<String>> {
 
 fn add_file(dirs: &Dirs, file: &Path) -> Result<Recipe> {
     let text = crate::recipe::read_text(file).ok_or_else(|| anyhow!("cannot read {} (it must be a plain file of at most {} KiB)", file.display(), MAX_TEXT_BYTES / 1024))?;
-    let name = yaml_scalars(&text).get("name").cloned().ok_or_else(|| anyhow!("{} has no `name:`; expected a Keystone (or CapyCTL) deployment.yaml.", file.display()))?;
+    let name = yaml_scalars(&text).get("name").cloned().ok_or_else(|| anyhow!("{} has no `name:`; expected a Keystone deployment.yaml.", file.display()))?;
     if !safe_name(&name) {
         bail!("The recipe name `{}` cannot be used as a directory name (letters, digits, `-`, `_` and `.` only).", printable(&name));
     }
@@ -636,13 +631,12 @@ pub fn next_steps(recipe: &Recipe, machine: &Machine) -> Vec<String> {
         // Nothing else matters for a model the machine cannot run.
         return vec![format!("It does not fit this machine: it {reason}."), format!("Remove it with: omakai model remove {name}")];
     }
-    match (machine.capyctl, machine.lacks(recipe)) {
+    match (machine.keystone, machine.lacks(recipe)) {
         (Some(missing), _) => steps.push(format!("It {}. {}", missing.needs(), missing.fix())),
         (None, Some(_)) => {
             let engine = recipe.engine.as_deref().unwrap_or_default();
-            let (program, command) = (machine.program.name(), machine.program.command());
             steps.push(format!(
-                "Its engine `{engine}` is not registered with {program}. Register it first: {command} engine add <path-to-the-engine> --name {engine}\nThe recipe's README says which engine and version."
+                "Its engine `{engine}` is not registered with Keystone. Register it first: keystone engine add <path-to-the-engine> --name {engine}\nThe recipe's README says which engine and version."
             ));
         }
         (None, None) => {}
@@ -654,7 +648,7 @@ pub fn next_steps(recipe: &Recipe, machine: &Machine) -> Vec<String> {
             "Its model is fetched by `{}`, a command that did not ship with Omakai: `omakai model use {name}` shows it and asks before running it.",
             recipe.download_command.as_deref().unwrap_or_default()
         )),
-        Weights::Capyctl => steps.push(format!("{} downloads its model the first time it starts, which can take a long while.", machine.program.name())),
+        Weights::Keystone => steps.push("Keystone downloads its model the first time it starts, which can take a long while.".into()),
         Weights::ByHand(_) | Weights::Unknown => {
             steps.push(format!("This recipe does not say how to fetch its model, and Omakai cannot fetch it for you. See {}", readme.display()));
         }
@@ -668,7 +662,7 @@ pub fn next_steps(recipe: &Recipe, machine: &Machine) -> Vec<String> {
 /// it), and never anything outside the two directories Omakai adds recipes to.
 /// Returns the directory removed.
 pub fn remove(dirs: &Dirs, config: &Config, name: &str, in_use: Option<&str>) -> Result<PathBuf> {
-    let name = name.strip_prefix("capyctl:").unwrap_or(name);
+    let name = name.strip_prefix("keystone:").unwrap_or(name);
     let Some(recipe) = discover(dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == name) else {
         bail!(
             "There is no recipe named `{}`. `omakai model list --all` shows the models; an endpoint is removed with: omakai model endpoint remove <name>",
@@ -685,7 +679,7 @@ pub fn remove(dirs: &Dirs, config: &Config, name: &str, in_use: Option<&str>) ->
             recipe.dir.display()
         );
     }
-    if in_use.is_some_and(|used| used == name || used.strip_prefix("capyctl:") == Some(name)) {
+    if in_use.is_some_and(|used| used == name || used.strip_prefix("keystone:") == Some(name)) {
         bail!("{name} is the model in use. Switch to another one first with: omakai model use <name>\nOr stop it with: omakai model stop");
     }
     std::fs::remove_dir_all(&recipe.dir).with_context(|| format!("cannot remove {}", recipe.dir.display()))?;

@@ -19,7 +19,7 @@ import qs.Ui
 //   mode      omakai mode ask|auto|bypass  how changes are approved; the current one
 //                                          is `approval_mode` in the state
 //   models    omakai model list --json     one RecipeInfo object per line, from
-//                                          every provider (capyctl, omarchy, endpoint);
+//                                          every provider (keystone, omarchy, endpoint);
 //                                          `needs_setup` says what a model waits for
 //   switch    omakai model use <name>      the listed name, whichever provider runs it
 //   stop      omakai stop                  immediately halt desktop automation and cancel turns
@@ -745,11 +745,11 @@ BarWidget {
     models = list
   }
 
-  // Who runs a model: Keystone (formerly CapyCTL), Omarchy's local models, or an endpoint. Empty
+  // Who runs a model: Keystone, Omarchy's local models, or an endpoint. Empty
   // for a daemon older than providers.
   function providerLabel(model) {
     var id = String(model.provider || "")
-    return id === "capyctl" ? "Keystone" : id === "omarchy" ? "Omarchy" : id === "endpoint" ? "Endpoint" : id
+    return id === "keystone" ? "Keystone" : id === "omarchy" ? "Omarchy" : id === "endpoint" ? "Endpoint" : id
   }
 
   function modelDetail(model) {

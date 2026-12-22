@@ -402,7 +402,7 @@ pub async fn build(config: Config) -> Result<Built> {
     );
     let spaces_for_ctx = spaces.clone();
     let spaces_for_taint = spaces.clone();
-    let judge = Arc::new(omakai_model::CapyctlDecisionJudge::from_config(&config.approvals.decision, &config.capyctl));
+    let judge = Arc::new(omakai_model::KeystoneDecisionJudge::from_config(&config.approvals.decision, &config.keystone));
     let agent = Arc::new(
         omakai_agent::Agent::new(omakai_agent::AgentDeps {
             config: config.clone(),

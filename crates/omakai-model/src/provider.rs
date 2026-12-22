@@ -1,5 +1,5 @@
 //! What a model source has to do for the manager to list its models and switch between
-//! them. There are three: CapyCTL recipes, Omarchy's local models, and endpoints. A fourth
+//! them. There are three: Keystone recipes, Omarchy's local models, and endpoints. A fourth
 //! is one more implementation of [`Provider`], added to the list in `manager_with`.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -41,8 +41,7 @@ impl KeySource {
 }
 
 /// An API key file: the bare key, JSON with an `api_key` field, or a `key: value` file
-/// (such as Keystone's `~/.local/state/keystone/identity/credentials` or CapyCTL's
-/// `~/.local/state/capyctl/identity/credentials` containing `api_key: ...`).
+/// (such as Keystone's `~/.local/state/keystone/identity/credentials` containing `api_key: ...`).
 pub fn read_key_file(path: &Path) -> Result<String> {
     read_key_file_in(path, &omakai_proto::paths::home_dir())
 }
@@ -142,7 +141,7 @@ pub fn is_timed_out(error: &anyhow::Error) -> bool {
 
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
-    /// `capyctl`, `omarchy` or `endpoint`: shown in listings and used in `provider:name`.
+    /// `keystone`, `omarchy` or `endpoint`: shown in listings and used in `provider:name`.
     fn id(&self) -> &'static str;
 
     /// False for models Omakai neither starts nor stops (endpoints): they are checked

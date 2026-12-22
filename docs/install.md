@@ -5,7 +5,7 @@
 - An Omarchy desktop. Omakai's tools, widget and menu entries are built for it.
 - Only when building from source: Rust 1.90 or later, `git`, a C toolchain (`gcc`) and `cmake`. On Omarchy: `sudo pacman -S rust git gcc cmake`.
 - A model. Any one of:
-  - a local model run by [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), which `omakai model setup` sets up for you (see [A local model](#a-local-model)),
+  - a local model run by [Keystone](https://github.com/shardiolabs/keystone), which `omakai model setup` sets up for you (see [A local model](#a-local-model)),
   - Omarchy's local models (`omarchy models`),
   - an OpenAI-compatible endpoint, local or remote.
 
@@ -37,7 +37,7 @@ Run it as your desktop user, not as root. Running it again is safe: each step fi
 | `--sha256 <hex>` | With `--from-release`: refuse the tarball unless it has this SHA-256 checksum |
 | `--bind "<keys>"` | Use other keys for the chat (default `SUPER + ALT + O`). `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for the emergency stop are added too, each unless its keys are already taken |
 | `--no-bind` | Add no keybindings |
-| `--with-keystone` | When no model can be used yet, run `omakai model setup` (Keystone, a llama.cpp engine, the model) without offering it first (`--with-capyctl` is accepted as an alias). It still asks before each of its steps |
+| `--with-keystone` | When no model can be used yet, run `omakai model setup` (Keystone, a llama.cpp engine, the model) without offering it first. It still asks before each of its steps |
 | `--no-model` | Skip choosing or setting up a model at the end |
 
 ## A local model
@@ -59,8 +59,6 @@ To do the same by hand, in this order:
 
 Until Keystone is there, `omakai model list` shows Omakai's own models as `needs setup`, and `omakai doctor` says what is missing. See [Models](models.md).
 
-A machine set up with CapyCTL (0.2.3 or later) keeps working as it is: Omakai finds `capyctl` and uses its `capyctl-standalone` service and its API key. Keystone does not take over CapyCTL's state, so nothing is moved for you; when both are installed, Keystone is used, and `omakai model setup` asks before it stops CapyCTL's service, which holds the same ports.
-
 ## What it puts where
 
 | What | Where |
@@ -71,6 +69,7 @@ A machine set up with CapyCTL (0.2.3 or later) keeps working as it is: Omakai fi
 | The uninstaller | `~/.local/share/omakai/share/install/uninstall.sh` |
 | User service | `~/.config/systemd/user/omakai.service` |
 | Bar widget and desktop overlay | `~/.config/omarchy/plugins/omakai.assistant` (`BarWidget.qml`, `DesktopOverlay.qml`, `logo.svg`) |
+| App launcher entry and icon | `~/.local/share/applications/omakai.desktop` and `~/.local/share/icons/hicolor/scalable/apps/omakai.svg` |
 | Menu entries | a marked block in `~/.config/omarchy/extensions/omarchy-menu.jsonc` |
 | Window rules and keybindings | a marked block in `~/.config/hypr/bindings.lua` (or `~/.config/hypr/bindings.conf`): `SUPER + ALT + O` (chat), `SUPER + SHIFT + ALT + O` (floating capsule), `SUPER + ALT + ESCAPE` (emergency stop, which runs `omakai stop` by its full path so that it works when Hyprland's `PATH` has no `~/.local/bin`) |
 | A line for Omakai in Omarchy's Agents panel | `~/.local/share/omakai/agents-panel/`, and `omakai-agents-panel.service` and `.timer` in `~/.config/systemd/user` |
@@ -110,4 +109,4 @@ Your Omakai data stays: settings, skills and triggers in `~/.config/omakai`, and
 ~/.local/share/omakai/share/install/uninstall.sh --purge
 ```
 
-Keystone (or CapyCTL) and the models in `~/models` are never removed; the uninstaller says how to remove them.
+Keystone and the models in `~/models` are never removed; the uninstaller says how to remove them.

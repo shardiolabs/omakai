@@ -2,16 +2,16 @@
 # (8 GB) with 38 GB system RAM: the fast recipe. Fastest decode: the experts of loop-core layers 6-13 on the GPU, 32k context.
 # Unsloth UD-Q4_K_XL: the original NVFP4 experts (layers 0-19), Q8_0 elsewhere; q8_0 KV cache.
 #
-# A custom engine (manifest.yaml): CapyCTL 0.1.12 sizes a llama.cpp deployment as if every
+# A custom engine (manifest.yaml): sizes a llama.cpp deployment as if every
 # weight were on the GPU, so the built-in profile refuses a 17 GiB checkpoint on an 8 GB card
 # even when most of it is kept in RAM. The manifest runs llama-server with the split; this file
 # states the memory. The GPU request is above the 7.0 GiB a standalone role derives for an 8 GB
 # card, so this runs under a host role whose host.yaml declares gpu0 managed_limit 7872MiB with
 # free_reserve 256MiB (the display runs on the integrated GPU; host.yaml in this directory).
 #
-#   capyctl engine add --custom /opt/llama.cpp/build/bin/llama-server --name llamacpp-inkling-fast \
+#   keystone engine add --custom /opt/llama.cpp/build/bin/llama-server --name llamacpp-inkling-fast \
 #     --manifest manifest.yaml --yes                         # on the host
-#   capyctl deploy model --file deployment.yaml --activate --wait   # on the server
+#   keystone deploy model --file deployment.yaml --activate --wait   # on the server
 
 schema_version: 1
 kind: deployment

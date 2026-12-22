@@ -1,14 +1,10 @@
 //! `omakai model setup`: get a local model working on a machine that has none.
 //!
 //! Four things have to be there before a shipped recipe runs: Keystone (the program that
-//! runs model servers, called CapyCTL before 0.5.0), a llama.cpp `llama-server` registered
-//! with it as the engine `llamacpp`, Keystone running as a service, and the model itself.
-//! Each step looks first and does nothing when its part is in place, so the command can be
-//! run again at any time. Nothing is downloaded, built or started without a yes.
-//!
-//! A machine that has CapyCTL keeps it: its binary, unit and key are used under their old
-//! names. Keystone is what is installed when neither is there; it does not read CapyCTL's
-//! state, so it is never put in place of a CapyCTL that works.
+//! runs model servers), a llama.cpp `llama-server` registered with it as the engine
+//! `llamacpp`, Keystone running as a service, and the model itself. Each step looks first
+//! and does nothing when its part is in place, so the command can be run again at any time.
+//! Nothing is downloaded, built or started without a yes.
 //!
 //! The engine comes before the service: the standalone role refuses to start while no
 //! engine is registered, and `engine add` works without a running role.
@@ -23,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::Config;
-use omakai_model::capyctl::{self, Program};
+use omakai_model::keystone;
 use omakai_proto::{Call, Event, RecipeInfo, Reply, State, paths};
 
 use crate::client::{Client, unexpected};
@@ -31,12 +27,11 @@ use crate::commands::{find_in_path, say};
 use crate::render;
 use crate::sudo::is_heading;
 
-/// The oldest version the shipped recipes run on: CapyCTL 0.2.3. Every Keystone is newer.
-const MIN_CAPYCTL: [u32; 3] = [0, 2, 3];
+/// The oldest version the shipped recipes run on.
+const MIN_KEYSTONE: [u32; 3] = [0, 2, 3];
 /// Keystone's installer, as its README names it. It checks what it downloads against the
 /// release's `SHA256SUMS`, and with `--systemd standalone` writes the user unit
 /// `keystone-standalone` (the server and one host together), which it does not start.
-/// CapyCTL's old address now installs only CapyCTL 0.4.0.
 const INSTALLER_URL: &str = "https://labs.shardio.ai/keystone/install.sh";
 const KEYSTONE_SITE: &str = "https://github.com/shardiolabs/keystone";
 /// The engine name the shipped recipes ask for in `deployment.yaml`.
@@ -115,13 +110,9 @@ impl Places {
         self.home.join(".local/bin/keystone")
     }
 
-    fn local_capyctl(&self) -> PathBuf {
-        self.home.join(".local/bin/capyctl")
-    }
-
-    /// Where a standalone role keeps its API key, per the README of each.
-    fn credentials(&self, program: Program) -> PathBuf {
-        program.credentials(&self.home)
+    /// Where a standalone Keystone role keeps its API key.
+    fn credentials(&self) -> PathBuf {
+        keystone::credentials(&self.home)
     }
 
     fn llama_source(&self) -> PathBuf {
@@ -192,29 +183,23 @@ pub(crate) trait World {
 
 // ---- looking ----
 
-/// How to call the program that was found: Keystone, or CapyCTL on a machine that has it.
+/// How to call the Keystone binary that was found.
 #[derive(Debug, Clone)]
-struct Capy {
+struct FoundKeystone {
     path: PathBuf,
-    program: Program,
     version: String,
     /// `--config <file>` when the settings name a server document.
     extra: Vec<String>,
 }
 
-enum CapyState {
+enum KeystoneState {
     Missing,
     Old { path: PathBuf, version: String },
     Broken { path: PathBuf, said: String },
-    Ready(Capy),
+    Ready(FoundKeystone),
 }
 
-/// "Keystone" or "CapyCTL", as the binary at `path` is called.
-fn name_of(path: &Path) -> &'static str {
-    Program::of(path).name()
-}
-
-/// `1.2.3` from `keystone 1.2.3`, `capyctl 1.2.3`, `v1.2.3` or `1.2.3-rc1`.
+/// `1.2.3` from `keystone 1.2.3`, `v1.2.3` or `1.2.3-rc1`.
 fn parse_version(text: &str) -> Option<[u32; 3]> {
     text.split_whitespace().find_map(|word| {
         let mut parts = word.trim_start_matches('v').splitn(3, '.');
@@ -237,8 +222,8 @@ fn lists_engine(output: &str, name: &str) -> bool {
     fn named(value: &serde_json::Value, name: &str) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                // A row's own name is `name` or `profile`. CapyCTL 0.2.3 gives neither and
-                // calls it `engine`; beside a name, `engine` is only the kind of engine.
+                // A row's own name is `name` or `profile`; when neither is given, `engine`
+                // names it. Beside a name, `engine` is only the kind of engine.
                 let own = ["name", "profile"].iter().find_map(|key| map.get(*key).and_then(serde_json::Value::as_str));
                 own.or_else(|| map.get("engine").and_then(serde_json::Value::as_str)) == Some(name)
                     || map.iter().any(|(key, inner)| (key == name && inner.is_object()) || named(inner, name))
@@ -253,36 +238,35 @@ fn lists_engine(output: &str, name: &str) -> bool {
     }
 }
 
-async fn capy_run<W: World>(world: &mut W, capy: &Capy, args: &[&str], timeout: Duration) -> Ran {
+async fn keystone_run<W: World>(world: &mut W, ks: &FoundKeystone, args: &[&str], timeout: Duration) -> Ran {
     let mut all: Vec<&str> = args.to_vec();
-    all.extend(capy.extra.iter().map(String::as_str));
-    world.run(&capy.path, &all, timeout).await
+    all.extend(ks.extra.iter().map(String::as_str));
+    world.run(&ks.path, &all, timeout).await
 }
 
-/// The program to use, looked for as the daemon does (`capyctl::candidates`: the one the
-/// settings name, else `keystone` and then `capyctl`, each on `PATH` and in `~/.local/bin`),
-/// then where the installer puts it. One that is new enough wins over an older one found
-/// first, which is what is left on `PATH` after the installer added a newer copy.
-async fn look_capyctl<W: World>(world: &mut W, config: &Config) -> CapyState {
+/// The Keystone binary to use, looked for as the daemon does (`keystone::candidates`: on
+/// `PATH` and in `~/.local/bin`), then where the installer puts it. One that is new enough
+/// wins over an older one found first, which is what is left on `PATH` after the installer
+/// added a newer copy.
+async fn look_keystone<W: World>(world: &mut W, config: &Config) -> KeystoneState {
     let places = world.places().clone();
-    let mut candidates = capyctl::candidates(&config.capyctl.binary, &places.home, |name| world.find(name));
-    for local in [places.local_keystone(), places.local_capyctl()] {
-        if !candidates.contains(&local) {
-            candidates.push(local);
-        }
+    let mut candidates = keystone::candidates(&config.keystone.binary, &places.home, |name| world.find(name));
+    let local = places.local_keystone();
+    if !candidates.contains(&local) {
+        candidates.push(local);
     }
     candidates.retain(|path| world.exists(path));
 
-    let extra: Vec<String> = config.capyctl.server_config.iter().flat_map(|file| ["--config".to_string(), file.display().to_string()]).collect();
-    let mut lesser = CapyState::Missing;
+    let extra: Vec<String> = config.keystone.server_config.iter().flat_map(|file| ["--config".to_string(), file.display().to_string()]).collect();
+    let mut lesser = KeystoneState::Missing;
     for path in candidates {
         let ran = world.run(&path, &["--version"], Duration::from_secs(10)).await;
         let found = match parse_version(&ran.stdout).or_else(|| parse_version(&ran.stderr)).filter(|_| ran.ok()) {
-            Some(version) if version >= MIN_CAPYCTL => return CapyState::Ready(Capy { program: Program::of(&path), path, version: dotted(version), extra }),
-            Some(version) => CapyState::Old { path, version: dotted(version) },
-            None => CapyState::Broken { path, said: ran.said() },
+            Some(version) if version >= MIN_KEYSTONE => return KeystoneState::Ready(FoundKeystone { path, version: dotted(version), extra }),
+            Some(version) => KeystoneState::Old { path, version: dotted(version) },
+            None => KeystoneState::Broken { path, said: ran.said() },
         };
-        if matches!(lesser, CapyState::Missing) {
+        if matches!(lesser, KeystoneState::Missing) {
             lesser = found;
         }
     }
@@ -292,26 +276,26 @@ async fn look_capyctl<W: World>(world: &mut W, config: &Config) -> CapyState {
 /// Whether an engine called `llamacpp` is registered on this machine. `engine list` reads
 /// the program's own files, so it answers before the service has ever run. A listing that
 /// fails counts as no: `engine add` then says what is wrong.
-async fn engine_registered<W: World>(world: &mut W, capy: &Capy) -> bool {
-    let json = capy_run(world, capy, &["engine", "list", "--json"], Duration::from_secs(30)).await;
+async fn engine_registered<W: World>(world: &mut W, ks: &FoundKeystone) -> bool {
+    let json = keystone_run(world, ks, &["engine", "list", "--json"], Duration::from_secs(30)).await;
     if json.ok() {
         return lists_engine(&json.stdout, ENGINE);
     }
     // `engine list` reads the host's own document. Where the settings name a server
     // document instead (one set up by hand, as a server and a host), it fails, and
     // the server is the one to ask.
-    let served = capy_run(world, capy, &["list", "engines", "--json"], Duration::from_secs(30)).await;
+    let served = keystone_run(world, ks, &["list", "engines", "--json"], Duration::from_secs(30)).await;
     if served.ok() {
         return lists_engine(&served.stdout, ENGINE);
     }
-    // Neither could be asked for JSON: an older CapyCTL prints a table.
-    let table = capy_run(world, capy, &["engine", "list"], Duration::from_secs(30)).await;
+    // Neither could be asked for JSON: fall back to the table output.
+    let table = keystone_run(world, ks, &["engine", "list"], Duration::from_secs(30)).await;
     table.ok() && lists_engine(&table.stdout, ENGINE)
 }
 
 /// Asks the server for its deployments. An answer means it runs, however it was started.
-async fn server_answers<W: World>(world: &mut W, capy: &Capy) -> Result<(), String> {
-    let ran = capy_run(world, capy, &["list", "deployments", "--json"], Duration::from_secs(15)).await;
+async fn server_answers<W: World>(world: &mut W, ks: &FoundKeystone) -> Result<(), String> {
+    let ran = keystone_run(world, ks, &["list", "deployments", "--json"], Duration::from_secs(15)).await;
     if ran.ok() { Ok(()) } else { Err(ran.said()) }
 }
 
@@ -319,13 +303,9 @@ async fn unit_installed<W: World>(world: &mut W, systemctl: &Path, unit: &str) -
     world.run(systemctl, &["--user", "cat", &format!("{unit}.service")], Duration::from_secs(15)).await.ok()
 }
 
-async fn unit_active<W: World>(world: &mut W, systemctl: &Path, unit: &str) -> bool {
-    world.run(systemctl, &["--user", "is-active", "--quiet", &format!("{unit}.service")], Duration::from_secs(15)).await.ok()
-}
-
 /// The shipped recipe to set up on this machine, or why none fits.
 fn fitting(machine: &Machine) -> Result<&LocalRecipe, String> {
-    let shipped: Vec<&LocalRecipe> = machine.recipes.iter().filter(|r| r.info.provider == "capyctl" && r.info.source == "shipped" && !r.info.optional).collect();
+    let shipped: Vec<&LocalRecipe> = machine.recipes.iter().filter(|r| r.info.provider == "keystone" && r.info.source == "shipped" && !r.info.optional).collect();
     if shipped.is_empty() {
         return Err("none of the model recipes that ship with Omakai was found, so there is nothing to set up. Reinstall Omakai".into());
     }
@@ -337,7 +317,7 @@ fn fitting(machine: &Machine) -> Result<&LocalRecipe, String> {
     }
     let rows: Vec<RecipeInfo> = machine.recipes.iter().map(|r| r.info.clone()).collect();
     match omakai_model::recommended(&rows).map(|index| &machine.recipes[index]) {
-        Some(recipe) if recipe.info.provider == "capyctl" => Ok(recipe),
+        Some(recipe) if recipe.info.provider == "keystone" => Ok(recipe),
         _ => {
             let why: Vec<String> = shipped.iter().filter_map(|r| Some(format!("{} {}", r.info.name, r.info.unfit_reason.as_deref()?))).collect();
             Err(format!("no model that ships with Omakai fits this machine: {}", why.join("; ")))
@@ -391,58 +371,41 @@ fn nvcc<W: World>(world: &W) -> Option<PathBuf> {
     world.find("nvcc").or_else(|| ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"].iter().map(PathBuf::from).find(|path| world.exists(path)))
 }
 
-/// The `[capyctl]` settings the daemon needs to find what was set up and is not told yet.
-fn wanted_settings<W: World>(world: &W, config: &Config, capy: &Capy) -> Vec<(&'static str, String)> {
+/// The `[keystone]` settings the daemon needs to find what was set up and is not told yet.
+fn wanted_settings<W: World>(world: &W, config: &Config, ks: &FoundKeystone) -> Vec<(&'static str, String)> {
     let mut wanted = vec![];
-    // The daemon looks the program up by name, as `capyctl::candidates` says. One it would
+    // The daemon looks the program up by name, as `keystone::candidates` says. One it would
     // not come to first has to be named in full.
-    let by_name = Path::new(&config.capyctl.binary).components().count() == 1;
-    let daemon_finds = capyctl::candidates(&config.capyctl.binary, &world.places().home, |name| world.find(name)).into_iter().find(|path| world.exists(path));
-    if by_name && daemon_finds.as_deref() != Some(capy.path.as_path()) {
-        wanted.push(("binary", capy.path.display().to_string()));
+    let by_name = Path::new(&config.keystone.binary).components().count() == 1;
+    let daemon_finds = keystone::candidates(&config.keystone.binary, &world.places().home, |name| world.find(name)).into_iter().find(|path| world.exists(path));
+    if by_name && daemon_finds.as_deref() != Some(ks.path.as_path()) {
+        wanted.push(("binary", ks.path.display().to_string()));
     }
     // A standalone role asks for its API key on every request.
-    let credentials = world.places().credentials(capy.program);
-    if config.capyctl.api_key_file.is_none() && world.exists(&credentials) {
+    let credentials = world.places().credentials();
+    if config.keystone.api_key_file.is_none() && world.exists(&credentials) {
         wanted.push(("api_key_file", credentials.display().to_string()));
     }
     wanted
 }
 
-/// Settings the user has that lead the daemon elsewhere than to the program found: a
-/// `binary` path that is not it, or the API key of the other program (CapyCTL's, while
-/// Keystone is the one found, as after Keystone was installed beside it). Setup never
-/// changes a value that is there, so what to change is only said.
-fn stale_settings<W: World>(world: &W, config: &Config, capy: &Capy) -> Option<String> {
+/// Settings the user has that lead the daemon elsewhere than to the Keystone found: a
+/// `binary` path that is not it. Setup never changes a value that is there, so what to
+/// change is only said.
+fn stale_settings<W: World>(world: &W, config: &Config, ks: &FoundKeystone) -> Option<String> {
     let places = world.places();
-    let mut problems = vec![];
-    let named = Path::new(&config.capyctl.binary);
+    let named = Path::new(&config.keystone.binary);
     if named.components().count() > 1 {
         let expanded = paths::expand_tilde_in(named, &places.home);
-        if expanded != capy.path {
-            problems.push(format!(
-                "config.toml sets `binary` under `[capyctl]` to {}, and the {} to use is {}. Change it to that, or remove the line",
+        if expanded != ks.path {
+            return Some(format!(
+                "config.toml sets `binary` under `[keystone]` to {}, and the Keystone to use is {}. Change it to that, or remove the line, then: omakai daemon restart",
                 places.show(&expanded),
-                capy.program.name(),
-                places.show(&capy.path)
+                places.show(&ks.path)
             ));
         }
     }
-    let other = if capy.program == Program::Keystone { Program::Capyctl } else { Program::Keystone };
-    if config.capyctl.api_key_file.as_deref().map(|p| paths::expand_tilde_in(p, &places.home)) == Some(places.credentials(other)) {
-        problems.push(format!(
-            "config.toml names {}'s API key ({}), and the program found is {}. Change `api_key_file` under `[capyctl]` to {}",
-            other.name(),
-            places.show(&places.credentials(other)),
-            capy.program.name(),
-            places.show(&places.credentials(capy.program))
-        ));
-    }
-    if problems.is_empty() {
-        None
-    } else {
-        Some(format!("{}, then: omakai daemon restart", problems.join("; ")))
-    }
+    None
 }
 
 #[derive(Debug, PartialEq)]
@@ -450,23 +413,23 @@ enum Wrote {
     /// Every key was there already.
     Nothing,
     Keys(Vec<&'static str>),
-    /// `capyctl` is written in a way that is not edited: the file is as it was.
+    /// `keystone` is written in a way that is not edited: the file is as it was.
     ByHand,
 }
 
-/// Add settings to the `[capyctl]` table of a config file. Only a key the file does not
-/// have is added: one the user wrote stays, whatever it says. A file with no `[capyctl]`
+/// Add settings to the `[keystone]` table of a config file. Only a key the file does not
+/// have is added: one the user wrote stays, whatever it says. A file with no `[keystone]`
 /// table gets one at its end; a table that is there gets the lines right under its
 /// heading. Every other byte stays, and a file that would no longer load, or would say
 /// anything but the old settings plus the new lines, is not written.
-fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote> {
+fn write_keystone(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let before: toml::Table = toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))?;
-    let table = match before.get("capyctl") {
+    let table = match before.get("keystone") {
         None => None,
         Some(toml::Value::Table(table)) => Some(table),
         Some(_) => return Ok(Wrote::ByHand),
@@ -476,9 +439,9 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
         return Ok(Wrote::Nothing);
     }
     let mut expected = before.clone();
-    if let toml::Value::Table(capyctl) = expected.entry("capyctl").or_insert_with(|| toml::Value::Table(toml::Table::new())) {
+    if let toml::Value::Table(ks) = expected.entry("keystone").or_insert_with(|| toml::Value::Table(toml::Table::new())) {
         for (key, value) in &missing {
-            capyctl.insert((*key).to_string(), toml::Value::String(value.clone()));
+            ks.insert((*key).to_string(), toml::Value::String(value.clone()));
         }
     }
     let lines_with = |ending: &str| missing.iter().map(|(key, value)| format!("{key} = {}{ending}", toml::Value::String(value.clone()))).collect::<String>();
@@ -486,12 +449,12 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
 
     let new = if table.is_none() {
         let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
-        Some(format!("{text}{gap}# Keystone (formerly CapyCTL), as `omakai model setup` found it.\n[capyctl]\n{}", lines_with("\n"))).filter(|new| reads_as_meant(new))
+        Some(format!("{text}{gap}# Keystone, as `omakai model setup` found it.\n[keystone]\n{}", lines_with("\n"))).filter(|new| reads_as_meant(new))
     } else {
-        // A line `[capyctl]` can also be text inside a multi-line string, so each
+        // A line `[keystone]` can also be text inside a multi-line string, so each
         // candidate heading is tried and the one kept is the one that reads back right.
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        lines.iter().enumerate().filter(|(_, line)| is_heading(line, "capyctl")).find_map(|(heading, line)| {
+        lines.iter().enumerate().filter(|(_, line)| is_heading(line, "keystone")).find_map(|(heading, line)| {
             let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
             let mut new = lines[..=heading].concat();
             if !line.ends_with('\n') {
@@ -513,7 +476,7 @@ fn write_capyctl(path: &Path, wanted: &[(&'static str, String)]) -> Result<Wrote
 /// The row of the daemon's list to set up: the one it recommends, when that is a Keystone
 /// recipe, else the recipe this process picked.
 fn recipe_row<'a>(rows: &'a [RecipeInfo], pick: &str) -> Option<&'a RecipeInfo> {
-    rows.iter().find(|r| r.recommended && r.provider == "capyctl").or_else(|| rows.iter().find(|r| r.provider == "capyctl" && r.name == pick))
+    rows.iter().find(|r| r.recommended && r.provider == "keystone").or_else(|| rows.iter().find(|r| r.provider == "keystone" && r.name == pick))
 }
 
 fn size(mib: Option<u32>) -> String {
@@ -540,64 +503,63 @@ async fn check<W: World>(world: &mut W) -> Result<i32> {
         Err(why) => row(world, false, "hardware", &format!("{why}. What works here: {}", alternatives(world, &config).join("; or "))),
     }
 
-    // The row is named after the program found; a machine with neither is told the new name.
-    let capy = match look_capyctl(world, &config).await {
-        CapyState::Ready(capy) => {
-            let text = format!("{} at {}", capy.version, world.places().show(&capy.path));
-            row(world, true, capy.program.command(), &text);
-            Some(capy)
+    let ks = match look_keystone(world, &config).await {
+        KeystoneState::Ready(ks) => {
+            let text = format!("{} at {}", ks.version, world.places().show(&ks.path));
+            row(world, true, "keystone", &text);
+            Some(ks)
         }
-        CapyState::Missing => {
-            row(world, false, "keystone", "not installed (Keystone, formerly CapyCTL). Install it with: omakai model setup");
+        KeystoneState::Missing => {
+            row(world, false, "keystone", "not installed. Install it with: omakai model setup");
             None
         }
-        CapyState::Old { path, version } => {
-            let text = format!("{version} at {} is older than {}. Install Keystone with: omakai model setup", world.places().show(&path), dotted(MIN_CAPYCTL));
-            row(world, false, Program::of(&path).command(), &text);
+        KeystoneState::Old { path, version } => {
+            let text = format!("{version} at {} is older than {}. Install Keystone with: omakai model setup", world.places().show(&path), dotted(MIN_KEYSTONE));
+            row(world, false, "keystone", &text);
             None
         }
-        CapyState::Broken { path, said } => {
+        KeystoneState::Broken { path, said } => {
             let text = format!("`{} --version` printed no version ({said}). Install Keystone with: omakai model setup", world.places().show(&path));
-            row(world, false, Program::of(&path).command(), &text);
+            row(world, false, "keystone", &text);
             None
         }
     };
 
     let mut complete = false;
-    match &capy {
+    match &ks {
         None => {
             row(world, false, "engine", "not looked at: Keystone comes first");
             row(world, false, "service", "not looked at: Keystone comes first");
         }
-        Some(capy) => {
-            let (name, command, unit_name) = (capy.program.name(), capy.program.command(), capy.program.unit());
-            let engine = engine_registered(world, capy).await;
+        Some(ks) => {
+            let unit_name = keystone::UNIT;
+            let engine = engine_registered(world, ks).await;
             if engine {
-                row(world, true, "engine", &format!("{ENGINE} is registered with {name}"));
+                row(world, true, "engine", &format!("{ENGINE} is registered with Keystone"));
             } else {
-                let text = format!("no engine named {ENGINE}. Register a llama-server with: {command} engine add <path to llama-server> --name {ENGINE}. Or have one built with: omakai model setup");
+                let text = format!("no engine named {ENGINE}. Register a llama-server with: keystone engine add <path to llama-server> --name {ENGINE}. Or have one built with: omakai model setup");
                 row(world, false, "engine", &text);
             }
-            let service = server_answers(world, capy).await.is_ok();
+            let service = server_answers(world, ks).await.is_ok();
             if service {
-                row(world, true, "service", &format!("{name}'s server answers"));
+                row(world, true, "service", "Keystone's server answers");
             } else {
                 let unit = match world.find("systemctl") {
                     Some(systemctl) => unit_installed(world, &systemctl, unit_name).await,
                     None => false,
                 };
                 let fix = if unit && engine { format!("Start it with: systemctl --user enable --now {unit_name}") } else { "Set it up with: omakai model setup".to_string() };
-                row(world, false, "service", &format!("{name}'s server does not answer. {fix}"));
+                row(world, false, "service", &format!("Keystone's server does not answer. {fix}"));
             }
-            let wanted = wanted_settings(world, &config, capy);
-            let wrong_key = stale_settings(world, &config, capy);
+            let wanted = wanted_settings(world, &config, ks);
+            let wrong_key = stale_settings(world, &config, ks);
             if let Some(text) = &wrong_key {
                 row(world, false, "settings", text);
             } else if wanted.is_empty() {
-                row(world, true, "settings", &format!("config.toml has what the daemon needs to reach {name}"));
+                row(world, true, "settings", "config.toml has what the daemon needs to reach Keystone");
             } else {
                 let keys: Vec<&str> = wanted.iter().map(|(key, _)| *key).collect();
-                row(world, false, "settings", &format!("config.toml lacks `{}` under `[capyctl]`. Write it with: omakai model setup", keys.join("` and `")));
+                row(world, false, "settings", &format!("config.toml lacks `{}` under `[keystone]`. Write it with: omakai model setup", keys.join("` and `")));
             }
             complete = engine && service && wanted.is_empty() && wrong_key.is_none();
         }
@@ -642,8 +604,6 @@ async fn check<W: World>(world: &mut W) -> Result<i32> {
 struct Setup<'w, W: World> {
     world: &'w mut W,
     yes: bool,
-    /// The program found, once it is: what the later messages call it.
-    program: Program,
     /// What this run changed, and what it found in place, for the closing lines.
     done: Vec<String>,
     there: Vec<String>,
@@ -669,11 +629,10 @@ impl<W: World> Setup<'_, W> {
     async fn run(&mut self) -> Result<String> {
         let config = Config::load_from(&self.world.places().config_file)?;
         let pick = self.hardware(&config).await?;
-        let capy = self.capyctl(&config).await?;
-        self.program = capy.program;
-        self.engine(&capy).await?;
-        self.service(&capy).await?;
-        let changed = self.settings(&config, &capy)?;
+        let ks = self.keystone(&config).await?;
+        self.engine(&ks).await?;
+        self.service(&ks).await?;
+        let changed = self.settings(&config, &ks)?;
         self.model(&pick, changed).await
     }
 
@@ -694,24 +653,24 @@ impl<W: World> Setup<'_, W> {
         }
     }
 
-    async fn capyctl(&mut self, config: &Config) -> Result<Capy> {
+    async fn keystone(&mut self, config: &Config) -> Result<FoundKeystone> {
         let local = self.show(&self.world.places().local_keystone());
-        match look_capyctl(self.world, config).await {
-            CapyState::Ready(capy) => {
-                self.there.push(format!("{} {} at {}", capy.program.name(), capy.version, self.show(&capy.path)));
-                return Ok(capy);
+        match look_keystone(self.world, config).await {
+            KeystoneState::Ready(ks) => {
+                self.there.push(format!("Keystone {} at {}", ks.version, self.show(&ks.path)));
+                return Ok(ks);
             }
-            CapyState::Missing => {
+            KeystoneState::Missing => {
                 self.say("");
-                self.say(&format!("Keystone (formerly CapyCTL) is not installed. It is the program that runs model servers ({KEYSTONE_SITE})."));
+                self.say(&format!("Keystone is not installed. It is the program that runs model servers ({KEYSTONE_SITE})."));
             }
-            CapyState::Old { path, version } => {
+            KeystoneState::Old { path, version } => {
                 self.say("");
-                self.say(&format!("{} {version} at {} is older than {}, which the models need.", name_of(&path), self.show(&path), dotted(MIN_CAPYCTL)));
+                self.say(&format!("Keystone {version} at {} is older than {}, which the models need.", self.show(&path), dotted(MIN_KEYSTONE)));
             }
-            CapyState::Broken { path, said } => {
+            KeystoneState::Broken { path, said } => {
                 self.say("");
-                self.say(&format!("`{} --version` printed no version ({said}), so that {} cannot be used.", self.show(&path), name_of(&path)));
+                self.say(&format!("`{} --version` printed no version ({said}), so that Keystone cannot be used.", self.show(&path)));
             }
         }
         self.say(&format!(
@@ -721,16 +680,16 @@ impl<W: World> Setup<'_, W> {
             bail!("Keystone was not installed, and the rest needs it. {AGAIN}");
         }
         self.install_keystone().await?;
-        match look_capyctl(self.world, config).await {
-            CapyState::Ready(capy) => {
-                self.done.push(format!("installed {} {} at {}", capy.program.name(), capy.version, self.show(&capy.path)));
-                Ok(capy)
+        match look_keystone(self.world, config).await {
+            KeystoneState::Ready(ks) => {
+                self.done.push(format!("installed Keystone {} at {}", ks.version, self.show(&ks.path)));
+                Ok(ks)
             }
-            CapyState::Missing => bail!("Keystone's installer finished, but there is no Keystone at {local}. Look at what it printed above. {AGAIN}"),
-            CapyState::Old { path, version } => {
-                bail!("Keystone's installer finished, but {} is still version {version}. Remove that copy, or set `binary` under `[capyctl]` in config.toml to {local}. {AGAIN}", self.show(&path))
+            KeystoneState::Missing => bail!("Keystone's installer finished, but there is no Keystone at {local}. Look at what it printed above. {AGAIN}"),
+            KeystoneState::Old { path, version } => {
+                bail!("Keystone's installer finished, but {} is still version {version}. Remove that copy, or set `binary` under `[keystone]` in config.toml to {local}. {AGAIN}", self.show(&path))
             }
-            CapyState::Broken { path, said } => bail!("Keystone's installer finished, but `{} --version` printed no version ({said}). {AGAIN}", self.show(&path)),
+            KeystoneState::Broken { path, said } => bail!("Keystone's installer finished, but `{} --version` printed no version ({said}). {AGAIN}", self.show(&path)),
         }
     }
 
@@ -753,36 +712,35 @@ impl<W: World> Setup<'_, W> {
         }
     }
 
-    async fn engine(&mut self, capy: &Capy) -> Result<()> {
-        if engine_registered(self.world, capy).await {
+    async fn engine(&mut self, ks: &FoundKeystone) -> Result<()> {
+        if engine_registered(self.world, ks).await {
             self.there.push(format!("the engine {ENGINE}"));
             return Ok(());
         }
-        let (name, command) = (capy.program.name(), capy.program.command());
         self.say("");
         let built = self.world.places().llama_server();
         let found = if self.world.exists(&built) { Some(built) } else { self.world.find("llama-server").map(|path| self.world.resolve(&path)) };
         let server = match found {
             Some(path) => {
-                self.say(&format!("{name} has no engine named {ENGINE}, the program that runs the model on the GPU. There is a llama-server at {}.", self.show(&path)));
-                if self.ask(&format!("Register it with {name} as `{ENGINE}`? It has to be a build with CUDA."), true).await {
+                self.say(&format!("Keystone has no engine named {ENGINE}, the program that runs the model on the GPU. There is a llama-server at {}.", self.show(&path)));
+                if self.ask(&format!("Register it with Keystone as `{ENGINE}`? It has to be a build with CUDA."), true).await {
                     path
                 } else {
                     self.build().await?
                 }
             }
             None => {
-                self.say(&format!("{name} has no engine named {ENGINE}, the program that runs the model on the GPU, and no llama-server was found."));
+                self.say(&format!("Keystone has no engine named {ENGINE}, the program that runs the model on the GPU, and no llama-server was found."));
                 self.build().await?
             }
         };
         let path = server.display().to_string();
-        let ran = capy_run(self.world, capy, &["engine", "add", &path, "--name", ENGINE], Duration::from_secs(200)).await;
+        let ran = keystone_run(self.world, ks, &["engine", "add", &path, "--name", ENGINE], Duration::from_secs(200)).await;
         // A profile left by an earlier attempt is the same result.
         if !ran.ok() && !ran.mentions("profile_exists") && !ran.mentions("already") {
-            bail!("{name} did not register {} as `{ENGINE}` ({}). It said:\n{}\nFix that, or register another build with: {command} engine add <path to llama-server> --name {ENGINE}. {AGAIN}", self.show(&server), ended(&ran), ran.said());
+            bail!("Keystone did not register {} as `{ENGINE}` ({}). It said:\n{}\nFix that, or register another build with: keystone engine add <path to llama-server> --name {ENGINE}. {AGAIN}", self.show(&server), ended(&ran), ran.said());
         }
-        self.done.push(format!("registered {} with {name} as the engine {ENGINE}", self.show(&server)));
+        self.done.push(format!("registered {} with Keystone as the engine {ENGINE}", self.show(&server)));
         Ok(())
     }
 
@@ -803,7 +761,7 @@ impl<W: World> Setup<'_, W> {
             self.show(&source)
         ));
         if !self.ask("Build llama.cpp now?", false).await {
-            bail!("No engine was set up, and the model needs one. Register a llama-server you have with: {} engine add <path to llama-server> --name {ENGINE}. {AGAIN}", self.program.command());
+            bail!("No engine was set up, and the model needs one. Register a llama-server you have with: keystone engine add <path to llama-server> --name {ENGINE}. {AGAIN}");
         }
         let (Some(git), Some(cmake), Some(nvcc)) = (self.world.find("git"), self.world.find("cmake"), nvcc(self.world)) else {
             bail!("git, cmake or nvcc went missing while the build was starting. {AGAIN}");
@@ -842,25 +800,18 @@ impl<W: World> Setup<'_, W> {
         Ok(server)
     }
 
-    async fn service(&mut self, capy: &Capy) -> Result<()> {
-        let (name, command, unit) = (capy.program.name(), capy.program.command(), capy.program.unit());
-        if server_answers(self.world, capy).await.is_ok() {
-            self.there.push(format!("{name}'s server, which answers"));
+    async fn service(&mut self, ks: &FoundKeystone) -> Result<()> {
+        let unit = keystone::UNIT;
+        if server_answers(self.world, ks).await.is_ok() {
+            self.there.push("Keystone's server, which answers".into());
             return Ok(());
         }
         self.say("");
-        let by_hand = format!("start it yourself in another terminal with: {command} start standalone");
+        let by_hand = "start it yourself in another terminal with: keystone start standalone";
         let Some(systemctl) = self.world.find("systemctl") else {
-            bail!("{name}'s server is not running, and systemctl was not found to run it as a service. To go on, {by_hand}. {AGAIN}");
+            bail!("Keystone's server is not running, and systemctl was not found to run it as a service. To go on, {by_hand}. {AGAIN}");
         };
         if !unit_installed(self.world, &systemctl, unit).await {
-            // The installer now brings Keystone, which does not take over CapyCTL's state:
-            // it would be a second program beside this one, not its service.
-            if capy.program == Program::Capyctl {
-                bail!(
-                    "CapyCTL's server is not running, and its user service ({unit}) is not installed. CapyCTL is now called Keystone, and its installer brings Keystone, which starts without CapyCTL's models. To go on with CapyCTL, {by_hand}. To set up Keystone instead, remove CapyCTL from this machine. {AGAIN}"
-                );
-            }
             self.say(&format!(
                 "Keystone's server is not running, and its user service ({unit}) is not installed. Keystone's installer adds it, from {INSTALLER_URL}; it also brings Keystone to the latest release. About 20 MB."
             ));
@@ -873,23 +824,10 @@ impl<W: World> Setup<'_, W> {
             }
             self.done.push(format!("installed Keystone's user service ({unit})"));
         } else {
-            self.say(&format!("{name}'s server is not running."));
-        }
-        // CapyCTL's service listens where Keystone's would, so Keystone cannot start beside it.
-        let old = Program::Capyctl.unit();
-        if capy.program == Program::Keystone && unit_active(self.world, &systemctl, old).await {
-            self.say(&format!("CapyCTL's service ({old}) is running, and Keystone cannot start beside it: they listen on the same ports. Keystone does not take over CapyCTL's models."));
-            if !self.ask(&format!("Stop CapyCTL's service and keep it from starting at login (systemctl --user disable --now {old})?"), true).await {
-                bail!("Keystone's server was not started: CapyCTL's service holds its ports. Stop it with: systemctl --user disable --now {old}. {AGAIN}");
-            }
-            let stopped = self.world.run(&systemctl, &["--user", "disable", "--now", old], Duration::from_secs(120)).await;
-            if !stopped.ok() {
-                bail!("systemd did not stop {old} ({}). It said:\n{}\nStop it with: systemctl --user disable --now {old}. {AGAIN}", ended(&stopped), stopped.said());
-            }
-            self.done.push(format!("stopped CapyCTL's service ({old}) and kept it from starting at login"));
+            self.say("Keystone's server is not running.");
         }
         if !self.ask(&format!("Start it now and at every login (systemctl --user enable --now {unit})?"), true).await {
-            bail!("{name}'s server was not started, and the model needs it. Start it with: systemctl --user enable --now {unit}. {AGAIN}");
+            bail!("Keystone's server was not started, and the model needs it. Start it with: systemctl --user enable --now {unit}. {AGAIN}");
         }
         let journal = format!("journalctl --user -u {unit} -n 50");
         let started = self.world.run(&systemctl, &["--user", "enable", "--now", unit], Duration::from_secs(60)).await;
@@ -899,52 +837,51 @@ impl<W: World> Setup<'_, W> {
         let mut waited = Duration::ZERO;
         let mut last;
         loop {
-            match server_answers(self.world, capy).await {
+            match server_answers(self.world, ks).await {
                 Ok(()) => break,
                 Err(said) => last = said,
             }
             if waited >= SERVICE_WAIT {
-                bail!("{name}'s service was started, but its server did not answer within {} seconds. `{command} list deployments` last said:\n{last}\nSee why with: {journal}. {AGAIN}", SERVICE_WAIT.as_secs());
+                bail!("Keystone's service was started, but its server did not answer within {} seconds. `keystone list deployments` last said:\n{last}\nSee why with: {journal}. {AGAIN}", SERVICE_WAIT.as_secs());
             }
             self.world.pause(SERVICE_POLL).await;
             waited += SERVICE_POLL;
         }
-        self.done.push(format!("started {name}'s service ({unit}), now and at every login"));
+        self.done.push(format!("started Keystone's service ({unit}), now and at every login"));
         Ok(())
     }
 
     /// Returns whether config.toml was changed, which the daemon only reads when it starts.
-    fn settings(&mut self, config: &Config, capy: &Capy) -> Result<bool> {
-        if let Some(text) = stale_settings(self.world, config, capy) {
+    fn settings(&mut self, config: &Config, ks: &FoundKeystone) -> Result<bool> {
+        if let Some(text) = stale_settings(self.world, config, ks) {
             bail!("{text}. {AGAIN}");
         }
-        let wanted = wanted_settings(self.world, config, capy);
+        let wanted = wanted_settings(self.world, config, ks);
         let file = self.world.places().config_file.clone();
         if wanted.is_empty() {
-            if config.capyctl.api_key_file.is_none() {
+            if config.keystone.api_key_file.is_none() {
                 self.say(&format!(
-                    "Note: no API key file of {} was found at {}. If its server asks for a key, name the file under `[capyctl]` as `api_key_file` in {}.",
-                    capy.program.name(),
-                    self.show(&self.world.places().credentials(capy.program)),
+                    "Note: no API key file of Keystone was found at {}. If its server asks for a key, name the file under `[keystone]` as `api_key_file` in {}.",
+                    self.show(&self.world.places().credentials()),
                     self.show(&file)
                 ));
             }
             return Ok(false);
         }
         let lines: Vec<String> = wanted.iter().map(|(key, value)| format!("{key} = {}", toml::Value::String(value.clone()))).collect();
-        match write_capyctl(&file, &wanted)? {
+        match write_keystone(&file, &wanted)? {
             Wrote::Nothing => Ok(false),
             Wrote::Keys(keys) => {
                 self.say("");
-                self.say(&format!("So that Omakai finds {} and its API key, {} now has under `[capyctl]`:", capy.program.name(), self.show(&file)));
+                self.say(&format!("So that Omakai finds Keystone and its API key, {} now has under `[keystone]`:", self.show(&file)));
                 for line in lines.iter().filter(|line| keys.iter().any(|key| line.starts_with(key))) {
                     self.say(&format!("  {line}"));
                 }
-                self.done.push(format!("wrote `{}` under `[capyctl]` in {}", keys.join("` and `"), self.show(&file)));
+                self.done.push(format!("wrote `{}` under `[keystone]` in {}", keys.join("` and `"), self.show(&file)));
                 Ok(true)
             }
             Wrote::ByHand => bail!(
-                "{} sets `capyctl` in a way Omakai does not edit, so it was left as it is. Add to it:\n  {}\nthen: omakai daemon restart. {AGAIN}",
+                "{} sets `keystone` in a way Omakai does not edit, so it was left as it is. Add to it:\n  {}\nthen: omakai daemon restart. {AGAIN}",
                 self.show(&file),
                 lines.join("\n  ")
             ),
@@ -1009,7 +946,7 @@ impl<W: World> Setup<'_, W> {
             bail!("The Omakai daemon has to start again to read the new settings, and systemctl was not found. Restart omakaid by hand. {AGAIN}");
         };
         if !self.ask("Restart the Omakai daemon so that it reads the new settings (omakai daemon restart)? An answer in progress is stopped.", true).await {
-            bail!("The Omakai daemon still runs with the old settings, so it cannot reach {}. {by_hand}. {AGAIN}", self.program.name());
+            bail!("The Omakai daemon still runs with the old settings, so it cannot reach Keystone. {by_hand}. {AGAIN}");
         }
         let ran = self.world.run(&systemctl, &["--user", "restart", "omakai.service"], Duration::from_secs(60)).await;
         if !ran.ok() {
@@ -1044,7 +981,7 @@ fn private_dir(dir: &Path) -> Result<&Path> {
 /// The whole setup, with the closing lines: what was done, what was there, what stopped it.
 async fn set_up<W: World>(world: &mut W, yes: bool) -> Result<i32> {
     world.say("Setting up a local model. Each step looks first, and asks before it downloads, builds or starts anything.");
-    let mut setup = Setup { world, yes, program: Program::Keystone, done: vec![], there: vec![] };
+    let mut setup = Setup { world, yes, done: vec![], there: vec![] };
     let outcome = setup.run().await;
     let Setup { world, done, there, .. } = setup;
     world.say("");

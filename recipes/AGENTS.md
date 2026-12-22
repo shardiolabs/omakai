@@ -1,6 +1,6 @@
 # recipes
 
-Model recipes that ship with Omakai. Each directory holds a Keystone (formerly CapyCTL; the format did not change with the rename) `deployment.yaml`, an `omakai.toml` saying what the model needs and how to fetch it, and the download script.
+Model recipes that ship with Omakai. Each directory holds a Keystone `deployment.yaml`, an `omakai.toml` saying what the model needs and how to fetch it, and the download script.
 
 - A recipe is shipped only after it was run through Omakai on the hardware it claims to fit. The numbers in `omakai.toml` (`tokens_per_second`, `tool_call_score`, `gpu_mib`, `ram_mib`, `download_mib`) are measured, not copied from a model card. `tool_call_score` comes from the benchmark; `docs/benchmark.md` says how.
 - The directory name is the deployment name and the model name sent in requests. Keep the three the same.

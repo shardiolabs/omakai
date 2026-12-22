@@ -95,7 +95,7 @@ jobs:
       - name: Build the release binaries
         run: runuser -u builder -- cargo build --release --locked -p omakaid -p omakai-cli
 
-      # No network, GPU, Omarchy or CapyCTL needed.
+      # No network, GPU, Omarchy or Keystone needed.
       - name: Run the tests
         run: runuser -u builder -- cargo test --workspace --locked
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Fetch the two model files of this recipe into CapyCTL's model store (~/models, where
+# Fetch the two model files of this recipe into Keystone's model store (~/models, where
 # the deployment looks for `Qwen4-35B-A3B-UD-IQ1_S`). About 20 GB. Run again to resume.
 
 set -euo pipefail

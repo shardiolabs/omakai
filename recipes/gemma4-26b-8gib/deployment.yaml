@@ -1,8 +1,8 @@
-# From https://github.com/edurdias/capyctl-recipes (llamacpp/gemma-4-26b-a4b-qat-8gib), Apache-2.0,
-# using CapyCTL's local model store (~/models/gemma-4-26B-A4B-it-qat-q4_0) fetched by download.sh.
+# From https://github.com/shardiolabs/recipes (llamacpp/gemma-4-26b-a4b-qat-8gib), Apache-2.0,
+# using Keystone's local model store (~/models/gemma-4-26B-A4B-it-qat-q4_0) fetched by download.sh.
 #
 # Gemma 4 26B-A4B official QAT Q4_0 on llama.cpp, sized for an 8 GB GPU (1x32k single-stream).
-# Verified on CapyCTL 0.2.3 under a hard 7.28 GiB free-VRAM cap (8,192 MiB pinned externally)
+# Verified on Keystone under a hard 7.28 GiB free-VRAM cap (8,192 MiB pinned externally)
 # on an RTX 4090 Laptop 16 GB: 31.1-28.0 tok/s across 0.5k-30k context, 6.72 GiB peak VRAM.
 # Offloads 20 of 30 MoE layers to host RAM; attention, router, remaining MoE layers, and the
 # 32k Q8_0 KV cache stay on the GPU.

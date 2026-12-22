@@ -294,7 +294,7 @@ impl Keeper {
                     let Ok(all) = self.models.list().await else { continue };
                     let holds = all
                         .iter()
-                        .any(|r| r.name == active.recipe && matches!(r.provider.as_str(), "capyctl" | "omarchy"));
+                        .any(|r| r.name == active.recipe && matches!(r.provider.as_str(), "keystone" | "omarchy"));
                     self.inner().holds_memory = Some((active.recipe.clone(), holds));
                     holds
                 }

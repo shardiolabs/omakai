@@ -288,7 +288,7 @@ pub enum JudgeVerdict {
 }
 
 /// Evaluates whether a `Risk::Ask` tool call can run automatically in `auto` mode
-/// (e.g. backed by a CapyCTL decision model such as Clef-Flash at `POST /v1/systemone`).
+/// (e.g. backed by a Keystone decision model such as Clef-Flash at `POST /v1/systemone`).
 #[async_trait]
 pub trait ApprovalJudge: Send + Sync {
     async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict;

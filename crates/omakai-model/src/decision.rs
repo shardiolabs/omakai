@@ -1,11 +1,11 @@
-//! CapyCTL decision model client (`POST /v1/systemone`, e.g. Clef-Flash) for `auto` approval mode.
+//! Keystone decision model client (`POST /v1/systemone`, e.g. Clef-Flash) for `auto` approval mode.
 //!
 //! Always fails closed: any transport error, non-2xx status, unexpected JSON shape, or
 //! probability below `min_allow_probability` returns [`JudgeVerdict::Ask`].
 
 use crate::provider::read_key_file;
 use async_trait::async_trait;
-use omakai_core::config::{CapyctlConfig, DecisionModelConfig};
+use omakai_core::config::{DecisionModelConfig, KeystoneConfig};
 use omakai_core::{ApprovalJudge, JudgeRequest, JudgeVerdict};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -15,9 +15,9 @@ use std::time::Duration;
 const MAX_STATE_BYTES: usize = 6_000;
 const MAX_FIELD_BYTES: usize = 1_500;
 
-/// Evaluates `Risk::Ask` tool calls against a CapyCTL `api: decisions` deployment
+/// Evaluates `Risk::Ask` tool calls against a Keystone `api: decisions` deployment
 /// (`POST /v1/systemone`), such as `clef-flash-q4km-8gib`.
-pub struct CapyctlDecisionJudge {
+pub struct KeystoneDecisionJudge {
     http: reqwest::Client,
     endpoint: String,
     model: String,
@@ -25,19 +25,19 @@ pub struct CapyctlDecisionJudge {
     min_allow_probability: f64,
 }
 
-impl CapyctlDecisionJudge {
-    pub fn from_config(decision: &DecisionModelConfig, capyctl: &CapyctlConfig) -> Self {
+impl KeystoneDecisionJudge {
+    pub fn from_config(decision: &DecisionModelConfig, keystone: &KeystoneConfig) -> Self {
         let decision_base = decision.base_url.trim();
-        let capyctl_base = capyctl.base_url.trim();
-        let base = if decision_base.is_empty() { capyctl_base } else { decision_base };
+        let keystone_base = keystone.base_url.trim();
+        let base = if decision_base.is_empty() { keystone_base } else { decision_base };
         let endpoint = systemone_url(base);
-        // Only inherit the primary CapyCTL API key when targeting the same origin so an explicit
-        // third-party `[approvals.decision] base_url` never receives CapyCTL credentials.
-        let inherit_key = decision_base.is_empty() || same_origin(decision_base, capyctl_base);
+        // Only inherit the primary Keystone API key when targeting the same origin so an explicit
+        // third-party `[approvals.decision] base_url` never receives Keystone credentials.
+        let inherit_key = decision_base.is_empty() || same_origin(decision_base, keystone_base);
         let api_key_file = decision
             .api_key_file
             .clone()
-            .or_else(|| if inherit_key { capyctl.api_key_file.clone() } else { None })
+            .or_else(|| if inherit_key { keystone.api_key_file.clone() } else { None })
             .map(|p| expand_tilde(&p));
         let timeout = Duration::from_secs(decision.timeout_secs.max(1));
         let http = reqwest::Client::builder()
@@ -64,7 +64,7 @@ impl CapyctlDecisionJudge {
 }
 
 #[async_trait]
-impl ApprovalJudge for CapyctlDecisionJudge {
+impl ApprovalJudge for KeystoneDecisionJudge {
     async fn judge(&self, req: &JudgeRequest) -> JudgeVerdict {
         if self.model.is_empty() {
             return JudgeVerdict::Ask {
@@ -84,7 +84,7 @@ impl ApprovalJudge for CapyctlDecisionJudge {
                 Err(e) => {
                     tracing::warn!(model = %self.model, "auto mode could not read decision API key: {e:#}");
                     return JudgeVerdict::Ask {
-                        reason: format!("auto mode could not read the CapyCTL API key ({})", path.display()),
+                        reason: format!("auto mode could not read the Keystone API key ({})", path.display()),
                     };
                 }
             }
@@ -205,7 +205,7 @@ fn build_state(req: &JudgeRequest) -> Result<String, String> {
     Ok(out)
 }
 
-/// Strictly follows CapyCTL's closed `POST /v1/systemone` contract (`model`, `state`, `questions`).
+/// Strictly follows Keystone's closed `POST /v1/systemone` contract (`model`, `state`, `questions`).
 fn build_request_body(model: &str, req: &JudgeRequest) -> Result<Value, String> {
     let state = build_state(req)?;
     Ok(json!({
@@ -318,7 +318,7 @@ mod tests {
         let (base_url, rx) = fake_systemone(200, body).await;
         let dir = tempfile::tempdir().unwrap();
         let creds = dir.path().join("credentials");
-        std::fs::write(&creds, "api_key: capy_test_token_123\n").unwrap();
+        std::fs::write(&creds, "api_key: keystone_test_token_123\n").unwrap();
 
         let decision = DecisionModelConfig {
             model: "clef-flash-q4km-8gib".into(),
@@ -328,7 +328,7 @@ mod tests {
             timeout_secs: 5,
             policy_skill: String::new(),
         };
-        let judge = CapyctlDecisionJudge::from_config(&decision, &CapyctlConfig::default());
+        let judge = KeystoneDecisionJudge::from_config(&decision, &KeystoneConfig::default());
         let verdict = judge.judge(&sample_req()).await;
         match verdict {
             JudgeVerdict::Allow { probability, .. } => assert!((probability - 0.94).abs() < 1e-6),
@@ -337,9 +337,9 @@ mod tests {
 
         let raw = rx.await.unwrap();
         assert!(raw.starts_with("POST /v1/systemone "), "{raw}");
-        assert!(raw.contains("authorization: Bearer capy_test_token_123") || raw.contains("Authorization: Bearer capy_test_token_123"), "{raw}");
+        assert!(raw.contains("authorization: Bearer keystone_test_token_123") || raw.contains("Authorization: Bearer keystone_test_token_123"), "{raw}");
         let json_body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        // Closed CapyCTL contract: only model, state, questions.
+        // Closed Keystone contract: only model, state, questions.
         let mut keys: Vec<&String> = json_body.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["model", "questions", "state"]);
@@ -359,12 +359,12 @@ mod tests {
             timeout_secs: 5,
             policy_skill: String::new(),
         };
-        let judge = CapyctlDecisionJudge::from_config(&decision, &CapyctlConfig::default());
+        let judge = KeystoneDecisionJudge::from_config(&decision, &KeystoneConfig::default());
         assert!(matches!(judge.judge(&sample_req()).await, JudgeVerdict::Ask { .. }));
 
         let (err_url, _) = fake_systemone(503, r#"{"code":"unavailable"}"#).await;
         let err_decision = DecisionModelConfig { base_url: err_url, ..decision };
-        let err_judge = CapyctlDecisionJudge::from_config(&err_decision, &CapyctlConfig::default());
+        let err_judge = KeystoneDecisionJudge::from_config(&err_decision, &KeystoneConfig::default());
         assert!(matches!(err_judge.judge(&sample_req()).await, JudgeVerdict::Ask { .. }));
     }
 
@@ -388,7 +388,7 @@ mod tests {
             timeout_secs: 2,
             policy_skill: String::new(),
         };
-        let judge = CapyctlDecisionJudge::from_config(&decision, &CapyctlConfig::default());
+        let judge = KeystoneDecisionJudge::from_config(&decision, &KeystoneConfig::default());
         match judge.judge(&req).await {
             JudgeVerdict::Ask { reason } => assert!(reason.contains("too large"), "{reason}"),
             other => panic!("expected Ask on oversized args, got {other:?}"),
@@ -437,17 +437,17 @@ mod tests {
     #[test]
     fn a_tilde_in_the_key_file_is_the_home_directory() {
         let home = omakai_core::paths::home_dir();
-        assert_eq!(expand_tilde(Path::new("~/keys/capy")), home.join("keys/capy"));
-        assert_eq!(expand_tilde(Path::new("/etc/capy")), PathBuf::from("/etc/capy"));
-        assert_eq!(expand_tilde(Path::new("~other/capy")), PathBuf::from("~other/capy"));
+        assert_eq!(expand_tilde(Path::new("~/keys/keystone")), home.join("keys/keystone"));
+        assert_eq!(expand_tilde(Path::new("/etc/keystone")), PathBuf::from("/etc/keystone"));
+        assert_eq!(expand_tilde(Path::new("~other/keystone")), PathBuf::from("~other/keystone"));
     }
 
     #[test]
-    fn different_base_url_does_not_inherit_capyctl_api_key() {
-        let capyctl = CapyctlConfig {
+    fn different_base_url_does_not_inherit_keystone_api_key() {
+        let keystone = KeystoneConfig {
             base_url: "http://127.0.0.1:8443/v1".into(),
-            api_key_file: Some(PathBuf::from("/tmp/capyctl.key")),
-            ..CapyctlConfig::default()
+            api_key_file: Some(PathBuf::from("/tmp/keystone.key")),
+            ..KeystoneConfig::default()
         };
         let other = DecisionModelConfig {
             model: "clef-flash-q4km-8gib".into(),
@@ -455,17 +455,17 @@ mod tests {
             api_key_file: None,
             ..DecisionModelConfig::default()
         };
-        let judge = CapyctlDecisionJudge::from_config(&other, &capyctl);
+        let judge = KeystoneDecisionJudge::from_config(&other, &keystone);
         assert!(judge.api_key_file.is_none());
 
         let same = DecisionModelConfig {
             base_url: "http://127.0.0.1:8443/v1/systemone".into(),
             ..other.clone()
         };
-        assert_eq!(CapyctlDecisionJudge::from_config(&same, &capyctl).api_key_file, Some(PathBuf::from("/tmp/capyctl.key")));
+        assert_eq!(KeystoneDecisionJudge::from_config(&same, &keystone).api_key_file, Some(PathBuf::from("/tmp/keystone.key")));
 
         let empty = DecisionModelConfig { base_url: String::new(), ..other };
-        assert_eq!(CapyctlDecisionJudge::from_config(&empty, &capyctl).api_key_file, Some(PathBuf::from("/tmp/capyctl.key")));
+        assert_eq!(KeystoneDecisionJudge::from_config(&empty, &keystone).api_key_file, Some(PathBuf::from("/tmp/keystone.key")));
     }
 
     #[test]

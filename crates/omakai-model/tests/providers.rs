@@ -1,4 +1,4 @@
-//! The three providers side by side: CapyCTL recipes, Omarchy's local models, endpoints.
+//! The three providers side by side: Keystone recipes, Omarchy's local models, endpoints.
 
 mod common;
 
@@ -15,28 +15,28 @@ const FOLD: &str = "qwen-coder-tensorfold";
 
 struct World {
     tmp: tempfile::TempDir,
-    capy: Stub,
+    ks: Stub,
     omarchy: OmarchyStub,
     dirs: Dirs,
     config: Config,
 }
 
-/// One CapyCTL recipe (`FAST`, serving at `capy_url`), one Omarchy text model (`FOLD`,
+/// One Keystone recipe (`FAST`, serving at `ks_url`), one Omarchy text model (`FOLD`,
 /// set up but stopped, serving at `omarchy_url` once started) next to an image model.
-fn world(capy_url: &str, omarchy_url: &str) -> World {
+fn world(ks_url: &str, omarchy_url: &str) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data"), share: tmp.path().join("share"), cache: tmp.path().join("cache") };
     install_recipe("recipe-fast", &dirs.user_recipes());
-    let capy = Stub::new();
-    capy.set_deployments(&[(FAST, "running", 1, 32768)]);
+    let ks = Stub::new();
+    ks.set_deployments(&[(FAST, "running", 1, 32768)]);
     let omarchy = OmarchyStub::new();
     omarchy.set_models(&[(FOLD, "text", omarchy_url, 65536, "inactive", "dead"), ("pixel-painter", "image", "http://127.0.0.1:1/v1", 0, "active", "running")]);
 
     let mut config = Config::default();
-    config.capyctl.binary = capy.binary();
-    config.capyctl.base_url = capy_url.to_string();
+    config.keystone.binary = ks.binary();
+    config.keystone.base_url = ks_url.to_string();
     config.omarchy_models.binary = omarchy.binary();
-    World { tmp, capy, omarchy, dirs, config }
+    World { tmp, ks, omarchy, dirs, config }
 }
 
 impl World {
@@ -173,7 +173,7 @@ async fn the_real_catalog_is_listed_with_engines_and_what_does_not_fit() {
     // One that cannot run here is refused before anything is stopped.
     let err = format!("{:#}", switch(&m, "inkling-2-mini-tensorfold").await.0.unwrap_err());
     assert!(err.contains("does not fit this machine") && err.contains("can't run on"), "{err}");
-    assert!(w.capy.acts().is_empty() && w.omarchy.acts().is_empty());
+    assert!(w.ks.acts().is_empty() && w.omarchy.acts().is_empty());
 }
 
 #[tokio::test]
@@ -212,14 +212,14 @@ async fn all_three_providers_are_listed_side_by_side() {
     let list = m.list().await.unwrap();
 
     let got: Vec<_> = list.iter().map(|r| (r.name.as_str(), r.provider.as_str(), r.active)).collect();
-    assert_eq!(got, [(FAST, "capyctl", true), (FOLD, "omarchy", false), ("big", "endpoint", false), ("desk", "endpoint", false)]);
+    assert_eq!(got, [(FAST, "keystone", true), (FOLD, "omarchy", false), ("big", "endpoint", false), ("desk", "endpoint", false)]);
     let fold = &list[1];
     assert_eq!((fold.context_tokens, fold.tokens_per_second, fold.gpu_mib, fold.downloaded), (Some(65536), Some(52.0), Some(20480), true));
     assert!(fold.description.contains("tensorfold engine") && fold.description.contains("Omarchy"), "{}", fold.description);
     assert!(list[2].description.contains("off this machine") && list[3].description.contains("OpenAI-compatible"), "{list:?}");
     assert!(!list.iter().any(|r| r.name == "pixel-painter"), "image models are not Omakai's to run");
     // Listing starts and stops nothing.
-    assert!(w.omarchy.acts().is_empty() && w.capy.acts().is_empty());
+    assert!(w.omarchy.acts().is_empty() && w.ks.acts().is_empty());
 }
 
 #[tokio::test]
@@ -252,7 +252,7 @@ async fn nothing_external_exists_by_default() {
 // ---- switching across providers ----
 
 #[tokio::test]
-async fn switching_to_an_omarchy_model_stops_the_capyctl_one_first() {
+async fn switching_to_an_omarchy_model_stops_the_keystone_one_first() {
     let fake = omarchy_server(calls_the_tool()).await;
     let w = world(DEAD, &fake.url);
     let m = w.manager().await;
@@ -262,7 +262,7 @@ async fn switching_to_an_omarchy_model_stops_the_capyctl_one_first() {
     let active = out.unwrap();
     assert_eq!((active.recipe.as_str(), active.model.as_str(), active.context_tokens, active.location.as_str()), (FOLD, "served-by-tensorfold", 65536, "local"));
     assert_eq!(stages(&progress), vec!["stop", "start", "check"]);
-    assert_eq!(w.capy.acts(), [format!("stop deployment {FAST}")]);
+    assert_eq!(w.ks.acts(), [format!("stop deployment {FAST}")]);
     assert_eq!(w.omarchy.acts(), [format!("start {FOLD}")]);
 
     // The check went to Omarchy's endpoint, with the name the server gave and no key.
@@ -283,16 +283,16 @@ async fn switching_to_an_omarchy_model_stops_the_capyctl_one_first() {
     assert_eq!(again.active().await.unwrap().recipe, FOLD);
     assert_eq!(w.omarchy.acts(), [format!("start {FOLD}")]);
 
-    // And back: the Omarchy model is stopped (and seen stopped) before CapyCTL loads its own.
-    let capy_fake = tool_caller().await;
+    // And back: the Omarchy model is stopped (and seen stopped) before Keystone loads its own.
+    let ks_fake = tool_caller().await;
     let mut w2 = World { config: w.config.clone(), ..w };
-    w2.config.capyctl.base_url = capy_fake.url.clone();
+    w2.config.keystone.base_url = ks_fake.url.clone();
     let m = w2.manager().await;
-    let (out, progress) = switch(&m, &format!("capyctl:{FAST}")).await;
+    let (out, progress) = switch(&m, &format!("keystone:{FAST}")).await;
     assert_eq!(out.unwrap().recipe, FAST);
     assert_eq!(stages(&progress), vec!["stop", "start", "check"]);
     assert_eq!(w2.omarchy.acts(), [format!("start {FOLD}"), format!("stop {FOLD}")]);
-    assert_eq!(w2.capy.acts(), [format!("stop deployment {FAST}"), format!("start deployment {FAST} --wait")]);
+    assert_eq!(w2.ks.acts(), [format!("stop deployment {FAST}"), format!("start deployment {FAST} --wait")]);
 }
 
 #[tokio::test]
@@ -305,7 +305,7 @@ async fn a_failed_check_goes_back_to_the_model_of_the_other_provider() {
     assert!(err.contains("tool-call check") && err.contains(&format!("Went back to {FAST}")), "{err}");
     assert_eq!(stages(&progress), vec!["stop", "start", "check", "rollback"]);
     assert_eq!(w.omarchy.acts(), [format!("start {FOLD}"), format!("stop {FOLD}")]);
-    assert_eq!(w.capy.acts(), [format!("stop deployment {FAST}"), format!("start deployment {FAST} --wait")]);
+    assert_eq!(w.ks.acts(), [format!("stop deployment {FAST}"), format!("start deployment {FAST} --wait")]);
     assert_eq!(m.active().await.unwrap().recipe, FAST);
     assert!(!w.dirs.model_toml().exists(), "a failed switch is not recorded");
 }
@@ -323,9 +323,9 @@ async fn an_omarchy_model_that_fails_to_start_goes_back_too() {
 
 #[tokio::test]
 async fn an_omarchy_model_that_will_not_stop_blocks_the_switch_and_says_so() {
-    let capy_fake = tool_caller().await;
-    let mut w = world(&capy_fake.url, DEAD);
-    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    let ks_fake = tool_caller().await;
+    let mut w = world(&ks_fake.url, DEAD);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
     w.omarchy.set_models(&[(FOLD, "text", DEAD, 65536, "active", "running")]);
     w.omarchy.flag(&format!("stop-lingers-{FOLD}"), "");
     w.config.omarchy_models.stop_timeout_secs = 0;
@@ -333,7 +333,7 @@ async fn an_omarchy_model_that_will_not_stop_blocks_the_switch_and_says_so() {
     let (out, _) = switch(&m, FAST).await;
     let err = format!("{:#}", out.unwrap_err());
     assert!(err.contains(FOLD) && err.contains("still `active`") && err.contains("may still hold the GPU"), "{err}");
-    assert!(w.capy.acts().is_empty(), "CapyCTL was not asked to load on top of it");
+    assert!(w.ks.acts().is_empty(), "Keystone was not asked to load on top of it");
     assert!(format!("{:#}", m.stop().await.unwrap_err()).contains("may not be stopped"));
 }
 
@@ -355,7 +355,7 @@ async fn switching_to_an_endpoint_checks_it_then_frees_the_gpu() {
     assert_eq!(stages(&progress), vec!["check", "stop"]);
     let stop = &progress.last().unwrap().message;
     assert!(stop.contains(FAST) && stop.contains("free the GPU") && stop.contains("desk"), "{stop}");
-    assert_eq!(w.capy.acts(), [format!("stop deployment {FAST}")]);
+    assert_eq!(w.ks.acts(), [format!("stop deployment {FAST}")]);
 
     let body: serde_json::Value = serde_json::from_str(&fake.requests.lock().unwrap()[0]).unwrap();
     assert_eq!(body["model"], "desk-model");
@@ -368,11 +368,11 @@ async fn switching_to_an_endpoint_checks_it_then_frees_the_gpu() {
     assert!(recorded.contains("provider = \"endpoint\"") && recorded.contains("recipe = \"desk\""), "{recorded}");
 
     // After a restart the endpoint is in use again, with nothing started or stopped.
-    let before = (w.capy.acts(), w.omarchy.acts());
+    let before = (w.ks.acts(), w.omarchy.acts());
     let again = w.manager().await;
     assert_eq!(again.active().await.unwrap().recipe, "desk");
     assert!(again.client().await.is_ok());
-    assert_eq!((w.capy.acts(), w.omarchy.acts()), before);
+    assert_eq!((w.ks.acts(), w.omarchy.acts()), before);
 
     // `stop` is honoured until a model is chosen again.
     again.stop().await.unwrap();
@@ -390,7 +390,7 @@ async fn an_endpoint_that_fails_its_check_leaves_the_local_model_alone() {
     let err = format!("{:#}", out.unwrap_err());
     assert!(err.contains("tool-call check") && err.contains(&format!("{FAST} is still in use")), "{err}");
     assert_eq!(stages(&progress), vec!["check"]);
-    assert!(w.capy.acts().is_empty());
+    assert!(w.ks.acts().is_empty());
     assert_eq!(m.active().await.unwrap().recipe, FAST);
 }
 
@@ -399,7 +399,7 @@ async fn switching_from_an_endpoint_back_to_a_local_model_and_rolling_back_to_it
     let endpoint = tool_caller().await;
     let silent = serve(vec![only_talks()]).await;
     let mut w = world(&silent.url, DEAD);
-    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
     w.config.model.endpoints = vec![w.endpoint("desk", &endpoint.url)];
     let m = w.manager().await;
     assert_eq!(switch(&m, "endpoint:desk").await.0.unwrap().recipe, "desk");
@@ -409,7 +409,7 @@ async fn switching_from_an_endpoint_back_to_a_local_model_and_rolling_back_to_it
     let err = format!("{:#}", out.unwrap_err());
     assert!(err.contains("Went back to desk"), "{err}");
     assert_eq!(stages(&progress), vec!["start", "check", "rollback"]);
-    assert_eq!(w.capy.acts(), [format!("start deployment {FAST} --wait"), format!("stop deployment {FAST}")]);
+    assert_eq!(w.ks.acts(), [format!("start deployment {FAST} --wait"), format!("stop deployment {FAST}")]);
     assert_eq!(m.active().await.unwrap().recipe, "desk");
 }
 
@@ -421,11 +421,11 @@ async fn a_name_two_providers_share_is_qualified_in_both() {
     let m = w.manager().await;
     let list = m.list().await.unwrap();
     let names: Vec<_> = list.iter().map(|r| (r.name.clone(), r.active)).collect();
-    assert_eq!(names, [(format!("capyctl:{FAST}"), true), (FOLD.to_string(), false), (format!("endpoint:{FAST}"), false)]);
-    assert_eq!(m.active().await.unwrap().recipe, format!("capyctl:{FAST}"));
+    assert_eq!(names, [(format!("keystone:{FAST}"), true), (FOLD.to_string(), false), (format!("endpoint:{FAST}"), false)]);
+    assert_eq!(m.active().await.unwrap().recipe, format!("keystone:{FAST}"));
 
     let err = format!("{:#}", switch(&m, FAST).await.0.unwrap_err());
-    assert!(err.contains("More than one") && err.contains(&format!("capyctl:{FAST}")) && err.contains(&format!("endpoint:{FAST}")), "{err}");
+    assert!(err.contains("More than one") && err.contains(&format!("keystone:{FAST}")) && err.contains(&format!("endpoint:{FAST}")), "{err}");
 
     let active = switch(&m, &format!("endpoint:{FAST}")).await.0.unwrap();
     assert_eq!((active.recipe.as_str(), active.model.as_str()), (format!("endpoint:{FAST}").as_str(), format!("{FAST}-model").as_str()));
@@ -433,7 +433,7 @@ async fn a_name_two_providers_share_is_qualified_in_both() {
     let err = format!("{:#}", switch(&m, &format!("omarchy:{FAST}")).await.0.unwrap_err());
     assert!(err.contains("There is no model named"), "{err}");
     let err = format!("{:#}", switch(&m, "nope").await.0.unwrap_err());
-    assert!(err.contains(&format!("capyctl:{FAST}")) && err.contains(FOLD), "{err}");
+    assert!(err.contains(&format!("keystone:{FAST}")) && err.contains(FOLD), "{err}");
 }
 
 #[tokio::test]
@@ -502,7 +502,7 @@ async fn a_missing_key_file_is_explained_when_the_model_is_used() {
 async fn the_old_single_endpoint_config_still_gives_that_model() {
     let fake = tool_caller().await;
     let mut w = world(DEAD, DEAD);
-    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
     w.config.model.provider = "endpoint".into();
     w.config.model.endpoint.base_url = fake.url.clone();
     w.config.model.endpoint.model = "my-model".into();
@@ -530,7 +530,7 @@ async fn the_old_single_endpoint_config_still_gives_that_model() {
 async fn an_endpoint_whose_server_is_off_is_not_the_running_model() {
     // The machine was restarted, and the server behind the chosen endpoint was not.
     let mut w = world(DEAD, DEAD);
-    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
     w.config.model.provider = "endpoint".into();
     w.config.model.endpoint.base_url = DEAD.into();
     w.config.model.endpoint.model = "my-model".into();
@@ -539,9 +539,9 @@ async fn an_endpoint_whose_server_is_off_is_not_the_running_model() {
     // message fails.
     assert_eq!(m.active().await, None);
     // With a local model up, that one is used instead of a server that is not there.
-    w.capy.set_deployments(&[(FAST, "running", 1, 32768)]);
+    w.ks.set_deployments(&[(FAST, "running", 1, 32768)]);
     assert_eq!(w.manager().await.active().await.unwrap().recipe, FAST);
-    w.capy.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
     let list = m.list().await.unwrap();
     assert!(list.iter().any(|r| r.name == "my-model" && !r.active), "it is still on offer, just not running");
     let why = m.client().await.err().expect("no client for a model that is not there").to_string();

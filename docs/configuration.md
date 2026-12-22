@@ -36,8 +36,8 @@ model = "qwen"
 api_key_env = "DESK_API_KEY"   # or api_key_file = "/path/to/key"
 context_tokens = 32768
 
-[capyctl]                      # Keystone, formerly CapyCTL; the old name keeps old files loading
-binary = "keystone"            # a path, or a name looked for on PATH and in ~/.local/bin; keystone also finds capyctl
+[keystone]
+binary = "keystone"            # a path, or a name looked for on PATH and in ~/.local/bin
 server_config = "/path/to/server.yaml"   # unset by default: Keystone finds the running server
 base_url = "http://127.0.0.1:8443/v1"    # where the Keystone server answers
 api_key_file = "/path/to/key"
@@ -59,8 +59,8 @@ ask_after_untrusted = true     # keep asking after reading MCP or browser tool o
 
 [approvals.decision]
 model = "clef-flash-q4km-8gib" # Keystone deployment name queried at POST /v1/systemone in auto mode
-base_url = ""                  # optional inference URL override; empty uses [capyctl] base_url
-# api_key_file = "~/.local/state/keystone/identity/credentials"  # empty uses [capyctl] api_key_file
+base_url = ""                  # optional inference URL override; empty uses [keystone] base_url
+# api_key_file = "~/.local/state/keystone/identity/credentials"  # empty uses [keystone] api_key_file
 min_allow_probability = 0.85   # minimum calibrated P(allow) to run without asking (always fails closed)
 timeout_secs = 15              # timeout per decision call; timeouts fall back to asking
 policy_skill = ""              # a skill of yours whose rules guide auto mode; no other skill is used. Over 800 bytes, every step asks instead

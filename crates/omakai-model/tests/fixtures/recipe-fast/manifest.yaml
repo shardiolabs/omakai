@@ -4,7 +4,7 @@ api: chat
 version: "1.1.0-dev.0f72a8695.loopfix"
 # The llama.cpp build bin directory: llama-server and the libggml*/libllama .so files it loads.
 environment: /opt/llama.cpp/build/bin
-# llama-server as CapyCTL's built-in llama.cpp profile renders it (--fit off, --cache-ram 0,
+# llama-server as Keystone's built-in llama.cpp profile renders it (--fit off, --cache-ram 0,
 # --no-kv-unified, /metrics and /slots on, no web UI), plus this recipe's split:
 # experts of the loop-core layers 6-13 on the GPU (they run three times per token), every other layer's experts in RAM.
 # Vision encoder on the CPU. One slot, q8_0 KV cache. Built with

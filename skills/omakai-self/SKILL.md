@@ -38,7 +38,7 @@ Give these to the user instead and say what each does:
 One recipe runs at a time. Never suggest a recipe marked as not fitting.
 
 - List recipes and active model: `call_tool: {"name": "model__list", "arguments": {}}`
-- Switch the model (`model__use`), inspect CapyCTL/GPU (`capyctl__status`), browse (`recipe__browse`), add (`recipe__add`), or create a recipe from Hugging Face (`recipe__create`): call `load_skill` with `local-models`. In a terminal, the user can also run `omakai model use <recipe>`, `omakai model`, `/model`, `omakai model browse`, or `omakai model add <source> <name>`.
+- Switch the model (`model__use`), inspect Keystone/GPU (`keystone__status`), browse (`recipe__browse`), add (`recipe__add`), or create a recipe from Hugging Face (`recipe__create`): call `load_skill` with `local-models`. In a terminal, the user can also run `omakai model use <recipe>`, `omakai model`, `/model`, `omakai model browse`, or `omakai model add <source> <name>`.
 - Connect an OpenAI-compatible server (not MCP):
 
 ```
