@@ -7,7 +7,7 @@ Omakai can see and drive native Wayland/Hyprland applications through deferred `
 - A running Hyprland / wlroots Wayland session exposing `zwlr_virtual_pointer_v1`.
 - `grim` for screenshots, `wtype` for keyboard input, and `hyprctl` for monitor/window geometry (all included on Omarchy).
 - Optional: `python3`, `python-gobject`, and `at-spi2-core` for `computer__snapshot` AT-SPI2 accessibility tree grounding. If unavailable, `computer__snapshot` falls back cleanly and the model uses `computer__screenshot` and `computer__crop`.
-- A vision-capable model (such as Qwen or Gemma 4 with its `mmproj` projector — see [Models](models.md)) so the model can inspect the screenshots and crops attached by `computer__screenshot` and `computer__crop`.
+- A vision-capable model (such as Qwen or Gemma 4 with its `mmproj` projector — see [Models](models.md)) so the model can inspect the screenshots and crops attached by `computer__screenshot` and `computer__crop`. If the active model does not support image input and rejects a tool screenshot, Omakai omits the screenshot from the session and prompts the model to use text and accessibility tools (`computer__snapshot`, `browser__snapshot`, `shell`, or `hyprctl`) or ask you to switch models, rather than breaking later turns.
 
 ## Enabling it
 
