@@ -650,17 +650,18 @@ pub fn always_ask_desktop_reason(command: &str) -> Option<&'static str> {
     None
 }
 
-/// Extract the attached command tail from a short shell `-c` flag with no separating space
-/// (e.g. `bash -c"omarchy system lock"` -> `"-comarchy"` -> `Some("omarchy")`,
-/// `sh -lc'hyprlock'` -> `"-lchyprlock"` -> `Some("hyprlock")`).
+/// Extract the attached command tail from a short shell `-c` or `env -S` flag with no
+/// separating space (e.g. `bash -c"omarchy system lock"` -> `"-comarchy"` -> `Some("omarchy")`,
+/// `sh -lc'hyprlock'` -> `"-lchyprlock"` -> `Some("hyprlock")`,
+/// `env -S'omarchy ...'` -> `"-Somarchy"` -> `Some("omarchy")`).
 pub(crate) fn strip_attached_c_flag(word: &str) -> Option<&str> {
     let flags = word.strip_prefix('-').filter(|s| !s.starts_with('-'))?;
-    let c_pos = flags.find('c')?;
-    let before_c = &flags[..c_pos];
-    if !before_c.chars().all(|c| c.is_ascii_alphabetic()) {
+    let pos = flags.find(['c', 'S'])?;
+    let before = &flags[..pos];
+    if !before.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let tail = &flags[c_pos + 1..];
+    let tail = &flags[pos + 1..];
     (!tail.is_empty()).then_some(tail)
 }
 

