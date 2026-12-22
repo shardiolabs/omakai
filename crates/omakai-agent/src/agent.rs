@@ -1411,7 +1411,17 @@ impl Agent {
                 // targets a terminal emulator or Omakai window.
                 let is_computer = name.starts_with("computer__");
                 let is_computer_keyboard = matches!(name, "computer__type" | "computer__key");
-                let names_omakai = omakai_core::names_omakai(&key.1)
+                // Structured built-in tools (`omarchy`, `hyprctl`, `browser__*`, `space__*`,
+                // `artifact__*`) cannot execute arbitrary shell commands or edit Omakai's
+                // config/state from plain mentions like `omarchy menu apps omakai` or a GitHub
+                // URL. Command-executing `omarchy` routes (`WRAPPERS`, `--exec`, editor routes)
+                // enforce `always_ask` inside `OmarchyTool`, while `shell`, `computer__*`, and
+                // external MCP tools keep the blanket `names_omakai` backstop here.
+                let check_names_omakai = !matches!(name, "omarchy" | "hyprctl")
+                    && !name.starts_with("browser__")
+                    && !name.starts_with("space__")
+                    && !name.starts_with("artifact__");
+                let names_omakai = (check_names_omakai && omakai_core::names_omakai(&key.1))
                     || (is_computer_keyboard && computer_args_have_tui_control(&args));
                 let terminal_keyboard =
                     is_computer_keyboard && summary_targets_terminal_or_omakai(&decision.summary);

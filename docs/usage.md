@@ -76,7 +76,7 @@ Omakai sorts every action into one of three kinds:
 
 When it asks, answer in the popup (Allow, Always, or Deny), in the chat (`y`, `s` or `a` for Always / rest of the session, `n`), from the notification, or with `omakai approve <id>` (`--always` or `--session` to allow for the session or remember a site, `--deny` to refuse). An unanswered request at the desktop counts as a no after two minutes. One asked in a [channel](channels.md) (WhatsApp, Telegram) waits until you answer it or send `stop`. Both waits are set under `[approvals]` in [`config.toml`](configuration.md).
 
-Some requests always ask, even with bypass on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai bypass`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
+Some requests always ask, even with bypass on: a browser click, an MCP tool you set to `always_ask`, a command run with a vault secret, high-impact desktop actions (`omarchy hyprland window close all`, `omarchy system lock`), a command naming Omakai's own CLI or config/state files (`omakai mode`, `omakai approve`, `omakai bypass`), or a change after untrusted content was read. For these the notification only says that an approval is waiting and offers Deny. Allow them in the chat or the popup, where the whole command is shown.
 
 After an MCP tool (or a `find_tools` search that returns MCP tool metadata) or a [browser](browser.md) tool has returned output in a session, changes are asked about again for the rest of that session even if bypass or session-allow is on, and single-use questions have no Always option. Set `ask_after_untrusted = false` under `[approvals]` in `config.toml` to turn this off. Built-in desktop control (`computer__*`) has its own streamlined approval rules (`ask`, `auto`, `bypass`, and session-scoped `Allow always`), described in [Computer use](computer-use.md#approvals-and-safety).
 
@@ -120,7 +120,7 @@ Between asking about everything and asking about nothing. In auto mode a second,
 
 You are always asked yourself, never the decision model, about:
 
-- anything that always asks even with bypass on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, an MCP tool set to `always_ask`
+- anything that always asks even with bypass on: a click or a submitted form on a web site you have not allowed, a deletion, a send, a secret from the vault, high-impact desktop actions (`omarchy hyprland window close all`, `omarchy system lock`), an MCP tool set to `always_ask`
 - every change once the conversation has read a web page or MCP output
 - anything run as root
 - a change to Omakai itself made through its own tools (a trigger, a skill, an MCP server, an allowed site, the model's sleep setting), sending a file or picture to a chat, and filling a saved login into a page

@@ -3632,6 +3632,158 @@ async fn calls_naming_omakai_always_ask_under_bypass_allow_session_and_auto() {
 }
 
 #[tokio::test]
+async fn structured_builtin_tools_mentioning_omakai_bypass_while_shell_and_always_ask_still_prompt() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct SimpleTool {
+        name: &'static str,
+        always: bool,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for SimpleTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: self.name.into(), description: "test".into(), parameters: json!({"type": "object"}) }
+        }
+        fn returns_untrusted(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let summary = args.to_string();
+            if self.always {
+                RiskDecision::ask_always(summary, "always ask")
+            } else {
+                RiskDecision::ask(summary, "plain ask")
+            }
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args.to_string());
+            ToolOutput::ok("ok")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let omarchy = Arc::new(SimpleTool { name: "omarchy", always: false, calls: Mutex::new(vec![]) });
+    let hyprctl = Arc::new(SimpleTool { name: "hyprctl", always: false, calls: Mutex::new(vec![]) });
+    let shell = Arc::new(SimpleTool { name: "shell", always: false, calls: Mutex::new(vec![]) });
+    let browser_nav = Arc::new(SimpleTool { name: "browser__navigate", always: false, calls: Mutex::new(vec![]) });
+    let space_create = Arc::new(SimpleTool { name: "space__create", always: false, calls: Mutex::new(vec![]) });
+    let artifact_write = Arc::new(SimpleTool { name: "artifact__write", always: false, calls: Mutex::new(vec![]) });
+    let browser_click = Arc::new(SimpleTool { name: "browser__click", always: true, calls: Mutex::new(vec![]) });
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::Deny, Decision::Deny].into()),
+        everything: Mutex::new(true), // bypass ON
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![omarchy.clone(), hyprctl.clone(), shell.clone()],
+        deferred: vec![Arc::new(auto::Provider(vec![
+            browser_nav.clone(),
+            space_create.clone(),
+            artifact_write.clone(),
+            browser_click.clone(),
+        ]))],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    model.push(vec![
+        Step::Calls(vec![("c1", "omarchy", r#"{"command":"menu apps omakai"}"#)]),
+        Step::Calls(vec![("c2", "hyprctl", r#"{"args":"dispatch focuswindow class:org.omakai.chat"}"#)]),
+        Step::Calls(vec![("c3", "call_tool", r#"{"name":"browser__navigate","arguments":{"url":"https://github.com/shardiolabs/omakai"}}"#)]),
+        Step::Calls(vec![("c4", "call_tool", r#"{"name":"space__create","arguments":{"name":"omakai-notes"}}"#)]),
+        Step::Calls(vec![("c5", "call_tool", r#"{"name":"artifact__write","arguments":{"space":"omakai-notes","name":"plan","content":"omakai"}}"#)]),
+        Step::Calls(vec![("c6", "call_tool", r#"{"name":"browser__click","arguments":{"ref":"b1"}}"#)]),
+        Step::Calls(vec![("c7", "shell", r#"{"command":"omakai mode bypass"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "open omakai".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Benign structured built-in calls mentioning "omakai" ran via bypass without prompting.
+    assert_eq!(omarchy.calls.lock().unwrap().len(), 1);
+    assert_eq!(hyprctl.calls.lock().unwrap().len(), 1);
+    assert_eq!(browser_nav.calls.lock().unwrap().len(), 1);
+    assert_eq!(space_create.calls.lock().unwrap().len(), 1);
+    assert_eq!(artifact_write.calls.lock().unwrap().len(), 1);
+    // An `always_ask` structured tool and shell self-control BOTH still prompted and were denied.
+    assert_eq!(browser_click.calls.lock().unwrap().len(), 0);
+    assert_eq!(shell.calls.lock().unwrap().len(), 0);
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].tool, "browser__click");
+    assert!(asked[0].always_ask);
+    assert_eq!(asked[1].tool, "shell");
+    assert!(asked[1].always_ask);
+
+    // An `always_ask` structured tool is also refused unattended even under pretend mode.
+    model.push(vec![
+        Step::Calls(vec![("u1", "call_tool", r#"{"name":"browser__click","arguments":{"ref":"b1"}}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "unattended pretend".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: Some(omakai_core::proto::Unattended {
+                    allow: vec!["tool:browser__click".into()],
+                    pretend: true,
+                }),
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut u1_ok = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let omakai_core::proto::Event::ToolFinished { call_id, ok, .. } = ev
+            && call_id == "u1"
+        {
+            u1_ok = Some(ok);
+        }
+    }
+    assert_eq!(u1_ok, Some(false), "always_ask structured tool must be refused unattended even in pretend mode");
+}
+
+#[tokio::test]
 async fn channel_approvals_allow_always_for_ordinary_tools_and_forbid_for_force_ask() {
     use async_trait::async_trait;
     use omakai_agent::{Agent, AgentDeps, Store};
