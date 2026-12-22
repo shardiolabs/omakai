@@ -49,6 +49,15 @@ const INTERRUPTED_TURN_NOTE: &str = "[No answer: Omakai stopped before this turn
 /// Fixed short placeholder replacing older tool screenshot messages once watermark
 /// compaction advances past them, keeping text tool history intact.
 const COMPACTED_SCREENSHOT_TEXT: &str = "[Earlier tool screenshot omitted]";
+/// Fixed placeholder replacing tool screenshot messages once a non-vision model rejects
+/// image input, rendered in place of the synthetic screenshot message so no extra user
+/// turn is inserted and strict alternating chat templates stay valid.
+const NO_VISION_SCREENSHOT_TEXT: &str = "[Tool screenshot omitted: the active model does not support image input. \
+While using this non-vision model, use text or accessibility tools such as computer__snapshot, browser__snapshot, shell, or hyprctl instead of screenshot tools, \
+or tell the user to switch to a vision-capable model.]";
+/// Fixed short placeholder replacing omitted user-attached images once a non-vision model
+/// rejects image input, keeping user text intact across turns.
+const COMPACTED_USER_IMAGE_TEXT: &str = "[Earlier image omitted]";
 /// Fixed short placeholder replacing older audio clip payloads once watermark
 /// compaction advances past them, keeping text history and prompt-cache prefix stability.
 const COMPACTED_AUDIO_TEXT: &str = "[Earlier audio clip omitted]";
@@ -61,10 +70,6 @@ const RECENT_AUDIO_RAW_BUDGET: usize = 1024 * 1024;
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
 const CUT_OFF_NOTE: &str = "[Your last answer did not fit and was cut off before it was complete, so nothing ran. Try again with a much \
 shorter tool call: write a long script to a file in several small steps, then run the file.]";
-/// Told to the model when the active endpoint rejects tool screenshot images.
-const NO_VISION_NOTE: &str = "[The active model does not support image input, so tool screenshots were omitted. \
-Do not call screenshot tools again; use text or accessibility tools such as computer__snapshot, browser__snapshot, shell, or hyprctl instead, \
-or tell the user to switch to a vision-capable model.]";
 /// How often one turn recovers from a cut-off tool call before it gives up.
 const MAX_CUT_OFF_RECOVERIES: u32 = 3;
 /// How often one turn recovers by omitting rejected tool screenshots before it gives up.
@@ -555,14 +560,17 @@ impl Agent {
         let turn_start_seq = store.append(&session.id, &user)?;
         history.push((turn_start_seq, user));
         let mut compacted = session.cut_seq > 0;
-        let mut image_cut_seq = session.image_cut_seq;
-        let mut audio_cut_seq = self.audio_cut_seq(&session.id);
-        if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, false) {
-            audio_cut_seq = next_audio_cut;
-            self.set_audio_cut_seq(&session.id, audio_cut_seq);
+        let mut cuts = MediaCuts {
+            image: session.image_cut_seq,
+            no_vision: session.no_vision_cut_seq,
+            audio: self.audio_cut_seq(&session.id),
+        };
+        if let Some(next_audio_cut) = choose_audio_cut(&history, cuts.audio, turn_start_seq, false) {
+            cuts.audio = next_audio_cut;
+            self.set_audio_cut_seq(&session.id, cuts.audio);
             tracing::info!(
                 session = %session.id,
-                audio_cut_seq,
+                audio_cut_seq = cuts.audio,
                 "audio history compacted: older audio clips replaced with compact placeholders"
             );
         }
@@ -654,52 +662,49 @@ impl Agent {
             // limit set as high as the window would otherwise read every prompt as full.
             let answer_room = self.deps.config.agent.max_output_tokens.min(context_tokens / 4);
             let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
-            let over_budget =
-                exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
+            let over_budget = exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, cuts);
             if make_room || full || over_budget {
                 let mut stripped_media = false;
-                if let Some(next_image_cut) = choose_image_cut(&history, image_cut_seq) {
+                if let Some(next_image_cut) = choose_image_cut(&history, cuts.image.max(cuts.no_vision)) {
                     let stripped = history
                         .iter()
-                        .filter(|(seq, m)| *seq >= image_cut_seq && *seq < next_image_cut && is_tool_screenshot(m))
+                        .filter(|(seq, m)| *seq >= cuts.image.max(cuts.no_vision) && *seq < next_image_cut && is_tool_screenshot(m))
                         .count();
-                    image_cut_seq = next_image_cut;
-                    store.set_image_cut(&session.id, image_cut_seq)?;
+                    cuts.image = next_image_cut;
+                    store.set_image_cut(&session.id, cuts.image)?;
                     stripped_media |= stripped > 0;
                     tracing::info!(
                         session = %session.id,
                         stripped_screenshots = stripped,
-                        image_cut_seq,
+                        image_cut_seq = cuts.image,
                         "image history compacted: older tool screenshots replaced with placeholders while keeping the latest screenshot"
                     );
                 }
-                if let Some(next_audio_cut) = choose_audio_cut(&history, audio_cut_seq, turn_start_seq, true) {
+                if let Some(next_audio_cut) = choose_audio_cut(&history, cuts.audio, turn_start_seq, true) {
                     let stripped = history
                         .iter()
-                        .filter(|(seq, m)| *seq >= audio_cut_seq && *seq < next_audio_cut && !m.audio.is_empty())
+                        .filter(|(seq, m)| *seq >= cuts.audio && *seq < next_audio_cut && !m.audio.is_empty())
                         .count();
-                    audio_cut_seq = next_audio_cut;
-                    self.set_audio_cut_seq(&session.id, audio_cut_seq);
+                    cuts.audio = next_audio_cut;
+                    self.set_audio_cut_seq(&session.id, cuts.audio);
                     stripped_media |= stripped > 0;
                     tracing::info!(
                         session = %session.id,
                         stripped_audio = stripped,
-                        audio_cut_seq,
+                        audio_cut_seq = cuts.audio,
                         "audio history compacted: older audio clips replaced with placeholders"
                     );
                 }
                 let cut = if make_room || full {
                     make_room = false;
                     last_prompt_tokens = None;
-                    if !stripped_media
-                        || window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq)
-                    {
+                    if !stripped_media || window_is_tight(&history, fixed_bytes, context_tokens, cuts) {
                         cut_to_this_turn(&history, turn_start_seq)
                     } else {
                         None
                     }
                 } else {
-                    choose_turn_cut(&history, fixed_bytes, context_tokens, turn_start_seq, image_cut_seq, audio_cut_seq)
+                    choose_turn_cut(&history, fixed_bytes, context_tokens, turn_start_seq, cuts)
                 };
                 if let Some(cut) = cut {
                     store.set_cut(&session.id, cut)?;
@@ -716,7 +721,7 @@ impl Agent {
             }
 
             let request = ChatRequest {
-                messages: request_messages(&session.system_prompt, compacted, &history, image_cut_seq, audio_cut_seq),
+                messages: request_messages(&session.system_prompt, compacted, &history, cuts),
                 tools: session.tools.clone(),
                 max_tokens: Some(self.deps.config.agent.max_output_tokens),
                 temperature: None,
@@ -772,41 +777,44 @@ impl Agent {
                 Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
                     cut_off_recoveries += 1;
                     tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {e:#}");
-                    make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
+                    make_room = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
                     let note = Message::user(CUT_OFF_NOTE);
                     let seq = store.append(&session.id, &note)?;
                     history.push((seq, note));
                     continue;
                 }
-                // The active model does not support image input, and the request carried
-                // one or more tool screenshots (e.g. `computer__screenshot`). Persist
-                // `image_cut_seq` past those tool screenshots so neither this turn nor
-                // later turns in this session fail on the same image, and retry without it
-                // unless the user themselves attached an image that the model must see.
+                // The active model rejected image input. Persist `no_vision_cut_seq` past
+                // every unstripped image in history so neither this turn nor later plain-text
+                // turns fail on the same image. Retry in place when the current turn itself
+                // did not carry a user-attached image; otherwise fail so the user knows their
+                // photo could not be seen while leaving later plain-text turns usable.
                 Some(Err(e)) if is_unsupported_image_error(&e) => {
-                    let latest_tool_ss = history
+                    let latest_img = history
                         .iter()
-                        .filter(|(seq, m)| *seq >= image_cut_seq && is_tool_screenshot(m))
+                        .filter(|(seq, m)| {
+                            !m.images.is_empty()
+                                && *seq >= cuts.no_vision
+                                && !(*seq < cuts.image && is_tool_screenshot(m))
+                        })
                         .map(|(seq, _)| *seq)
                         .max();
-                    let has_user_images =
-                        history.iter().any(|(_, m)| !m.images.is_empty() && !is_tool_screenshot(m));
-                    if let Some(max_ss) = latest_tool_ss {
-                        image_cut_seq = max_ss + 1;
-                        store.set_image_cut(&session.id, image_cut_seq)?;
+                    let has_current_turn_user_images = history.iter().any(|(seq, m)| {
+                        *seq >= turn_start_seq
+                            && *seq >= cuts.no_vision
+                            && !m.images.is_empty()
+                            && !is_tool_screenshot(m)
+                    });
+                    if let Some(max_img) = latest_img {
+                        cuts.no_vision = max_img + 1;
+                        store.set_no_vision_cut(&session.id, cuts.no_vision)?;
                         tracing::warn!(
                             session = %session.id,
                             step,
-                            image_cut_seq,
-                            "active model rejected tool screenshot image; omitting tool screenshots: {e:#}"
+                            no_vision_cut_seq = cuts.no_vision,
+                            "active model rejected image input; omitting rejected images: {e:#}"
                         );
-                        if !has_user_images && image_recoveries < MAX_IMAGE_RECOVERIES && !is_last_step {
+                        if !has_current_turn_user_images && image_recoveries < MAX_IMAGE_RECOVERIES && !is_last_step {
                             image_recoveries += 1;
-                            if max_ss >= turn_start_seq {
-                                let note = Message::user(NO_VISION_NOTE);
-                                let seq = store.append(&session.id, &note)?;
-                                history.push((seq, note));
-                            }
                             continue;
                         }
                     }
@@ -868,7 +876,7 @@ impl Agent {
             if cut_short && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step {
                 cut_off_recoveries += 1;
                 tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's tool call stopped at the token limit; trying again");
-                make_room = window_is_tight(&history, fixed_bytes, context_tokens, image_cut_seq, audio_cut_seq);
+                make_room = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
                 let note = Message::user(CUT_OFF_NOTE);
                 let seq = store.append(&session.id, &note)?;
                 history.push((seq, note));
@@ -1016,9 +1024,13 @@ impl Agent {
                 }) {
                     return Ok(()); // a turn is open or crash-interrupted; prime stays read-only
                 }
-                let audio_cut_seq = self.audio_cut_seq(&session.id);
+                let cuts = MediaCuts {
+                    image: session.image_cut_seq,
+                    no_vision: session.no_vision_cut_seq,
+                    audio: self.audio_cut_seq(&session.id),
+                };
                 (
-                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, session.image_cut_seq, audio_cut_seq),
+                    request_messages(&session.system_prompt, session.cut_seq > 0, &history, cuts),
                     session.tools,
                     session.space,
                 )
@@ -2314,6 +2326,28 @@ fn is_tool_screenshot(message: &Message) -> bool {
     message.role == Role::User && !message.images.is_empty() && message.content == TOOL_SCREENSHOT_TEXT
 }
 
+#[derive(Clone, Copy, Default)]
+struct MediaCuts {
+    /// Tool screenshot compaction watermark (`sessions.image_cut_seq`).
+    image: i64,
+    /// Non-vision image-omission watermark (`sessions.no_vision_cut_seq`).
+    no_vision: i64,
+    /// Audio compaction watermark.
+    audio: i64,
+}
+
+fn compact_image_message(message: &Message) -> Message {
+    let mut compacted = message.clone();
+    compacted.images.clear();
+    if compacted.content.trim().is_empty() {
+        compacted.content = COMPACTED_USER_IMAGE_TEXT.to_string();
+    } else {
+        compacted.content.push('\n');
+        compacted.content.push_str(COMPACTED_USER_IMAGE_TEXT);
+    }
+    compacted
+}
+
 fn compact_audio_message(message: &Message) -> Message {
     let mut compacted = message.clone();
     compacted.audio.clear();
@@ -2328,14 +2362,14 @@ fn compact_audio_message(message: &Message) -> Message {
 
 /// The messages of a request: the stored system prompt (plus the constant compaction
 /// note once turns were dropped), then the stored history, untouched except for tool
-/// screenshot attachments older than `image_cut_seq` and audio clip attachments older
-/// than `audio_cut_seq` which are replaced with fixed short placeholders.
+/// screenshot attachments older than `cuts.image`, images older than `cuts.no_vision`,
+/// and audio clip attachments older than `cuts.audio`, which are replaced with fixed
+/// short placeholders.
 fn request_messages(
     system_prompt: &str,
     compacted: bool,
     history: &[(i64, Message)],
-    image_cut_seq: i64,
-    audio_cut_seq: i64,
+    cuts: MediaCuts,
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(Message::system(if compacted {
@@ -2344,13 +2378,19 @@ fn request_messages(
         system_prompt.to_string()
     }));
     messages.extend(history.iter().map(|(seq, m)| {
-        if *seq < image_cut_seq && is_tool_screenshot(m) {
+        let mut out = if *seq < cuts.image && is_tool_screenshot(m) {
             Message::user(COMPACTED_SCREENSHOT_TEXT)
-        } else if *seq < audio_cut_seq && !m.audio.is_empty() {
-            compact_audio_message(m)
+        } else if *seq < cuts.no_vision && is_tool_screenshot(m) {
+            Message::user(NO_VISION_SCREENSHOT_TEXT)
+        } else if *seq < cuts.no_vision && !m.images.is_empty() {
+            compact_image_message(m)
         } else {
             m.clone()
+        };
+        if *seq < cuts.audio && !out.audio.is_empty() {
+            out = compact_audio_message(&out);
         }
+        out
     }));
     messages
 }
@@ -2534,44 +2574,45 @@ fn message_bytes(message: &Message) -> usize {
         + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
 }
 
-fn effective_message_bytes(seq: i64, message: &Message, image_cut_seq: i64, audio_cut_seq: i64) -> usize {
-    if seq < image_cut_seq && is_tool_screenshot(message) {
-        32 + COMPACTED_SCREENSHOT_TEXT.len()
-    } else if seq < audio_cut_seq && !message.audio.is_empty() {
-        32 + message.content.len()
-            + 1
-            + COMPACTED_AUDIO_TEXT.len()
-            + message.images.iter().map(estimate_image_bytes).sum::<usize>()
-            + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
-            + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
-    } else {
-        message_bytes(message)
+fn effective_message_bytes(seq: i64, message: &Message, cuts: MediaCuts) -> usize {
+    if seq < cuts.image && is_tool_screenshot(message) {
+        return 32 + COMPACTED_SCREENSHOT_TEXT.len();
     }
+    if seq < cuts.no_vision && is_tool_screenshot(message) {
+        return 32 + NO_VISION_SCREENSHOT_TEXT.len();
+    }
+    let omit_images = seq < cuts.no_vision && !message.images.is_empty();
+    let omit_audio = seq < cuts.audio && !message.audio.is_empty();
+    if !omit_images && !omit_audio {
+        return message_bytes(message);
+    }
+    32 + message.content.len()
+        + if omit_images {
+            1 + COMPACTED_USER_IMAGE_TEXT.len()
+        } else {
+            message.images.iter().map(estimate_image_bytes).sum::<usize>()
+        }
+        + if omit_audio {
+            1 + COMPACTED_AUDIO_TEXT.len()
+        } else {
+            message.audio.iter().map(estimate_audio_bytes).sum::<usize>()
+        }
+        + message.tool_calls.iter().map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len()).sum::<usize>()
+        + message.tool_call_id.as_ref().map_or(0, |id| id.len() + 16)
 }
 
-fn total_effective_bytes(
-    history: &[(i64, Message)],
-    fixed_bytes: usize,
-    image_cut_seq: i64,
-    audio_cut_seq: i64,
-) -> usize {
-    fixed_bytes
-        + history
-            .iter()
-            .map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq, audio_cut_seq))
-            .sum::<usize>()
+fn total_effective_bytes(history: &[(i64, Message)], fixed_bytes: usize, cuts: MediaCuts) -> usize {
+    fixed_bytes + history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, cuts)).sum::<usize>()
 }
 
 fn exceeds_compaction_threshold(
     history: &[(i64, Message)],
     fixed_bytes: usize,
     context_tokens: u32,
-    image_cut_seq: i64,
-    audio_cut_seq: i64,
+    cuts: MediaCuts,
 ) -> bool {
     let context_bytes = context_tokens as f64 * 4.0;
-    (total_effective_bytes(history, fixed_bytes, image_cut_seq, audio_cut_seq) as f64)
-        > context_bytes * COMPACT_ABOVE
+    (total_effective_bytes(history, fixed_bytes, cuts) as f64) > context_bytes * COMPACT_ABOVE
 }
 
 /// Find the sequence number of the newest tool screenshot when at least one earlier
@@ -2623,14 +2664,10 @@ fn choose_turn_cut(
     fixed_bytes: usize,
     context_tokens: u32,
     turn_start_seq: i64,
-    image_cut_seq: i64,
-    audio_cut_seq: i64,
+    cuts: MediaCuts,
 ) -> Option<i64> {
     let context_bytes = context_tokens as f64 * 4.0;
-    let sizes: Vec<usize> = history
-        .iter()
-        .map(|(seq, m)| effective_message_bytes(*seq, m, image_cut_seq, audio_cut_seq))
-        .collect();
+    let sizes: Vec<usize> = history.iter().map(|(seq, m)| effective_message_bytes(*seq, m, cuts)).collect();
     let total: usize = fixed_bytes + sizes.iter().sum::<usize>();
     let target = (context_bytes * COMPACT_TO) as usize;
     if total <= target {
@@ -2656,10 +2693,10 @@ fn choose_turn_cut(
 /// Decide whether to compact whole turns when no image/audio cut is active.
 #[cfg(test)]
 fn choose_cut(history: &[(i64, Message)], fixed_bytes: usize, context_tokens: u32, turn_start_seq: i64) -> Option<i64> {
-    if !exceeds_compaction_threshold(history, fixed_bytes, context_tokens, 0, 0) {
+    if !exceeds_compaction_threshold(history, fixed_bytes, context_tokens, MediaCuts::default()) {
         return None;
     }
-    choose_turn_cut(history, fixed_bytes, context_tokens, turn_start_seq, 0, 0)
+    choose_turn_cut(history, fixed_bytes, context_tokens, turn_start_seq, MediaCuts::default())
 }
 
 /// The cut that leaves only the running turn: the sequence number of its first message,
@@ -2681,14 +2718,35 @@ fn is_cut_off_call(error: &anyhow::Error) -> bool {
 }
 
 /// True when the model endpoint rejected a request because the active model does not accept
-/// image input (HTTP 400 on a multimodal message).
+/// image input (as opposed to a generic HTTP 400 on a vision-capable model).
 fn is_unsupported_image_error(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_lowercase();
-    text.contains("vision-capable model")
-        || text.contains("does not support image")
-        || text.contains("not support image")
-        || text.contains("image input")
-        || text.contains("image_url")
+    let raw = format!("{error:#}");
+    // Strip the generic hint `OpenAiClient` appends to every HTTP 400 when images are
+    // present, so classification inspects only the upstream server's actual detail.
+    let detail = raw
+        .split(". The active model may not support ")
+        .next()
+        .unwrap_or(&raw)
+        .to_lowercase();
+    [
+        "does not support image",
+        "not support image",
+        "images are not supported",
+        "image input is not supported",
+        "image input not supported",
+        "image inputs are not supported",
+        "does not support vision",
+        "vision is not supported",
+        "vision not supported",
+        "does not support multimodal",
+        "multimodal is not enabled",
+        "not compiled for multimodal",
+        "mmproj",
+        "projector can't be loaded",
+        "cannot unmarshal array into go struct field",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
 }
 
 /// True when the history takes more than half the window by the byte estimate. Then a
@@ -2699,10 +2757,9 @@ fn window_is_tight(
     history: &[(i64, Message)],
     fixed_bytes: usize,
     context_tokens: u32,
-    image_cut_seq: i64,
-    audio_cut_seq: i64,
+    cuts: MediaCuts,
 ) -> bool {
-    let total = total_effective_bytes(history, fixed_bytes, image_cut_seq, audio_cut_seq);
+    let total = total_effective_bytes(history, fixed_bytes, cuts);
     total as f64 > context_tokens as f64 * 4.0 * COMPACT_TO
 }
 
@@ -2924,7 +2981,7 @@ mod tests {
         // Once at 5, no earlier unstripped tool screenshot remains.
         assert_eq!(choose_image_cut(&history, 5), None);
 
-        let rendered = request_messages("sys", false, &history, 5, 0);
+        let rendered = request_messages("sys", false, &history, MediaCuts { image: 5, ..MediaCuts::default() });
         // User-attached image at seq 1 is untouched.
         assert_eq!(rendered[1].images.len(), 1);
         assert_eq!(rendered[1].content, "look at my photo");
@@ -2976,7 +3033,7 @@ mod tests {
         assert_eq!(choose_audio_cut(&history, 0, 3, false), Some(3));
         assert_eq!(choose_audio_cut(&history, 3, 3, false), None);
 
-        let rendered = request_messages("sys", false, &history, 0, 3);
+        let rendered = request_messages("sys", false, &history, MediaCuts { audio: 3, ..MediaCuts::default() });
         assert!(rendered[1].audio.is_empty());
         assert!(rendered[1].content.contains("first note"));
         assert!(rendered[1].content.contains(COMPACTED_AUDIO_TEXT));
@@ -2994,7 +3051,7 @@ mod tests {
             (3, Message::user("follow up")),
         ];
         assert_eq!(choose_audio_cut(&huge_history, 0, 3, false), Some(3));
-        assert!(effective_message_bytes(1, &huge_history[0].1, 0, 3) < 256);
+        assert!(effective_message_bytes(1, &huge_history[0].1, MediaCuts { audio: 3, ..MediaCuts::default() }) < 256);
     }
 
     #[test]
@@ -3104,6 +3161,32 @@ mod tests {
                     "Telegram callback_data must stay within 64 bytes"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unsupported_image_error_inspects_upstream_detail_not_client_wrapper() {
+        for real in [
+            "the model endpoint returned HTTP 400: The model 'qwen4-35b-a3b' does not support image input. Retry without images.. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 400: model does not support vision. The active model may not support both image and native `input_audio` input; switch models with `omakai model list`.",
+            "the model endpoint returned HTTP 500: The server was not compiled for multimodal or the model projector can't be loaded",
+            "the model endpoint returned HTTP 500: Multimodal is not enabled",
+            "the model endpoint returned HTTP 500: missing mmproj file",
+            "the model endpoint returned HTTP 400: json: cannot unmarshal array into Go struct field ChatRequest.messages.content of type string. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 422: images are not supported by this model",
+            "the model endpoint returned HTTP 400: this model does not support multimodal inputs",
+        ] {
+            assert!(is_unsupported_image_error(&anyhow!("{real}")), "must classify as unsupported image: {real}");
+        }
+
+        for other_400 in [
+            "the model endpoint returned HTTP 400: max_tokens is too large. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 400: At most 1 image(s) may be provided in one prompt. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 400: Invalid image_url: failed to decode image. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 400: unsupported reasoning_effort value. The active model may not support image input; switch to a vision-capable model with `omakai model list`.",
+            "the model endpoint returned HTTP 400: native audio is not supported. The active model may not support both image and native `input_audio` input; switch models with `omakai model list`.",
+        ] {
+            assert!(!is_unsupported_image_error(&anyhow!("{other_400}")), "must NOT misclassify non-vision 400: {other_400}");
         }
     }
 }

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS sessions(
     tools         TEXT NOT NULL,      -- JSON array of tool specs, as first sent
     cut_seq       INTEGER NOT NULL DEFAULT 0,
     image_cut_seq INTEGER NOT NULL DEFAULT 0,
+    no_vision_cut_seq INTEGER NOT NULL DEFAULT 0,
     tainted       INTEGER NOT NULL DEFAULT 0,
     origin        TEXT NOT NULL DEFAULT 'desktop',  -- desktop, channel:<name> or trigger
     space         TEXT
@@ -117,6 +118,9 @@ pub struct SessionRecord {
     pub cut_seq: i64,
     /// Tool screenshot messages with `seq < image_cut_seq` are sent as short placeholders. 0: none.
     pub image_cut_seq: i64,
+    /// Messages with `seq < no_vision_cut_seq` have their image attachments omitted after a
+    /// non-vision model rejected image input. 0: none.
+    pub no_vision_cut_seq: i64,
     /// True once the session has read untrusted external content (MCP output or metadata).
     pub tainted: bool,
     /// Where the session was started, as [`Origin::label`] wrote it. Never changes.
@@ -242,6 +246,9 @@ impl Store {
         if !columns.iter().any(|col| col == "image_cut_seq") {
             conn.execute("ALTER TABLE sessions ADD COLUMN image_cut_seq INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        if !columns.iter().any(|col| col == "no_vision_cut_seq") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN no_vision_cut_seq INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         if !columns.iter().any(|col| col == "tainted") {
             conn.execute("ALTER TABLE sessions ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0", [])?;
         }
@@ -293,6 +300,7 @@ impl Store {
                     tools: tools.to_vec(),
                     cut_seq: 0,
                     image_cut_seq: 0,
+                    no_vision_cut_seq: 0,
                     tainted: false,
                     origin,
                     created_at: now / 1000,
@@ -308,7 +316,7 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT title, system_prompt, tools, cut_seq, image_cut_seq, created_at, updated_at, tainted, origin, space FROM sessions WHERE id = ?1",
+                "SELECT title, system_prompt, tools, cut_seq, image_cut_seq, no_vision_cut_seq, created_at, updated_at, tainted, origin, space FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -319,14 +327,15 @@ impl Store {
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)? != 0,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)? != 0,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((title, system_prompt, tools, cut_seq, image_cut_seq, created, updated, tainted, origin, space)) = row else {
+        let Some((title, system_prompt, tools, cut_seq, image_cut_seq, no_vision_cut_seq, created, updated, tainted, origin, space)) = row else {
             return Ok(None);
         };
         let tools = serde_json::from_str(&tools).with_context(|| format!("session {id} has unreadable tool specs"))?;
@@ -337,6 +346,7 @@ impl Store {
             tools,
             cut_seq,
             image_cut_seq,
+            no_vision_cut_seq,
             tainted,
             origin,
             created_at: created / 1000,
@@ -620,6 +630,27 @@ impl Store {
     pub fn set_image_cut(&self, session: &str, seq: i64) -> Result<()> {
         let changed = self.conn().execute(
             "UPDATE sessions SET image_cut_seq = MAX(image_cut_seq, ?2) WHERE id = ?1",
+            params![session, seq],
+        )?;
+        if changed == 0 {
+            bail!("session {session} does not exist");
+        }
+        Ok(())
+    }
+
+    /// Read the non-vision image-omission watermark for `session`.
+    pub fn no_vision_cut(&self, session: &str) -> Result<i64> {
+        let seq = self
+            .conn()
+            .query_row("SELECT no_vision_cut_seq FROM sessions WHERE id = ?1", params![session], |r| r.get(0))
+            .optional()?;
+        seq.ok_or_else(|| anyhow!("session {session} does not exist"))
+    }
+
+    /// Move the non-vision image-omission watermark forward. It never moves back.
+    pub fn set_no_vision_cut(&self, session: &str, seq: i64) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE sessions SET no_vision_cut_seq = MAX(no_vision_cut_seq, ?2) WHERE id = ?1",
             params![session, seq],
         )?;
         if changed == 0 {
