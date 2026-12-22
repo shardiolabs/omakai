@@ -25,8 +25,8 @@
 #   5. a window rule and a keybinding in ~/.config/hypr/bindings.lua
 #   6. omakai doctor, then a model: omakai model to pick one where one can be
 #      used, else the offer of omakai model setup, which sets up a local one
-#      (Keystone, formerly CapyCTL, a llama.cpp engine, the model) and asks
-#      before each of its steps
+#      (Keystone, a llama.cpp engine, the model) and asks before each of its
+#      steps
 #
 # Your files are never clobbered. A file this script edits (the menu, the
 # Hyprland bindings, shell.json) only gains a marked block or one entry, and is
@@ -58,6 +58,8 @@ STATE_DIR="$STATE_HOME/omakai/install"
 # Omarchy and Hyprland read these fixed paths, whatever XDG_CONFIG_HOME says.
 PLUGIN_DIR="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 MENU_FILE="$HOME/.config/omarchy/extensions/omarchy-menu.jsonc"
+DESKTOP_FILE="$DATA_HOME/applications/omakai.desktop"
+ICON_FILE="$DATA_HOME/icons/hicolor/scalable/apps/omakai.svg"
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
 HYPR_LUA="$HOME/.config/hypr/bindings.lua"
 HYPR_CONF="$HOME/.config/hypr/bindings.conf"
@@ -70,8 +72,7 @@ RELEASE_SHA256=""
 KEYS="$DEFAULT_KEYS"
 BIND="yes"
 RUN_MODEL="yes"
-WITH_CAPYCTL="no"
-WITH_KEYSTONE_FLAG=""
+WITH_KEYSTONE="no"
 
 ASSETS=""
 MISSING=0
@@ -104,9 +105,8 @@ Desktop:
   --bind <keys>         Keys that open the chat (default: "$DEFAULT_KEYS").
   --no-bind             Do not add a keybinding.
   --with-keystone       When no model can be used yet, run 'omakai model setup' without
-                        offering it first (also accepted as --with-capyctl). It still
-                        asks before each of its steps: installing Keystone (formerly
-                        CapyCTL), building llama.cpp, downloading the model.
+                        offering it first. It still asks before each of its steps:
+                        installing Keystone, building llama.cpp, downloading the model.
   --no-model            Skip choosing or setting up a model at the end.
 USAGE
 }
@@ -308,9 +308,8 @@ parse_args() {
       ;;
     --no-bind) BIND="no" ;;
     --no-model) RUN_MODEL="no" ;;
-    --with-keystone | --with-capyctl)
-      WITH_CAPYCTL="yes"
-      WITH_KEYSTONE_FLAG="$1"
+    --with-keystone)
+      WITH_KEYSTONE="yes"
       ;;
     -h | --help)
       usage
@@ -321,7 +320,7 @@ parse_args() {
     shift
   done
 
-  [[ $RUN_MODEL == "no" && $WITH_CAPYCTL == "yes" ]] && die "--no-model and $WITH_KEYSTONE_FLAG contradict each other; pass one"
+  [[ $RUN_MODEL == "no" && $WITH_KEYSTONE == "yes" ]] && die "--no-model and --with-keystone contradict each other; pass one"
 
   # The keys end up inside a Lua string and a Hyprland config line.
   [[ $KEYS =~ ^[A-Za-z0-9_:\ +]+$ && $KEYS == *+* ]] || die "--bind takes key names joined by +, for example \"SUPER + ALT + O\""
@@ -765,6 +764,67 @@ step_menu() {
   fi
   write_edited "$MENU_FILE" "$next" || true
   did "Omakai added to the Omarchy menu ($MENU_FILE)"
+}
+
+step_desktop_entry() {
+  say "App launcher entry"
+
+  if ! have omarchy; then
+    if checking; then missing "this is not an Omarchy desktop, so there is no app launcher entry to add"; else skipped "this is not an Omarchy desktop (no omarchy command)"; fi
+    return 0
+  fi
+
+  local omakai_cmd omakai_exec entry icon_changed=0 desktop_changed=0
+  omakai_cmd=$(omakai_bin omakai 2>/dev/null) || omakai_cmd="$BIN_DIR/omakai"
+  # Desktop Entry Exec= quoting for paths that may contain spaces or quotes.
+  omakai_exec=$(printf '%s' "$omakai_cmd" | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+  work_dir
+  entry="$WORK_DIR/omakai.desktop"
+  cat >"$entry" <<DESKTOP
+[Desktop Entry]
+Version=1.0
+Name=Omakai
+Comment=Local-first desktop assistant
+Exec=omarchy-launch-or-focus-tui --app-id=org.omakai.chat "$omakai_exec"
+Icon=omakai
+StartupWMClass=org.omakai.chat
+Terminal=false
+Type=Application
+Categories=Utility;
+Keywords=assistant;ai;chat;omakai;
+DESKTOP
+
+  if checking; then
+    if [[ -f $DESKTOP_FILE ]] && cmp -s -- "$entry" "$DESKTOP_FILE"; then
+      ok "the app launcher entry is in $DESKTOP_FILE"
+    else
+      missing "the app launcher entry is missing or outdated in $DESKTOP_FILE"
+    fi
+    if [[ -n $ASSETS ]]; then
+      if [[ -f $ICON_FILE ]] && cmp -s -- "$ASSETS/shell-plugin/logo.svg" "$ICON_FILE"; then
+        ok "the app icon is in $ICON_FILE"
+      else
+        missing "the app icon is missing or outdated in $ICON_FILE"
+      fi
+    elif [[ -f $ICON_FILE ]]; then
+      ok "the app icon is in $ICON_FILE"
+    else
+      missing "the app icon is not in $ICON_FILE"
+    fi
+    return 0
+  fi
+
+  if put_file "$ASSETS/shell-plugin/logo.svg" "$ICON_FILE" 644; then icon_changed=1; fi
+  if put_file "$entry" "$DESKTOP_FILE" 644; then desktop_changed=1; fi
+  if ((icon_changed || desktop_changed)); then
+    if have update-desktop-database; then
+      update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+    fi
+    did "Omakai added to the app launcher ($DESKTOP_FILE)"
+  else
+    ok "the app launcher entry in $DESKTOP_FILE is current"
+  fi
 }
 
 # --- 5. window rule and keybinding ----------------------------------------------------------------
@@ -1233,10 +1293,10 @@ step_first_run() {
     say "Or use a model you already have: omakai model"
     return 0
   fi
-  if [[ $WITH_CAPYCTL == "no" ]]; then
-    say "Omakai can set up a local one: Keystone (formerly CapyCTL), a llama.cpp engine"
-    say "and the model for this machine. It asks before each step, and installs nothing"
-    say "where no model fits."
+  if [[ $WITH_KEYSTONE == "no" ]]; then
+    say "Omakai can set up a local one: Keystone, a llama.cpp engine and the model"
+    say "for this machine. It asks before each step, and installs nothing where no"
+    say "model fits."
     printf 'Set one up now (omakai model setup)? [Y/n] '
     read -r answer </dev/tty || answer="n"
     case "$answer" in
@@ -1285,6 +1345,7 @@ main() {
   step_service
   step_plugin
   step_menu
+  step_desktop_entry
   step_keybinding
   step_agents_panel
   step_first_run

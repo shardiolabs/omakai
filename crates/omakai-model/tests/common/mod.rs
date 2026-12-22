@@ -1,4 +1,4 @@
-//! Test helpers: a scripted HTTP server and a stub `capyctl`.
+//! Test helpers: a scripted HTTP server and a stub `keystone`.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -165,13 +165,13 @@ pub fn tool_call_stream(name: &str, args: &str) -> Vec<String> {
 
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-/// A stub `capyctl` in its own directory. It appends its arguments to `log` and is
+/// A stub `keystone` in its own directory. It appends its arguments to `log` and is
 /// steered by files next to it:
 /// - `list.json`: printed by `list deployments`. A deployment that was stopped is shown
 ///   as `stopped` from then on (for lists written by `set_deployments`), until it is
 ///   started again or the list is replaced.
 /// - `stop-polls-<name>`: after `stop deployment <name>`, that many more `list
-///   deployments` still show it as it was: CapyCTL accepts a stop before the model is gone
+///   deployments` still show it as it was: Keystone accepts a stop before the model is gone
 /// - `unavailable`: every command fails with `management_unavailable`
 /// - `retained-once-<name>`: the next `start deployment <name>` fails with `runtime_retained`
 /// - `start-exit-<name>`: `start deployment <name>` exits with the code in the file
@@ -180,7 +180,7 @@ pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"
 /// - `start-says-<name>`: `start deployment <name>` fails saying what is in the file
 /// - `deploy-says`: `deploy model` fails saying what is in the file
 /// - `engines.json`: printed by `list engines`; without it that command fails, as on a
-///   CapyCTL that cannot list its engines
+///   Keystone that cannot list its engines
 pub struct Stub {
     pub dir: tempfile::TempDir,
 }
@@ -249,14 +249,14 @@ exit 0
 impl Stub {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("capyctl");
+        let path = dir.path().join("keystone");
         omakai_testkit::write_executable(&path, STUB);
         let stub = Self { dir };
-        stub.set_list(&std::fs::read_to_string(format!("{FIXTURES}/capyctl-list-deployments.json")).unwrap());
+        stub.set_list(&std::fs::read_to_string(format!("{FIXTURES}/keystone-list-deployments.json")).unwrap());
         stub
     }
     pub fn binary(&self) -> String {
-        self.dir.path().join("capyctl").to_string_lossy().to_string()
+        self.dir.path().join("keystone").to_string_lossy().to_string()
     }
     pub fn set_list(&self, json: &str) {
         for entry in std::fs::read_dir(self.dir.path()).unwrap().flatten() {
@@ -281,7 +281,7 @@ impl Stub {
     pub fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default().lines().map(str::to_string).collect()
     }
-    /// The log without the `list` calls: what CapyCTL was told to do.
+    /// The log without the `list` calls: what Keystone was told to do.
     pub fn acts(&self) -> Vec<String> {
         self.log().into_iter().filter(|l| !l.starts_with("list ")).collect()
     }

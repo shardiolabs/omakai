@@ -1,5 +1,5 @@
-//! Deferred tools for the local models CapyCTL runs: look at what runs and what fits
-//! (`capyctl__status`), find recipes (`recipe__browse`), add them (`recipe__add`), write
+//! Deferred tools for the local models Keystone runs: look at what runs and what fits
+//! (`keystone__status`), find recipes (`recipe__browse`), add them (`recipe__add`), write
 //! one for a model on Hugging Face (`recipe__hf_files`, `recipe__create`) and switch to a
 //! model after the current answer (`model__use`).
 //!
@@ -14,7 +14,7 @@ use crate::switch::Switches;
 use async_trait::async_trait;
 use omakai_core::{Config, ModelManager, QUESTION_TEXT_CHARS, RiskDecision, Tool, ToolCtx, ToolOutput, ToolSpec, excerpt};
 use omakai_model::browse::{self, Machine};
-use omakai_model::capyctl::Capyctl;
+use omakai_model::keystone::Keystone;
 use omakai_model::create::{self, NewRecipe};
 use omakai_model::recipe::{Dirs, Hardware, Recipe, Weights, discover};
 use omakai_proto::RecipeInfo;
@@ -42,8 +42,8 @@ impl LocalDeps {
         self.hardware.get().copied().unwrap_or_default()
     }
 
-    fn capyctl(&self) -> Capyctl {
-        Capyctl::new(&self.config.capyctl)
+    fn keystone(&self) -> Keystone {
+        Keystone::new(&self.config.keystone)
     }
 
     fn recipes(&self) -> Vec<Recipe> {
@@ -51,14 +51,14 @@ impl LocalDeps {
     }
 
     fn recipe(&self, name: &str) -> Option<Recipe> {
-        let plain = name.strip_prefix("capyctl:").unwrap_or(name);
+        let plain = name.strip_prefix("keystone:").unwrap_or(name);
         self.recipes().into_iter().find(|r| r.name == plain)
     }
 }
 
 pub(crate) fn tools(deps: Arc<LocalDeps>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(CapyctlStatusTool(deps.clone())),
+        Arc::new(KeystoneStatusTool(deps.clone())),
         Arc::new(RecipeBrowseTool(deps.clone())),
         Arc::new(RecipeAddTool(deps.clone())),
         Arc::new(RecipeHfFilesTool(deps.clone())),
@@ -88,10 +88,9 @@ impl ModelUseTool {
         let Some(recipe) = self.0.recipe(name) else {
             return format!("model use {name}: switch to it after this answer");
         };
-        let program = self.0.capyctl().program().name();
         let download = match (&recipe.weights, recipe.downloaded(), recipe.download_mib) {
-            (Weights::Capyctl, _, Some(mib)) => format!("{program} downloads about {} on its first start unless it has it", gb(mib)),
-            (Weights::Capyctl, _, None) => format!("{program} downloads it on its first start unless it has it"),
+            (Weights::Keystone, _, Some(mib)) => format!("Keystone downloads about {} on its first start unless it has it", gb(mib)),
+            (Weights::Keystone, _, None) => "Keystone downloads it on its first start unless it has it".into(),
             (_, true, _) => "already downloaded".to_string(),
             (_, false, Some(mib)) => format!("downloads about {}", gb(mib)),
             (_, false, None) => "downloads its model first".to_string(),
@@ -111,12 +110,12 @@ impl ModelUseTool {
         if let Some(waits) = &row.needs_setup {
             return Some(format!("Not switched: {} {waits}. Tell the user to run `omakai model setup` in a terminal first.", row.name));
         }
-        let recipe = (row.provider == "capyctl").then(|| self.0.recipe(&row.name)).flatten()?;
+        let recipe = (row.provider == "keystone").then(|| self.0.recipe(&row.name)).flatten()?;
         if let Some(command) = recipe.unread_download() {
             return Some(format!("Not switched. {} Tell the user exactly that.", recipe.download_refusal(command)));
         }
         if let Ok(Some(engine)) = recipe.unread_engine() {
-            let deployed = self.0.capyctl().list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+            let deployed = self.0.keystone().list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
             if !deployed {
                 return Some(format!("Not switched. {} Tell the user exactly that.", recipe.engine_refusal(&engine)));
             }
@@ -176,8 +175,8 @@ impl Tool for ModelUseTool {
             Ok(rows) => rows,
             Err(e) => return ToolOutput::error(format!("cannot list models: {e:#}")),
         };
-        let plain = name.strip_prefix("capyctl:").unwrap_or(name);
-        let Some(row) = rows.iter().find(|r| r.name == name || (r.provider == "capyctl" && r.name == plain)) else {
+        let plain = name.strip_prefix("keystone:").unwrap_or(name);
+        let Some(row) = rows.iter().find(|r| r.name == name || (r.provider == "keystone" && r.name == plain)) else {
             let names: Vec<&str> = rows.iter().filter(|r| r.unfit_reason.is_none()).map(|r| r.name.as_str()).collect();
             return ToolOutput::error(format!("There is no model named `{name}`. Models that fit: {}.", if names.is_empty() { "none".into() } else { names.join(", ") }));
         };
@@ -190,9 +189,9 @@ impl Tool for ModelUseTool {
         let replaced = self.0.switches.request(&ctx.session, &row.name);
         tracing::info!(model = %row.name, replaced = ?replaced.map(|p| p.recipe), "switch asked for, to run after the turn");
         let download = match self.0.recipe(&row.name) {
-            Some(recipe) if recipe.weights == Weights::Capyctl => {
+            Some(recipe) if recipe.weights == Weights::Keystone => {
                 let size = recipe.download_mib.map(|m| format!(" (about {})", gb(m))).unwrap_or_default();
-                format!(" {} downloads the model{size} on its first start if it is not there, which can take a long while.", self.0.capyctl().program().name())
+                format!(" Keystone downloads the model{size} on its first start if it is not there, which can take a long while.")
             }
             Some(recipe) if !recipe.downloaded() => recipe.download_mib.map(|m| format!(" The download is about {}.", gb(m))).unwrap_or_default(),
             _ => String::new(),
@@ -211,13 +210,12 @@ impl Tool for ModelUseTool {
 struct RecipeBrowseTool(Arc<LocalDeps>);
 
 async fn machine(deps: &LocalDeps) -> Machine {
-    let capyctl = deps.capyctl();
-    let missing = capyctl.missing().await;
-    let engines = if missing.is_none() { capyctl.engines().await } else { None };
+    let keystone = deps.keystone();
+    let missing = keystone.missing().await;
+    let engines = if missing.is_none() { keystone.engines().await } else { None };
     Machine {
         hardware: deps.hardware(),
-        capyctl: missing,
-        program: capyctl.program(),
+        keystone: missing,
         engines,
         have: deps.recipes().into_iter().map(|r| r.name).collect(),
     }
@@ -525,7 +523,7 @@ impl Tool for RecipeCreateTool {
                     dest.join("deployment.yaml").display(),
                     excerpt(&plan.deployment, QUESTION_TEXT_CHARS)
                 ),
-                format!("it adds a model recipe that {} would download and run", self.0.capyctl().program().name()),
+                "it adds a model recipe that Keystone would download and run",
             ),
         }
     }
@@ -542,27 +540,26 @@ impl Tool for RecipeCreateTool {
             Ok(parts) => parts,
             Err(why) => return ToolOutput::error(format!("Not written: {why}")),
         };
-        let capyctl = self.0.capyctl();
-        let program = capyctl.program().name();
+        let keystone = self.0.keystone();
         // Keystone keeps a deployment by name: one of the same name would be used in its place.
-        if capyctl.list().await.is_ok_and(|known| known.iter().any(|d| d.name == new.name)) {
-            return ToolOutput::error(format!("Not written: {program} already has a deployment named {}. Choose another name.", new.name));
+        if keystone.list().await.is_ok_and(|known| known.iter().any(|d| d.name == new.name)) {
+            return ToolOutput::error(format!("Not written: Keystone already has a deployment named {}. Choose another name.", new.name));
         }
         let recipe = match create::write(&self.0.dirs, &self.0.config.model.recipe_dirs, &new.name, &plan) {
             Ok(recipe) => recipe,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
-        match capyctl.validate(&recipe.deployment_file).await {
+        match keystone.validate(&recipe.deployment_file).await {
             Ok(None) => {}
             Ok(Some(why)) => {
                 let _ = std::fs::remove_dir_all(&recipe.dir);
-                return ToolOutput::error(format!("Not written: {program} refused the deployment:\n{why}"));
+                return ToolOutput::error(format!("Not written: Keystone refused the deployment:\n{why}"));
             }
-            Err(e) => tracing::debug!("could not ask {program} to check {}: {e:#}", recipe.name),
+            Err(e) => tracing::debug!("could not ask Keystone to check {}: {e:#}", recipe.name),
         }
         let offload = plan.cpu_moe_layers.map_or(String::new(), |n| format!(" The experts of {n} layers stay in RAM, so it is slower than a model that fits the GPU."));
         ToolOutput::ok(format!(
-            "Wrote the recipe {name} in {dir}: {gpu} MiB of GPU and {ram} MiB of RAM by Omakai's rule, not measured.{offload} {program} downloads about {size} the first time it starts. To switch to it after this answer, call model__use with name {name}; if it cannot call tools, the current model comes back.",
+            "Wrote the recipe {name} in {dir}: {gpu} MiB of GPU and {ram} MiB of RAM by Omakai's rule, not measured.{offload} Keystone downloads about {size} the first time it starts. To switch to it after this answer, call model__use with name {name}; if it cannot call tools, the current model comes back.",
             name = recipe.name,
             dir = recipe.dir.display(),
             gpu = plan.gpu_mib,
@@ -573,10 +570,10 @@ impl Tool for RecipeCreateTool {
 }
 
 // ---------------------------------------------------------------------------------------
-// capyctl__status
+// keystone__status
 // ---------------------------------------------------------------------------------------
 
-struct CapyctlStatusTool(Arc<LocalDeps>);
+struct KeystoneStatusTool(Arc<LocalDeps>);
 
 /// GPU memory used and total, in MiB, from `nvidia-smi`, when it answers.
 async fn gpu_memory(nvidia_smi: &str) -> Option<(u32, u32)> {
@@ -596,17 +593,17 @@ async fn gpu_memory(nvidia_smi: &str) -> Option<(u32, u32)> {
 }
 
 #[async_trait]
-impl Tool for CapyctlStatusTool {
+impl Tool for KeystoneStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "capyctl__status".into(),
-            description: "Show Keystone (formerly CapyCTL), the program that runs local models: version, whether its server answers, engines, deployments and their states, GPU memory. Read-only.".into(),
+            name: "keystone__status".into(),
+            description: "Show Keystone, the program that runs local models: version, whether its server answers, engines, deployments and their states, GPU memory. Read-only.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         }
     }
 
     fn risk(&self, _args: &Value) -> RiskDecision {
-        RiskDecision::read_only("capyctl status")
+        RiskDecision::read_only("keystone status")
     }
 
     fn returns_untrusted(&self) -> Option<bool> {
@@ -614,27 +611,26 @@ impl Tool for CapyctlStatusTool {
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
-        let capyctl = self.0.capyctl();
-        let program = capyctl.program().name();
+        let keystone = self.0.keystone();
         let mut lines = vec![];
         let gpu = gpu_memory(&self.0.nvidia_smi).await;
         let gpu_line = gpu.map_or("GPU memory: unknown (nvidia-smi did not answer)".to_string(), |(used, total)| format!("GPU memory: {used} MiB used of {total} MiB"));
-        match capyctl.version().await {
+        match keystone.version().await {
             None => {
-                lines.push("Keystone (formerly CapyCTL): not installed (or it does not answer). Tell the user to run `omakai model setup` in a terminal.".into());
+                lines.push("Keystone: not installed (or it does not answer). Tell the user to run `omakai model setup` in a terminal.".into());
                 lines.push(gpu_line);
                 return ToolOutput::ok(lines.join("\n"));
             }
-            Some(version) => lines.push(format!("{program}: {version}")),
+            Some(version) => lines.push(format!("Keystone: {version}")),
         }
-        match capyctl.list().await {
+        match keystone.list().await {
             Err(e) if omakai_model::provider::is_server_down(&e) => {
                 lines.push("Server: not running. Tell the user to run `omakai model setup` in a terminal.".into());
             }
             Err(e) => lines.push(format!("Server: did not answer ({})", e.to_string().lines().next().unwrap_or_default())),
             Ok(deployments) => {
                 lines.push("Server: running".into());
-                match capyctl.engines().await {
+                match keystone.engines().await {
                     Some(engines) if !engines.is_empty() => lines.push(format!("Engines: {}", engines.join(", "))),
                     Some(_) => lines.push("Engines: none registered".into()),
                     None => lines.push("Engines: unknown".into()),

@@ -1,9 +1,9 @@
 # What Omakai's model picker shows for this recipe, and how to fetch its model.
-description = "Optional. Gemma 4 26B-A4B QAT (4-bit) for an 8 GB NVIDIA GPU: about 30 tokens a second, 16 GB RAM. Needs Keystone (formerly CapyCTL, 0.2.3 or later) with a llamacpp engine."
+description = "Optional. Gemma 4 26B-A4B QAT (4-bit) for an 8 GB NVIDIA GPU: about 30 tokens a second, 16 GB RAM. Needs Keystone with a llamacpp engine."
 # Never suggested and never started unasked: its tool calls are not measured yet. Use it with `omakai model use gemma4-26b-8gib`.
 optional = true
 context_tokens = 32768
-# Measured through CapyCTL 0.2.3 under a 7.28 GiB free-VRAM cap (31.1-28.0 tok/s, 6.72 GiB peak VRAM).
+# Measured through Keystone under a 7.28 GiB free-VRAM cap (31.1-28.0 tok/s, 6.72 GiB peak VRAM).
 # tool_call_score is omitted until measured with bench/run.py on Omarchy (see docs/benchmark.md).
 tokens_per_second = 30
 gpu_mib = 6881

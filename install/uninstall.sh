@@ -385,6 +385,9 @@ step_files() {
   done <"$STATE_DIR/created"
 
   say "  done     removed $removed installed files"
+  if ((removed > 0)) && [[ -d $DATA_HOME/applications ]] && have update-desktop-database; then
+    update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+  fi
   if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
   fi
@@ -449,23 +452,13 @@ main() {
     say "The $PACKAGE package is still installed. Remove it with: omarchy pkg drop $PACKAGE"
   fi
   # What 'omakai model setup' installed at the user's yes is not Omakai's alone.
-  # Keystone was called CapyCTL before 0.5.0; a machine may have either.
-  local name
-  for name in keystone capyctl; do
-    if [[ -x $HOME/.local/bin/$name ]] || have "$name"; then
-      say ""
-      if [[ $name == "keystone" ]]; then
-        say "Keystone, its service and the models in ~/models stay: other programs may use them."
-        say "To remove them: systemctl --user disable --now keystone-standalone, then Keystone's"
-        say "installer with --uninstall (https://github.com/shardiolabs/keystone), and delete"
-        say "from ~/models the models you no longer want."
-      else
-        say "CapyCTL, its service and the models in ~/models stay: other programs may use them."
-        say "To remove them: systemctl --user disable --now capyctl-standalone, remove the"
-        say "capyctl binary and its unit, and delete from ~/models the models you no longer want."
-      fi
-    fi
-  done
+  if [[ -x $HOME/.local/bin/keystone ]] || have keystone; then
+    say ""
+    say "Keystone, its service and the models in ~/models stay: other programs may use them."
+    say "To remove them: systemctl --user disable --now keystone-standalone, then Keystone's"
+    say "installer with --uninstall (https://github.com/shardiolabs/keystone), and delete"
+    say "from ~/models the models you no longer want."
+  fi
   say ""
   say "Omakai's desktop integration has been removed."
   if ((ROOT_LEFT)); then

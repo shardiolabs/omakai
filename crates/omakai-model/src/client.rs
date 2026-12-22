@@ -1,6 +1,6 @@
 //! Streaming client for any OpenAI-compatible `/chat/completions` endpoint.
 //!
-//! The request carries only standard OpenAI fields. CapyCTL rejects llama.cpp's own
+//! The request carries only standard OpenAI fields. Keystone rejects llama.cpp's own
 //! (`cache_prompt`, `id_slot`, `slot_id`, `n_probs`) with HTTP 400, and cache hits need
 //! none of them: they only need the prompt prefix to be byte-identical between calls.
 //! So the body is built from structs with a fixed field order and nothing optional that

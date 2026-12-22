@@ -1,6 +1,6 @@
-//! CapyCTL recipes as a model provider: a recipe is a deployment CapyCTL starts and stops.
+//! Keystone recipes as a model provider: a recipe is a deployment Keystone starts and stops.
 
-use crate::capyctl::{Capyctl, Deployment};
+use crate::keystone::{Deployment, Keystone};
 use crate::provider::{FALLBACK_CONTEXT, KeySource, Provider, Serving, Up, is_timed_out, say};
 use crate::recipe::{Dirs, Hardware, Recipe, Weights, discover};
 use anyhow::{Context, Result, anyhow, bail};
@@ -9,20 +9,20 @@ use omakai_core::{Agreement, Config, SwitchProgress};
 use omakai_proto::RecipeInfo;
 use tokio::sync::mpsc;
 
-pub(crate) struct CapyRecipes {
+pub(crate) struct KeystoneRecipes {
     pub config: Config,
     pub dirs: Dirs,
     pub hardware: Hardware,
-    pub capyctl: Capyctl,
+    pub keystone: Keystone,
     /// The custom engine digest each recipe's switch was agreed to with, set by `prepare`
     /// and read by `start`, which registers the engine. `start` reads the manifest again,
     /// so one changed in between is refused there too.
     engines_agreed: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
-impl CapyRecipes {
+impl KeystoneRecipes {
     pub fn new(config: &Config, dirs: Dirs, hardware: Hardware) -> Self {
-        Self { capyctl: Capyctl::new(&config.capyctl), config: config.clone(), dirs, hardware, engines_agreed: Default::default() }
+        Self { keystone: Keystone::new(&config.keystone), config: config.clone(), dirs, hardware, engines_agreed: Default::default() }
     }
 
     fn recipes(&self) -> Vec<Recipe> {
@@ -30,18 +30,18 @@ impl CapyRecipes {
     }
 
     fn recipe(&self, name: &str) -> Result<Recipe> {
-        self.recipes().into_iter().find(|r| r.name == name).ok_or_else(|| anyhow!("There is no CapyCTL recipe named `{name}`."))
+        self.recipes().into_iter().find(|r| r.name == name).ok_or_else(|| anyhow!("There is no Keystone recipe named `{name}`."))
     }
 
     fn reach(&self, recipe: &Recipe, deployments: &[Deployment]) -> Serving {
-        let from_capyctl = deployments.iter().find(|d| d.name == recipe.name).and_then(|d| d.context_tokens);
-        let context_tokens = recipe.context_tokens.or(from_capyctl).unwrap_or_else(|| {
+        let from_keystone = deployments.iter().find(|d| d.name == recipe.name).and_then(|d| d.context_tokens);
+        let context_tokens = recipe.context_tokens.or(from_keystone).unwrap_or_else(|| {
             tracing::warn!("recipe {} states no context size; assuming {FALLBACK_CONTEXT} tokens", recipe.name);
             FALLBACK_CONTEXT
         });
         Serving {
-            base_url: self.config.capyctl.base_url.clone(),
-            key: self.config.capyctl.api_key_file.clone().map_or(KeySource::None, KeySource::File),
+            base_url: self.config.keystone.base_url.clone(),
+            key: self.config.keystone.api_key_file.clone().map_or(KeySource::None, KeySource::File),
             model: recipe.name.clone(),
             context_tokens,
             location: "local".into(),
@@ -49,12 +49,12 @@ impl CapyRecipes {
     }
 
     /// Refuse a switch that would register a custom engine nobody agreed to: one from a
-    /// recipe that did not ship with Omakai, whose deployment CapyCTL does not have yet.
+    /// recipe that did not ship with Omakai, whose deployment Keystone does not have yet.
     /// Settled here, before the running model is stopped.
     async fn agree_engine(&self, recipe: &Recipe, engine_ok: Option<&str>) -> Result<()> {
         let Some(engine) = recipe.unread_engine()? else { return Ok(()) };
-        // A deployment that exists registers nothing. When CapyCTL cannot say, it might.
-        let deployed = self.capyctl.list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+        // A deployment that exists registers nothing. When Keystone cannot say, it might.
+        let deployed = self.keystone.list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
         if deployed {
             return Ok(());
         }
@@ -117,9 +117,9 @@ impl CapyRecipes {
 }
 
 #[async_trait]
-impl Provider for CapyRecipes {
+impl Provider for KeystoneRecipes {
     fn id(&self) -> &'static str {
-        "capyctl"
+        "keystone"
     }
 
     /// Recipes are files on disk, so they are listed whether or not Keystone is there:
@@ -129,12 +129,12 @@ impl Provider for CapyRecipes {
     }
 
     async fn needs_setup(&self) -> Option<String> {
-        self.capyctl.missing().await.map(|m| m.needs().to_string())
+        self.keystone.missing().await.map(|m| m.needs().to_string())
     }
 
     /// Only our recipes: other people's deployments are left alone.
     async fn up(&self) -> Result<Vec<Up>> {
-        let deployments = self.capyctl.list().await?;
+        let deployments = self.keystone.list().await?;
         Ok(self
             .recipes()
             .iter()
@@ -144,7 +144,7 @@ impl Provider for CapyRecipes {
     }
 
     async fn serving(&self, name: &str) -> Result<Serving> {
-        Ok(self.reach(&self.recipe(name)?, &self.capyctl.list().await?))
+        Ok(self.reach(&self.recipe(name)?, &self.keystone.list().await?))
     }
 
     async fn prepare(&self, name: &str, agreed: &Agreement, progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
@@ -154,7 +154,7 @@ impl Provider for CapyRecipes {
         }
         // Before the download: twenty gigabytes fetched for a model nothing can run yet
         // would be the wrong first thing to happen to a new user.
-        if let Some(missing) = self.capyctl.missing().await {
+        if let Some(missing) = self.keystone.missing().await {
             bail!("{name} {}. {}. Then run `omakai model use {name}` again.", missing.needs(), missing.fix());
         }
         self.agree_engine(&recipe, agreed.engine.as_deref()).await?;
@@ -163,27 +163,24 @@ impl Provider for CapyRecipes {
 
     async fn start(&self, name: &str, progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
         let recipe = self.recipe(name)?;
-        let deployments = self.capyctl.list().await?;
+        let deployments = self.keystone.list().await?;
         let engine_ok = self.engines_agreed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
-        if self.capyctl.ensure_deployed(&recipe, &deployments, engine_ok.as_deref()).await? {
-            say(progress, "start", format!("Registered {name} with {}.", self.capyctl.program().name())).await;
+        if self.keystone.ensure_deployed(&recipe, &deployments, engine_ok.as_deref()).await? {
+            say(progress, "start", format!("Registered {name} with Keystone.")).await;
         }
         if !deployments.iter().any(|d| d.name == name && d.is_ready()) {
-            let program = self.capyctl.program();
-            let fetching = if recipe.weights == Weights::Capyctl {
-                format!(" {} downloads the model first if it is not there yet, which can take much longer.", program.name())
+            let fetching = if recipe.weights == Weights::Keystone {
+                " Keystone downloads the model first if it is not there yet, which can take much longer."
             } else {
-                String::new()
+                ""
             };
             say(progress, "start", format!("Starting {name}. Loading a model can take a minute.{fetching}")).await;
-            if let Err(e) = self.capyctl.start(name).await {
+            if let Err(e) = self.keystone.start(name).await {
                 // The first start of such a recipe is a download of many gigabytes, which
                 // the time given to a start is not meant to cover.
-                if recipe.weights == Weights::Capyctl && is_timed_out(&e) {
+                if recipe.weights == Weights::Keystone && is_timed_out(&e) {
                     return Err(e.context(format!(
-                        "{} may still be downloading the model for {name}, as it does the first time. Run `omakai model use {name}` again later; `{} status deployment {name}` shows how far it is",
-                        program.name(),
-                        program.command()
+                        "Keystone may still be downloading the model for {name}, as it does the first time. Run `omakai model use {name}` again later; `keystone status deployment {name}` shows how far it is"
                     )));
                 }
                 return Err(e);
@@ -193,6 +190,6 @@ impl Provider for CapyRecipes {
     }
 
     async fn stop(&self, name: &str) -> Result<()> {
-        self.capyctl.stop(name).await
+        self.keystone.stop(name).await
     }
 }

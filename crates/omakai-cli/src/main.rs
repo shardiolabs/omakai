@@ -242,7 +242,7 @@ enum Cmd {
         #[arg(value_enum, default_value_t = DaemonCmd::Status)]
         action: DaemonCmd,
     },
-    /// Check that the daemon, the model, Keystone (or CapyCTL) and omarchy are there
+    /// Check that the daemon, the model, Keystone and omarchy are there
     Doctor,
 }
 
@@ -266,7 +266,7 @@ pub enum ModelCmd {
     Keep { mode: Option<String> },
     /// Show the recipes a repository offers, without adding any. Those that fit this
     /// machine come first; each says what it still needs (Keystone, an engine, model files)
-    #[command(after_help = "Without SOURCE: https://github.com/shardiolabs/recipes, the public recipes of Keystone's makers (formerly edurdias/capyctl-recipes).\nNothing from the repository is run, and nothing is added: `omakai model add <SOURCE> <NAME>` does that.")]
+    #[command(after_help = "Without SOURCE: https://github.com/shardiolabs/recipes, the public recipes of Keystone's makers.\nNothing from the repository is run, and nothing is added: `omakai model add <SOURCE> <NAME>` does that.")]
     Browse {
         /// A git URL or a directory holding recipes [default: https://github.com/shardiolabs/recipes]
         source: Option<String>,
@@ -309,6 +309,34 @@ pub enum ModelCmd {
         #[arg(long)]
         check: bool,
     },
+    /// Connect to any OpenAI-compatible endpoint: auto-detect /v1 and /models,
+    /// store any API key privately, and switch to it
+    #[command(after_help = "Examples:\n  omakai model connect http://127.0.0.1:8080\n  omakai model connect localhost:11434\n  omakai model connect https://api.openai.com/v1\n  omakai model connect https://openrouter.ai/api/v1 --model anthropic/claude-sonnet-4\n  printf '%s' \"$OPENAI_API_KEY\" | omakai model connect https://api.openai.com/v1 --model gpt-4o --key-stdin")]
+    Connect {
+        /// Server URL, e.g. http://127.0.0.1:8080 or https://api.openai.com/v1
+        url: Option<String>,
+        /// The model id the server knows (auto-discovered from /models if omitted)
+        #[arg(long)]
+        model: Option<String>,
+        /// What to call it in the model list (derived from the model if omitted)
+        #[arg(long)]
+        name: Option<String>,
+        /// Environment variable of the daemon that holds the API key
+        #[arg(long, value_name = "VAR", conflicts_with_all = ["key_file", "key_stdin"])]
+        key_env: Option<String>,
+        /// File that holds the API key (the bare key, or JSON with `api_key`)
+        #[arg(long, value_name = "PATH", conflicts_with = "key_stdin")]
+        key_file: Option<std::path::PathBuf>,
+        /// Read the API key from stdin and store it in a private 0600 file
+        #[arg(long)]
+        key_stdin: bool,
+        /// Context size in tokens (defaults to the server's reported limit, or 32768)
+        #[arg(long, value_name = "N")]
+        context: Option<u32>,
+        /// Save the endpoint without switching to it right away
+        #[arg(long)]
+        no_use: bool,
+    },
     /// Add or remove an OpenAI-compatible endpoint, on this machine or elsewhere
     Endpoint {
         #[command(subcommand)]
@@ -328,14 +356,20 @@ pub enum EndpointCmd {
         #[arg(long)]
         model: String,
         /// Environment variable of the daemon that holds the API key
-        #[arg(long, value_name = "VAR", conflicts_with = "key_file")]
+        #[arg(long, value_name = "VAR", conflicts_with_all = ["key_file", "key_stdin"])]
         key_env: Option<String>,
         /// File that holds the API key (the bare key, or JSON with `api_key`)
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", conflicts_with = "key_stdin")]
         key_file: Option<std::path::PathBuf>,
+        /// Read the API key from stdin and store it in a private 0600 file
+        #[arg(long)]
+        key_stdin: bool,
         /// Context size in tokens (default 32768)
         #[arg(long, value_name = "N")]
         context: Option<u32>,
+        /// Switch to this endpoint right after adding it
+        #[arg(long = "use")]
+        use_now: bool,
     },
     /// Forget an endpoint added with `add`
     Remove { name: String },

@@ -2,6 +2,7 @@
 //! in `app.rs` and `picker.rs`, draw what they hold.
 
 pub mod app;
+pub mod connect;
 mod draw;
 pub mod mcp;
 pub mod picker;
@@ -19,7 +20,8 @@ use omakai_spaces::{ArtifactServer, PanelAction, PanelMode, Spaces, request_laun
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::client::{Client, DaemonError, LOST};
-use app::{App, PanelRequest, VaultAction, VaultEvent};
+use app::{App, ConnectAction, ConnectEvent, PanelRequest, VaultAction, VaultEvent};
+use connect::{ConnectModal, ConnectOutcome};
 use omakai_vault::Vault;
 use picker::{Outcome, Picker};
 
@@ -54,6 +56,8 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
     let mut artifact_servers: HashMap<String, ArtifactServer> = HashMap::new();
     // Local vault operations run directly in the CLI process so secrets never cross the socket.
     let (vault_tx, mut vault_rx) = tokio::sync::mpsc::channel::<VaultEvent>(8);
+    // Endpoint probes also run in the CLI process so API keys never cross the socket.
+    let (connect_tx, mut connect_rx) = tokio::sync::mpsc::channel::<ConnectEvent>(8);
     while !app.quit {
         terminal.draw(|frame| draw::chat(frame, app)).context("Drawing the chat failed")?;
         let requests = tokio::select! {
@@ -72,6 +76,10 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
             },
             Some(output) = outputs.recv() => app.on_command_output(output),
             Some(event) = vault_rx.recv() => app.on_vault_event(event),
+            Some(event) = connect_rx.recv() => {
+                app.on_connect_event(event);
+                vec![]
+            }
             event = keys.next() => match event {
                 Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.on_key(key),
                 Some(Ok(TermEvent::Paste(text))) => {
@@ -122,8 +130,23 @@ async fn chat_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client,
                 let _ = tx.send(run_vault_action(action).await).await;
             });
         }
+        for action in app.connect_actions.drain(..) {
+            let tx = connect_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(run_connect_action(action).await).await;
+            });
+        }
     }
     Ok(())
+}
+
+async fn run_connect_action(action: ConnectAction) -> ConnectEvent {
+    match action {
+        ConnectAction::Probe { seq, url, api_key } => {
+            let result = omakai_model::endpoint_connect::probe_endpoint(&url, api_key.as_ref().map(|k| k.as_str())).await;
+            ConnectEvent::Probed { seq, result }
+        }
+    }
 }
 
 async fn open_tui_artifact(
@@ -293,14 +316,16 @@ async fn run_omakai(argv: Vec<String>) -> String {
     }
 }
 
-/// `omakai model` with no subcommand: pick a recipe in place, switch, report.
-/// Returns the new model, or `None` when the user closed the picker.
+/// `omakai model` with no subcommand: pick a recipe in place (or press `a` to connect an
+/// endpoint), switch, report. Returns the new model, or `None` when the user closed the picker.
 pub async fn pick_model(client: &mut Client, recipes: Vec<RecipeInfo>) -> Result<Option<ActiveModel>> {
     let mut picker = Picker::new(recipes);
-    let height = u16::try_from(picker.recipes.len()).unwrap_or(u16::MAX).saturating_add(2).min(20);
+    let height = u16::try_from(picker.recipes.len()).unwrap_or(u16::MAX).saturating_add(2).clamp(10, 20);
     let options = TerminalOptions { viewport: Viewport::Inline(height) };
     let mut terminal = ratatui::try_init_with_options(options).context("Could not set up the terminal for the picker")?;
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let result = pick_loop(&mut terminal, client, &mut picker).await;
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     // Leave the cursor below the picker so the result prints on its own line.
     let _ = terminal.clear();
     ratatui::restore();
@@ -310,27 +335,135 @@ pub async fn pick_model(client: &mut Client, recipes: Vec<RecipeInfo>) -> Result
 async fn pick_loop(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, picker: &mut Picker) -> Result<Option<ActiveModel>> {
     let mut keys = EventStream::new();
     let mut switch = None;
+    let mut connect: Option<ConnectModal> = None;
+    let mut connect_add: Option<(u64, String, Option<std::path::PathBuf>)> = None;
+    let mut connect_use: Option<(u64, String)> = None;
+    let (connect_tx, mut connect_rx) = tokio::sync::mpsc::channel::<ConnectEvent>(4);
+
     loop {
-        terminal.draw(|frame| draw::picker(frame, frame.area(), picker)).context("Drawing the picker failed")?;
+        terminal
+            .draw(|frame| match &connect {
+                Some(modal) => draw::connect_modal(frame, frame.area(), modal),
+                None => draw::picker(frame, frame.area(), picker),
+            })
+            .context("Drawing the picker failed")?;
         tokio::select! {
+            Some(ConnectEvent::Probed { seq, result }) = connect_rx.recv() => {
+                if let Some(modal) = &mut connect {
+                    modal.on_probed(seq, result);
+                }
+            }
             frame = client.next_frame() => match frame? {
                 None => return Err(DaemonError::new("daemon_down", LOST).into()),
                 Some(Frame::Event { id, event: Event::Progress { stage, message } }) if Some(id) == switch => {
                     picker.on_progress(&stage, &message);
                 }
-                Some(Frame::Result { id, result: Reply::Model { model } }) if Some(id) == switch => return Ok(Some(model)),
+                Some(Frame::Event { id, event: Event::Progress { stage, message } }) if connect_use.as_ref().is_some_and(|(req, _)| *req == id) => {
+                    if let Some(modal) = &mut connect {
+                        modal.on_progress(&stage, &message);
+                    }
+                }
+                Some(Frame::Result { id, result: Reply::Models { models } }) if connect_add.as_ref().is_some_and(|(req, _, _)| *req == id) => {
+                    let (_, name, _) = connect_add.take().unwrap_or_default();
+                    let names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
+                    picker.set_recipes(models);
+                    if let Some(modal) = &mut connect {
+                        modal.existing_names = names;
+                        modal.note_saved_name(name.clone());
+                        modal.on_progress("switch", &format!("Starting {name}…"));
+                        let req = client.send(Call::ModelUse { name: name.clone(), download_ok: None, engine_ok: None }).await?;
+                        connect_use = Some((req, name));
+                    }
+                }
+                Some(Frame::Result { id, result: Reply::Model { model } }) if Some(id) == switch || connect_use.as_ref().is_some_and(|(req, _)| *req == id) => {
+                    return Ok(Some(model));
+                }
                 Some(Frame::Error { id, error }) if Some(id) == switch => {
                     switch = None;
                     picker.on_error(error.message);
                 }
+                Some(Frame::Error { id, error }) if connect_add.as_ref().is_some_and(|(req, _, _)| *req == id) => {
+                    if let Some((_, _, Some(key_path))) = connect_add.take() {
+                        omakai_model::endpoint_connect::remove_managed_key(&omakai_proto::paths::config_dir(), &key_path);
+                    }
+                    if let Some(modal) = &mut connect {
+                        modal.on_connect_error(error.message);
+                    } else {
+                        picker.on_error(error.message);
+                    }
+                }
+                Some(Frame::Error { id, error }) if connect_use.as_ref().is_some_and(|(req, _)| *req == id) => {
+                    let (_, name) = connect_use.take().unwrap_or_default();
+                    let msg = format!("Saved `{name}`, but switching failed: {}", error.message);
+                    if let Some(modal) = &mut connect {
+                        modal.on_connect_error(msg);
+                    } else {
+                        picker.on_error(msg);
+                    }
+                }
                 Some(_) => {}
             },
             event = keys.next() => match event {
-                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => match picker.on_key(key) {
-                    Outcome::Stay => {}
-                    Outcome::Close => return Ok(None),
-                    Outcome::Use(name) => switch = Some(client.send(Call::ModelUse { name, download_ok: None, engine_ok: None }).await?),
-                },
+                Some(Ok(TermEvent::Paste(text))) => {
+                    if let Some(modal) = &mut connect {
+                        modal.on_paste(&text);
+                    }
+                }
+                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if let Some(modal) = &mut connect {
+                        match modal.on_key(key) {
+                            ConnectOutcome::Stay => {}
+                            ConnectOutcome::Close => {
+                                // Keep `connect_add`/`connect_use` tracked so late replies stay handled.
+                                connect = None;
+                            }
+                            ConnectOutcome::Probe { seq, url, api_key } => {
+                                let tx = connect_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = tx.send(run_connect_action(ConnectAction::Probe { seq, url, api_key }).await).await;
+                                });
+                            }
+                            ConnectOutcome::Connect { name, base_url, model, api_key, context_tokens } => {
+                                let cfg_dir = omakai_proto::paths::config_dir();
+                                let mut managed_key = None;
+                                let api_key_file = if let Some(secret) = api_key {
+                                    match omakai_model::endpoint_connect::write_managed_key(&cfg_dir, &name, secret.as_str()) {
+                                        Ok(path) => {
+                                            managed_key = Some(path.clone());
+                                            Some(path.to_string_lossy().to_string())
+                                        }
+                                        Err(e) => {
+                                            modal.on_connect_error(format!("{e:#}"));
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let params = omakai_proto::EndpointParams {
+                                    name: name.clone(),
+                                    base_url,
+                                    model,
+                                    api_key_env: None,
+                                    api_key_file,
+                                    context_tokens,
+                                };
+                                let req = client.send(Call::ModelEndpointAdd(params)).await?;
+                                connect_add = Some((req, name, managed_key));
+                            }
+                        }
+                    } else {
+                        match picker.on_key(key) {
+                            Outcome::Stay => {}
+                            Outcome::Close => return Ok(None),
+                            Outcome::Connect => {
+                                let names: Vec<String> = picker.recipes.iter().map(|r| r.name.clone()).collect();
+                                connect = Some(ConnectModal::new(names, true));
+                            }
+                            Outcome::Use(name) => switch = Some(client.send(Call::ModelUse { name, download_ok: None, engine_ok: None }).await?),
+                        }
+                    }
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e).context("Reading the keyboard failed"),
                 None => return Ok(None),

@@ -57,7 +57,7 @@ impl Fake {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
         // Standard utilities the tests and stub scripts need, without exposing a real
-        // /usr/bin/keystone or /usr/bin/capyctl from the host ahead of <temp>/bin stubs.
+        // /usr/bin/keystone from the host ahead of <temp>/bin stubs.
         let sysbin = dir.path().join("sysbin");
         for tool in [
             "sh", "bash", "sleep", "touch", "cat", "echo", "true", "false", "rm", "cp", "mv", "mkdir", "git", "env",
@@ -181,7 +181,7 @@ fn recipes() -> Vec<RecipeInfo> {
             downloaded: true,
             active: true,
             source: "shipped".into(),
-            provider: "capyctl".into(),
+            provider: "keystone".into(),
             recommended: false,
             optional: false,
             ..Default::default()
@@ -270,12 +270,12 @@ fn a_model_that_could_not_be_loaded_is_shown_with_the_reason_not_as_asleep() {
         let mut s = status(State::ModelDown);
         s.model = None;
         s.asleep = Some("fast".into());
-        s.model_problem = Some("fast could not be loaded: CapyCTL's server role is not running. Start it with `capyctl start server`".into());
+        s.model_problem = Some("fast could not be loaded: Keystone's server role is not running. Start it with `keystone start server`".into());
         vec![ok(r.id, Reply::Status { status: s })]
     });
     for command in ["status", "doctor"] {
         let run = fake.run(&[command]);
-        assert!(run.stdout.contains("not running. fast could not be loaded") && run.stdout.contains("capyctl start server"), "{command}: {}", run.stdout);
+        assert!(run.stdout.contains("not running. fast could not be loaded") && run.stdout.contains("keystone start server"), "{command}: {}", run.stdout);
         assert!(!run.stdout.contains("asleep") && !run.stdout.contains("loads when you ask"), "{command}: {}", run.stdout);
     }
 }
@@ -369,6 +369,86 @@ fn model_endpoint_add_and_remove_send_where_the_key_is_never_the_key() {
 }
 
 #[test]
+fn model_connect_auto_discovers_v1_models_saves_key_and_switches() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        assert!(req.contains("get /v1/models"), "{req}");
+        assert!(req.contains("authorization: bearer sk-pipe-test"), "{req}");
+        let body = r#"{"data":[{"id":"qwen4-remote","context_length":65536}]}"#;
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let fake = Fake::start(|r| match &r.call {
+        Call::ModelList | Call::ModelEndpointAdd(_) => vec![ok(r.id, Reply::Models { models: recipes() })],
+        Call::ModelUse { name, .. } => vec![ok(
+            r.id,
+            Reply::Model { model: ActiveModel { recipe: name.clone(), model: name.clone(), context_tokens: 65536, location: "local".into() } },
+        )],
+        other => panic!("unexpected call: {other:?}"),
+    });
+
+    let raw_url = format!("127.0.0.1:{}", addr.port());
+    let run = fake.run_with_stdin(&["model", "connect", &raw_url, "--key-stdin"], Some("sk-pipe-test\n"));
+    server.join().unwrap();
+    assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, run.stdout);
+    assert!(run.stdout.contains("Connected qwen4-remote"), "{}", run.stdout);
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let Call::ModelEndpointAdd(params) = &calls[1] else { panic!("expected ModelEndpointAdd: {calls:?}") };
+    assert_eq!(params.name, "qwen4-remote");
+    assert_eq!(params.base_url, format!("http://127.0.0.1:{}/v1", addr.port()));
+    assert_eq!(params.model, "qwen4-remote");
+    assert_eq!(params.context_tokens, Some(65536));
+    let key_file = params.api_key_file.as_ref().expect("managed key file");
+    assert_eq!(std::fs::read_to_string(key_file).unwrap().trim(), "sk-pipe-test");
+    assert_eq!(calls[2], Call::ModelUse { name: "qwen4-remote".into(), download_ok: None, engine_ok: None });
+}
+
+#[test]
+fn model_connect_with_unset_key_env_and_explicit_model_proceeds_for_daemon() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf);
+        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let fake = Fake::start(|r| match &r.call {
+        Call::ModelList | Call::ModelEndpointAdd(_) => vec![ok(r.id, Reply::Models { models: recipes() })],
+        Call::ModelUse { name, .. } => vec![ok(
+            r.id,
+            Reply::Model { model: ActiveModel { recipe: name.clone(), model: name.clone(), context_tokens: 32768, location: "local".into() } },
+        )],
+        other => panic!("unexpected call: {other:?}"),
+    });
+
+    let raw_url = format!("127.0.0.1:{}", addr.port());
+    let run = fake.run(&["model", "connect", &raw_url, "--model", "remote-1", "--key-env", "OMAKAI_UNSET_DAEMON_KEY"]);
+    server.join().unwrap();
+    assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, run.stdout);
+    let calls = fake.calls();
+    let Call::ModelEndpointAdd(params) = &calls[1] else { panic!("expected ModelEndpointAdd: {calls:?}") };
+    assert_eq!(params.api_key_env.as_deref(), Some("OMAKAI_UNSET_DAEMON_KEY"));
+    assert_eq!(params.api_key_file, None);
+}
+
+#[test]
 fn model_list_json_is_one_recipe_per_line() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Models { models: recipes() })]);
     let run = fake.run(&["model", "list", "--json"]);
@@ -386,7 +466,7 @@ fn model_list_json_carries_what_needs_setup_and_nothing_else_new() {
     // Every model, one per line, in the daemon's order: no heading, nothing left out.
     assert_eq!(lines::<RecipeInfo>(&run.stdout), new_machine());
     let rows = lines::<serde_json::Value>(&run.stdout);
-    assert_eq!(rows[2]["needs_setup"], "needs Keystone (formerly CapyCTL), which is not installed");
+    assert_eq!(rows[2]["needs_setup"], "needs Keystone, which is not installed");
     assert!(rows[0].get("needs_setup").is_none(), "{}", rows[0]);
     let known = [
         "name", "description", "context_tokens", "tokens_per_second", "tool_call_score", "gpu_mib", "ram_mib", "download_mib", "downloaded", "active",
@@ -400,7 +480,7 @@ fn model_list_json_carries_what_needs_setup_and_nothing_else_new() {
 }
 
 /// What `omakai model list` answers on a machine that just got Omakai: Omarchy's models,
-/// most of which it cannot run, and Omakai's own recipes waiting for CapyCTL.
+/// most of which it cannot run, and Omakai's own recipes waiting for Keystone.
 fn new_machine() -> Vec<RecipeInfo> {
     let omarchy = |name: &str, unfit: Option<&str>| RecipeInfo {
         name: name.into(),
@@ -419,10 +499,10 @@ fn new_machine() -> Vec<RecipeInfo> {
         tokens_per_second: Some(40.0),
         download_mib: Some(20285),
         source: "shipped".into(),
-        provider: "capyctl".into(),
+        provider: "keystone".into(),
         recommended,
         optional: !recommended,
-        needs_setup: Some("needs Keystone (formerly CapyCTL), which is not installed".into()),
+        needs_setup: Some("needs Keystone, which is not installed".into()),
         ..Default::default()
     };
     vec![
@@ -443,7 +523,7 @@ fn model_list_has_headings_and_shows_what_is_in_use_first() {
     assert_eq!(rows.len(), 4, "{}", run.stdout);
     assert_eq!(rows[0].split_whitespace().collect::<Vec<_>>(), ["MODEL", "SOURCE", "CONTEXT", "SPEED", "TOOLS", "SIZE", "STATE", "ABOUT"]);
     // Each heading sits over its column.
-    for (heading, cell) in [("SOURCE", "capyctl"), ("CONTEXT", "32k"), ("SPEED", "45 t/s"), ("TOOLS", "28/30"), ("STATE", "downloaded"), ("ABOUT", "Small and quick")] {
+    for (heading, cell) in [("SOURCE", "keystone"), ("CONTEXT", "32k"), ("SPEED", "45 t/s"), ("TOOLS", "28/30"), ("STATE", "downloaded"), ("ABOUT", "Small and quick")] {
         assert_eq!(rows[0].find(heading), rows[1].find(cell), "{heading}:\n{}", run.stdout);
     }
     assert!(rows[1].starts_with("* fast"), "{}", rows[1]);
@@ -475,7 +555,7 @@ fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run(
     let rows: Vec<&str> = run.stdout.lines().collect();
     let names: Vec<&str> = rows[1..4].iter().map(|r| r.split_whitespace().next().unwrap()).collect();
     assert_eq!(names, ["qwen4-35b-a3b-8gib", "inkling-mini", "gemma4-26b-8gib"], "recommended, ready, then waiting:\n{}", run.stdout);
-    assert!(rows[1].contains("needs setup") && rows[1].contains("recommended for this machine. needs Keystone (formerly CapyCTL), which is not installed. Qwen4"), "{}", rows[1]);
+    assert!(rows[1].contains("needs setup") && rows[1].contains("recommended for this machine. needs Keystone, which is not installed. Qwen4"), "{}", rows[1]);
     assert!(rows[2].contains("downloaded") && !rows[2].contains("needs"), "{}", rows[2]);
     assert_eq!(
         rows[4..],
@@ -497,8 +577,8 @@ fn model_list_on_a_new_machine_puts_what_can_be_used_first_and_says_what_to_run(
 
 #[test]
 fn model_list_with_nothing_to_use_yet_ends_with_what_a_new_user_does() {
-    // Only Omakai's recipes, waiting for CapyCTL.
-    let waiting: Vec<RecipeInfo> = new_machine().into_iter().filter(|r| r.provider == "capyctl").collect();
+    // Only Omakai's recipes, waiting for Keystone.
+    let waiting: Vec<RecipeInfo> = new_machine().into_iter().filter(|r| r.provider == "keystone").collect();
     let fake = Fake::start(move |r| vec![ok(r.id, Reply::Models { models: waiting.clone() })]);
     let run = fake.run(&["model", "list"]);
     let rows: Vec<&str> = run.stdout.lines().collect();
@@ -528,9 +608,9 @@ fn model_list_with_nothing_to_use_yet_ends_with_what_a_new_user_does() {
 }
 
 #[test]
-fn model_use_of_a_recipe_that_needs_capyctl_says_what_to_run() {
+fn model_use_of_a_recipe_that_needs_keystone_says_what_to_run() {
     // The daemon's own words for a recipe whose program is missing: shown as they are.
-    let message = "qwen4-35b-a3b-8gib needs Keystone (formerly CapyCTL), which is not installed. Set it up with: omakai model setup. Then run `omakai model use qwen4-35b-a3b-8gib` again.";
+    let message = "qwen4-35b-a3b-8gib needs Keystone, which is not installed. Set it up with: omakai model setup. Then run `omakai model use qwen4-35b-a3b-8gib` again.";
     let fake = Fake::start(move |r| vec![Frame::Error { id: r.id, error: ErrorBody { code: "internal".into(), message: message.into() } }]);
     let run = fake.run(&["model", "use", "qwen4-35b-a3b-8gib"]);
     assert_eq!(run.code, 1);
@@ -612,10 +692,10 @@ fn recipe_source(fake: &Fake) -> String {
     up.to_string_lossy().to_string()
 }
 
-/// A CapyCTL that runs and has the `llamacpp` engine.
-fn capyctl_with_llamacpp(fake: &Fake) {
+/// A Keystone that runs and has the `llamacpp` engine.
+fn keystone_with_llamacpp(fake: &Fake) {
     fake.stub(
-        "capyctl",
+        "keystone",
         r#"case "$1 $2" in "list deployments") echo '[]';; "list engines") echo '{"engines":[{"profile":"llamacpp","host":"here","custom":false}]}';; esac"#,
     );
 }
@@ -623,7 +703,7 @@ fn capyctl_with_llamacpp(fake: &Fake) {
 #[test]
 fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
     let fake = Fake::down();
-    capyctl_with_llamacpp(&fake);
+    keystone_with_llamacpp(&fake);
     let up = recipe_source(&fake);
 
     let run = fake.run(&["model", "browse", &up]);
@@ -637,8 +717,8 @@ fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
             "  by-hand      llamacpp  -        not stated            can be added  This recipe does not say how to fetch its model (`Some-GGUF` in Keystone's model store, ~/models); see its README or deployment.yaml.",
             "  gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  can be added  Gemma 4 on llama.cpp, 8 GiB. Keystone downloads the model the first time it starts.",
             "  scripted     llamacpp  -        not stated            can be added  Fetched by a script.",
-            "  gemma-fp8    vllm      64k      not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Gemma 4 FP8 on vLLM. Keystone downloads the model the first time it starts.",
-            "  qwen         vllm      -        not stated            needs engine  needs the engine `vllm`, which is not registered with CapyCTL. Keystone downloads the model the first time it starts.",
+            "  gemma-fp8    vllm      64k      not stated            needs engine  needs the engine `vllm`, which is not registered with Keystone. Gemma 4 FP8 on vLLM. Keystone downloads the model the first time it starts.",
+            "  qwen         vllm      -        not stated            needs engine  needs the engine `vllm`, which is not registered with Keystone. Keystone downloads the model the first time it starts.",
             format!("1 more does not fit this machine. See it with: omakai model browse {up} --all").as_str(),
             format!("1 directory could not be read as a recipe. See why with: omakai model browse {up} --all").as_str(),
             format!("Add one with: omakai model add {up} <NAME>").as_str(),
@@ -659,7 +739,7 @@ fn model_browse_lists_what_a_source_offers_and_adds_nothing() {
 #[test]
 fn model_browse_filters_by_engine_and_text_and_prints_json() {
     let fake = Fake::down();
-    capyctl_with_llamacpp(&fake);
+    keystone_with_llamacpp(&fake);
     let up = recipe_source(&fake);
     let names = |run: &Run| -> Vec<String> {
         run.stdout.lines().filter(|l| l.starts_with("  ") && !l.starts_with("  MODEL")).map(|l| l.split_whitespace().next().unwrap().to_string()).collect()
@@ -684,8 +764,8 @@ fn model_browse_filters_by_engine_and_text_and_prints_json() {
     let rows: Vec<serde_json::Value> = run.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(rows.len(), 6);
     let fp8 = rows.iter().find(|r| r["name"] == "gemma-fp8").unwrap();
-    assert_eq!((&fp8["engine"], &fp8["path"], &fp8["weights"], &fp8["in_list"]), (&"vllm".into(), &"vllm/gemma-fp8".into(), &"capyctl".into(), &false.into()));
-    assert_eq!(fp8["needs_setup"], "needs the engine `vllm`, which is not registered with CapyCTL");
+    assert_eq!((&fp8["engine"], &fp8["path"], &fp8["weights"], &fp8["in_list"]), (&"vllm".into(), &"vllm/gemma-fp8".into(), &"keystone".into(), &false.into()));
+    assert_eq!(fp8["needs_setup"], "needs the engine `vllm`, which is not registered with Keystone");
     assert_eq!(rows.iter().find(|r| r["name"] == "clef").unwrap()["unfit_reason"], "answers `decisions` requests, not chat");
     // A row is a RecipeInfo too.
     assert!(run.stdout.lines().all(|l| serde_json::from_str::<RecipeInfo>(l).is_ok()));
@@ -694,10 +774,10 @@ fn model_browse_filters_by_engine_and_text_and_prints_json() {
 }
 
 #[test]
-fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
+fn model_browse_says_what_is_missing_without_keystone_and_what_a_word_is() {
     let fake = Fake::down();
     let up = recipe_source(&fake);
-    // Neither Keystone nor CapyCTL on the PATH or in ~/.local/bin.
+    // No Keystone on the PATH or in ~/.local/bin.
     let run = fake.run(&["model", "browse", &up, "--match", "gemma4"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(run.stdout.contains("gemma4-8gib  llamacpp  32k      512 MB GPU, 1 GB RAM  needs setup  Gemma 4 on llama.cpp, 8 GiB. Keystone downloads"), "{}", run.stdout);
@@ -715,7 +795,7 @@ fn model_browse_says_what_is_missing_without_capyctl_and_what_a_word_is() {
 #[test]
 fn model_add_takes_names_and_says_what_comes_next() {
     let fake = Fake::down();
-    capyctl_with_llamacpp(&fake);
+    keystone_with_llamacpp(&fake);
     let up = recipe_source(&fake);
 
     // Too many to add whole.
@@ -735,12 +815,12 @@ fn model_add_takes_names_and_says_what_comes_next() {
         run.stdout.lines().collect::<Vec<_>>(),
         [
             "Added gemma4-8gib.",
-            "  CapyCTL downloads its model the first time it starts, which can take a long while.",
+            "  Keystone downloads its model the first time it starts, which can take a long while.",
             "  Use it with: omakai model use gemma4-8gib",
             "Added gemma-fp8.",
-            "  Its engine `vllm` is not registered with CapyCTL. Register it first: capyctl engine add <path-to-the-engine> --name vllm",
+            "  Its engine `vllm` is not registered with Keystone. Register it first: keystone engine add <path-to-the-engine> --name vllm",
             "  The recipe's README says which engine and version.",
-            "  CapyCTL downloads its model the first time it starts, which can take a long while.",
+            "  Keystone downloads its model the first time it starts, which can take a long while.",
             "  Use it with: omakai model use gemma-fp8",
             "Added scripted.",
             "  Its model is fetched by `bash download.sh`, a command that did not ship with Omakai: `omakai model use scripted` shows it and asks before running it.",
@@ -803,7 +883,7 @@ fn model_remove_deletes_an_added_recipe_but_not_the_one_in_use() {
     let down = Fake::down();
     let up = recipe_source(&down);
     assert_eq!(down.run(&["model", "add", &up, "scripted", "qwen"]).code, 0);
-    std::fs::write(down.config().join("model.toml"), "provider = \"capyctl\"\nrecipe = \"scripted\"\n").unwrap();
+    std::fs::write(down.config().join("model.toml"), "provider = \"keystone\"\nrecipe = \"scripted\"\n").unwrap();
     assert_eq!(down.run(&["model", "remove", "scripted"]).code, 1);
     assert_eq!(down.run(&["model", "remove", "qwen"]).code, 0);
 }
@@ -840,9 +920,9 @@ fn model_use_refuses_an_unread_download_command_without_a_terminal() {
     );
 }
 
-/// A recipe from elsewhere with a `manifest.yaml` registers an engine, a program CapyCTL
+/// A recipe from elsewhere with a `manifest.yaml` registers an engine, a program Keystone
 /// runs. `model use` shows it and asks, which takes a terminal; without one it refuses
-/// before the daemon is asked. Once CapyCTL has the deployment, nothing is registered.
+/// before the daemon is asked. Once Keystone has the deployment, nothing is registered.
 #[test]
 fn model_use_refuses_an_unread_custom_engine_without_a_terminal() {
     let fake = Fake::start(|r| {
@@ -852,7 +932,7 @@ fn model_use_refuses_an_unread_custom_engine_without_a_terminal() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("deployment.yaml"), "name: custom\nengine: my-engine\nmodel: {hf: org/model@abc}\n").unwrap();
     std::fs::write(dir.join("manifest.yaml"), "kind: custom_engine\nenvironment: /opt/elsewhere/bin\nargs: [--host, \"{host}\"]\n").unwrap();
-    fake.stub("capyctl", r#"case "$1 $2" in "list deployments") echo '[]';; esac"#);
+    fake.stub("keystone", r#"case "$1 $2" in "list deployments") echo '[]';; esac"#);
 
     for answer in [None, Some("y\n")] {
         let run = fake.run_with_stdin(&["model", "use", "custom"], answer);
@@ -862,19 +942,17 @@ fn model_use_refuses_an_unread_custom_engine_without_a_terminal() {
     }
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 
-    fake.stub("capyctl", r#"case "$1 $2" in "list deployments") echo '[{"name":"custom","observed_state":"stopped","ready_instances":0}]';; esac"#);
+    fake.stub("keystone", r#"case "$1 $2" in "list deployments") echo '[{"name":"custom","observed_state":"stopped","ready_instances":0}]';; esac"#);
     assert_eq!(fake.run(&["model", "use", "custom"]).code, 0);
     assert_eq!(fake.calls(), [Call::ModelUse { name: "custom".into(), download_ok: None, engine_ok: None }]);
 }
 
 // ---- model setup ----
 
-/// The stand-in for Keystone, and for CapyCTL under that name: it answers to the name it is
-/// called by. What it has is kept as files under `$HOME/state`.
-const PROGRAM_STUB: &str = r#"name=${0##*/}
-echo "$name $*" >> "$STUB_LOG"
+/// The stand-in for Keystone: what it has is kept as files under `$HOME/state`.
+const PROGRAM_STUB: &str = r#"echo "keystone $*" >> "$STUB_LOG"
 case "$1 $2" in
-"--version ") if [ "$name" = keystone ]; then echo "keystone 0.5.0"; else echo "capyctl 0.3.2"; fi ;;
+"--version ") echo "keystone 0.5.0" ;;
 "engine list") if [ -e "$HOME/state/engine" ]; then echo '[{"name":"llamacpp","engine":"llamacpp"}]'; else echo '[]'; fi ;;
 "engine add") : > "$HOME/state/engine"; echo "Registered llamacpp" ;;
 "list deployments") if [ -e "$HOME/state/server" ]; then echo '[]'; else echo '{"error":{"code":"management_unavailable"}}' >&2; exit 1; fi ;;
@@ -951,7 +1029,7 @@ fn daemon_without_a_model() -> Fake {
     let mut running: Option<ActiveModel> = None;
     Fake::start(move |r| match &r.call {
         Call::ModelList => {
-            let row = RecipeInfo { name: "qwen-8gib".into(), download_mib: Some(20285), source: "shipped".into(), provider: "capyctl".into(), recommended: true, ..Default::default() };
+            let row = RecipeInfo { name: "qwen-8gib".into(), download_mib: Some(20285), source: "shipped".into(), provider: "keystone".into(), recommended: true, ..Default::default() };
             vec![ok(r.id, Reply::Models { models: vec![row] })]
         }
         Call::ModelUse { .. } => {
@@ -977,7 +1055,7 @@ fn model_setup_check_says_what_a_fresh_machine_lacks_and_changes_nothing() {
     assert_eq!(
         rows[1..],
         [
-            "--  keystone  not installed (Keystone, formerly CapyCTL). Install it with: omakai model setup",
+            "--  keystone  not installed. Install it with: omakai model setup",
             "--  engine    not looked at: Keystone comes first",
             "--  service   not looked at: Keystone comes first",
             "--  model     unknown: the Omakai daemon is not running. Start it with: omakai daemon start",
@@ -1030,13 +1108,13 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
         ]
     );
     assert!(!fake.dir.path().join("run/model-setup").exists(), "the downloaded installer is removed");
-    assert!(fake.calls().contains(&Call::ModelUse { name: "capyctl:qwen-8gib".into(), download_ok: None, engine_ok: None }));
+    assert!(fake.calls().contains(&Call::ModelUse { name: "keystone:qwen-8gib".into(), download_ok: None, engine_ok: None }));
 
     // The daemon is told where the key file is; the key is not in the file. It finds
     // Keystone in ~/.local/bin by itself.
     let config = std::fs::read_to_string(fake.config().join("config.toml")).unwrap();
     let expected = format!(
-        "# Keystone (formerly CapyCTL), as `omakai model setup` found it.\n[capyctl]\napi_key_file = \"{0}/.local/state/keystone/identity/credentials\"\n",
+        "# Keystone, as `omakai model setup` found it.\n[keystone]\napi_key_file = \"{0}/.local/state/keystone/identity/credentials\"\n",
         home.display()
     );
     assert_eq!(config, expected);
@@ -1056,41 +1134,39 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
     assert!(check.stdout.ends_with("Nothing is missing.\n") && !check.stdout.contains("--  "), "{}", check.stdout);
 }
 
-/// A machine set up before the rename: CapyCTL on PATH with its engine, unit, running
-/// server and key. Setup finds it all there, names it CapyCTL and installs nothing.
 #[test]
-fn model_setup_leaves_a_working_capyctl_as_it_is() {
+fn model_setup_leaves_a_working_keystone_as_it_is() {
     let fake = daemon_without_a_model();
     setup_machine(&fake);
     let root = fake.dir.path();
-    omakai_testkit::write_executable(&root.join("bin/capyctl"), &format!("#!/bin/sh\n{PROGRAM_STUB}\n"));
-    for mark in ["engine", "server", "unit-capyctl-standalone.service", "active-capyctl-standalone.service"] {
+    omakai_testkit::write_executable(&root.join("bin/keystone"), &format!("#!/bin/sh\n{PROGRAM_STUB}\n"));
+    for mark in ["engine", "server", "unit-keystone-standalone.service", "active-keystone-standalone.service"] {
         std::fs::write(root.join("home/state").join(mark), "").unwrap();
     }
-    let key = root.join("home/.local/state/capyctl/identity/credentials");
+    let key = root.join("home/.local/state/keystone/identity/credentials");
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
     std::fs::write(&key, "api_key: stub\n").unwrap();
     std::fs::create_dir_all(fake.config()).unwrap();
-    std::fs::write(fake.config().join("config.toml"), format!("[capyctl]\napi_key_file = \"{}\"\n", key.display())).unwrap();
+    std::fs::write(fake.config().join("config.toml"), format!("[keystone]\napi_key_file = \"{}\"\n", key.display())).unwrap();
 
     let check = setup(&fake, &["--check"]);
     let rows: Vec<&str> = check.stdout.lines().collect();
     assert_eq!(
         rows[1..5],
         [
-            format!("ok  capyctl   0.3.2 at {}", root.join("bin/capyctl").display()).as_str(),
-            "ok  engine    llamacpp is registered with CapyCTL",
-            "ok  service   CapyCTL's server answers",
-            "ok  settings  config.toml has what the daemon needs to reach CapyCTL",
+            format!("ok  keystone  0.5.0 at {}", root.join("bin/keystone").display()).as_str(),
+            "ok  engine    llamacpp is registered with Keystone",
+            "ok  service   Keystone's server answers",
+            "ok  settings  config.toml has what the daemon needs to reach Keystone",
         ],
         "{}",
         check.stdout
     );
     let run = setup(&fake, &["--yes"]);
     assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("Already there: CapyCTL 0.3.2 at") && run.stdout.contains("CapyCTL's server, which answers"), "{}", run.stdout);
+    assert!(run.stdout.contains("Already there: Keystone 0.5.0 at") && run.stdout.contains("Keystone's server, which answers"), "{}", run.stdout);
     let log = fake.log();
-    assert!(!log.contains("curl") && !log.contains("keystone") && !log.contains("systemctl --user enable") && !log.contains("disable"), "{log}");
+    assert!(!log.contains("curl") && !log.contains("systemctl --user enable") && !log.contains("disable"), "{log}");
 }
 
 #[test]
@@ -1902,58 +1978,50 @@ fn daemon_without_systemctl_says_what_to_do() {
 #[test]
 fn doctor_reports_each_check() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
-    fake.stub("capyctl", "exit 0");
+    fake.stub("keystone", "exit 0");
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let rows: Vec<&str> = run.stdout.lines().collect();
     assert_eq!(rows.len(), 4, "{}", run.stdout);
     assert!(rows[0].starts_with("ok") && rows[0].contains("daemon"), "{}", rows[0]);
     assert!(rows[1].starts_with("ok") && rows[1].contains("fast"), "{}", rows[1]);
-    assert!(rows[2].starts_with("ok") && rows[2].contains("capyctl"), "{}", rows[2]);
+    assert!(rows[2].starts_with("ok") && rows[2].contains("keystone"), "{}", rows[2]);
     // "--" where Omarchy is not installed, "ok" on an Omarchy machine.
     assert!((rows[3].starts_with("--") || rows[3].starts_with("ok")) && rows[3].contains("omarchy"), "{}", rows[3]);
 }
 
 #[test]
-fn doctor_says_what_to_run_when_capyctl_is_not_installed() {
+fn doctor_says_what_to_run_when_keystone_is_not_installed() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]);
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
     assert_eq!(
         row,
-        "--  keystone  Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
+        "--  keystone  Keystone was not found. Omakai's own models need it: run omakai model setup. An endpoint or one of Omarchy's models works without it"
     );
 }
 
 #[test]
-fn doctor_says_when_capyctl_is_installed_and_its_server_is_not_running() {
-    // With the daemon up and with it down: the doctor asks CapyCTL itself.
+fn doctor_says_when_keystone_is_installed_and_its_server_is_not_running() {
+    // With the daemon up and with it down: the doctor asks Keystone itself.
     for fake in [Fake::start(|r| vec![ok(r.id, Reply::Status { status: status(State::Idle) })]), Fake::down()] {
-        fake.stub("capyctl", "echo \"$@\" >> \"$STUB_LOG\"\necho '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
+        fake.stub("keystone", "echo \"$@\" >> \"$STUB_LOG\"\necho '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
         let run = fake.run(&["doctor"]);
-        let row = run.stdout.lines().find(|l| l.contains("capyctl")).unwrap_or_default();
-        assert!(row.starts_with("--  capyctl   ") && row.contains("bin/capyctl is installed, but its server is not running"), "{}", run.stdout);
-        assert!(row.contains("Start it with: omakai model setup") && row.contains("systemctl --user enable --now capyctl-standalone"), "{row}");
+        let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
+        assert!(row.starts_with("--  keystone  ") && row.contains("bin/keystone is installed, but its server is not running"), "{}", run.stdout);
+        assert!(row.contains("Start it with: omakai model setup") && row.contains("systemctl --user enable --now keystone-standalone"), "{row}");
         assert_eq!(fake.log().trim(), "list deployments --json", "it only looked");
     }
-    // A Keystone is named Keystone, with its own unit, and found before a CapyCTL.
-    let fake = Fake::down();
-    fake.stub("capyctl", "exit 0");
-    fake.stub("keystone", "echo '{\"error\":{\"code\":\"management_unavailable\"}}' >&2\nexit 3");
-    let run = fake.run(&["doctor"]);
-    let row = run.stdout.lines().find(|l| l.contains("keystone")).unwrap_or_default();
-    assert!(row.starts_with("--  keystone  ") && row.contains("bin/keystone is installed, but its server is not running"), "{}", run.stdout);
-    assert!(row.contains("systemctl --user enable --now keystone-standalone"), "{row}");
 
-    // A CapyCTL that fails some other way, or hangs, is not said to be down.
+    // A Keystone that fails some other way, or hangs, is not said to be down.
     let fake = Fake::down();
-    fake.stub("capyctl", "echo 'error: something else' >&2\nexit 1");
-    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  capyctl")));
-    fake.stub("capyctl", "exec sleep 30");
+    fake.stub("keystone", "echo 'error: something else' >&2\nexit 1");
+    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  keystone")));
+    fake.stub("keystone", "exec sleep 30");
     let started = std::time::Instant::now();
-    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  capyctl")));
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the doctor waited {:?} for CapyCTL", started.elapsed());
+    assert!(fake.run(&["doctor"]).stdout.lines().any(|l| l.starts_with("ok  keystone")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the doctor waited {:?} for Keystone", started.elapsed());
 }
 
 #[test]
@@ -1964,7 +2032,7 @@ fn doctor_says_when_no_model_can_be_used_yet() {
             _ => vec![ok(r.id, Reply::Status { status: Status { model: None, ..status(State::ModelDown) } })],
         })
     };
-    // Only models that wait for CapyCTL or do not fit: nothing to choose yet.
+    // Only models that wait for Keystone or do not fit: nothing to choose yet.
     let fake = answer(new_machine().into_iter().filter(|r| r.name != "inkling-mini").collect());
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
@@ -1979,7 +2047,7 @@ fn doctor_says_when_no_model_can_be_used_yet() {
 #[test]
 fn doctor_says_how_much_of_the_context_is_left_for_a_conversation() {
     let fake = Fake::start(|r| vec![ok(r.id, Reply::Status { status: Status { fixed_prompt_tokens: Some(4100), ..status(State::Idle) } })]);
-    fake.stub("capyctl", "exit 0");
+    fake.stub("keystone", "exit 0");
     let run = fake.run(&["doctor"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let row = run.stdout.lines().nth(2).unwrap_or_default().to_string();

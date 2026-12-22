@@ -150,9 +150,7 @@ impl Endpoints {
 
     pub fn add(&self, entry: EndpointEntry) -> Result<()> {
         let name = entry.name.as_str();
-        if name.is_empty() || name.starts_with(['.', '-']) || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-            bail!("`{name}` cannot be used as an endpoint name: use letters, digits, `-`, `_` and `.` only (no leading `-` or `.`).");
-        }
+        crate::endpoint_connect::validate_endpoint_name(name)?;
         let parsed = reqwest::Url::parse(&entry.base_url).map_err(|_| {
             anyhow!(
                 "`{}` is not a URL. Give the base URL of an OpenAI-compatible API, for example http://127.0.0.1:8080/v1.",
@@ -174,6 +172,9 @@ impl Endpoints {
         if entry.model.trim().is_empty() {
             bail!("The endpoint needs a model: pass `--model <id>`, the name the server knows the model by.");
         }
+        if entry.model.chars().any(char::is_control) {
+            bail!("The endpoint model id must not contain control characters.");
+        }
         if !entry.api_key_env.is_empty() && entry.api_key_file.is_some() {
             bail!("Give the key as an environment variable (--key-env) or as a file (--key-file), not both.");
         }
@@ -190,15 +191,39 @@ impl Endpoints {
 
     pub fn remove(&self, name: &str) -> Result<()> {
         let mut added = self.added_strict()?;
+        let mut removed_keys = Vec::new();
         let before = added.len();
-        added.retain(|e| e.name != name);
+        added.retain(|e| {
+            if e.name == name {
+                if let Some(key_file) = &e.api_key_file {
+                    removed_keys.push(key_file.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         if added.len() == before {
             if self.known().iter().any(|k| k.entry.name == name) {
                 bail!("The endpoint {name} is defined in config.toml, not added from the command line. Remove it there.");
             }
             bail!("There is no endpoint named `{name}`. `omakai model list` shows them.");
         }
-        self.write(added)
+        let still_used = |key_file: &std::path::Path| {
+            added
+                .iter()
+                .chain(self.config.model.endpoints.iter())
+                .any(|e| e.api_key_file.as_deref() == Some(key_file))
+        };
+        self.write(added.clone())?;
+        if let Some(config_dir) = self.file.parent() {
+            for key_file in removed_keys {
+                if !still_used(&key_file) {
+                    crate::endpoint_connect::remove_managed_key(config_dir, &key_file);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

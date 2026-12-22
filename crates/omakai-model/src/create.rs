@@ -1,4 +1,4 @@
-//! Writing a new recipe for a GGUF model on Hugging Face that CapyCTL fetches itself.
+//! Writing a new recipe for a GGUF model on Hugging Face that Keystone fetches itself.
 //!
 //! The recipe is a llama.cpp deployment shaped like the 8 GB recipes Omakai ships, with
 //! its memory chosen by a plain rule (see [`plan`]) instead of a measurement. It never

@@ -12,7 +12,7 @@ Omakai puts a model you own in charge of everyday desktop work — switching the
 
 ## Why Omakai
 
-- **Runs on your hardware.** Drive a local model through [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's built-in models, or any OpenAI-compatible endpoint — or ask Omakai to find, add, write, or switch to a local model. Nothing leaves your computer unless you point it at a remote model or connect a chat channel.
+- **Runs on your hardware.** Drive a local model through [Keystone](https://github.com/shardiolabs/keystone), Omarchy's built-in models, or any OpenAI-compatible endpoint — or ask Omakai to find, add, write, or switch to a local model. Nothing leaves your computer unless you point it at a remote model or connect a chat channel.
 - **Operates your desktop and browser.** Native `omarchy`, `hyprctl`, and sandboxed `shell` tools cover system tasks. Optional CDP browser navigation handles web pages, snapshots, and form filling, and optional zero-root Wayland computer use (`computer__*`, with AT-SPI2 accessibility grounding) drives native apps at a pointer speed you choose (`instant`, `fast`, or `human`).
 - **Shows what it is doing.** With `[computer] enabled = true`, a click-through overlay marks pointer targets, puts each approval next to the thing it is about, and draws numbered "Show me" rings without touching your mouse or keyboard. `SUPER + SHIFT + ALT + O` toggles a floating capsule for text or local push-to-talk voice (`omakai voice`), and `SUPER + ALT + ESCAPE` stops desktop control at once (`omakai stop`).
 - **Control from your phone — live.** Chat over Telegram or WhatsApp, steer active turns mid-flight, browse Spaces, watch Omakai's browser live over Tailscale HTTPS with inline approvals and one-tap human takeover, or send `/screen` to watch and guide the desktop itself, by voice if you like.
@@ -42,7 +42,7 @@ On an Omarchy desktop, as your user:
 curl -fsSL https://labs.shardio.ai/omakai/install.sh | bash
 ```
 
-The installer downloads the latest release and checks it against its checksum (or builds from source when there is no release for your machine), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget, desktop overlay and menu entries, and adds Hyprland bindings that are skipped when the keys are already taken: `SUPER + ALT + O` for the chat, `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for the emergency stop. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
+The installer downloads the latest release and checks it against its checksum (or builds from source when there is no release for your machine), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget, desktop overlay and menu entries, and adds Hyprland bindings that are skipped when the keys are already taken: `SUPER + ALT + O` for the chat, `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for the emergency stop. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
 
 ```bash
 omakai model setup
@@ -65,7 +65,8 @@ To build from source or inspect every file the installer touches, see [docs/inst
 
 ```text
 omakai status                     check daemon, model, and approval mode
-omakai model                      switch active model
+omakai model                      switch active model (press a to connect an endpoint)
+omakai model connect [url]        connect to any OpenAI-compatible endpoint
 omakai model setup                set up a local model step by step
 omakai model browse               browse downloadable model recipes
 omakai model keep always|smart    keep the model loaded or sleep while idle
@@ -126,7 +127,7 @@ omakai daemon restart
 |---|---|
 | [Install and remove](docs/install.md) | Release install, building from source, keybindings, uninstalling |
 | [Using Omakai](docs/usage.md) | Chat TUI, floating capsule, local voice, approvals, auto mode, bypass, sessions |
-| [Models](docs/models.md) | Keystone (formerly CapyCTL), Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
+| [Models](docs/models.md) | Keystone, Omarchy models, endpoints, sleeping, speed; ask Omakai to find, add, write or switch to a model |
 | [Browser navigation](docs/browser.md) | Headless/managed Chrome, snapshots, site permissions, live takeover |
 | [Computer use](docs/computer-use.md) | Inspect and drive native Wayland/Hyprland applications, "Show me" rings, emergency stop, `/screen` live desktop |
 | [Channels](docs/channels.md) | Telegram bots, WhatsApp Agents, steering, `/mode`, `/spaces`, `/screen`, live browser view |

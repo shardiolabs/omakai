@@ -4,9 +4,9 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `capyctl` | [Keystone](https://github.com/shardiolabs/keystone) (formerly CapyCTL) recipes | Three ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
+| `keystone` | [Keystone](https://github.com/shardiolabs/keystone) recipes | Three ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
-| `endpoint` | Any OpenAI-compatible server | `omakai model endpoint add` |
+| `endpoint` | Any OpenAI-compatible server | `omakai model connect`, `/connect` (or `a` in `/model`), or `omakai model endpoint add` |
 
 ## The list
 
@@ -15,9 +15,9 @@ omakai model list
 ```
 
 ```
-  MODEL               SOURCE   CONTEXT  SPEED   TOOLS    SIZE     STATE        ABOUT
-* inkling-2-mini      omarchy  256k     -       -        -        downloaded   Inkling 2 Mini, an Omarchy local model.
-  qwen4-35b-a3b-8gib  capyctl  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs Keystone (formerly CapyCTL), which is not installed. ...
+  MODEL               SOURCE    CONTEXT  SPEED   TOOLS    SIZE     STATE        ABOUT
+* inkling-2-mini      omarchy   256k     -       -        -        downloaded   Inkling 2 Mini, an Omarchy local model.
+  qwen4-35b-a3b-8gib  keystone  32k      40 t/s  113/140  19.8 GB  needs setup  recommended for this machine. needs Keystone, which is not installed. ...
 10 more do not fit this machine. See them with: omakai model list --all
 To use a model that needs Keystone, run: omakai model setup
 Find more models with: omakai model browse
@@ -46,16 +46,16 @@ Omakai ships three recipes for NVIDIA GPUs and marks the model it suggests for y
 
 The third recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
 
-All three need Keystone, or CapyCTL 0.2.3 or later, with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without either, all three are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
+All three need Keystone with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without Keystone, all three are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
-To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in CapyCTL, download the matching multimodal projector into the model directory and set `mmproj_file` under `engine_config.llamacpp` in your copy of `deployment.yaml`:
+To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in Keystone, download the matching multimodal projector into the model directory and set `mmproj_file` under `engine_config.llamacpp` in your copy of `deployment.yaml`:
 
 - **`qwen4-35b-a3b-8gib`:** `mmproj-F16.gguf` (~858 MiB from `unsloth/Qwen4-35B-A3B-GGUF`)
 - **`gemma4-26b-8gib`:** `gemma-4-26B-it-mmproj.gguf` (~1.11 GiB from `google/gemma-4-26B-A4B-it-qat-q4_0-gguf`)
 
 The shipped 8 GB recipes leave under 600 MiB of free VRAM headroom, so on an 8 GB card also add `--no-mmproj-offload` under `engine_config.extra_args` to keep the vision projector on CPU. Endpoints that accept OpenAI `image_url` content parts work without extra setup.
 
-For native audio input (`--audio`, `/audio`, and channel voice notes without a separate transcription pass), browse CapyCTL's public catalog for Fish Audio Realtime1-Mini Thinker (`omakai model browse --match fish`) or point an endpoint at a remote CapyCTL host; see [Voice and Fish Audio](voice.md).
+For native audio input (`--audio`, `/audio`, and channel voice notes without a separate transcription pass), browse Keystone's public catalog for Fish Audio Realtime1-Mini Thinker (`omakai model browse --match fish`) or point an endpoint at a remote Keystone host; see [Voice and Fish Audio](voice.md).
 
 Which model starts when the daemon does:
 
@@ -78,15 +78,15 @@ It runs in your terminal, as you and never as root. Each step first looks at wha
 | Step | What it does | What it leaves where |
 |---|---|---|
 | Hardware | Reads the GPU and the memory. Where no shipped recipe fits, it installs nothing and names what works instead: one of Omarchy's local models, or an endpoint. | nothing |
-| Keystone | Downloads [Keystone's installer](https://labs.shardio.ai/keystone/install.sh) to a private file, then runs that file. The installer checks the release against its checksums. A CapyCTL 0.2.3 or later that is there is used instead; an older one is offered Keystone. | `~/.local/bin/keystone`, and the user service `keystone-standalone` in `~/.config/systemd/user`, not started |
+| Keystone | Downloads [Keystone's installer](https://labs.shardio.ai/keystone/install.sh) to a private file, then runs that file. The installer checks the release against its checksums. | `~/.local/bin/keystone`, and the user service `keystone-standalone` in `~/.config/systemd/user`, not started |
 | Engine | Registers a `llama-server` with Keystone as the engine `llamacpp`: one on your `PATH`, else one it builds from llama.cpp v1.1.0 with CUDA. The build takes 10 to 30 minutes and about 3 GB, and shows its output as it runs. | `~/.local/share/omakai/llama.cpp/v1.1.0` |
-| Service | Starts Keystone now and at every login (`systemctl --user enable --now keystone-standalone`, or `capyctl-standalone` for CapyCTL) and waits until it answers. A server that already answers is left alone. When CapyCTL's service is running beside a new Keystone, it asks before stopping it: the two use the same ports. | nothing |
-| Settings | Adds what the daemon needs to reach Keystone and is not in your settings: the file with its API key (`~/.local/state/keystone/identity/credentials`, or `~/.local/state/capyctl/...` for CapyCTL), and its path when the daemon would not find it by itself. A value you set yourself is never changed; one that names the other program's key or a binary that is not the one found is pointed out. Then restarts the daemon. | lines under `[capyctl]` in `~/.config/omakai/config.toml` |
+| Service | Starts Keystone now and at every login (`systemctl --user enable --now keystone-standalone`) and waits until it answers. A server that already answers is left alone. | nothing |
+| Settings | Adds what the daemon needs to reach Keystone and is not in your settings: the file with its API key (`~/.local/state/keystone/identity/credentials`), and its path when the daemon would not find it by itself. A value you set yourself is never changed; one that names a binary that is not the one found is pointed out. Then restarts the daemon. | lines under `[keystone]` in `~/.config/omakai/config.toml` |
 | Model | Downloads the model recommended for the machine, about 20 GB, and starts it, as `omakai model use` does. | `~/models` |
 
 The engine comes before the service because Keystone does not start with no engine registered.
 
-The daemon looks for `keystone` first and then `capyctl`, each on your `PATH` and in `~/.local/bin`, unless `binary` under `[capyctl]` names another. The settings keep the name `[capyctl]` so that existing files go on loading.
+The daemon looks for `keystone` on your `PATH` and in `~/.local/bin`, unless `binary` under `[keystone]` names another.
 
 It never installs a system package. When the build lacks `git`, `cmake`, a C++ compiler, `make` or the CUDA toolkit, or the download lacks the Hugging Face command, it names the command that installs it (`sudo pacman -S cuda`, `sudo pacman -S uv`) and stops there.
 
@@ -109,11 +109,11 @@ rm -r ~/.local/share/omakai/llama.cpp               # delete the build
 systemctl --user disable --now keystone-standalone  # stop the service
 ```
 
-On a machine with CapyCTL, the commands are `capyctl` and `capyctl-standalone`. To remove Keystone itself, follow [its install guide](https://github.com/shardiolabs/keystone/blob/main/docs/operations/install.md): its installer takes `--uninstall`. Then delete the lines the setup added under `[capyctl]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`.
+To remove Keystone itself, follow [its install guide](https://github.com/shardiolabs/keystone/blob/main/docs/operations/install.md): its installer takes `--uninstall`. Then delete the lines the setup added under `[keystone]` in `~/.config/omakai/config.toml` and run `omakai daemon restart`.
 
 ## More models
 
-A recipe is a directory with a Keystone `deployment.yaml`: which engine runs the model, how much memory it takes, and where the model comes from. The makers of Keystone keep a public repository of them, <https://github.com/shardiolabs/recipes> (formerly `edurdias/capyctl-recipes`, which still leads there), with recipes for several engines and for cards from 8 GB up. `omakai model browse` shows what is in it:
+A recipe is a directory with a Keystone `deployment.yaml`: which engine runs the model, how much memory it takes, and where the model comes from. The makers of Keystone keep a public repository of them, <https://github.com/shardiolabs/recipes>, with recipes for several engines and for cards from 8 GB up. `omakai model browse` shows what is in it:
 
 ```
 omakai model browse                       # the repository above
@@ -129,7 +129,7 @@ Recipes in https://github.com/shardiolabs/recipes. None is measured by Omakai.
   MODEL                                ENGINE    CONTEXT  MEMORY                 STATE         ABOUT
   gemma4-26b-8gib                      llamacpp  32k      6.5 GB GPU, 16 GB RAM  in your list  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (1×32k C1). Keystone downloads the model the first time it starts.
   gemma4-26b-8gib-8x16k                llamacpp  16k      6.5 GB GPU, 18 GB RAM  can be added  Gemma 4 26B-A4B QAT Q4_0 on llama.cpp, 8 GiB (8×16k C8). Keystone downloads the model the first time it starts.
-  gemma4-26b-a4b-capyctl-nvfp4-sglang  sglang    128k     not stated             needs engine  needs the engine `sglang`, which is not registered with Keystone. ...
+  gemma4-26b-a4b-nvfp4-sglang          sglang    128k     not stated             needs engine  needs the engine `sglang`, which is not registered with Keystone. ...
   ...
 5 more do not fit this machine. See them with: omakai model browse --match gemma4-26b --all
 Add one with: omakai model add https://github.com/shardiolabs/recipes <NAME>
@@ -137,11 +137,11 @@ Add one with: omakai model add https://github.com/shardiolabs/recipes <NAME>
 
 The columns are the name to add it by, the engine that runs it, the context size, the memory the recipe states, the state, and a description: the recipe's own, else the title of its README. The states: `can be added`, `in your list` (a recipe of that name is there already), `needs engine`, `needs setup` (no Keystone) and, with `--all`, `does not fit`.
 
-Browsing adds nothing and runs nothing from the repository. A git URL is fetched into `~/.cache/omakai`, text files only, and brought up to date each time you look; without a network the copy from last time is shown. The order is that of `omakai model list`: recipes this machine can run first, then those that lack something, and those that do not fit counted in one line (`--all` lists them with the reason). `--json` prints one object per line: the fields of `omakai model list --json`, plus `engine`, `path`, `weights` (`capyctl` for Keystone, `command`, `by_hand` or `unknown`: who fetches the model) and `in_list`.
+Browsing adds nothing and runs nothing from the repository. A git URL is fetched into `~/.cache/omakai`, text files only, and brought up to date each time you look; without a network the copy from last time is shown. The order is that of `omakai model list`: recipes this machine can run first, then those that lack something, and those that do not fit counted in one line (`--all` lists them with the reason). `--json` prints one object per line: the fields of `omakai model list --json`, plus `engine`, `path`, `weights` (`keystone`, `command`, `by_hand` or `unknown`: who fetches the model) and `in_list`.
 
 What a recipe needs before it runs:
 
-- **Keystone.** Without it (or CapyCTL) every recipe says `needs setup`; `omakai model setup` installs it.
+- **Keystone.** Without it every recipe says `needs setup`; `omakai model setup` installs it.
 - **Its engine.** A recipe names an engine (`llamacpp`, `vllm`, `sglang`, ...) that must be registered with Keystone. `needs engine` means it is not; the recipe's README says which version to install, and `keystone engine add <path> --name <engine>` registers it. `omakai model setup` registers `llamacpp` only.
 - **Memory.** The GPU and RAM the recipe states. Many recipes state none (`not stated`): Omakai cannot tell whether they fit, and does not rule them out.
 - **The model files.** Most recipes name the model on Hugging Face, and Keystone downloads it the first time the model starts; a large one takes longer than a start waits, and then `omakai model use` says to run it again when the download is done. Some expect the files to be in Keystone's model store (`~/models`) already and do not say how to fetch them in a way Omakai can follow: the listing says so, and the recipe's README or the comments in its `deployment.yaml` have the command. Decision models (`api: decisions`) are listed as not fitting: they do not chat.
@@ -215,7 +215,7 @@ A switch stops the running local model, waits until its memory is really free, s
 
 ## Ask Omakai to do it
 
-You can also ask in plain words: "which models fit this machine?", "find me a smaller model for my 8 GB GPU", "add gemma4-26b-8gib-8x16k", "make a recipe for unsloth/Qwen3-8B-GGUF", "switch to qwen4-35b-a3b-8gib". The `local-models` skill teaches the model to use its built-in tools for this: `model__list` and `capyctl__status` to look, `recipe__browse` to search the recipe repository, `recipe__add` to add recipes by name, `recipe__hf_files` and `recipe__create` to write a recipe, and `model__use` to switch.
+You can also ask in plain words: "which models fit this machine?", "find me a smaller model for my 8 GB GPU", "add gemma4-26b-8gib-8x16k", "make a recipe for unsloth/Qwen3-8B-GGUF", "switch to qwen4-35b-a3b-8gib". The `local-models` skill teaches the model to use its built-in tools for this: `model__list` and `keystone__status` to look, `recipe__browse` to search the recipe repository, `recipe__add` to add recipes by name, `recipe__hf_files` and `recipe__create` to write a recipe, and `model__use` to switch.
 
 - **Looking asks nothing.** What comes from a repository or from Hugging Face is treated as text written by someone else.
 - **Adding, writing and switching ask you,** like any change. `auto` mode never answers for you here, and none of them runs in a trigger or a read-only channel. The question names the recipe, where it comes from, how much it downloads, and whether Omakai measured it.
@@ -225,13 +225,26 @@ You can also ask in plain words: "which models fit this machine?", "find me a sm
 
 ## Endpoints
 
+Connect to any OpenAI-compatible server (Keystone, Ollama, LM Studio, vLLM, llama.cpp, OpenRouter, OpenAI, Gemini, and others) in one step:
+
 ```
-omakai model endpoint add desk http://127.0.0.1:8080/v1 --model qwen
+omakai model connect                              # interactive: asks for URL, optional key, picks a model, switches
+omakai model connect http://127.0.0.1:8080        # auto-detects /v1 and /models, switches immediately
+omakai model connect https://api.openai.com/v1    # prompts masked for API key and saves it to a private 0600 file
+printf '%s' "$API_KEY" | omakai model connect https://api.example.com/v1 --model big-1 --key-stdin
+```
+
+Inside the chat or `omakai model`, press `a` in `/model` (or type `/connect [url]`) to open the same flow in a masked dialog: paste a URL and optional API key, filter the server's `/models` list (or press `Tab` to type a model ID manually), and switch right away.
+
+You can also manage endpoints explicitly without probing:
+
+```
+omakai model endpoint add desk http://127.0.0.1:8080/v1 --model qwen --use
 omakai model endpoint add big https://api.example.com/v1 --model big-1 --key-env BIG_API_KEY --context 128000
 omakai model endpoint remove big
 ```
 
-Omakai never stores a key: an endpoint names an environment variable (`--key-env`) or a file (`--key-file`) that holds it. An endpoint is checked before the local model is stopped, so a dead endpoint costs nothing.
+Keys are never written into `endpoints.toml` or `config.toml` and never sent over the daemon socket. An endpoint uses an environment variable (`--key-env`), a key file you point to (`--key-file`), or a private `0600` file under `~/.config/omakai/endpoint-keys/` created by `omakai model connect`, `--key-stdin`, or `/connect` (removed automatically when you remove that endpoint). An endpoint is checked before the local model is stopped, so a dead endpoint costs nothing.
 
 Omakai does not start an endpoint's server, so it asks whether it is there: when the daemon starts, and every 20 seconds after. While the server does not answer, the status says no model is running instead of ready, and a local model that is up is used in its place. When the server is back, Omakai takes it up again by itself.
 

@@ -17,7 +17,8 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 | `/image <file> [question]` | send a local PNG, JPEG, WebP or GIF image to a vision-capable model (you can also drop or paste a local image file path directly) |
 | `/audio <file> [question]` | send a local WAV, OGG/Opus, MP3, M4A, FLAC or WebM audio clip to a native-audio model (such as Fish Audio Realtime1-Mini Thinker) |
 | `/speak <text>` | synthesize speech through `[voice.tts]` (such as Fish Audio S2-Pro) |
-| `/model` | pick another model (`/model use <name>`, `/model stop`; `/model setup` lists what a local model still needs) |
+| `/model` | pick another model, or press `a` to connect an endpoint (`/model use <name>`, `/model connect [url]`, `/model stop`; `/model setup` lists what a local model still needs) |
+| `/connect [url]` | connect to any OpenAI-compatible endpoint (auto-detects `/v1` and `/models`, masks the API key, switches right away) |
 | `/new` or `/clear` | start a new session |
 | `/sessions` | open an earlier session (chat only; `/sessions --all` also lists the ones channels and triggers started) |
 | `/audit` | recent tool approval decisions (`/audit [session] [--limit N]`) |
@@ -47,9 +48,9 @@ With no list open, `â†‘` brings back what you sent before, newest first, and `â†
 
 ## Built-in management tools
 
-When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `recipe__*`, `capyctl__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
+When you ask Omakai about itself in plain language (status, models, MCP connectors, skills, triggers, channels, or remembered sites), it can use built-in tools (`omakai__*`, `model__*`, `recipe__*`, `keystone__*`, `mcp__*`, `skill__*`, `trigger__*`, `channel__*`, `site__*`) that it reaches through `find_tools` and `call_tool`.
 
-- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `capyctl__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
+- **Looking** runs without asking: `omakai__status`, `omakai__sessions`, `model__list`, `keystone__status`, `recipe__browse`, `recipe__hf_files`, `mcp__list`, `mcp__catalog`, `channel__list`, `site__list`, `skill__list`, `skill__show`, `trigger__list`, `trigger__show`, `trigger__log`.
 - **Changing** asks first: `model__keep`, `model__use` (the switch runs after the answer; see [Models](models.md#ask-omakai-to-do-it)), `recipe__add`, `recipe__create`, `site__remove`, `skill__reload`, and turning a skill, a trigger or an MCP server on or off.
 - **Asked every time, even with bypass on:** `trigger__add`, `trigger__run`, `skill__write` (a new skill or a replacement), removing a skill, a trigger or an MCP server, and `channel__send_image` and `channel__send_file`.
 

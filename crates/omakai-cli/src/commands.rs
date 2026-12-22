@@ -12,7 +12,7 @@ use omakai_proto::{
 };
 use omakai_core::{Agreement, Config};
 use omakai_model::browse::{self, Machine};
-use omakai_model::capyctl::Capyctl;
+use omakai_model::keystone::Keystone;
 use omakai_model::recipe::{CustomEngine, Dirs, Recipe, discover};
 use serde::Serialize;
 
@@ -146,7 +146,7 @@ async fn model_browse(source: Option<String>, engine: Option<String>, text: Opti
     }
     notes.extend(checkout.note);
     if found.offers.is_empty() {
-        say(&format!("No recipe found in {source}: a recipe is a directory with a Keystone (or CapyCTL) deployment.yaml, at most three directories down."));
+        say(&format!("No recipe found in {source}: a recipe is a directory with a Keystone deployment.yaml, at most three directories down."));
         notes.iter().for_each(|n| say(n));
         return Ok(());
     }
@@ -194,7 +194,7 @@ async fn model_remove(name: String) -> Result<()> {
     };
     let in_use = running.unwrap_or_else(|| omakai_model::preferred_recipe(&config, &dirs));
     let dir = browse::remove(&dirs, &config, &name, in_use.as_deref())?;
-    say(&format!("Removed {} ({}). Model files it downloaded are left where they are.", name.strip_prefix("capyctl:").unwrap_or(&name), dir.display()));
+    say(&format!("Removed {} ({}). Model files it downloaded are left where they are.", name.strip_prefix("keystone:").unwrap_or(&name), dir.display()));
     Ok(())
 }
 
@@ -244,17 +244,17 @@ fn ask_yes(question: &str, refusal: String) -> Result<()> {
 
 /// What the person agrees to for `name`, when its recipe did not ship with Omakai and
 /// brings a download command for a model that is not there yet, or a custom engine for a
-/// deployment CapyCTL does not have yet. Asked here because only a terminal can show it
+/// deployment Keystone does not have yet. Asked here because only a terminal can show it
 /// and take the answer; anywhere else the switch is refused, and the daemon refuses it
 /// too if it is sent without the agreement.
 async fn agree_to_recipe(name: &str) -> Result<Agreement> {
     let (config, dirs) = (Config::load().unwrap_or_default(), Dirs::from_env());
-    let plain = name.strip_prefix("capyctl:").unwrap_or(name);
+    let plain = name.strip_prefix("keystone:").unwrap_or(name);
     let Some(recipe) = discover(&dirs, &config.model.recipe_dirs).into_iter().find(|r| r.name == plain) else { return Ok(Agreement::default()) };
     let mut agreed = Agreement::default();
     // A manifest that cannot be read is the daemon's to report, when the engine is needed.
     if let Ok(Some(engine)) = recipe.unread_engine() {
-        let deployed = Capyctl::new(&config.capyctl).list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
+        let deployed = Keystone::new(&config.keystone).list().await.is_ok_and(|known| known.iter().any(|d| d.name == recipe.name));
         if !deployed {
             ask_yes(&engine_question(&recipe, &engine), recipe.engine_refusal(&engine))?;
             agreed.engine = Some(engine.digest);
@@ -328,28 +328,356 @@ pub async fn model(action: Option<ModelCmd>) -> Result<i32> {
             say(render::keep(status.keep));
         }
         Some(files @ (ModelCmd::Browse { .. } | ModelCmd::Add { .. } | ModelCmd::Remove { .. })) => model_files(files).await?,
-        Some(ModelCmd::Endpoint { action }) => {
-            let (call, done) = match action {
-                EndpointCmd::Add { name, base_url, model, key_env, key_file, context } => {
-                    // The daemon reads the key file, so it needs the whole path.
-                    let api_key_file = key_file.map(|p| std::path::absolute(&p).unwrap_or(p).to_string_lossy().to_string());
-                    let done = format!("Added {name}. Switch to it with: omakai model use {name}");
-                    let params = EndpointParams { name, base_url, model, api_key_env: key_env, api_key_file, context_tokens: context };
-                    (Call::ModelEndpointAdd(params), done)
-                }
-                EndpointCmd::Remove { name } => {
-                    let done = format!("Removed {name}.");
-                    (Call::ModelEndpointRemove { name }, done)
-                }
-            };
-            let reply = client.call(call).await?;
-            let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
-            say(&done);
+        Some(ModelCmd::Connect { url, model, name, key_env, key_file, key_stdin, context, no_use }) => {
+            model_connect(&mut client, url, model, name, key_env, key_file, key_stdin, context, !no_use).await?;
         }
+        Some(ModelCmd::Endpoint { action }) => match action {
+            EndpointCmd::Add { name, base_url, model, key_env, key_file, key_stdin, context, use_now } => {
+                let mut managed_key: Option<std::path::PathBuf> = None;
+                let api_key_file = if key_stdin {
+                    let secret = read_key_stdin()?;
+                    let path = omakai_model::endpoint_connect::write_managed_key(&paths::config_dir(), &name, &secret)?;
+                    managed_key = Some(path.clone());
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    // The daemon reads the key file, so it needs the whole path.
+                    key_file.map(|p| std::path::absolute(&p).unwrap_or(p).to_string_lossy().to_string())
+                };
+                let params = EndpointParams { name: name.clone(), base_url, model, api_key_env: key_env, api_key_file, context_tokens: context };
+                let reply = match client.call(Call::ModelEndpointAdd(params)).await {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        if let Some(key_path) = &managed_key {
+                            omakai_model::endpoint_connect::remove_managed_key(&paths::config_dir(), key_path);
+                        }
+                        return Err(e);
+                    }
+                };
+                let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
+                if use_now {
+                    switch_to_added_endpoint(&mut client, &name).await?;
+                } else {
+                    say(&format!("Added {name}. Switch to it with: omakai model use {name}"));
+                }
+            }
+            EndpointCmd::Remove { name } => {
+                let reply = client.call(Call::ModelEndpointRemove { name: name.clone() }).await?;
+                let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
+                say(&format!("Removed {name}."));
+            }
+        },
         // Handled before the daemon was reached.
         Some(ModelCmd::Setup { .. }) => {}
     }
     Ok(0)
+}
+
+fn read_line_prompt(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let n = std::io::stdin().lock().read_line(&mut line).context("could not read input")?;
+    if n == 0 {
+        anyhow::bail!("Cancelled.");
+    }
+    Ok(line.trim().to_string())
+}
+
+fn read_key_stdin() -> Result<String> {
+    let key = ask_key("API key (not shown): ")?;
+    if key.is_empty() {
+        return Err(Usage("API key cannot be empty when `--key-stdin` is used.".into()).into());
+    }
+    Ok(key)
+}
+
+async fn switch_to_added_endpoint(client: &mut Client, name: &str) -> Result<()> {
+    let reply = client
+        .call_with(Call::ModelUse { name: name.to_string(), download_ok: None, engine_ok: None }, |event| {
+            if let Event::Progress { stage, message } = event {
+                note(&format!("{stage}: {message}"));
+            }
+        })
+        .await;
+    match reply {
+        Ok(Reply::Model { model }) => {
+            say(&format!("Connected {name}. Now using {}.", render::model(&model)));
+            Ok(())
+        }
+        Ok(other) => Err(unexpected(&other)),
+        Err(e) => anyhow::bail!(
+            "Saved endpoint `{name}`, but switching to it failed: {e:#}\nTry again with `omakai model use {name}` or remove it with `omakai model endpoint remove {name}`."
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn model_connect(
+    client: &mut Client,
+    url: Option<String>,
+    model: Option<String>,
+    name: Option<String>,
+    key_env: Option<String>,
+    key_file: Option<std::path::PathBuf>,
+    key_stdin: bool,
+    context: Option<u32>,
+    use_now: bool,
+) -> Result<()> {
+    use omakai_model::endpoint_connect::{
+        ProbeErrorKind, ProbeOutcome, candidate_base_urls, is_cleartext_remote, normalize_base_url, probe_endpoint,
+        remove_managed_key, sanitize_display, suggest_name, validate_endpoint_name, write_managed_key,
+    };
+
+    // Validate explicit flags before prompting or making network requests.
+    if let Some(n) = &name {
+        validate_endpoint_name(n)?;
+    }
+    if let Some(m) = &model {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            return Err(Usage("The model id cannot be empty.".into()).into());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(Usage("The model id must not contain control characters.".into()).into());
+        }
+    }
+
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    let raw_url = match url {
+        Some(u) => u,
+        None if interactive => {
+            let typed = read_line_prompt("Endpoint URL (e.g. http://127.0.0.1:8080 or https://api.openai.com/v1): ")?;
+            if typed.is_empty() {
+                return Err(Usage("Give an endpoint URL, for example: omakai model connect http://127.0.0.1:8080".into()).into());
+            }
+            typed
+        }
+        None => return Err(Usage("Give an endpoint URL, for example: omakai model connect http://127.0.0.1:8080".into()).into()),
+    };
+    let normalized = normalize_base_url(&raw_url)?;
+
+    let mut api_key_file: Option<String> = None;
+    let mut inline_key: Option<String> = None;
+    let mut probe_key: Option<String> = None;
+
+    if let Some(path) = &key_file {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        probe_key = Some(omakai_model::provider::read_key_file(&abs)?);
+        api_key_file = Some(abs.to_string_lossy().to_string());
+    } else if let Some(var) = &key_env {
+        probe_key = std::env::var(var).ok().filter(|v| !v.is_empty());
+    } else if key_stdin {
+        let secret = read_key_stdin()?;
+        probe_key = Some(secret.clone());
+        inline_key = Some(secret);
+    } else if interactive {
+        let secret = ask_key("API key (leave empty if none, not shown): ")?;
+        if !secret.is_empty() {
+            probe_key = Some(secret.clone());
+            inline_key = Some(secret);
+        }
+    }
+
+    if probe_key.is_some() && is_cleartext_remote(&normalized) {
+        note("Warning: sending API key over unencrypted http:// to a non-loopback host.");
+    }
+
+    note(&format!("Checking {normalized}..."));
+    let outcome = match probe_endpoint(&normalized, probe_key.as_deref()).await {
+        Ok(outcome) => outcome,
+        Err(e) if e.kind == ProbeErrorKind::Unauthorized && key_env.is_some() && probe_key.is_none() => {
+            let var = key_env.as_deref().unwrap_or_default();
+            if model.is_some() {
+                let preferred = candidate_base_urls(&normalized).into_iter().next().unwrap_or_else(|| normalized.clone());
+                note(&format!(
+                    "Note: `{var}` is not set in this shell, so /models could not be probed; continuing because omakaid reads `{var}` from its own environment."
+                ));
+                ProbeOutcome { base_url: preferred, models: vec![], note: None }
+            } else {
+                anyhow::bail!(
+                    "Cannot probe {normalized}/models because `{var}` is not set in this shell. Export `{var}` here to discover models, or pass `--model <id>`."
+                );
+            }
+        }
+        Err(e)
+            if interactive
+                && e.kind == ProbeErrorKind::Unauthorized
+                && key_env.is_none()
+                && key_file.is_none()
+                && probe_key.is_none() =>
+        {
+            note(&e.message);
+            let secret = ask_key("API key (not shown): ")?;
+            if secret.is_empty() {
+                return Err(e.into());
+            }
+            if is_cleartext_remote(&normalized) {
+                note("Warning: sending API key over unencrypted http:// to a non-loopback host.");
+            }
+            probe_key = Some(secret.clone());
+            inline_key = Some(secret);
+            probe_endpoint(&normalized, probe_key.as_deref()).await?
+        }
+        Err(e) if !interactive && e.kind == ProbeErrorKind::Unauthorized && probe_key.is_none() => {
+            anyhow::bail!(
+                "{} Pass --key-file <path>, --key-env <VAR>, or pipe the key with --key-stdin (or run `omakai model connect` in a terminal).",
+                e.message
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    if let Some(msg) = &outcome.note {
+        note(&sanitize_display(msg));
+    }
+
+    let (chosen_model, discovered_context): (String, Option<u32>) = match model {
+        Some(m) => {
+            let trimmed = m.trim().to_string();
+            let ctx = outcome.models.iter().find(|d| d.id == trimmed).and_then(|d| d.context_tokens);
+            (trimmed, ctx)
+        }
+        None if outcome.models.len() == 1 => {
+            let only = &outcome.models[0];
+            note(&format!("Found model: {}", sanitize_display(&only.id)));
+            (only.id.clone(), only.context_tokens)
+        }
+        None if !outcome.models.is_empty() => {
+            if !interactive {
+                let sample: Vec<String> = outcome.models.iter().take(10).map(|m| sanitize_display(&m.id)).collect();
+                let more = if outcome.models.len() > sample.len() {
+                    format!(" (and {} more)", outcome.models.len() - sample.len())
+                } else {
+                    String::new()
+                };
+                anyhow::bail!(
+                    "Found {} models at {}: {}{more}.\nPass --model <id>, for example: omakai model connect {} --model {}",
+                    outcome.models.len(),
+                    outcome.base_url,
+                    sample.join(", "),
+                    outcome.base_url,
+                    sanitize_display(&outcome.models[0].id)
+                );
+            }
+            let picked = prompt_pick_model(&outcome.models)?;
+            (picked.id, picked.context_tokens)
+        }
+        None => {
+            if !interactive {
+                anyhow::bail!("Could not discover models from {}. Pass --model <id>.", outcome.base_url);
+            }
+            let typed = read_line_prompt("Model ID: ")?;
+            if typed.is_empty() {
+                return Err(Usage("A model ID is required.".into()).into());
+            }
+            if typed.chars().any(char::is_control) {
+                return Err(Usage("The model id must not contain control characters.".into()).into());
+            }
+            (typed, None)
+        }
+    };
+
+    let existing_names: Vec<String> = match client.call(Call::ModelList).await? {
+        Reply::Models { models } => models.into_iter().map(|m| m.name).collect(),
+        other => return Err(unexpected(&other)),
+    };
+
+    let endpoint_name = match name {
+        Some(n) => {
+            if existing_names.iter().any(|existing| existing == &n) {
+                anyhow::bail!(
+                    "A model or endpoint named `{n}` already exists. Pick another `--name`, or remove an existing endpoint with `omakai model endpoint remove {n}`."
+                );
+            }
+            n
+        }
+        None => suggest_name(&outcome.base_url, &chosen_model, &existing_names),
+    };
+
+    let mut managed_key: Option<std::path::PathBuf> = None;
+    if let Some(secret) = inline_key {
+        let path = write_managed_key(&paths::config_dir(), &endpoint_name, &secret)?;
+        managed_key = Some(path.clone());
+        api_key_file = Some(path.to_string_lossy().to_string());
+    }
+
+    let params = EndpointParams {
+        name: endpoint_name.clone(),
+        base_url: outcome.base_url.clone(),
+        model: chosen_model.clone(),
+        api_key_env: key_env,
+        api_key_file,
+        context_tokens: context.or(discovered_context),
+    };
+
+    let reply = match client.call(Call::ModelEndpointAdd(params)).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            if let Some(key_path) = &managed_key {
+                remove_managed_key(&paths::config_dir(), key_path);
+            }
+            return Err(e);
+        }
+    };
+    let Reply::Models { .. } = reply else { return Err(unexpected(&reply)) };
+
+    if use_now {
+        switch_to_added_endpoint(client, &endpoint_name).await?;
+    } else {
+        say(&format!("Added {endpoint_name} ({chosen_model} at {}). Switch to it with: omakai model use {endpoint_name}", outcome.base_url));
+    }
+    Ok(())
+}
+
+fn prompt_pick_model(models: &[omakai_model::endpoint_connect::DiscoveredModel]) -> Result<omakai_model::endpoint_connect::DiscoveredModel> {
+    const PAGE: usize = 20;
+    let mut filter = String::new();
+    loop {
+        let needle = filter.to_ascii_lowercase();
+        let shown: Vec<&omakai_model::endpoint_connect::DiscoveredModel> = models
+            .iter()
+            .filter(|m| needle.is_empty() || m.id.to_ascii_lowercase().contains(&needle))
+            .collect();
+        if shown.is_empty() {
+            note(&format!("No discovered models match `{filter}`. Press Enter to clear the filter, or type a model ID."));
+        } else {
+            for (i, m) in shown.iter().take(PAGE).enumerate() {
+                let ctx = m.context_tokens.map(|c| format!(" ({}k)", c / 1000)).unwrap_or_default();
+                eprintln!("  {:>2}. {}{ctx}", i + 1, omakai_model::endpoint_connect::sanitize_display(&m.id));
+            }
+            if shown.len() > PAGE {
+                note(&format!("Showing {PAGE} of {} models. Type a filter word to narrow down.", shown.len()));
+            }
+        }
+        let prompt = if shown.is_empty() {
+            "Filter or model ID (empty clears filter): "
+        } else {
+            "Choose a model [1] (number, filter word, or model ID): "
+        };
+        let answer = read_line_prompt(prompt)?;
+        if answer.is_empty() {
+            if let Some(first) = shown.first() {
+                return Ok((*first).clone());
+            }
+            filter.clear();
+            continue;
+        }
+        if let Ok(idx) = answer.parse::<usize>()
+            && idx >= 1
+            && idx <= shown.len().min(PAGE)
+        {
+            return Ok(shown[idx - 1].clone());
+        }
+        if let Some(exact) = models.iter().find(|m| m.id == answer) {
+            return Ok(exact.clone());
+        }
+        if shown.is_empty() {
+            return Ok(omakai_model::endpoint_connect::DiscoveredModel { id: answer, context_tokens: None });
+        }
+        filter = answer;
+    }
 }
 
 fn say_servers(reply: Reply, json: bool) -> Result<()> {
@@ -1756,14 +2084,14 @@ pub fn daemon(action: DaemonCmd) -> Result<i32> {
 }
 
 /// How long the doctor waits for Keystone to say whether its server is up.
-const CAPYCTL_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
+const KEYSTONE_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether the Keystone (or CapyCTL) at `path` has its server running. The doctor asks the
-/// program itself, not the daemon, so the answer is there when the daemon is down too. Only
-/// the program saying so counts as down: one that is slow or answers something else is not accused.
-async fn capyctl_server_is_down(path: &std::path::Path) -> bool {
+/// Whether the Keystone at `path` has its server running. The doctor asks the program
+/// itself, not the daemon, so the answer is there when the daemon is down too. Only the
+/// program saying so counts as down: one that is slow or answers something else is not accused.
+async fn keystone_server_is_down(path: &std::path::Path) -> bool {
     let asked = tokio::process::Command::new(path).args(["list", "deployments", "--json"]).stdin(Stdio::null()).kill_on_drop(true).output();
-    match tokio::time::timeout(CAPYCTL_ANSWER, asked).await {
+    match tokio::time::timeout(KEYSTONE_ANSWER, asked).await {
         Ok(Ok(out)) if !out.status.success() => [&out.stdout, &out.stderr].iter().any(|text| String::from_utf8_lossy(text).contains("management_unavailable")),
         _ => false,
     }
@@ -1829,30 +2157,28 @@ pub async fn doctor() -> Result<i32> {
         let (ok, text) = render::context_room(m.context_tokens, fixed);
         row(ok, "context", &text);
     }
-    // Found as the daemon finds it: Keystone, else CapyCTL, on PATH or in ~/.local/bin, or
-    // where the settings say. The row is named after the one found.
-    let binary = Config::load().unwrap_or_default().capyctl.binary;
-    match omakai_model::capyctl::locate(&binary, &omakai_proto::paths::home_dir()) {
+    // Found as the daemon finds it: on PATH or in ~/.local/bin, or where the settings say.
+    let binary = Config::load().unwrap_or_default().keystone.binary;
+    match omakai_model::keystone::locate(&binary, &omakai_proto::paths::home_dir()) {
         None => row(
             false,
             "keystone",
             &format!(
-                "Keystone (formerly CapyCTL) was not found. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it",
+                "Keystone was not found. Omakai's own models need it: run {}. An endpoint or one of Omarchy's models works without it",
                 render::MODEL_SETUP
             ),
         ),
         Some(path) => {
-            let program = omakai_model::capyctl::Program::of(&path);
-            if capyctl_server_is_down(&path).await {
+            if keystone_server_is_down(&path).await {
                 let text = format!(
                     "{} is installed, but its server is not running. Start it with: {} (or, if you set it up by hand: systemctl --user enable --now {})",
                     path.display(),
                     render::MODEL_SETUP,
-                    program.unit()
+                    omakai_model::keystone::UNIT
                 );
-                row(false, program.command(), &text);
+                row(false, "keystone", &text);
             } else {
-                row(true, program.command(), &path.display().to_string());
+                row(true, "keystone", &path.display().to_string());
             }
         }
     }

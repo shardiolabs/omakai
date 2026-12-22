@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub agent: AgentConfig,
     pub model: ModelConfig,
-    pub capyctl: CapyctlConfig,
+    pub keystone: KeystoneConfig,
     pub omarchy_models: OmarchyModelsConfig,
     pub cloud: CloudConfig,
     pub approvals: ApprovalConfig,
@@ -80,7 +80,7 @@ impl Default for AgentConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
-    /// Kept so older config files load. It no longer selects one backend: CapyCTL recipes,
+    /// Kept so older config files load. It no longer selects one backend: Keystone recipes,
     /// Omarchy's local models and every endpoint are all listed, and `omakai model use`
     /// switches between them. `endpoint` or `cloud` here only makes the old
     /// `[model.endpoint]` or `[cloud]` entry the model in use until another one is chosen.
@@ -113,7 +113,7 @@ pub struct ModelConfig {
 
 impl Default for ModelConfig {
     fn default() -> Self {
-        Self { provider: "capyctl".into(), default_recipe: None, autostart: true, endpoint: EndpointConfig::default(), endpoints: vec![],
+        Self { provider: "keystone".into(), default_recipe: None, autostart: true, endpoint: EndpointConfig::default(), endpoints: vec![],
             recipe_dirs: vec![],
             keep: "smart".into(),
             sleep_after_secs: 900,
@@ -163,7 +163,7 @@ impl Default for EndpointEntry {
 }
 
 /// Omarchy's own local models (`omarchy models`, newer Omarchy). Listed next to the
-/// CapyCTL recipes when the command exists; a machine without it lists none.
+/// Keystone recipes when the command exists; a machine without it lists none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OmarchyModelsConfig {
@@ -183,24 +183,23 @@ impl Default for OmarchyModelsConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CapyctlConfig {
-    /// The program that runs model servers: Keystone, formerly CapyCTL. A path is used as it
-    /// is; a bare name is looked for on `PATH` and in `~/.local/bin`, and `keystone` or
-    /// `capyctl` also finds the other one when it is not there.
+pub struct KeystoneConfig {
+    /// The program that runs model servers. A path is used as it is; a bare name is looked
+    /// for on `PATH` and in `~/.local/bin`.
     pub binary: String,
-    /// The CapyCTL server role document, passed as `--config`. `None`: let CapyCTL find the running role.
+    /// The Keystone server role document, passed as `--config`. `None`: let Keystone find the running role.
     pub server_config: Option<PathBuf>,
-    /// OpenAI-compatible inference endpoint of the CapyCTL server.
+    /// OpenAI-compatible inference endpoint of the Keystone server.
     pub base_url: String,
     /// File holding the inference API key: either the bare key or JSON with an `api_key` field.
     pub api_key_file: Option<PathBuf>,
     /// Seconds to wait for a deployment to become ready.
     pub start_timeout_secs: u64,
-    /// Seconds to wait, after CapyCTL accepts a stop, for the deployment to be seen stopped.
+    /// Seconds to wait, after Keystone accepts a stop, for the deployment to be seen stopped.
     pub stop_timeout_secs: u64,
 }
 
-impl Default for CapyctlConfig {
+impl Default for KeystoneConfig {
     fn default() -> Self {
         Self {
             binary: "keystone".into(),
@@ -243,7 +242,7 @@ pub struct ApprovalConfig {
     pub channel_timeout_secs: u64,
     /// Also raise a desktop notification with Allow/Deny actions.
     pub notify: bool,
-    /// Approval mode: `ask` (default), `auto` (decision model via CapyCTL), or `bypass`.
+    /// Approval mode: `ask` (default), `auto` (decision model via Keystone), or `bypass`.
     /// `omakai mode <ask|auto|bypass>` changes it without editing this file.
     pub mode: omakai_proto::ApprovalMode,
     /// Ask for approval on state-changing tools after a session reads untrusted MCP tool
@@ -266,16 +265,16 @@ impl Default for ApprovalConfig {
     }
 }
 
-/// Decision model configuration for `auto` approval mode (CapyCTL `POST /v1/systemone`,
+/// Decision model configuration for `auto` approval mode (Keystone `POST /v1/systemone`,
 /// e.g. `clef-flash-q4km-8gib`). Always fails closed to asking the user on error or low confidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecisionModelConfig {
-    /// CapyCTL deployment name to query at `POST /v1/systemone`.
+    /// Keystone deployment name to query at `POST /v1/systemone`.
     pub model: String,
-    /// Optional inference base URL override. Empty uses `[capyctl] base_url`.
+    /// Optional inference base URL override. Empty uses `[keystone] base_url`.
     pub base_url: String,
-    /// Optional API key file override. Empty uses `[capyctl] api_key_file`.
+    /// Optional API key file override. Empty uses `[keystone] api_key_file`.
     pub api_key_file: Option<PathBuf>,
     /// Minimum calibrated `allow` probability required to execute without asking (0.0..=1.0).
     pub min_allow_probability: f64,
@@ -672,7 +671,17 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("invalid config {}", path.display())),
+            Ok(text) => toml::from_str(&text).with_context(|| {
+                let hint = if toml::from_str::<Self>(&text)
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("unknown field"))
+                {
+                    " (if you upgraded from an older release, rename any old model-runner table to `[keystone]` and run `omakai daemon restart`)"
+                } else {
+                    ""
+                };
+                format!("invalid config {}{hint}", path.display())
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -688,7 +697,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = Config::load_from(&dir.path().join("nope.toml")).unwrap();
         assert_eq!(c, Config::default());
-        assert_eq!(c.model.provider, "capyctl");
+        assert_eq!(c.model.provider, "keystone");
         assert!(!c.cloud.enabled);
         assert!(c.spaces.artifact_server);
         assert!(!c.spaces.remote_view, "artifacts are not served to channels unless asked for");
@@ -962,5 +971,21 @@ model = "c"
         assert!(c.sandbox.write_guard);
         assert!(!c.sandbox.shell);
         assert_eq!(c.sandbox.rw_paths, [PathBuf::from("/var/tmp")]);
+    }
+
+    #[test]
+    fn keystone_section_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+
+        std::fs::write(&p, "[keystone]\nbase_url = \"http://127.0.0.1:9000/v1\"\nstart_timeout_secs = 420\n").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.keystone.base_url, "http://127.0.0.1:9000/v1");
+        assert_eq!(c.keystone.start_timeout_secs, 420);
+
+        // Unknown top-level table gives an actionable hint naming `[keystone]`.
+        std::fs::write(&p, "[legacy_runner]\nbase_url = \"http://127.0.0.1:9000/v1\"\n").unwrap();
+        let err = Config::load_from(&p).unwrap_err().to_string();
+        assert!(err.contains("[keystone]") && err.contains("omakai daemon restart"), "{err}");
     }
 }

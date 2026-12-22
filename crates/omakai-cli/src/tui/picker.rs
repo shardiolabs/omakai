@@ -1,5 +1,6 @@
-//! The recipe picker's state: a list in the order `model list` prints it, a selection that
-//! skips recipes that do not fit, and the progress of a switch. Drawing lives in `draw.rs`.
+//! The recipe picker's state: a list in the order `model list` prints it, navigation over
+//! every row (while blocking selection of recipes that do not fit), and switch progress.
+//! Drawing lives in `draw.rs`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::RecipeInfo;
@@ -10,6 +11,8 @@ pub enum Outcome {
     Stay,
     /// Switch to this recipe.
     Use(String),
+    /// Open the Connect Endpoint modal.
+    Connect,
     Close,
 }
 
@@ -38,7 +41,7 @@ impl Picker {
         self.recipes = crate::render::recipe_order(&recipes);
         let fits = |r: &RecipeInfo| r.unfit_reason.is_none();
         self.selected = wanted
-            .and_then(|name| self.recipes.iter().position(|r| r.name == name && fits(r)))
+            .and_then(|name| self.recipes.iter().position(|r| r.name == name))
             .or_else(|| self.recipes.iter().position(|r| r.active && fits(r)))
             .or_else(|| self.recipes.iter().position(fits))
             .unwrap_or(0);
@@ -50,14 +53,10 @@ impl Picker {
 
     fn step(&mut self, forward: bool) {
         let n = self.recipes.len();
-        let mut i = self.selected;
-        for _ in 0..n {
-            i = if forward { (i + 1) % n } else { (i + n - 1) % n };
-            if self.recipes[i].unfit_reason.is_none() {
-                self.selected = i;
-                return;
-            }
+        if n == 0 {
+            return;
         }
+        self.selected = if forward { (self.selected + 1) % n } else { (self.selected + n - 1) % n };
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
@@ -69,6 +68,7 @@ impl Picker {
             _ if self.switching.is_some() => {}
             KeyCode::Up | KeyCode::Char('k') => self.step(false),
             KeyCode::Down | KeyCode::Char('j') => self.step(true),
+            KeyCode::Char('a') => return Outcome::Connect,
             KeyCode::Enter if self.can_choose() => {
                 let name = self.recipes[self.selected].name.clone();
                 self.switching = Some(name.clone());
@@ -103,9 +103,12 @@ impl Picker {
             return error.clone();
         }
         if self.recipes.is_empty() {
-            return "No models found. Add a recipe with: omakai model add <dir-or-url>, or an endpoint with: omakai model endpoint add".into();
+            return "No models · a connect endpoint · Esc close · or run: omakai model setup / add".into();
         }
-        "↑↓ move · Enter use · Esc close".into()
+        if let Some(reason) = self.recipes.get(self.selected).and_then(|r| r.unfit_reason.as_deref()) {
+            return format!("↑↓ move · a connect endpoint · Esc close · Does not fit: {reason}");
+        }
+        "↑↓ move · Enter use · a connect endpoint · Esc close".into()
     }
 }
 
@@ -132,11 +135,11 @@ mod tests {
 
     #[test]
     fn the_list_is_in_the_order_model_list_prints_with_what_does_not_fit_last() {
-        let waiting = RecipeInfo { needs_setup: Some("needs CapyCTL, which is not installed".into()), recommended: true, ..recipe("w", false, false) };
+        let waiting = RecipeInfo { needs_setup: Some("needs Keystone, which is not installed".into()), recommended: true, ..recipe("w", false, false) };
         let ready = RecipeInfo { downloaded: true, ..recipe("r", false, false) };
         let p = Picker::new(vec![recipe("big", false, true), recipe("a", false, false), ready, waiting]);
         assert_eq!(p.recipes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["w", "r", "a", "big"]);
-        // A model that waits for CapyCTL can be chosen: the daemon answers with what to run.
+        // A model that waits for Keystone can be chosen: the daemon answers with what to run.
         assert_eq!(selected(&p), "w");
         assert!(p.can_choose());
     }
@@ -149,15 +152,20 @@ mod tests {
     }
 
     #[test]
-    fn moving_skips_recipes_that_do_not_fit_and_wraps() {
+    fn moving_navigates_every_row_including_unfit_ones_and_wraps() {
         let mut p = picker();
         p.on_key(key(KeyCode::Up));
-        assert_eq!(selected(&p), "d", "wrapped, and skipped `big`");
+        assert_eq!(selected(&p), "big", "wrapped onto unfit row so user can inspect it");
+        assert!(!p.can_choose());
+        assert_eq!(p.on_key(key(KeyCode::Enter)), Outcome::Stay, "unfit row cannot be chosen");
+        assert!(p.footer().contains("Does not fit: too big"), "{}", p.footer());
+        assert_eq!(p.on_key(key(KeyCode::Char('a'))), Outcome::Connect);
         p.on_key(key(KeyCode::Up));
-        assert_eq!(selected(&p), "a");
+        assert_eq!(selected(&p), "d");
+        assert!(p.can_choose());
         p.on_key(key(KeyCode::Down));
         p.on_key(key(KeyCode::Down));
-        assert_eq!(selected(&p), "c", "skipped `big` on the way round");
+        assert_eq!(selected(&p), "c", "wrapped back around to active row");
     }
 
     #[test]
@@ -173,14 +181,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unfit_only_list_cannot_be_chosen() {
-        let mut p = Picker::new(vec![recipe("big", false, true)]);
+    fn an_unfit_only_list_can_be_navigated_but_not_chosen() {
+        let mut p = Picker::new(vec![recipe("big-a", false, true), recipe("big-b", false, true)]);
+        assert_eq!(selected(&p), "big-a");
         assert_eq!(p.on_key(key(KeyCode::Enter)), Outcome::Stay);
         assert_eq!(p.on_key(key(KeyCode::Down)), Outcome::Stay);
+        assert_eq!(selected(&p), "big-b");
+        assert_eq!(p.on_key(key(KeyCode::Enter)), Outcome::Stay);
+        assert!(p.footer().contains("Does not fit: too big"), "{}", p.footer());
         let mut empty = Picker::new(vec![]);
         assert_eq!(empty.on_key(key(KeyCode::Down)), Outcome::Stay);
         assert_eq!(empty.on_key(key(KeyCode::Enter)), Outcome::Stay);
-        assert!(empty.footer().contains("omakai model add"));
+        assert!(empty.footer().contains("connect endpoint"), "{}", empty.footer());
+        assert_eq!(empty.on_key(key(KeyCode::Char('a'))), Outcome::Connect);
     }
 
     #[test]

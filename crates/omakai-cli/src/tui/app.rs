@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use omakai_proto::{
-    ActiveModel, Approval, ArtifactInfo, AudioInput, Call, Decision, Event, Frame, ImageInput, PromptParams, Reply, Request,
-    SecretRequest, SessionInfo, State, Status, StopReason, TranscriptEntry,
+    ActiveModel, Approval, ArtifactInfo, AudioInput, Call, Decision, EndpointParams, Event, Frame, ImageInput, PromptParams, Reply,
+    Request, SecretRequest, SessionInfo, State, Status, StopReason, TranscriptEntry,
 };
 
+use super::connect::{ConnectModal, ConnectOutcome, RedactedSecret};
 use super::mcp::{McpModal, McpOutcome};
 use super::picker::{Outcome, Picker};
 use super::schedule::{ScheduleOutcome, ScheduleOverlay};
@@ -33,7 +34,7 @@ enum Runs {
 
 const COMMANDS: &[(&str, &str, Runs)] = &[
     ("help", "this list", Runs::Native),
-    ("model", "pick a model; or: /model list, /model use <name>, /model stop, /model browse", Runs::Native),
+    ("model", "pick a model; or: /model list, /model use <name>, /model connect, /model stop, /model browse", Runs::Native),
     ("new", "start a new session", Runs::Native),
     ("sessions", "open an earlier session", Runs::Native),
     ("quit", "leave the chat", Runs::Native),
@@ -66,6 +67,7 @@ const COMMANDS: &[(&str, &str, Runs)] = &[
     ("image", "/image <file> [question]: send an image to the model", Runs::Native),
     ("audio", "/audio <file> [question]: send an audio clip to a native-audio model", Runs::Native),
     ("speak", "/speak <text>: synthesize speech with `[voice.tts]`", Runs::Cli),
+    ("connect", "connect to any OpenAI-compatible endpoint; or: /connect <url>", Runs::Native),
     ("clear", "start a new session (same as /new)", Runs::Native),
 ];
 /// The words that may follow a command, for the menu: `(command, [(word, what it does)])`.
@@ -107,7 +109,7 @@ const TRIGGER_WORDS: &[(&str, &str)] = &[
     ("remove", "remove <name>"),
 ];
 const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
-    ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("stop", "stop the running model"), ("keep", "keep always or keep smart"), ("browse", "browse [source]: recipes to add"), ("add", "add <source> <name>: add a recipe"), ("remove", "remove <name>: remove a recipe you added"), ("setup", "what a local model still needs; set it up in a terminal with: omakai model setup")]),
+    ("model", &[("list", "every model"), ("use", "use <name>: switch to it"), ("connect", "connect [url]: connect to any OpenAI-compatible endpoint"), ("stop", "stop the running model"), ("keep", "keep always or keep smart"), ("browse", "browse [source]: recipes to add"), ("add", "add <source> <name>: add a recipe"), ("remove", "remove <name>: remove a recipe you added"), ("setup", "what a local model still needs; set it up in a terminal with: omakai model setup")]),
     (
         "vault",
         &[
@@ -244,11 +246,22 @@ pub enum VaultEvent {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectAction {
+    Probe { seq: u64, url: String, api_key: Option<RedactedSecret> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectEvent {
+    Probed { seq: u64, result: Result<omakai_model::endpoint_connect::ProbeOutcome, omakai_model::endpoint_connect::ProbeError> },
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Overlay {
     #[default]
     None,
     Models(Picker),
+    Connect(ConnectModal),
     Sessions(SessionList),
     Mcp(McpModal),
     Schedule(ScheduleOverlay),
@@ -304,6 +317,16 @@ pub struct App {
     /// Request id of the running turn.
     turn: Option<u64>,
     switch: Option<u64>,
+    /// In-flight `ModelList` sent when opening `/connect` directly so `existing_names` is current.
+    connect_names_req: Option<u64>,
+    /// In-flight `ModelEndpointAdd` started from `Overlay::Connect`: `(req_id, name, managed_key_file, attached_to_modal)`.
+    connect_add: Option<(u64, String, Option<std::path::PathBuf>, bool)>,
+    /// In-flight `ModelUse` started right after `connect_add` succeeded: `(req_id, name, attached_to_modal)`.
+    connect_use: Option<(u64, String, bool)>,
+    /// Async endpoint probe operations run in the CLI process (API keys never cross the socket).
+    pub connect_actions: Vec<ConnectAction>,
+    /// Optional config-dir override for tests (managed endpoint key files).
+    config_dir: Option<std::path::PathBuf>,
     /// Request id of a `/mcp` or modal action so its reply updates the modal (unlike startup `McpList`).
     mcp_req: Option<u64>,
     /// Request id of an interactive `/skills` modal call (`SkillsList`, `SkillSetEnabled`, `SkillShow`).
@@ -427,6 +450,16 @@ impl App {
         self.vault_status = Some((count, enabled));
     }
 
+    pub fn on_connect_event(&mut self, event: ConnectEvent) {
+        match event {
+            ConnectEvent::Probed { seq, result } => {
+                if let Overlay::Connect(modal) = &mut self.overlay {
+                    modal.on_probed(seq, result);
+                }
+            }
+        }
+    }
+
     pub fn on_vault_event(&mut self, event: VaultEvent) -> Vec<Request> {
         match event {
             VaultEvent::Loaded { entries, enabled, add_name } => {
@@ -515,9 +548,72 @@ impl App {
                         self.overlay = Overlay::None;
                         vec![]
                     }
+                    Outcome::Connect => {
+                        let names: Vec<String> = picker.recipes.iter().map(|r| r.name.clone()).collect();
+                        self.overlay = Overlay::Connect(ConnectModal::new(names, true));
+                        vec![]
+                    }
                     Outcome::Use(name) => {
                         let request = self.request(Call::ModelUse { name, download_ok: None, engine_ok: None });
                         self.switch = Some(request.id);
+                        vec![request]
+                    }
+                };
+            }
+            Overlay::Connect(modal) => {
+                let return_to_picker = modal.return_to_picker;
+                return match modal.on_key(key) {
+                    ConnectOutcome::Stay => vec![],
+                    ConnectOutcome::Close => {
+                        // Keep `connect_names_req`, `connect_add`, and `connect_use` tracked so
+                        // late replies are absorbed cleanly without popping open `/model` or
+                        // interfering with a freshly re-opened `/connect` modal.
+                        if let Some((_, _, _, attached)) = &mut self.connect_add {
+                            *attached = false;
+                        }
+                        if let Some((_, _, attached)) = &mut self.connect_use {
+                            *attached = false;
+                        }
+                        self.overlay = Overlay::None;
+                        if return_to_picker {
+                            vec![self.request(Call::ModelList)]
+                        } else {
+                            vec![]
+                        }
+                    }
+                    ConnectOutcome::Probe { seq, url, api_key } => {
+                        self.connect_actions.push(ConnectAction::Probe { seq, url, api_key });
+                        vec![]
+                    }
+                    ConnectOutcome::Connect { name, base_url, model, api_key, context_tokens } => {
+                        let cfg_dir = self.config_dir.clone().unwrap_or_else(omakai_proto::paths::config_dir);
+                        let mut managed_key = None;
+                        let api_key_file = if let Some(secret) = api_key {
+                            match omakai_model::endpoint_connect::write_managed_key(&cfg_dir, &name, secret.as_str()) {
+                                Ok(path) => {
+                                    managed_key = Some(path.clone());
+                                    Some(path.to_string_lossy().to_string())
+                                }
+                                Err(e) => {
+                                    if let Overlay::Connect(modal) = &mut self.overlay {
+                                        modal.on_connect_error(format!("{e:#}"));
+                                    }
+                                    return vec![];
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let params = EndpointParams {
+                            name: name.clone(),
+                            base_url,
+                            model,
+                            api_key_env: None,
+                            api_key_file,
+                            context_tokens,
+                        };
+                        let request = self.request(Call::ModelEndpointAdd(params));
+                        self.connect_add = Some((request.id, name, managed_key, true));
                         vec![request]
                     }
                 };
@@ -874,6 +970,10 @@ impl App {
     /// High-confidence standalone secrets pasted into the chat input are intercepted into
     /// the masked Vault overlay instead of leaking into the prompt or SQLite transcript.
     pub fn on_paste(&mut self, text: &str) {
+        if let Overlay::Connect(modal) = &mut self.overlay {
+            modal.on_paste(text);
+            return;
+        }
         if let Overlay::Vault(vault) = &mut self.overlay {
             vault.on_paste(text);
             return;
@@ -1277,6 +1377,26 @@ impl App {
                 self.entries.push(Entry::Output(lines.join("\n")));
                 return vec![];
             }
+            // `/connect [url]` opens the native endpoint connect dialog and fetches existing model names.
+            ("connect", _) => {
+                let initial = args.join(" ");
+                self.overlay = Overlay::Connect(ConnectModal::with_url(initial, vec![], false));
+                let req = self.request(Call::ModelList);
+                self.connect_names_req = Some(req.id);
+                return vec![req];
+            }
+            // `/model connect [url]` (without extra CLI flags) opens the native connect dialog.
+            ("model" | "models", _)
+                if args.first().map(String::as_str) == Some("connect")
+                    && args.len() <= 2
+                    && args.get(1).is_none_or(|a| !a.starts_with('-')) =>
+            {
+                let initial = args.get(1).cloned().unwrap_or_default();
+                self.overlay = Overlay::Connect(ConnectModal::with_url(initial, vec![], false));
+                let req = self.request(Call::ModelList);
+                self.connect_names_req = Some(req.id);
+                return vec![req];
+            }
             // `/model` alone opens the picker; with words after it, it is the command.
             ("model" | "models", _) if !args.is_empty() => {
                 self.run_cli(command, cli(&["model"]));
@@ -1567,6 +1687,39 @@ impl App {
                     self.entries.push(Entry::Error(error.message));
                     return vec![];
                 }
+                if self.connect_names_req == Some(id) {
+                    self.connect_names_req = None;
+                    return vec![];
+                }
+                if let Some((req_id, name, managed_key, attached)) = self.connect_add.take() {
+                    if req_id == id {
+                        if let Some(key_path) = managed_key {
+                            let cfg_dir = self.config_dir.clone().unwrap_or_else(omakai_proto::paths::config_dir);
+                            omakai_model::endpoint_connect::remove_managed_key(&cfg_dir, &key_path);
+                        }
+                        if attached && let Overlay::Connect(modal) = &mut self.overlay {
+                            modal.on_connect_error(error.message);
+                        } else {
+                            self.entries.push(Entry::Error(error.message));
+                        }
+                        return vec![];
+                    } else {
+                        self.connect_add = Some((req_id, name, managed_key, attached));
+                    }
+                }
+                if let Some((req_id, name, attached)) = self.connect_use.take() {
+                    if req_id == id {
+                        let msg = format!("Saved `{name}`, but switching failed: {}", error.message);
+                        if attached && let Overlay::Connect(modal) = &mut self.overlay {
+                            modal.on_connect_error(msg);
+                        } else {
+                            self.entries.push(Entry::Error(msg));
+                        }
+                        return vec![];
+                    } else {
+                        self.connect_use = Some((req_id, name, attached));
+                    }
+                }
                 if self.switch == Some(id) {
                     self.switch = None;
                     if let Overlay::Models(picker) = &mut self.overlay {
@@ -1755,6 +1908,7 @@ impl App {
             }
             Event::Progress { stage, message } => match &mut self.overlay {
                 Overlay::Models(picker) => picker.on_progress(&stage, &message),
+                Overlay::Connect(modal) => modal.on_progress(&stage, &message),
                 _ => self.notice(format!("{stage}: {message}")),
             },
             Event::AuthUrl { url } => {
@@ -1808,16 +1962,51 @@ impl App {
                     }
                 }
             }
-            Reply::Models { models } => match &mut self.overlay {
-                Overlay::Models(picker) => picker.set_recipes(models),
-                _ => self.overlay = Overlay::Models(Picker::new(models)),
-            },
+            Reply::Models { models } => {
+                if self.connect_names_req == Some(id) {
+                    self.connect_names_req = None;
+                    if let Overlay::Connect(modal) = &mut self.overlay {
+                        modal.existing_names = models.into_iter().map(|m| m.name).collect();
+                    }
+                    return vec![];
+                }
+                if let Some((req_id, name, _, attached)) = self.connect_add.as_ref().cloned()
+                    && req_id == id
+                {
+                    self.connect_add = None;
+                    if attached && let Overlay::Connect(modal) = &mut self.overlay {
+                        modal.existing_names = models.into_iter().map(|m| m.name).collect();
+                        modal.note_saved_name(name.clone());
+                        modal.on_progress("switch", &format!("Starting {name}…"));
+                        let req = self.request(Call::ModelUse { name: name.clone(), download_ok: None, engine_ok: None });
+                        self.connect_use = Some((req.id, name, true));
+                        return vec![req];
+                    }
+                    self.notice(format!("Saved endpoint `{name}`. Switch to it with: /model use {name}"));
+                    return vec![];
+                }
+                match &mut self.overlay {
+                    Overlay::Models(picker) => picker.set_recipes(models),
+                    _ => self.overlay = Overlay::Models(Picker::new(models)),
+                }
+            }
             Reply::Model { model } => {
                 self.switch = None;
-                if matches!(self.overlay, Overlay::Models(_)) {
+                let (from_connect, close_connect) = match &self.connect_use {
+                    Some((req_id, _, attached)) if *req_id == id => (true, *attached),
+                    _ => (false, false),
+                };
+                if from_connect {
+                    self.connect_use = None;
+                }
+                if matches!(self.overlay, Overlay::Models(_)) || (close_connect && matches!(self.overlay, Overlay::Connect(_))) {
                     self.overlay = Overlay::None;
                 }
-                self.notice(format!("Now using {}.", render::model(&model)));
+                if from_connect {
+                    self.notice(format!("Connected and switched to {}.", render::model(&model)));
+                } else {
+                    self.notice(format!("Now using {}.", render::model(&model)));
+                }
                 self.model = Some(model);
                 self.cache = None;
                 self.context_used = None;
@@ -3714,5 +3903,64 @@ mod tests {
         assert_eq!(p2.text, "");
         assert_eq!(p2.audio.len(), 1);
         assert!(matches!(app2.entries.last(), Some(Entry::User(u)) if u == "[Audio: clip.wav]"));
+    }
+
+    #[test]
+    fn connect_modal_from_model_picker_saves_key_file_and_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(false, None);
+        app.config_dir = Some(dir.path().to_path_buf());
+        app.overlay = Overlay::Models(Picker::new(vec![RecipeInfo {
+            name: "qwen".into(),
+            unfit_reason: Some("no GPU".into()),
+            ..Default::default()
+        }]));
+        // Press `a` in `/model` to open Connect Endpoint.
+        assert!(app.on_key(key(KeyCode::Char('a'))).is_empty());
+        assert!(matches!(app.overlay, Overlay::Connect(_)));
+        app.on_paste("http://127.0.0.1:8080");
+        app.on_key(key(KeyCode::Tab));
+        app.on_paste("sk-never-sent-over-socket");
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.connect_actions.len(), 1);
+        let ConnectAction::Probe { seq, .. } = app.connect_actions[0];
+
+        // Simulate successful `/v1/models` probe.
+        app.on_connect_event(ConnectEvent::Probed {
+            seq,
+            result: Ok(omakai_model::endpoint_connect::ProbeOutcome {
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                models: vec![omakai_model::endpoint_connect::DiscoveredModel {
+                    id: "my-model".into(),
+                    context_tokens: Some(65536),
+                }],
+                note: None,
+            }),
+        });
+        let reqs = app.on_key(key(KeyCode::Enter));
+        assert_eq!(reqs.len(), 1);
+        let Call::ModelEndpointAdd(params) = &reqs[0].call else { panic!("expected ModelEndpointAdd") };
+        assert_eq!(params.name, "my-model");
+        assert_eq!(params.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(params.model, "my-model");
+        assert_eq!(params.context_tokens, Some(65536));
+        let key_path = params.api_key_file.as_ref().expect("managed key file path");
+        assert!(!key_path.contains("sk-never-sent-over-socket"));
+        assert_eq!(std::fs::read_to_string(key_path).unwrap().trim(), "sk-never-sent-over-socket");
+
+        // Daemon confirms ModelEndpointAdd -> App automatically sends ModelUse.
+        let use_reqs = app.on_frame(Frame::Result { id: reqs[0].id, result: Reply::Models { models: vec![] } });
+        assert_eq!(use_reqs.len(), 1);
+        assert_eq!(use_reqs[0].call, Call::ModelUse { name: "my-model".into(), download_ok: None, engine_ok: None });
+
+        // Daemon confirms ModelUse -> overlay closes and model is active.
+        app.on_frame(Frame::Result {
+            id: use_reqs[0].id,
+            result: Reply::Model {
+                model: ActiveModel { recipe: "my-model".into(), model: "my-model".into(), context_tokens: 65536, location: "local".into() },
+            },
+        });
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.model.as_ref().map(|m| m.recipe.as_str()), Some("my-model"));
     }
 }

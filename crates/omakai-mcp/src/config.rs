@@ -331,7 +331,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// built-in tool's name.
 pub const RESERVED_NAMES: [&str; 15] = [
     "omakai", "model", "mcp", "skill", "trigger", "channel", "site", "browser", "vault", "space", "artifact", "recipe",
-    "capyctl", "computer", "session",
+    "keystone", "computer", "session",
 ];
 
 /// Whether `name` is one of [`RESERVED_NAMES`], whatever its case.

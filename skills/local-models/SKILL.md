@@ -5,7 +5,7 @@ description: Switch model; find, add or write a recipe (Hugging Face); what runs
 
 # Local models
 
-Keystone (formerly CapyCTL) runs the local model. A recipe says which model, which engine and how much memory. Use only the tools below. Never run `omakai model use` through `shell`: it stops the model that is writing your answer.
+Keystone runs the local model. A recipe says which model, which engine and how much memory. Use only the tools below. Never run `omakai model use` through `shell`: it stops the model that is writing your answer.
 
 ## Find the tools
 
@@ -16,7 +16,7 @@ Search once first:
 ## Look first
 
 - What runs, and every model with whether it fits: `call_tool: {"name": "model__list", "arguments": {}}`
-- Keystone (formerly CapyCTL), its engines, deployments and GPU memory: `call_tool: {"name": "capyctl__status", "arguments": {}}`
+- Keystone, its engines, deployments and GPU memory: `call_tool: {"name": "keystone__status", "arguments": {}}`
 
 If Keystone is not installed or its server is not running, change nothing. Tell the user to run `omakai model setup` in a terminal.
 

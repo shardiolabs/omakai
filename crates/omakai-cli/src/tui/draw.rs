@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Kind, MENU_ROWS, Menu, Overlay, SessionList};
+use super::connect::{ConnectField, ConnectModal, ConnectStep};
 use super::mcp::{McpModal, McpTab};
 use super::picker::Picker;
 use super::schedule::{Confirm, ScheduleOverlay};
@@ -247,6 +248,11 @@ pub fn chat(frame: &mut Frame, app: &mut App) {
             let inner = popup(frame, transcript, " Model ", p.recipes.len() + 2);
             picker(frame, inner, p);
         }
+        Overlay::Connect(modal) => {
+            let rows = connect_popup_rows(modal);
+            let inner = popup(frame, transcript, " Connect Endpoint ", rows);
+            connect_modal(frame, inner, modal);
+        }
         Overlay::Sessions(list) => {
             let inner = popup(frame, transcript, " Sessions ", list.sessions.len() + 2);
             sessions(frame, inner, list);
@@ -377,18 +383,22 @@ fn popup(frame: &mut Frame, area: Rect, title: &str, rows: usize) -> Rect {
 fn list_lines(rows: Vec<String>, selected: usize, dimmed: impl Fn(usize) -> bool, area: Rect) -> Vec<Line<'static>> {
     let room = usize::from(area.height);
     let first = (selected + 1).saturating_sub(room);
+    let width = usize::from(area.width);
     rows.into_iter()
         .enumerate()
         .skip(first)
         .take(room)
         .map(|(i, row)| {
-            let text = render::truncate(&format!("{} {row}", if i == selected { '›' } else { ' ' }), usize::from(area.width));
-            let style = match (i == selected, dimmed(i)) {
-                (_, true) => dim(),
-                (true, false) => Style::new().add_modifier(Modifier::BOLD),
-                (false, false) => Style::new(),
-            };
-            Line::styled(text, style)
+            let marker = if i == selected { "› " } else { "  " };
+            match (i == selected, dimmed(i)) {
+                (true, true) => Line::from(vec![
+                    Span::styled(render::truncate(marker, width), Style::new().add_modifier(Modifier::BOLD)),
+                    Span::styled(render::truncate(&row, width.saturating_sub(2)), dim()),
+                ]),
+                (false, true) => Line::styled(render::truncate(&format!("{marker}{row}"), width), dim()),
+                (true, false) => Line::styled(render::truncate(&format!("{marker}{row}"), width), Style::new().add_modifier(Modifier::BOLD)),
+                (false, false) => Line::raw(render::truncate(&format!("{marker}{row}"), width)),
+            }
         })
         .collect()
 }
@@ -400,6 +410,121 @@ pub fn picker(frame: &mut Frame, area: Rect, picker: &Picker) {
     frame.render_widget(Paragraph::new(list_lines(render::recipe_rows(&picker.recipes), picker.selected, unfit, list)), list);
     let style = if picker.error.is_some() && picker.switching.is_none() { Style::new().fg(Color::Red) } else { dim() };
     frame.render_widget(Paragraph::new(Line::styled(render::truncate(&picker.footer(), usize::from(footer.width)), style)), footer);
+}
+
+pub fn connect_popup_rows(modal: &ConnectModal) -> usize {
+    match &modal.step {
+        ConnectStep::Input { .. } => 6,
+        ConnectStep::Probing { .. } => 4,
+        ConnectStep::ChooseModel { models, filter, manual, .. } => {
+            if *manual {
+                6
+            } else {
+                let count = ConnectModal::filtered_models(models, filter).len().clamp(1, 10);
+                count + 5
+            }
+        }
+        ConnectStep::Connecting { .. } => 5,
+    }
+}
+
+/// Interactive Connect Endpoint modal. Used in both `/model` and standalone `omakai model`.
+pub fn connect_modal(frame: &mut Frame, area: Rect, modal: &ConnectModal) {
+    let [body, _, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let width = usize::from(body.width);
+    match &modal.step {
+        ConnectStep::Input { focus, url, api_key } => {
+            let url_focused = *focus == ConnectField::Url;
+            let key_focused = *focus == ConnectField::ApiKey;
+            let url_shown = if url.is_empty() { "e.g. http://127.0.0.1:8080 or https://api.openai.com/v1" } else { url.as_str() };
+            let masked = if api_key.is_empty() {
+                "optional (paste or type; saved to 0600 file)".to_string()
+            } else {
+                "•".repeat(api_key.char_count().min(28))
+            };
+            let url_style = if url_focused {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else if url.is_empty() {
+                dim()
+            } else {
+                Style::new()
+            };
+            let key_style = if key_focused {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else if api_key.is_empty() {
+                dim()
+            } else {
+                Style::new()
+            };
+            let lines = vec![
+                Line::styled(render::truncate("Connect any OpenAI-compatible server (Keystone, Ollama, vLLM, OpenAI, OpenRouter, ...)", width), dim()),
+                Line::styled(render::truncate(&format!("{}URL     {url_shown}", if url_focused { "› " } else { "  " }), width), url_style),
+                Line::styled(render::truncate(&format!("{}API key {masked}", if key_focused { "› " } else { "  " }), width), key_style),
+            ];
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        ConnectStep::Probing { url, .. } => {
+            let lines = vec![
+                Line::styled(render::truncate(&format!("Probing {url}/models…"), width), Style::new().add_modifier(Modifier::BOLD)),
+                Line::styled(render::truncate("Detecting /v1 path and advertised models.", width), dim()),
+            ];
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        ConnectStep::ChooseModel { base_url, models, filter, selected, manual, manual_model, note, .. } => {
+            let header = Line::styled(render::truncate(&format!("Server  {base_url}"), width), dim());
+            if *manual {
+                let shown = if manual_model.is_empty() { "e.g. gpt-4o, qwen4-35b, llama3.2" } else { manual_model.as_str() };
+                let style = if manual_model.is_empty() { dim() } else { Style::new().add_modifier(Modifier::BOLD) };
+                let mut lines = vec![header];
+                if let Some(msg) = note {
+                    lines.push(Line::styled(render::truncate(msg, width), dim()));
+                }
+                lines.push(Line::styled(render::truncate(&format!("› Model   {shown}"), width), style));
+                frame.render_widget(Paragraph::new(lines), body);
+            } else {
+                let [top, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
+                let filter_shown = if filter.is_empty() { "type to filter…" } else { filter.as_str() };
+                let filter_style = if filter.is_empty() { dim() } else { Style::new().add_modifier(Modifier::BOLD) };
+                let top_lines = vec![
+                    header,
+                    Line::styled(render::truncate(&format!("Filter  {filter_shown}"), width), filter_style),
+                ];
+                frame.render_widget(Paragraph::new(top_lines), top);
+                let visible = ConnectModal::filtered_models(models, filter);
+                if visible.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(Line::styled(render::truncate("No models match. Press Tab to type a model ID manually.", width), dim())),
+                        list_area,
+                    );
+                } else {
+                    let rows: Vec<String> = visible
+                        .iter()
+                        .map(|m| match m.context_tokens {
+                            Some(ctx) => format!("{}  ({}k)", m.id, ctx / 1000),
+                            None => m.id.clone(),
+                        })
+                        .collect();
+                    frame.render_widget(Paragraph::new(list_lines(rows, *selected, |_| false, list_area)), list_area);
+                }
+            }
+        }
+        ConnectStep::Connecting { name, model, base_url, stage, .. } => {
+            let lines = vec![
+                Line::styled(render::truncate(&format!("Endpoint  {name}  ({model})"), width), Style::new().add_modifier(Modifier::BOLD)),
+                Line::styled(render::truncate(&format!("Server    {base_url}"), width), dim()),
+                Line::styled(render::truncate(stage, width), Style::new().fg(Color::Cyan)),
+            ];
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+    }
+    let foot_style = if modal.error.is_some() {
+        Style::new().fg(Color::Red)
+    } else if modal.cleartext_warning() {
+        Style::new().fg(Color::Yellow)
+    } else {
+        dim()
+    };
+    frame.render_widget(Paragraph::new(Line::styled(render::truncate(&modal.footer(), usize::from(footer.width)), foot_style)), footer);
 }
 
 fn sessions(frame: &mut Frame, area: Rect, list: &SessionList) {
@@ -1361,5 +1486,42 @@ mod tests {
         for (w, h) in [(20, 6), (4, 3), (1, 1)] {
             assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
         }
+    }
+
+    #[test]
+    fn connect_modal_masks_api_key_and_renders_discovered_models() {
+        let mut app = App::new(false, None);
+        let mut modal = ConnectModal::with_url("https://api.openai.com".into(), vec![], true);
+        modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::NONE));
+        modal.on_paste("sk-super-secret-value");
+        app.overlay = Overlay::Connect(modal.clone());
+        let rendered = screen(&mut app, 96, 24).join("\n");
+        assert!(rendered.contains("Connect Endpoint"), "{rendered}");
+        assert!(rendered.contains("https://api.openai.com"), "{rendered}");
+        assert!(!rendered.contains("sk-super-secret-value"), "API key must be masked: {rendered}");
+        assert!(rendered.contains("••••"), "{rendered}");
+        for (w, h) in [(24, 8), (4, 3), (1, 1)] {
+            assert_eq!(screen(&mut app, w, h).len(), usize::from(h));
+        }
+
+        let crate::tui::connect::ConnectOutcome::Probe { seq, .. } =
+            modal.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE))
+        else {
+            panic!("expected Probe");
+        };
+        modal.on_probed(
+            seq,
+            Ok(omakai_model::endpoint_connect::ProbeOutcome {
+                base_url: "https://api.openai.com/v1".into(),
+                models: vec![omakai_model::endpoint_connect::DiscoveredModel {
+                    id: "gpt-4o".into(),
+                    context_tokens: Some(128_000),
+                }],
+                note: None,
+            }),
+        );
+        app.overlay = Overlay::Connect(modal);
+        let list = screen(&mut app, 96, 24).join("\n");
+        assert!(list.contains("gpt-4o") && list.contains("128k"), "{list}");
     }
 }
