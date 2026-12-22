@@ -193,6 +193,7 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result
 
     let mut saw_non_json = false;
     let mut saw_not_found = false;
+    let mut fallback_base: Option<String> = None;
     let mut last_http_err: Option<ProbeError> = None;
 
     for base in &candidates {
@@ -231,10 +232,16 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result
                 return Ok(ProbeOutcome { base_url: base.clone(), models, note });
             }
             saw_non_json = true;
+            if fallback_base.is_none() {
+                fallback_base = Some(base.clone());
+            }
             continue;
         }
         if matches!(status.as_u16(), 404 | 405 | 501) {
             saw_not_found = true;
+            if fallback_base.is_none() {
+                fallback_base = Some(base.clone());
+            }
             continue;
         }
         let detail = read_bounded(resp).await.unwrap_or_default();
@@ -254,7 +261,7 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result
         return Err(err);
     }
 
-    let preferred = candidates.into_iter().next().unwrap_or(normalized);
+    let preferred = fallback_base.or_else(|| candidates.into_iter().next()).unwrap_or(normalized);
     let note = if saw_non_json {
         "The server answered, but /models did not return a model list. Enter a model ID manually."
     } else if saw_not_found {
@@ -398,10 +405,10 @@ pub fn managed_key_path(config_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(managed_keys_dir(config_dir).join(format!("{name}.key")))
 }
 
-/// Atomically write an endpoint's API key to a private `0600` file under `<config_dir>/endpoint-keys/`.
+/// Write an endpoint's API key to a private `0600` file under `<config_dir>/endpoint-keys/`,
+/// refusing to overwrite an existing key file.
 pub fn write_managed_key(config_dir: &Path, name: &str, api_key: &str) -> Result<PathBuf> {
     use std::io::Write;
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let key = api_key.trim();
     if key.is_empty() {
@@ -420,8 +427,6 @@ pub fn write_managed_key(config_dir: &Path, name: &str, api_key: &str) -> Result
             .with_context(|| format!("cannot restrict permissions on {}", dir.display()))?;
     }
 
-    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -429,56 +434,22 @@ pub fn write_managed_key(config_dir: &Path, name: &str, api_key: &str) -> Result
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
-    if let Err(e) = f.write_all(format!("{key}\n").as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("cannot write {}", path.display()));
-    }
-    drop(f);
-    // Atomic create-without-overwrite so a duplicate endpoint name can never clobber an
-    // existing endpoint's key file.
-    match std::fs::hard_link(&tmp, &path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(path)
-        }
+    let mut f = match opts.open(&path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
             bail!(
-                "A managed API key for `{name}` already exists. Remove the existing endpoint with `omakai model endpoint remove {name}` or pick another name."
+                "A managed API key for `{name}` already exists at {}. Remove the existing endpoint with `omakai model endpoint remove {name}` (or delete that file if no such endpoint exists), or pick another name.",
+                path.display()
             );
         }
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            let _ = std::fs::remove_file(&tmp);
-            let mut direct = std::fs::OpenOptions::new();
-            direct.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                direct.mode(0o600);
-            }
-            let mut df = match direct.open(&path) {
-                Ok(df) => df,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    bail!(
-                        "A managed API key for `{name}` already exists. Remove the existing endpoint with `omakai model endpoint remove {name}` or pick another name."
-                    );
-                }
-                Err(err) => return Err(err).with_context(|| format!("cannot write {}", path.display())),
-            };
-            if let Err(err) = df.write_all(format!("{key}\n").as_bytes()).and_then(|()| df.sync_all()) {
-                drop(df);
-                let _ = std::fs::remove_file(&path);
-                return Err(err).with_context(|| format!("cannot write {}", path.display()));
-            }
-            Ok(path)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e).with_context(|| format!("cannot write {}", path.display()))
-        }
+        Err(e) => return Err(e).with_context(|| format!("cannot write {}", path.display())),
+    };
+    if let Err(e) = f.write_all(format!("{key}\n").as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("cannot write {}", path.display()));
     }
+    Ok(path)
 }
 
 /// Remove a key file only if it is a regular file inside `<config_dir>/endpoint-keys/`.

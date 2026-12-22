@@ -520,6 +520,12 @@ async fn model_connect(
             inline_key = Some(secret);
             probe_endpoint(&normalized, probe_key.as_deref()).await?
         }
+        Err(e) if !interactive && e.kind == ProbeErrorKind::Unauthorized && probe_key.is_none() => {
+            anyhow::bail!(
+                "{} Pass --key-file <path>, --key-env <VAR>, or pipe the key with --key-stdin (or run `omakai model connect` in a terminal).",
+                e.message
+            );
+        }
         Err(e) => return Err(e.into()),
     };
 
@@ -582,7 +588,7 @@ async fn model_connect(
         Some(n) => {
             if existing_names.iter().any(|existing| existing == &n) {
                 anyhow::bail!(
-                    "An endpoint or model named `{n}` already exists. Remove it first with `omakai model endpoint remove {n}`, or pick another name."
+                    "A model or endpoint named `{n}` already exists. Pick another `--name`, or remove an existing endpoint with `omakai model endpoint remove {n}`."
                 );
             }
             n

@@ -319,10 +319,10 @@ pub struct App {
     switch: Option<u64>,
     /// In-flight `ModelList` sent when opening `/connect` directly so `existing_names` is current.
     connect_names_req: Option<u64>,
-    /// In-flight `ModelEndpointAdd` started from `Overlay::Connect`: `(req_id, name, managed_key_file)`.
-    connect_add: Option<(u64, String, Option<std::path::PathBuf>)>,
-    /// In-flight `ModelUse` started right after `connect_add` succeeded: `(req_id, name)`.
-    connect_use: Option<(u64, String)>,
+    /// In-flight `ModelEndpointAdd` started from `Overlay::Connect`: `(req_id, name, managed_key_file, attached_to_modal)`.
+    connect_add: Option<(u64, String, Option<std::path::PathBuf>, bool)>,
+    /// In-flight `ModelUse` started right after `connect_add` succeeded: `(req_id, name, attached_to_modal)`.
+    connect_use: Option<(u64, String, bool)>,
     /// Async endpoint probe operations run in the CLI process (API keys never cross the socket).
     pub connect_actions: Vec<ConnectAction>,
     /// Optional config-dir override for tests (managed endpoint key files).
@@ -565,9 +565,15 @@ impl App {
                 return match modal.on_key(key) {
                     ConnectOutcome::Stay => vec![],
                     ConnectOutcome::Close => {
-                        // Keep any in-flight `connect_add`/`connect_use` tracked so late replies
-                        // are absorbed cleanly and never pop open `/model` or leak a key file.
-                        self.connect_names_req = None;
+                        // Keep `connect_names_req`, `connect_add`, and `connect_use` tracked so
+                        // late replies are absorbed cleanly without popping open `/model` or
+                        // interfering with a freshly re-opened `/connect` modal.
+                        if let Some((_, _, _, attached)) = &mut self.connect_add {
+                            *attached = false;
+                        }
+                        if let Some((_, _, attached)) = &mut self.connect_use {
+                            *attached = false;
+                        }
                         self.overlay = Overlay::None;
                         if return_to_picker {
                             vec![self.request(Call::ModelList)]
@@ -607,7 +613,7 @@ impl App {
                             context_tokens,
                         };
                         let request = self.request(Call::ModelEndpointAdd(params));
-                        self.connect_add = Some((request.id, name, managed_key));
+                        self.connect_add = Some((request.id, name, managed_key, true));
                         vec![request]
                     }
                 };
@@ -1685,33 +1691,33 @@ impl App {
                     self.connect_names_req = None;
                     return vec![];
                 }
-                if let Some((req_id, name, managed_key)) = self.connect_add.take() {
+                if let Some((req_id, name, managed_key, attached)) = self.connect_add.take() {
                     if req_id == id {
                         if let Some(key_path) = managed_key {
                             let cfg_dir = self.config_dir.clone().unwrap_or_else(omakai_proto::paths::config_dir);
                             omakai_model::endpoint_connect::remove_managed_key(&cfg_dir, &key_path);
                         }
-                        if let Overlay::Connect(modal) = &mut self.overlay {
+                        if attached && let Overlay::Connect(modal) = &mut self.overlay {
                             modal.on_connect_error(error.message);
                         } else {
                             self.entries.push(Entry::Error(error.message));
                         }
                         return vec![];
                     } else {
-                        self.connect_add = Some((req_id, name, managed_key));
+                        self.connect_add = Some((req_id, name, managed_key, attached));
                     }
                 }
-                if let Some((req_id, name)) = self.connect_use.take() {
+                if let Some((req_id, name, attached)) = self.connect_use.take() {
                     if req_id == id {
                         let msg = format!("Saved `{name}`, but switching failed: {}", error.message);
-                        if let Overlay::Connect(modal) = &mut self.overlay {
+                        if attached && let Overlay::Connect(modal) = &mut self.overlay {
                             modal.on_connect_error(msg);
                         } else {
                             self.entries.push(Entry::Error(msg));
                         }
                         return vec![];
                     } else {
-                        self.connect_use = Some((req_id, name));
+                        self.connect_use = Some((req_id, name, attached));
                     }
                 }
                 if self.switch == Some(id) {
@@ -1964,16 +1970,16 @@ impl App {
                     }
                     return vec![];
                 }
-                if let Some((req_id, name, _)) = self.connect_add.as_ref().cloned()
+                if let Some((req_id, name, _, attached)) = self.connect_add.as_ref().cloned()
                     && req_id == id
                 {
                     self.connect_add = None;
-                    if let Overlay::Connect(modal) = &mut self.overlay {
+                    if attached && let Overlay::Connect(modal) = &mut self.overlay {
                         modal.existing_names = models.into_iter().map(|m| m.name).collect();
                         modal.note_saved_name(name.clone());
                         modal.on_progress("switch", &format!("Starting {name}…"));
                         let req = self.request(Call::ModelUse { name: name.clone(), download_ok: None, engine_ok: None });
-                        self.connect_use = Some((req.id, name));
+                        self.connect_use = Some((req.id, name, true));
                         return vec![req];
                     }
                     self.notice(format!("Saved endpoint `{name}`. Switch to it with: /model use {name}"));
@@ -1986,11 +1992,14 @@ impl App {
             }
             Reply::Model { model } => {
                 self.switch = None;
-                let from_connect = self.connect_use.as_ref().is_some_and(|(req_id, _)| *req_id == id);
+                let (from_connect, close_connect) = match &self.connect_use {
+                    Some((req_id, _, attached)) if *req_id == id => (true, *attached),
+                    _ => (false, false),
+                };
                 if from_connect {
                     self.connect_use = None;
                 }
-                if matches!(self.overlay, Overlay::Models(_) | Overlay::Connect(_)) {
+                if matches!(self.overlay, Overlay::Models(_)) || (close_connect && matches!(self.overlay, Overlay::Connect(_))) {
                     self.overlay = Overlay::None;
                 }
                 if from_connect {
