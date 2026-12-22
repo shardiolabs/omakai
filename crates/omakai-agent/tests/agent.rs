@@ -5429,3 +5429,217 @@ async fn computer_always_ask_terminal_typing_cannot_be_bypassed_by_bypass_allow_
         assert!(ty.calls.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn non_vision_model_recovers_from_tool_screenshot_without_bricking_session() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{ActiveModel, ImageInput, RecipeInfo};
+    use omakai_core::{
+        ChatOutcome, ChatRequest, ImagePart, Message, ModelClient, ModelEvent, ModelManager, RiskDecision,
+        SwitchProgress, Tool, ToolCall, ToolCtx, ToolOutput, ToolSpec, Usage,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    struct ScreenshotTool;
+    #[async_trait]
+    impl Tool for ScreenshotTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "computer__screenshot".into(),
+                description: "Take a screenshot.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("computer__screenshot")
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            ToolOutput {
+                content: "Captured window screenshot".into(),
+                is_error: false,
+                untrusted: true,
+                images: vec![ImagePart {
+                    mime: "image/jpeg".into(),
+                    data_base64: "AAAA".into(),
+                }],
+            }
+        }
+    }
+
+    struct TextOnlyModel {
+        requests: Mutex<Vec<ChatRequest>>,
+        step: Mutex<usize>,
+    }
+    #[async_trait]
+    impl ModelClient for TextOnlyModel {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            _events: mpsc::Sender<ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            let has_images = request.messages.iter().any(|m| !m.images.is_empty());
+            self.requests.lock().unwrap().push(request);
+            if has_images {
+                anyhow::bail!(
+                    "the model endpoint returned HTTP 400: The model 'qwen4-35b-a3b' does not support image input. \
+                     The active model may not support image input; switch to a vision-capable model with `omakai model list`."
+                );
+            }
+            let mut step = self.step.lock().unwrap();
+            *step += 1;
+            match *step {
+                1 => Ok(ChatOutcome {
+                    message: Message::assistant(
+                        "",
+                        vec![ToolCall {
+                            id: "c1".into(),
+                            name: "call_tool".into(),
+                            arguments: r#"{"name":"computer__screenshot","arguments":{}}"#.into(),
+                        }],
+                    ),
+                    usage: Usage::default(),
+                    finish_reason: "tool_calls".into(),
+                }),
+                2 => Ok(ChatOutcome {
+                    message: Message::assistant("Recovered without screenshot.", vec![]),
+                    usage: Usage::default(),
+                    finish_reason: "stop".into(),
+                }),
+                _ => Ok(ChatOutcome {
+                    message: Message::assistant("Next turn still works.", vec![]),
+                    usage: Usage::default(),
+                    finish_reason: "stop".into(),
+                }),
+            }
+        }
+    }
+
+    struct TextOnlyManager(Arc<TextOnlyModel>);
+    #[async_trait]
+    impl ModelManager for TextOnlyManager {
+        async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> {
+            Ok(vec![])
+        }
+        async fn active(&self) -> Option<ActiveModel> {
+            Some(ActiveModel {
+                recipe: "qwen4-35b-a3b".into(),
+                model: "qwen4-35b-a3b".into(),
+                context_tokens: 32768,
+                location: "cloud".into(),
+            })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> {
+            Ok(self.0.clone())
+        }
+        async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> {
+            anyhow::bail!("unused")
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn add(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let model = Arc::new(TextOnlyModel { requests: Mutex::new(vec![]), step: Mutex::new(0) });
+    let approver = Arc::new(FakeApprover::default());
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store: store.clone(),
+        models: Arc::new(TextOnlyManager(model.clone())),
+        core_tools: vec![],
+        deferred: vec![Arc::new(auto::Provider(vec![Arc::new(ScreenshotTool)]))],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Turn 1: calls computer__screenshot -> image rejected -> agent omits tool screenshot and recovers.
+    let (tx, _rx) = mpsc::channel(64);
+    let reply = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "look at the screen".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (sid, text) = match reply {
+        Reply::Turn { session, text, .. } => (session, text),
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    assert_eq!(text, "Recovered without screenshot.");
+    assert!(store.image_cut(&sid).unwrap() > 0, "image_cut_seq must persist past rejected tool screenshot");
+
+    // Turn 2: subsequent plain text message in the same session succeeds on step 1 with no images sent.
+    let (tx, _rx) = mpsc::channel(64);
+    let reply2 = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: Some(sid.clone()),
+                text: "search for lego".into(),
+                images: vec![],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let text2 = match reply2 {
+        Reply::Turn { text, .. } => text,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    assert_eq!(text2, "Next turn still works.");
+
+    // Turn 3: a user-attached image on a non-vision model still returns the clear vision error.
+    let (tx, _rx) = mpsc::channel(64);
+    let err = agent
+        .run_turn(
+            omakai_core::proto::PromptParams {
+                session: None,
+                text: "what is in this photo".into(),
+                images: vec![ImageInput {
+                    path: None,
+                    data_base64: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into()),
+                    mime: Some("image/png".into()),
+                }],
+                audio: vec![],
+                audio_path: None,
+                cwd: None,
+                space: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("does not support image input"), "{err:#}");
+}

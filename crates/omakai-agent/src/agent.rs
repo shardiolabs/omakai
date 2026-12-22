@@ -61,8 +61,14 @@ const RECENT_AUDIO_RAW_BUDGET: usize = 1024 * 1024;
 /// Told to the model after its tool call arrived cut off, so the next try is shorter.
 const CUT_OFF_NOTE: &str = "[Your last answer did not fit and was cut off before it was complete, so nothing ran. Try again with a much \
 shorter tool call: write a long script to a file in several small steps, then run the file.]";
+/// Told to the model when the active endpoint rejects tool screenshot images.
+const NO_VISION_NOTE: &str = "[The active model does not support image input, so tool screenshots were omitted. \
+Do not call screenshot tools again; use text or accessibility tools such as computer__snapshot, browser__snapshot, shell, or hyprctl instead, \
+or tell the user to switch to a vision-capable model.]";
 /// How often one turn recovers from a cut-off tool call before it gives up.
 const MAX_CUT_OFF_RECOVERIES: u32 = 3;
+/// How often one turn recovers by omitting rejected tool screenshots before it gives up.
+const MAX_IMAGE_RECOVERIES: u32 = 2;
 const MAX_ALLOWED_SESSIONS: usize = 256;
 /// How long a stopped call that reports for itself gets to do so (see `Tool::reports_after_stop`).
 /// Longer than the shell tool waits for a root command to end after stopping it.
@@ -615,6 +621,7 @@ impl Agent {
         // runs low on code and JSON, and this is the real number.
         let mut last_prompt_tokens: Option<u32> = None;
         let mut cut_off_recoveries = 0;
+        let mut image_recoveries = 0;
         let mut make_room = false;
         for step in 0..max_steps {
             if cancel.is_cancelled() {
@@ -770,6 +777,41 @@ impl Agent {
                     let seq = store.append(&session.id, &note)?;
                     history.push((seq, note));
                     continue;
+                }
+                // The active model does not support image input, and the request carried
+                // one or more tool screenshots (e.g. `computer__screenshot`). Persist
+                // `image_cut_seq` past those tool screenshots so neither this turn nor
+                // later turns in this session fail on the same image, and retry without it
+                // unless the user themselves attached an image that the model must see.
+                Some(Err(e)) if is_unsupported_image_error(&e) => {
+                    let latest_tool_ss = history
+                        .iter()
+                        .filter(|(seq, m)| *seq >= image_cut_seq && is_tool_screenshot(m))
+                        .map(|(seq, _)| *seq)
+                        .max();
+                    let has_user_images =
+                        history.iter().any(|(_, m)| !m.images.is_empty() && !is_tool_screenshot(m));
+                    if let Some(max_ss) = latest_tool_ss {
+                        image_cut_seq = max_ss + 1;
+                        store.set_image_cut(&session.id, image_cut_seq)?;
+                        tracing::warn!(
+                            session = %session.id,
+                            step,
+                            image_cut_seq,
+                            "active model rejected tool screenshot image; omitting tool screenshots: {e:#}"
+                        );
+                        if !has_user_images && image_recoveries < MAX_IMAGE_RECOVERIES && !is_last_step {
+                            image_recoveries += 1;
+                            if max_ss >= turn_start_seq {
+                                let note = Message::user(NO_VISION_NOTE);
+                                let seq = store.append(&session.id, &note)?;
+                                history.push((seq, note));
+                            }
+                            continue;
+                        }
+                    }
+                    self.close_open_turn(&session.id, &history, FAILED_NOTE);
+                    return Err(e.context(format!("The model call failed (step {} of this turn)", step + 1)));
                 }
                 Some(Err(e)) => {
                     self.close_open_turn(&session.id, &history, FAILED_NOTE);
@@ -2636,6 +2678,17 @@ fn is_cut_off_call(error: &anyhow::Error) -> bool {
     let cut_off = text.contains("failed to parse tool call") || (text.contains("tool call") && text.contains("parse error"));
     let too_long = text.contains("context") && ["exceed", "too long", "too large", "maximum context", "context length", "context size"].iter().any(|w| text.contains(w));
     cut_off || too_long
+}
+
+/// True when the model endpoint rejected a request because the active model does not accept
+/// image input (HTTP 400 on a multimodal message).
+fn is_unsupported_image_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_lowercase();
+    text.contains("vision-capable model")
+        || text.contains("does not support image")
+        || text.contains("not support image")
+        || text.contains("image input")
+        || text.contains("image_url")
 }
 
 /// True when the history takes more than half the window by the byte estimate. Then a
