@@ -14,20 +14,26 @@ pub struct Verdict {
     pub reason: String,
     /// Whether `auto` mode may ask the decision model to approve this `Ask` call.
     pub auto_judgeable: bool,
+    /// Whether this `Ask` call must always ask the person directly (never bypassed by
+    /// `bypass`, `AllowSession`, or `auto` mode).
+    pub always_ask: bool,
 }
 
 impl Verdict {
     fn read_only() -> Self {
-        Self { risk: Risk::ReadOnly, reason: String::new(), auto_judgeable: false }
+        Self { risk: Risk::ReadOnly, reason: String::new(), auto_judgeable: false, always_ask: false }
     }
     fn ask(reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: true }
+        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: true, always_ask: false }
     }
     fn ask_no_auto(reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: false }
+        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: false, always_ask: false }
+    }
+    pub(crate) fn ask_always(reason: impl Into<String>) -> Self {
+        Self { risk: Risk::Ask, reason: reason.into(), auto_judgeable: false, always_ask: true }
     }
     fn deny(reason: impl Into<String>) -> Self {
-        Self { risk: Risk::Deny, reason: reason.into(), auto_judgeable: false }
+        Self { risk: Risk::Deny, reason: reason.into(), auto_judgeable: false, always_ask: false }
     }
     /// The same verdict, kept for the person: `auto` mode may not answer it.
     pub fn without_auto(mut self) -> Self {
@@ -68,7 +74,6 @@ const DENIED_GROUPS: &[(&str, &str)] = &[
 /// Exact routes (and, with a trailing `*`, route prefixes) that never run for the model.
 const DENIED_ROUTES: &[(&str, &str)] = &[
     ("system", "logout, reboot and shutdown end the session and close every application"),
-    ("system lock", "locking the screen is the user's call"),
     ("system factory reset", "a factory reset erases the machine"),
     ("setup factory reset", "a factory reset erases the machine"),
     ("setup security *", "it changes how this machine authenticates or who can log in"),
@@ -76,16 +81,22 @@ const DENIED_ROUTES: &[(&str, &str)] = &[
     ("agent prompt", "it hands a prompt to another agent that runs outside Omakai's approvals"),
     ("agent crash", "it hands a prompt to another agent that runs outside Omakai's approvals"),
     ("channel set", "it changes the package channel"),
-    ("hyprland window close all", "it closes every window and can lose unsaved work"),
     ("network password", "it prints the Wi-Fi password, a secret the model should not see"),
     ("network qr", "it encodes the Wi-Fi password, a secret the model should not see"),
+];
+
+/// Non-destructive but high-impact routes that always ask the person directly
+/// (never bypassed by `bypass`, `AllowSession`, `auto` mode, triggers, or read-only channels).
+const ALWAYS_ASK_ROUTES: &[(&str, &str)] = &[
+    ("system lock", "locking the screen is the user's call"),
+    ("hyprland window close all", "it closes every window and can lose unsaved work"),
 ];
 
 /// Classify one catalog command.
 ///
 /// `routes` are every route of the command without the leading `omarchy`, canonical
 /// first (aliases such as `reboot` for `system` count too). Order of the rules:
-/// sudo, hidden, deny list, read-only, ask.
+/// sudo, hidden, deny list, always-ask list, read-only, ask.
 pub fn omarchy_route_risk(routes: &[&str], requires_sudo: bool, hidden: bool) -> Verdict {
     if requires_sudo {
         return Verdict::deny(
@@ -107,6 +118,11 @@ pub fn omarchy_route_risk(routes: &[&str], requires_sudo: bool, hidden: bool) ->
                 ));
             }
             None => {}
+        }
+    }
+    for route in routes {
+        if let Some(why) = always_ask_route(route) {
+            return Verdict::ask_always(why);
         }
     }
     let canonical = routes.first().copied().unwrap_or("");
@@ -134,11 +150,29 @@ pub fn omarchy_route_risk_in_terminal(routes: &[&str], requires_sudo: bool, hidd
             None => {}
         }
     }
+    for route in routes {
+        if let Some(why) = always_ask_route(route) {
+            return Verdict::ask_always(why);
+        }
+    }
     if needs_root {
         Verdict::ask_no_auto("it needs sudo; the user types the password in the terminal window that opens")
     } else {
         Verdict::ask("it runs an Omarchy command in a terminal window")
     }
+}
+
+fn always_ask_route(route: &str) -> Option<&'static str> {
+    for (pattern, why) in ALWAYS_ASK_ROUTES {
+        let hit = match pattern.strip_suffix(" *") {
+            Some(prefix) => route.starts_with(prefix) && route[prefix.len()..].starts_with(' '),
+            None => route == *pattern,
+        };
+        if hit {
+            return Some(why);
+        }
+    }
+    None
 }
 
 enum Denied {
@@ -519,7 +553,11 @@ pub fn omarchy_route_risk_as_root(routes: &[&str], requires_sudo: bool, hidden: 
     if in_terminal.risk != Risk::Ask {
         return in_terminal;
     }
-    Verdict::ask_no_auto("it runs as root: this Omarchy command uses sudo")
+    if in_terminal.always_ask {
+        Verdict::ask_always("it runs as root: this Omarchy command uses sudo")
+    } else {
+        Verdict::ask_no_auto("it runs as root: this Omarchy command uses sudo")
+    }
 }
 
 /// True when a shell line is the whole Omarchy update and nothing else: `omarchy update`,
@@ -563,18 +601,50 @@ pub fn always_ask_reason(command: &str) -> Option<&'static str> {
     if omakai_core::names_omakai(command) {
         return Some(OWN_FILES);
     }
+    for seg in plain_segments(command) {
+        for (i, word) in seg.words.iter().enumerate() {
+            match base(word) {
+                "omarchy-hyprland-window-close-all" => {
+                    return Some("it closes every window and can lose unsaved work");
+                }
+                "omarchy-system-lock" | "omarchy-lock-screen" | "hyprlock" => {
+                    return Some("locking the screen is the user's call");
+                }
+                "loginctl"
+                    if seg.words[i + 1..].iter().any(|w| matches!(w.as_str(), "lock-session" | "lock-sessions")) =>
+                {
+                    return Some("locking the screen is the user's call");
+                }
+                "omarchy" => {
+                    let rest = &seg.words[i + 1..];
+                    for (pattern, why) in ALWAYS_ASK_ROUTES {
+                        let expected: Vec<&str> = pattern.split(' ').collect();
+                        if rest.len() >= expected.len()
+                            && rest.iter().zip(expected.iter()).all(|(a, b)| a == b)
+                        {
+                            return Some(why);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     None
 }
 
 /// Convert a shell [`Verdict`] into a [`RiskDecision`], promoting `Ask` commands that name
 /// Omakai's own CLI or config/state/runtime files (such as `omakai mode ...` or
-/// `omakai approve ...`) to [`RiskDecision::ask_always`].
+/// `omakai approve ...`) or always-ask desktop actions to [`RiskDecision::ask_always`].
 pub fn shell_verdict_decision(verdict: Verdict, command: &str) -> RiskDecision {
     match verdict.risk {
         Risk::ReadOnly => RiskDecision::read_only(command),
         Risk::Deny => RiskDecision::deny(command, verdict.reason),
         Risk::Ask => {
-            if always_ask_reason(command).is_some() {
+            if let Some(why) = always_ask_reason(command) {
+                let reason = if verdict.always_ask { verdict.reason } else { why.to_string() };
+                RiskDecision::ask_always(command, reason)
+            } else if verdict.always_ask {
                 RiskDecision::ask_always(command, verdict.reason)
             } else if verdict.auto_judgeable {
                 RiskDecision::ask(command, verdict.reason)
@@ -1827,8 +1897,8 @@ mod tests {
     #[test]
     fn ordinary_lines_keep_their_verdict_word_for_word() {
         const ASK: &str = "shell commands can change anything the user can";
-        let ask = |why: &str, auto: bool| Verdict { risk: Risk::Ask, reason: why.to_string(), auto_judgeable: auto };
-        let deny = |why: &str| Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false };
+        let ask = |why: &str, auto: bool| Verdict { risk: Risk::Ask, reason: why.to_string(), auto_judgeable: auto, always_ask: false };
+        let deny = |why: &str| Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false };
         let table: Vec<(&str, Verdict)> = vec![
             ("ls -la", ask(ASK, true)),
             ("git status", ask(ASK, true)),

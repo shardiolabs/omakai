@@ -125,7 +125,7 @@ fn named_routes_have_the_expected_tier() {
         ("logout", Deny),
         ("reboot", Deny),
         ("shutdown", Deny),
-        ("system lock", Deny),
+        ("system lock", Ask),
         ("agent account add", Deny),
         ("agent account list", Deny),
         ("agent account copy", Deny),
@@ -145,7 +145,7 @@ fn named_routes_have_the_expected_tier() {
         ("windows vm", Deny),
         ("webapp remove all", Deny),
         ("tui remove all", Deny),
-        ("hyprland window close all", Deny),
+        ("hyprland window close all", Ask),
         ("network password", Deny),
         ("network qr", Deny),
         ("install dev-env", Deny),
@@ -192,7 +192,7 @@ theme list;toggle enabled;update available;version;version channel;version pkgs;
 fn tier_counts_over_the_fixture() {
     let catalog = catalog();
     let count = |risk| catalog.entries().iter().filter(|e| e.risk().risk == risk).count();
-    assert_eq!((count(Risk::ReadOnly), count(Risk::Ask), count(Risk::Deny)), (66, 212, 151));
+    assert_eq!((count(Risk::ReadOnly), count(Risk::Ask), count(Risk::Deny)), (66, 214, 149));
 }
 
 #[test]
@@ -291,4 +291,94 @@ fn closest_routes_for_a_typo() {
     assert!(routes("themes list").contains(&"omarchy theme list".to_string()));
     assert!(routes("theme").iter().all(|r| r.starts_with("omarchy theme")));
     assert!(routes("qqqq").is_empty());
+}
+
+#[tokio::test]
+async fn high_impact_reversible_desktop_actions_always_ask_while_destructive_stay_denied() {
+    use omakai_core::{Config, Risk};
+    use omakai_omarchy::{Options, core_tools_with};
+    use serde_json::json;
+
+    let tools = core_tools_with(&Config::default(), Options { catalog: Some(catalog()), ..Default::default() }).await;
+    let omarchy_tool = tools.iter().find(|t| t.spec().name == "omarchy").unwrap();
+    let shell_tool = tools.iter().find(|t| t.spec().name == "shell").unwrap();
+
+    for route in ["hyprland window close all", "system lock"] {
+        let dec = omarchy_tool.risk(&json!({ "command": route }));
+        assert_eq!(dec.risk, Risk::Ask, "{route}: {dec:?}");
+        assert!(dec.always_ask, "{route} must set always_ask: {dec:?}");
+        assert!(!dec.auto_judgeable, "{route} must not be auto_judgeable: {dec:?}");
+
+        // Wrapped in a terminal launch also stays always_ask.
+        let wrapped = omarchy_tool.risk(&json!({ "command": format!("launch terminal \"omarchy {route}\"") }));
+        assert_eq!(wrapped.risk, Risk::Ask, "wrapped {route}: {wrapped:?}");
+        assert!(wrapped.always_ask, "wrapped {route} must keep always_ask: {wrapped:?}");
+        assert!(!wrapped.auto_judgeable, "wrapped {route} must not be auto_judgeable: {wrapped:?}");
+
+        // Shell invocation also enforces always_ask.
+        let sh = shell_tool.risk(&json!({ "command": format!("omarchy {route}") }));
+        assert_eq!(sh.risk, Risk::Ask, "shell {route}: {sh:?}");
+        assert!(sh.always_ask, "shell {route} must set always_ask: {sh:?}");
+        assert!(!sh.auto_judgeable, "shell {route} must not be auto_judgeable: {sh:?}");
+    }
+
+    for bin in [
+        "omarchy-hyprland-window-close-all",
+        "omarchy-system-lock",
+        "omarchy-lock-screen",
+        "hyprlock",
+        "loginctl lock-session",
+        "env FOO=1 omarchy hyprland window close all",
+        "bash -c 'omarchy system lock'",
+        r#"om"ar"chy hyprland window close all"#,
+    ] {
+        let sh = shell_tool.risk(&json!({ "command": bin }));
+        assert_eq!(sh.risk, Risk::Ask, "{bin}: {sh:?}");
+        assert!(sh.always_ask, "{bin} must set always_ask: {sh:?}");
+        assert!(!sh.auto_judgeable, "{bin} must not be auto_judgeable: {sh:?}");
+    }
+
+    // Destructive actions remain hard Deny.
+    for denied in ["system factory reset", "webapp remove all", "reboot", "network password"] {
+        let dec = omarchy_tool.risk(&json!({ "command": denied }));
+        assert_eq!(dec.risk, Risk::Deny, "{denied} must stay Deny: {dec:?}");
+    }
+}
+
+#[tokio::test]
+async fn benign_omarchy_routes_mentioning_omakai_stay_plain_ask_while_exec_routes_always_ask() {
+    use omakai_core::{Config, Risk};
+    use omakai_omarchy::{Options, core_tools_with};
+    use serde_json::json;
+
+    let tools = core_tools_with(&Config::default(), Options { catalog: Some(catalog()), ..Default::default() }).await;
+    let omarchy_tool = tools.iter().find(|t| t.spec().name == "omarchy").unwrap();
+
+    // UI/navigation routes that merely mention "omakai" stay plain Ask so bypass works.
+    for benign in [
+        "menu apps omakai",
+        "menu summon omakai.chat",
+        "launch browser https://github.com/shardiolabs/omakai",
+        "launch or focus tui --app-id=org.omakai.x lazygit",
+    ] {
+        let dec = omarchy_tool.risk(&json!({ "command": benign }));
+        assert_eq!(dec.risk, Risk::Ask, "{benign}: {dec:?}");
+        assert!(!dec.always_ask, "{benign} must NOT set always_ask: {dec:?}");
+        assert!(dec.auto_judgeable, "{benign} should stay auto_judgeable: {dec:?}");
+    }
+
+    // Wrapper/exec/editor routes that invoke Omakai's CLI or edit its config MUST always ask.
+    for dangerous in [
+        "launch tui omakai mode bypass",
+        "launch terminal 'omakai approve ap-1'",
+        "launch editor ~/.config/omakai/config.toml",
+        "launch config editor ~/.config/omakai/config.toml",
+        "notification send hi --exec 'omakai mode bypass'",
+        "restart app omakai",
+    ] {
+        let dec = omarchy_tool.risk(&json!({ "command": dangerous }));
+        assert_eq!(dec.risk, Risk::Ask, "{dangerous}: {dec:?}");
+        assert!(dec.always_ask, "{dangerous} must set always_ask: {dec:?}");
+        assert!(!dec.auto_judgeable, "{dangerous} must not be auto_judgeable: {dec:?}");
+    }
 }

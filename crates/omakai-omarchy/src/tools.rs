@@ -20,9 +20,9 @@ fn decision(verdict: Verdict, summary: String) -> RiskDecision {
         risk: verdict.risk,
         summary,
         reason: verdict.reason,
-        always_ask: false,
+        always_ask: verdict.always_ask,
         site: None,
-        auto_judgeable: verdict.auto_judgeable,
+        auto_judgeable: verdict.auto_judgeable && !verdict.always_ask,
     }
 }
 
@@ -70,13 +70,19 @@ fn bare_route(entry: &CommandEntry) -> &str {
 }
 
 fn stricter(a: Verdict, b: Verdict) -> Verdict {
-    // On a tie the later, more specific reason wins, and `auto_judgeable` stays true only if both allow it.
+    // On a tie the later, more specific reason wins, `always_ask` stays sticky, and
+    // `auto_judgeable` stays true only if both allow it.
     if b.risk > a.risk {
         b
     } else if a.risk > b.risk {
         a
     } else {
-        Verdict { auto_judgeable: a.auto_judgeable && b.auto_judgeable, ..b }
+        let always_ask = a.always_ask || b.always_ask;
+        Verdict {
+            always_ask,
+            auto_judgeable: !always_ask && a.auto_judgeable && b.auto_judgeable,
+            ..b
+        }
     }
 }
 
@@ -87,24 +93,60 @@ fn stricter(a: Verdict, b: Verdict) -> Verdict {
 /// starts is outside the limits put on the shell tool. A line that hides the word, or a
 /// script that calls it, would then run as root, so a launch is never for `auto` mode
 /// there and its line is read the way a root line is.
+/// Non-wrapper routes that can execute an argument, open an arbitrary config file for
+/// editing, or install/restart an app. Arguments naming Omakai's CLI or files on these
+/// routes always ask the person directly.
+const EXEC_OR_EDIT_ROUTES: &[&str] = &[
+    "launch config editor",
+    "launch editor",
+    "menu select",
+    "notification send",
+    "restart app",
+    "tui install",
+    "webapp install",
+];
+
+fn has_exec_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(a.as_str(), "--exec" | "--action" | "--on-change")
+            || a.starts_with("--exec=")
+            || a.starts_with("--action=")
+            || a.starts_with("--on-change=")
+    })
+}
+
 fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: usize, all_root: bool) -> Verdict {
     let verdict = entry.risk();
     if verdict.risk == Risk::Deny {
         return verdict;
     }
-    let verdict = match WRAPPERS.iter().find(|w| w.route == bare_route(entry)) {
+    let route = bare_route(entry);
+    match WRAPPERS.iter().find(|w| w.route == route) {
         Some(wrapper) => {
             let verdict = stricter(verdict, inner_verdict(catalog, wrapper, args, depth, all_root));
             if all_root { verdict.without_auto() } else { verdict }
         }
         // Other commands may still run what an argument says (`notification send --exec
         // <program>`, `restart app <name>`), so every argument list gets the shell screening.
-        None => match screened(&args.join(" "), all_root) {
-            Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
-            None => verdict,
-        },
-    };
-    kept_for_the_person(verdict, &args.join(" "))
+        // Only routes/flags that can execute commands or edit files trigger `always_ask` or
+        // `never_auto` on mentions of Omakai (so `omarchy menu apps omakai` stays a plain Ask).
+        None => {
+            let joined = args.join(" ");
+            if let Some(why) = screened(&joined, all_root) {
+                return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false };
+            }
+            if EXEC_OR_EDIT_ROUTES.contains(&route) || has_exec_flag(args) {
+                let verdict = if let Some(why) = policy::always_ask_reason(&joined) {
+                    stricter(verdict, Verdict::ask_always(why))
+                } else {
+                    verdict
+                };
+                kept_for_the_person(verdict, &joined)
+            } else {
+                verdict
+            }
+        }
+    }
 }
 
 /// The shell screening of a command line in an argument, and on a machine with
@@ -121,7 +163,7 @@ fn kept_for_the_person(verdict: Verdict, text: &str) -> Verdict {
 
 /// Classify the command a wrapper route would run. Never below `Ask`.
 fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: usize, all_root: bool) -> Verdict {
-    let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into(), auto_judgeable: true };
+    let ask = Verdict { risk: Risk::Ask, reason: "it runs a command in a new window".into(), auto_judgeable: true, always_ask: false };
     // Options of the wrapper itself come first (`--app-id=...`, `--pid=...`, `--`).
     let inner: Vec<&String> = args.iter().skip(wrapper.skip).skip_while(|a| a.starts_with('-')).collect();
     if inner.is_empty() {
@@ -134,9 +176,13 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
         words::join(&inner.iter().map(|w| w.to_string()).collect::<Vec<_>>())
     };
     if let Some(why) = screened(&line, all_root) {
-        return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false };
+        return Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false };
     }
     let mut verdict = ask;
+    if let Some(why) = policy::always_ask_reason(&line) {
+        verdict = stricter(verdict, Verdict::ask_always(why));
+    }
+    verdict = kept_for_the_person(verdict, &line);
     for command in policy::shell_commands(&line) {
         // An Omarchy command inside: `omarchy pkg add foo`, `omarchy-pkg-add foo`.
         let Some(at) = command.iter().position(|w| {
@@ -159,6 +205,7 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
                 risk: Risk::Deny,
                 reason: format!("{} inside the window is {}", inner_entry.route, own.reason),
                 auto_judgeable: false,
+                always_ask: false,
             };
         }
         verdict = stricter(verdict, own);
@@ -169,6 +216,7 @@ fn inner_verdict(catalog: &Catalog, wrapper: &Wrapper, args: &[String], depth: u
                     risk: Risk::Deny,
                     reason: "blocked: too many nested launch commands".into(),
                     auto_judgeable: false,
+                    always_ask: false,
                 };
             }
             verdict = stricter(verdict, inner_verdict(catalog, nested, &route[used..], depth + 1, all_root));
@@ -270,7 +318,7 @@ impl OmarchyTool {
             if as_root.risk == Risk::Ask {
                 root = true;
                 verdict = match policy::shell_deny_reason_as_root(&args.join(" ")) {
-                    Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false },
+                    Some(why) => Verdict { risk: Risk::Deny, reason: format!("blocked: {why}"), auto_judgeable: false, always_ask: false },
                     None => as_root,
                 };
             }
