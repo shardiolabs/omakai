@@ -239,6 +239,40 @@ fn the_shipped_qwen4_12gib_recipe_fits_a_12_gb_gpu_and_is_recommended_over_8gib_
     assert_eq!(recommended(&rows8), Some(0));
 }
 
+#[test]
+fn the_shipped_dondon_q2ks_recipes_are_optional_and_fit_their_tiers() {
+    use omakai_model::{built_in_default, recommended};
+    let load = |dir: &str| Recipe::load(&Path::new(SHIPPED).join(dir), "shipped").unwrap();
+    let r12 = load("qwen4-35b-a3b-iq1s-12gib");
+    let r8 = load("qwen4-35b-a3b-iq1s-8gib");
+    let d12 = load("qwen4-35b-a3b-dondon-q2ks-12gib");
+    let d8 = load("qwen4-35b-a3b-dondon-q2ks-8gib");
+    assert_eq!(d12.name, "qwen4-35b-a3b-dondon-q2ks-12gib");
+    assert_eq!(d8.name, "qwen4-35b-a3b-dondon-q2ks-8gib");
+    assert!(d12.optional && d8.optional);
+    // Both dondon recipes share the same check_path on disk.
+    assert!(d12.check_path.is_some());
+    assert_eq!(d12.check_path, d8.check_path);
+    // Real 16 GB Linux machines report MemTotal around 15,200–15,950 MiB.
+    let hw12 = Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(15_500) };
+    let hw8 = Hardware { gpu_mib: Some(8 * 1024), ram_mib: Some(24 * 1024) };
+    assert!(d12.unfit_reason(&hw12).is_none());
+    assert!(d12.unfit_reason(&hw8).is_some());
+    assert!(d12.unfit_reason(&Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(12_000) }).is_some());
+    assert!(d8.unfit_reason(&hw8).is_none());
+    assert!(d8.unfit_reason(&Hardware { gpu_mib: Some(6 * 1024), ram_mib: Some(24 * 1024) }).is_some());
+    assert!(d8.unfit_reason(&Hardware { gpu_mib: Some(8 * 1024), ram_mib: Some(16 * 1024) }).is_some());
+    // Optional recipes are never suggested or started unasked.
+    let opt_only = vec![d12.info(&hw12, false), d8.info(&hw12, false)];
+    assert_eq!(recommended(&opt_only), None);
+    assert_eq!(built_in_default(&opt_only), None);
+    // When all four Qwen4 recipes are present, recommended still picks the non-optional defaults.
+    let all_12 = vec![d12.info(&hw12, false), d8.info(&hw12, false), r8.info(&hw12, false), r12.info(&hw12, false)];
+    assert_eq!(recommended(&all_12), Some(3));
+    let all_8 = vec![d12.info(&hw8, false), d8.info(&hw8, false), r8.info(&hw8, false), r12.info(&hw8, false)];
+    assert_eq!(recommended(&all_8), Some(2));
+}
+
 fn row(name: &str, provider: &str, source: &str, downloaded: bool, fits: bool) -> omakai_core::proto::RecipeInfo {
     omakai_core::proto::RecipeInfo {
         name: name.into(),

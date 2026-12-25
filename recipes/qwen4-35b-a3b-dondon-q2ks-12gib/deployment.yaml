@@ -1,0 +1,45 @@
+# From https://github.com/shardiolabs/recipes (llamacpp/qwen4-35b-a3b-dondon-q2ks-12gib), Apache-2.0,
+# using Keystone's local model store (~/models/Qwen4-35B-A3B-dondon-Q2_K_S) fetched by download.sh
+# and dynamic GPU MoE LRU caching (--cpu-moe --moe-cache-mib 7936) on Omakai's llama.cpp v1.2.0 build.
+#
+# Qwen4-35B-A3B dondon Q2_K_S on llama.cpp, sized for a 12 GB+ GPU and 16 GB RAM.
+# Measured on llama.cpp v1.2.0 (commit 7b923e60) on RTX 4090 Laptop GPU: 95.0 tok/s median decode
+# (92.1 mean), 10,914 MiB (10.66 GiB) peak GPU VRAM, and 13,792 MiB (13.47 GiB) peak host VmHWM.
+schema_version: 1
+kind: deployment
+name: qwen4-35b-a3b-dondon-q2ks-12gib
+engine: llamacpp
+model: Qwen4-35B-A3B-dondon-Q2_K_S
+residency: restart_only
+devices: [{id: gpu0}]
+resources: {gpu: 11GiB, ram: 14GiB}
+engine_config:
+  context_length: 32768
+  max_concurrent_requests: 1
+  kv_cache_dtype: q8_0
+  llamacpp:
+    gguf_file: Q2_K_S/Qwen4-35B-A3B-dondon-Q2_K_S-00001-of-00002.gguf
+  accept_extra_args: true
+  extra_args:
+    - --override-tensor
+    - per_layer_token_embd.weight=CPU,token_embd.weight=CPU
+    - --cpu-moe
+    - --moe-cache-mib
+    - "7936"
+    - --moe-cache-cpu-share
+    - "0"
+    - --batch-size
+    - "2048"
+    - --ubatch-size
+    - "512"
+    - --flash-attn
+    - "on"
+    - --jinja
+    - --reasoning-format
+    - auto
+    - --temp
+    - "1.0"
+    - --top-p
+    - "0.95"
+    - --top-k
+    - "20"
