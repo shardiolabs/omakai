@@ -332,9 +332,9 @@ Keystone's installer comes from https://labs.shardio.ai/keystone/install.sh. It 
 Download and run Keystone's installer? [y/N] y
 
 Keystone has no engine named llamacpp, the program that runs the model on the GPU, and no llama-server was found.
-Omakai can build llama.cpp v1.1.0 with CUDA. It downloads the source from https://github.com/ggml-org/llama.cpp into <data>/llama.cpp/v1.1.0, takes 10 to 30 minutes and about 3 GB of disk. Ctrl-C stops it; a later run goes on from there.
+Omakai can build llama.cpp v1.2.0 with CUDA. It downloads the source from https://github.com/ggml-org/llama.cpp into <data>/llama.cpp/v1.2.0, takes 10 to 30 minutes and about 3 GB of disk. Ctrl-C stops it; a later run goes on from there.
 Build llama.cpp now? [y/N] y
-Downloading the source of llama.cpp v1.1.0.
+Downloading the source of llama.cpp v1.2.0.
 Building llama-server. This is the long part.
 
 Keystone's server is not running.
@@ -348,7 +348,7 @@ The model qwen-8gib is not downloaded yet: about 20 GB into ~/models/Qwen.
 Download qwen-8gib now, then start it? [y/N] y
 download: Downloading the model.
 
-Done now: installed Keystone 0.5.0 at ~/.local/bin/keystone; built llama.cpp v1.1.0 in <data>/llama.cpp/v1.1.0; registered <data>/llama.cpp/v1.1.0/build/bin/llama-server with Keystone as the engine llamacpp; started Keystone's service (keystone-standalone), now and at every login; wrote `api_key_file` under `[keystone]` in <config.toml>; restarted the Omakai daemon; downloaded and started the model qwen-8gib.
+Done now: installed Keystone 0.5.0 at ~/.local/bin/keystone; built llama.cpp v1.2.0 in <data>/llama.cpp/v1.2.0; registered <data>/llama.cpp/v1.2.0/build/bin/llama-server with Keystone as the engine llamacpp; started Keystone's service (keystone-standalone), now and at every login; wrote `api_key_file` under `[keystone]` in <config.toml>; restarted the Omakai daemon; downloaded and started the model qwen-8gib.
 Running model: qwen-8gib (32k context, local)"
     );
 
@@ -358,7 +358,7 @@ Running model: qwen-8gib (32k context, local)"
 
     // The installer is a file by the time a shell reads it, the engine is registered
     // before the service starts, and nothing ran as root.
-    let source = format!("{data}/llama.cpp/v1.1.0");
+    let source = format!("{data}/llama.cpp/v1.2.0");
     let changes = sim.changes().join("\n").replace(&sim.places.scratch.display().to_string(), "<scratch>");
     assert_eq!(
         changes,
@@ -366,7 +366,7 @@ Running model: qwen-8gib (32k context, local)"
             "\
 curl -fsSL --proto =https --tlsv1.2 -o <scratch>/keystone-install.sh https://labs.shardio.ai/keystone/install.sh
 sh <scratch>/keystone-install.sh --systemd standalone
-git clone --branch v1.1.0 --depth 1 https://github.com/ggml-org/llama.cpp {source}
+git clone --branch v1.2.0 --depth 1 https://github.com/ggml-org/llama.cpp {source}
 cmake -S {source} -B {source}/build -DGGML_CUDA=ON -DLLAMA_BUILD_IS_DEV=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/bin/nvcc
 cmake --build {source}/build --config Release -j 8 --target llama-server
 keystone engine add {source}/build/bin/llama-server --name llamacpp
@@ -589,7 +589,7 @@ async fn a_build_that_fails_keeps_what_it_has_and_registers_nothing() {
     sim.have_keystone("0.5.0");
     sim.head = "0000000000000000000000000000000000000000".into();
     let stopped = sim.stopped().await;
-    assert!(stopped.contains("is not llama.cpp v1.1.0") && stopped.contains("Delete that directory"), "{stopped}");
+    assert!(stopped.contains("is not llama.cpp v1.2.0") && stopped.contains("Delete that directory"), "{stopped}");
     assert!(!sim.ran.iter().any(|line| line.starts_with("cmake")));
 }
 
@@ -918,6 +918,6 @@ async fn settings_written_another_way_are_left_and_the_lines_to_add_are_given() 
 #[test]
 fn paths_are_shown_the_way_the_user_writes_them() {
     let places = Places { home: "/h".into(), data: "/h/.local/share/omakai".into(), config_file: "/h/.config/omakai/config.toml".into(), scratch: "/h/run".into() };
-    assert_eq!(places.show(&places.llama_server()), "~/.local/share/omakai/llama.cpp/v1.1.0/build/bin/llama-server");
+    assert_eq!(places.show(&places.llama_server()), "~/.local/share/omakai/llama.cpp/v1.2.0/build/bin/llama-server");
     assert_eq!(places.show(Path::new("/usr/bin/keystone")), "/usr/bin/keystone");
 }

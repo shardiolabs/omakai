@@ -1002,7 +1002,7 @@ exit 0"#,
 for last; do :; done
 case "$1" in
 clone) /bin/mkdir -p "$last"; : > "$last/CMakeLists.txt"; echo "Cloning into llama.cpp" ;;
--C) echo 171527522610996f5f0acf12334e185156ca8f44 ;;
+-C) echo 7b923e60af99239b876f33c192b736623ab573cf ;;
 esac"#,
     );
     fake.stub(
@@ -1094,7 +1094,7 @@ fn model_setup_yes_sets_up_a_fresh_machine_and_a_second_run_finds_it_done() {
     let looks = ["keystone --version", "keystone engine list", "keystone list deployments", "systemctl --user cat", "systemctl --user is-active", "git -C"];
     let steps: Vec<&str> = log.lines().filter(|line| !looks.iter().any(|look| line.starts_with(look))).collect();
     assert!(steps[0].starts_with("curl -fsSL --proto =https --tlsv1.2 -o ") && steps[0].ends_with("/keystone-install.sh https://labs.shardio.ai/keystone/install.sh"), "{}", steps[0]);
-    let server = fake.dir.path().join("data/llama.cpp/v1.1.0/build/bin/llama-server");
+    let server = fake.dir.path().join("data/llama.cpp/v1.2.0/build/bin/llama-server");
     assert_eq!(
         steps[1..],
         [

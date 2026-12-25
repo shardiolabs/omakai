@@ -277,7 +277,7 @@ impl Catalog {
                     })
                     .sum();
                 // A long route collects words by accident; a short one that fits is the better guess.
-                (score > 0.0).then(|| (score / (1.0 + 0.15 * route.len() as f64), *entry))
+                (score > 0.0).then_some((score / (1.0 + 0.15 * route.len() as f64), *entry))
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.route.cmp(&b.1.route)));
