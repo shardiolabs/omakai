@@ -44,8 +44,8 @@ const ENGINE: &str = "llamacpp";
 /// `git ls-remote https://github.com/ggml-org/llama.cpp 'refs/tags/<tag>^{}'`, change both
 /// constants together, and build once on a machine with an NVIDIA GPU. llama.cpp
 /// publishes no prebuilt `llama-server` with CUDA for Linux, which is why it is built.
-const LLAMA_CPP_TAG: &str = "v1.1.0";
-const LLAMA_CPP_COMMIT: &str = "171527522610996f5f0acf12334e185156ca8f44";
+const LLAMA_CPP_TAG: &str = "v1.2.0";
+const LLAMA_CPP_COMMIT: &str = "7b923e60af99239b876f33c192b736623ab573cf";
 const LLAMA_CPP_REPO: &str = "https://github.com/ggml-org/llama.cpp";
 
 /// How long Keystone may take to answer after its service was started, and how often it is asked.
