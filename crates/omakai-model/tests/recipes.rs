@@ -239,6 +239,27 @@ fn the_shipped_qwen4_12gib_recipe_fits_a_12_gb_gpu_and_is_recommended_over_8gib_
     assert_eq!(recommended(&rows8), Some(0));
 }
 
+#[test]
+fn the_shipped_dondon_q2ks_recipes_are_optional_and_fit_their_tiers() {
+    use omakai_model::{built_in_default, recommended};
+    let load = |dir: &str| Recipe::load(&Path::new(SHIPPED).join(dir), "shipped").unwrap();
+    let d12 = load("qwen4-35b-a3b-dondon-q2ks-12gib");
+    let d8 = load("qwen4-35b-a3b-dondon-q2ks-8gib");
+    assert_eq!(d12.name, "qwen4-35b-a3b-dondon-q2ks-12gib");
+    assert_eq!(d8.name, "qwen4-35b-a3b-dondon-q2ks-8gib");
+    assert!(d12.optional && d8.optional);
+    let hw12 = Hardware { gpu_mib: Some(12 * 1024), ram_mib: Some(16 * 1024) };
+    let hw8 = Hardware { gpu_mib: Some(8 * 1024), ram_mib: Some(24 * 1024) };
+    assert!(d12.unfit_reason(&hw12).is_none());
+    assert!(d12.unfit_reason(&hw8).is_some());
+    assert!(d8.unfit_reason(&hw8).is_none());
+    assert!(d8.unfit_reason(&Hardware { gpu_mib: Some(6 * 1024), ram_mib: Some(24 * 1024) }).is_some());
+    // Optional recipes are never suggested or started unasked.
+    let rows = vec![d12.info(&hw12, false), d8.info(&hw12, false)];
+    assert_eq!(recommended(&rows), None);
+    assert_eq!(built_in_default(&rows), None);
+}
+
 fn row(name: &str, provider: &str, source: &str, downloaded: bool, fits: bool) -> omakai_core::proto::RecipeInfo {
     omakai_core::proto::RecipeInfo {
         name: name.into(),

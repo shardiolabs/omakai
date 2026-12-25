@@ -1,0 +1,42 @@
+# From https://github.com/shardiolabs/recipes (llamacpp/qwen4-35b-a3b-dondon-q2ks-12gib), Apache-2.0,
+# using Keystone's local model store (~/models/Qwen4-35B-A3B-dondon-Q2_K_S) fetched by download.sh
+# and static --n-cpu-moe for compatibility with Omakai's llama.cpp v1.1.0 build.
+#
+# Qwen4-35B-A3B dondon Q2_K_S (BF16-level mixed-precision GGUF) on llama.cpp, sized for a 12 GB+ GPU.
+# Keeps the IQ4_NL PLE shard, BF16 token_embd, and 7 MoE layers in host RAM; attention, router,
+# remaining MoE layers, and the 32k Q8_0 KV cache stay on the GPU (~10.7 GiB VRAM).
+schema_version: 1
+kind: deployment
+name: qwen4-35b-a3b-dondon-q2ks-12gib
+engine: llamacpp
+model: Qwen4-35B-A3B-dondon-Q2_K_S
+residency: restart_only
+devices: [{id: gpu0}]
+resources: {gpu: 11GiB, ram: 16GiB}
+engine_config:
+  context_length: 32768
+  max_concurrent_requests: 1
+  kv_cache_dtype: q8_0
+  llamacpp:
+    gguf_file: Q2_K_S/Qwen4-35B-A3B-dondon-Q2_K_S-00001-of-00002.gguf
+  accept_extra_args: true
+  extra_args:
+    - --override-tensor
+    - per_layer_token_embd.weight=CPU,token_embd.weight=CPU
+    - --n-cpu-moe
+    - "7"
+    - --batch-size
+    - "2048"
+    - --ubatch-size
+    - "512"
+    - --flash-attn
+    - "on"
+    - --jinja
+    - --reasoning-format
+    - auto
+    - --temp
+    - "1.0"
+    - --top-p
+    - "0.95"
+    - --top-k
+    - "20"

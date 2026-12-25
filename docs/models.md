@@ -4,7 +4,7 @@ Omakai uses one model at a time. `omakai model` lists every model it can reach, 
 
 | Source | What it is | How models get there |
 |---|---|---|
-| `keystone` | [Keystone](https://github.com/shardiolabs/keystone) recipes | Three ship with Omakai, one of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
+| `keystone` | [Keystone](https://github.com/shardiolabs/keystone) recipes | Five ship with Omakai, three of them optional; find more with `omakai model browse` (see [More models](#more-models)) |
 | `omarchy` | Omarchy's local models | `omarchy models` on Omarchy releases that have it |
 | `endpoint` | Any OpenAI-compatible server | `omakai model connect`, `/connect` (or `a` in `/model`), or `omakai model endpoint add` |
 
@@ -44,9 +44,12 @@ Omakai ships three recipes for NVIDIA GPUs and marks the model it suggests for y
 
 `omakai model use qwen4-35b-a3b-12gib` (or `qwen4-35b-a3b-8gib`) downloads the model first, about 20 GB, into `~/models` — both Qwen4 recipes share the same weights on disk. Nothing is downloaded unless you ask for it.
 
-The third recipe is optional: `gemma4-26b-8gib`, Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Its tool calls are not measured yet, so Omakai never suggests it and never starts it by itself. Use it with `omakai model use gemma4-26b-8gib`.
+The other shipped recipes are optional (`optional = true`): their Omakai tool-call benchmarks are not measured on Omarchy yet, so Omakai never suggests them and never starts them by itself:
 
-All three need Keystone with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without Keystone, all three are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
+- **`qwen4-35b-a3b-dondon-q2ks-12gib`** and **`qwen4-35b-a3b-dondon-q2ks-8gib`**: Qwen4 35B-A3B `dondon Q2_K_S` (BF16-level mixed-precision GGUF, 32k context, ~23.7 GiB shared download — avoids `UD-IQ1_S`'s hard-task degradation and thinking-token bloat on coding/agentic workloads; about 65 tok/s on 12 GB+ GPU / 16 GB RAM, or 37 tok/s on 8 GB GPU / 20 GB RAM). Use with `omakai model use qwen4-35b-a3b-dondon-q2ks-12gib` (or `-8gib`).
+- **`gemma4-26b-8gib`**: Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Use with `omakai model use gemma4-26b-8gib`.
+
+All shipped recipes need Keystone with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without Keystone, all shipped recipes are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
 To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in Keystone, download the matching multimodal projector into the model directory and set `mmproj_file` under `engine_config.llamacpp` in your copy of `deployment.yaml`:
 
