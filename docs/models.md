@@ -36,24 +36,25 @@ The model in use comes first, then the recommended one, then those ready to use,
 
 ## The recommended model
 
-Omakai ships three recipes for NVIDIA GPUs and marks the model it suggests for your machine in `omakai model`:
+Omakai ships five recipes for NVIDIA GPUs (two recommended defaults and three optional alternatives) and marks the model it suggests for your machine in `omakai model`:
 
-- **With an NVIDIA GPU of 12 GB or more and 16 GB of RAM:** `qwen4-35b-a3b-12gib`, Qwen4 35B-A3B with all MoE layers on the GPU at about 110 tokens a second.
-- **With an NVIDIA GPU of 8 GB or more and 20 GB of RAM:** `qwen4-35b-a3b-8gib`, Qwen4 35B-A3B at about 40 tokens a second.
+- **With an NVIDIA GPU of 12 GB or more and 16 GB of RAM:** `qwen4-35b-a3b-12gib`, Qwen4 35B-A3B (`UD-IQ1_S`) with all MoE layers on the GPU at about 110 tokens a second (`126/140` Omakai tool-call benchmark).
+- **With an NVIDIA GPU of 8 GB or more and 20 GB of RAM:** `qwen4-35b-a3b-8gib`, Qwen4 35B-A3B (`UD-IQ1_S`) at about 40 tokens a second (`113/140` Omakai tool-call benchmark).
 - **Otherwise:** one of Omarchy's local models that is already set up.
 
-`omakai model use qwen4-35b-a3b-12gib` (or `qwen4-35b-a3b-8gib`) downloads the model first, about 20 GB, into `~/models` — both Qwen4 recipes share the same weights on disk. Nothing is downloaded unless you ask for it.
+`omakai model use qwen4-35b-a3b-12gib` (or `qwen4-35b-a3b-8gib`) downloads the `UD-IQ1_S` model first, about 20 GB, into `~/models` — both default Qwen4 recipes share that download on disk. Nothing is downloaded unless you ask for it.
 
-The other shipped recipes are optional (`optional = true`): their Omakai tool-call benchmarks are not measured on Omarchy yet, so Omakai never suggests them and never starts them by itself:
+The other three shipped recipes are optional (`optional = true`): their Omakai tool-call benchmarks are not measured on Omarchy yet, so Omakai never suggests them and never starts them by itself:
 
-- **`qwen4-35b-a3b-dondon-q2ks-12gib`** and **`qwen4-35b-a3b-dondon-q2ks-8gib`**: Qwen4 35B-A3B `dondon Q2_K_S` (BF16-level mixed-precision GGUF, 32k context, ~23.7 GiB shared download — avoids `UD-IQ1_S`'s hard-task degradation and thinking-token bloat on coding/agentic workloads; about 65 tok/s on 12 GB+ GPU / 16 GB RAM, or 37 tok/s on 8 GB GPU / 20 GB RAM). Use with `omakai model use qwen4-35b-a3b-dondon-q2ks-12gib` (or `-8gib`).
+- **`qwen4-35b-a3b-dondon-q2ks-12gib`** and **`qwen4-35b-a3b-dondon-q2ks-8gib`**: Qwen4 35B-A3B `dondon Q2_K_S` (higher-precision 2-shard GGUF, 32k context, ~23.7 GiB shared download separate from `UD-IQ1_S`, using `llama.cpp v1.2.0`'s `--moe-cache-mib` GPU MoE LRU cache). Rated `72.4` vs. `73.2` BF16 (`1.24×` tokens) against `52.4` (`2.31×` tokens) for `UD-IQ1_S` in [The Kaitchup's 5-benchmark evaluation](https://kaitchup.substack.com/p/qwen4-35b-a3b-quantization-guide) (`105/140` vs. `99/140` on `MMLU-Pro-140` upstream; Omakai `bench/run.py` tool score not yet measured): about **95 tok/s** on 12 GB+ GPU / 16 GB RAM (~14% slower than `qwen4-35b-a3b-12gib`'s 111 tok/s), or about **79 tok/s** on 8 GB GPU / 20 GB RAM (~2× faster than `qwen4-35b-a3b-8gib`'s 40 tok/s). Requires a `llama.cpp v1.2.0+` `llama-server` engine. Use with `omakai model use qwen4-35b-a3b-dondon-q2ks-12gib` (or `-8gib`).
 - **`gemma4-26b-8gib`**: Gemma 4 26B-A4B official QAT `Q4_0` (4-bit), 32k context, about 30 tokens a second, 16 GB of RAM, a 13.5 GB download. Use with `omakai model use gemma4-26b-8gib`.
 
 All shipped recipes need Keystone with a `llamacpp` engine registered. `omakai model setup` does all of that for you; see [Set up a local model](#set-up-a-local-model). By hand it is the steps in [Install](install.md#a-local-model). Without Keystone, all shipped recipes are still listed, marked `needs setup`, and the best fit for the machine is still the one recommended.
 
 To use image input (`--image`, `/image`, channel photos, or Preview Panel uploads) with a local llama.cpp deployment in Keystone, download the matching multimodal projector into the model directory and set `mmproj_file` under `engine_config.llamacpp` in your copy of `deployment.yaml`:
 
-- **`qwen4-35b-a3b-8gib`:** `mmproj-F16.gguf` (~858 MiB from `unsloth/Qwen4-35B-A3B-GGUF`)
+- **`qwen4-35b-a3b-8gib` / `-12gib`:** `mmproj-F16.gguf` (~858 MiB from `unsloth/Qwen4-35B-A3B-GGUF`)
+- **`qwen4-35b-a3b-dondon-q2ks-8gib` / `-12gib`:** `mmproj-BF16.gguf` (~861 MiB from `kaitchup/Qwen4-35B-A3B-dondon-GGUF`)
 - **`gemma4-26b-8gib`:** `gemma-4-26B-it-mmproj.gguf` (~1.11 GiB from `google/gemma-4-26B-A4B-it-qat-q4_0-gguf`)
 
 The shipped 8 GB recipes leave under 600 MiB of free VRAM headroom, so on an 8 GB card also add `--no-mmproj-offload` under `engine_config.extra_args` to keep the vision projector on CPU. Endpoints that accept OpenAI `image_url` content parts work without extra setup.

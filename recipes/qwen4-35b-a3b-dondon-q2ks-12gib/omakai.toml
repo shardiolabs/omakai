@@ -1,13 +1,14 @@
 # What Omakai's model picker shows for this recipe, and how to fetch its model.
-description = "Optional. Qwen4 35B-A3B dondon Q2_K_S (BF16-level accuracy) for a 12 GB+ NVIDIA GPU: about 65 tokens a second, 16 GB RAM. Needs Keystone with a llamacpp engine."
+description = "Optional. Qwen4 35B-A3B dondon Q2_K_S for a 12 GB+ NVIDIA GPU: about 95 tokens a second, 16 GB RAM. Needs Keystone with a llamacpp v1.2.0+ engine."
 # Never suggested and never started unasked: its Omakai tool-call benchmark is not measured on Omarchy yet. Use it with `omakai model use qwen4-35b-a3b-dondon-q2ks-12gib`.
 optional = true
 context_tokens = 32768
-# Measured under a 11.28 GiB free-VRAM cap on RTX 4090 Laptop (~66 tok/s with --n-cpu-moe 6; ~95-101 tok/s on llama.cpp 1.2+ with --moe-cache-mib).
+# Measured on llama.cpp v1.2.0 (7b923e60) with --cpu-moe --moe-cache-mib 7936 on RTX 4090 Laptop GPU:
+# 95.0 tok/s median decode (84.6 / 95.0 / 96.6 tok/s), 10,914 MiB (10.66 GiB) peak VRAM, 13,792 MiB (13.47 GiB) VmHWM.
 # tool_call_score is omitted until measured with bench/run.py on Omarchy (see docs/benchmark.md).
-tokens_per_second = 65
+tokens_per_second = 95
 gpu_mib = 11264
-ram_mib = 16384
+ram_mib = 14336
 download_mib = 24269
 
 [download]

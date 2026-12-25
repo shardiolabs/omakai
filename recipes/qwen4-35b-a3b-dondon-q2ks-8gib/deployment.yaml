@@ -1,10 +1,10 @@
 # From https://github.com/shardiolabs/recipes (llamacpp/qwen4-35b-a3b-dondon-q2ks-8gib), Apache-2.0,
 # using Keystone's local model store (~/models/Qwen4-35B-A3B-dondon-Q2_K_S) fetched by download.sh
-# and static --n-cpu-moe for compatibility with Omakai's llama.cpp v1.1.0 build.
+# and dynamic GPU MoE LRU caching (--cpu-moe --moe-cache-mib 4096) on Omakai's llama.cpp v1.2.0 build.
 #
-# Qwen4-35B-A3B dondon Q2_K_S (BF16-level mixed-precision GGUF) on llama.cpp, sized for an 8 GB GPU.
-# Keeps the IQ4_NL PLE shard, BF16 token_embd, and 24 MoE layers in host RAM; attention, router,
-# remaining MoE layers, and the 32k Q8_0 KV cache stay on the GPU (~6.9 GiB VRAM).
+# Qwen4-35B-A3B dondon Q2_K_S on llama.cpp, sized for an 8 GB GPU and 20 GB RAM.
+# Measured on llama.cpp v1.2.0 (commit 7b923e60) on RTX 4090 Laptop GPU: 79.0 tok/s median decode
+# (80.6 mean), 7,074 MiB (6.91 GiB) peak GPU VRAM, and 13,798 MiB (13.47 GiB) peak host VmHWM.
 schema_version: 1
 kind: deployment
 name: qwen4-35b-a3b-dondon-q2ks-8gib
@@ -23,8 +23,11 @@ engine_config:
   extra_args:
     - --override-tensor
     - per_layer_token_embd.weight=CPU,token_embd.weight=CPU
-    - --n-cpu-moe
-    - "24"
+    - --cpu-moe
+    - --moe-cache-mib
+    - "4096"
+    - --moe-cache-cpu-share
+    - "0"
     - --batch-size
     - "2048"
     - --ubatch-size
