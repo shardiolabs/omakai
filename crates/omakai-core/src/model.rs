@@ -64,6 +64,13 @@ pub trait ModelClient: Send + Sync {
     fn health_notice(&self) -> Option<String> {
         None
     }
+
+    /// True when this client has at least one fallback leg configured behind the primary
+    /// endpoint, allowing background read-ahead primes on leg 0 to be bounded and preempted
+    /// so a stalled primary cannot block failover.
+    fn has_fallbacks(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

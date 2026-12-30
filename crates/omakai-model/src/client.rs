@@ -931,6 +931,10 @@ fn estimate_request_tokens(request: &ChatRequest) -> u32 {
 
 #[async_trait]
 impl ModelClient for FallbackClient {
+    fn has_fallbacks(&self) -> bool {
+        self.legs.len() > 1
+    }
+
     fn health_notice(&self) -> Option<String> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut parts = Vec::new();
@@ -982,6 +986,8 @@ impl ModelClient for FallbackClient {
             }
             let leg = &self.legs[0];
             let req = self.request_for_leg(leg, &request);
+            let max_first_token_timeout =
+                (self.legs.len() > 1).then_some(DEFAULT_PRIME_FIRST_TOKEN_TIMEOUT);
             return leg
                 .client
                 .attempt_chat_opts(
@@ -990,7 +996,7 @@ impl ModelClient for FallbackClient {
                     &cancel,
                     AttemptOptions {
                         allow_retries: false,
-                        max_first_token_timeout: Some(DEFAULT_PRIME_FIRST_TOKEN_TIMEOUT),
+                        max_first_token_timeout,
                     },
                 )
                 .await
@@ -1542,5 +1548,35 @@ mod tests {
 
         headers.insert(reqwest::header::RETRY_AFTER, "-5".parse().unwrap());
         assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn has_fallbacks_is_true_only_when_fallback_chain_has_multiple_legs() {
+        let single = OpenAiClient::new("http://127.0.0.1:8080/v1", None, "m");
+        assert!(!single.has_fallbacks());
+
+        let one_leg = FallbackClient::new(vec![FallbackLeg {
+            name: "primary".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new("http://127.0.0.1:8080/v1", None, "m"),
+        }]);
+        assert!(!one_leg.has_fallbacks());
+
+        let two_legs = FallbackClient::new(vec![
+            FallbackLeg {
+                name: "primary".into(),
+                context_tokens: 32768,
+                is_local: true,
+                client: OpenAiClient::new("http://127.0.0.1:8080/v1", None, "m"),
+            },
+            FallbackLeg {
+                name: "backup".into(),
+                context_tokens: 131072,
+                is_local: false,
+                client: OpenAiClient::new("http://127.0.0.1:8081/v1", Some("sk-test".into()), "m2"),
+            },
+        ]);
+        assert!(two_legs.has_fallbacks());
     }
 }

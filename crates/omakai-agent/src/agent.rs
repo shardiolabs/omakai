@@ -142,8 +142,8 @@ pub struct Agent {
     model_slot: tokio::sync::Mutex<()>,
     /// Prime calls so far; a waiting call runs only if it is still the newest.
     prime_calls: AtomicU64,
-    /// Active background `prime()` cancellation token, cancelled immediately whenever a real
-    /// turn or newer prime needs `model_slot`.
+    /// Active background `prime()` cancellation token when the active client has fallback
+    /// endpoints, cancelled immediately whenever a real turn or newer prime needs `model_slot`.
     prime_cancel: Mutex<Option<(u64, CancellationToken)>>,
     /// Sub-agents that may run at once, across every turn: `[subagents] max_parallel`.
     subagent_slots: Arc<tokio::sync::Semaphore>,
@@ -469,7 +469,7 @@ impl Agent {
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<Reply> {
-        self.cancel_active_prime();
+        self.cancel_active_prime_if_fallbacks().await;
         let mut inbox = None;
         let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox, None).await;
         // A message the turn accepted and never read (the model call failed, a step could
@@ -529,7 +529,6 @@ impl Agent {
         // before tools and approvals run.
         self.turns.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.turns);
-        self.cancel_active_prime();
         let store = &self.deps.store;
         let client = self
             .deps
@@ -537,6 +536,9 @@ impl Agent {
             .client()
             .await
             .context("No model is running. Start one with: omakai model use <recipe> (see: omakai model list)")?;
+        if client.has_fallbacks() {
+            self.cancel_active_prime();
+        }
         let active = self.deps.models.active().await;
         let reasoning_effort = active.as_ref().and_then(|m| self.reasoning_effort(m));
         let context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
@@ -751,10 +753,12 @@ impl Agent {
                 prime_only: false,
             };
 
-            // Serialize model calls across sessions and primes (single-slot local server),
-            // preempting any in-flight background prime and dropping the slot immediately
-            // after the model finishes so tools/approvals do not hold it.
-            self.cancel_active_prime();
+            // Serialize model calls across sessions and primes (single-slot local server).
+            // Single-endpoint primes finish without cancellation; fallback-chain primes are
+            // preempted so a stalled primary cannot block failover.
+            if client.has_fallbacks() {
+                self.cancel_active_prime();
+            }
             let slot = tokio::select! {
                 slot = self.model_slot.lock() => slot,
                 _ = cancel.cancelled() => {
@@ -1021,13 +1025,22 @@ impl Agent {
         }
     }
 
+    async fn cancel_active_prime_if_fallbacks(&self) {
+        let has_active = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if has_active && self.deps.models.client().await.is_ok_and(|c| c.has_fallbacks()) {
+            self.cancel_active_prime();
+        }
+    }
+
     /// Have a local model read everything the next question will start with: the fixed
     /// prompt, the session's messages so far (`None`: a new session) and the desktop
     /// context. The server keeps what it read, so the question itself is then the only new
     /// text and the answer starts at once. One token is asked for. Calls run one at a time
-    /// and only the newest of those waiting runs; any real turn immediately preempts an
-    /// in-flight prime so `model_slot` never stalls user requests. Nothing happens for a
-    /// model that is not local. `wait` gives a newer call that long to take this one's place.
+    /// and only the newest of those waiting runs. On a single local endpoint an in-flight
+    /// prime is never cut short (turns wait for it to finish), whereas on a multi-endpoint
+    /// fallback chain an in-flight leg-0 prime is bounded and preempted by real turns so a
+    /// stalled primary cannot block failover. Nothing happens for a model that is not local.
+    /// `wait` gives a newer call that long to take this one's place.
     pub async fn prime(&self, session: Option<&str>, wait: std::time::Duration) -> Result<()> {
         if !self.deps.config.agent.warm_up {
             return Ok(());
@@ -1081,6 +1094,18 @@ impl Agent {
             prime_only: true,
         };
         let client = self.deps.models.client().await?;
+        if !client.has_fallbacks() {
+            let _one_at_a_time = self.model_slot.lock().await;
+            if superseded() {
+                return Ok(()); // a newer call, or a turn, came while this one waited
+            }
+            let started = std::time::Instant::now();
+            let (events, receiver) = mpsc::channel(1);
+            drop(receiver);
+            let _ = client.chat(request, events, CancellationToken::new()).await?;
+            tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
+            return Ok(());
+        }
         let prime_token = CancellationToken::new();
         {
             let mut active_prime = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner());
@@ -1626,7 +1651,7 @@ impl Agent {
                             let verdict = tokio::select! {
                                 _ = turn.cancel.cancelled() => None,
                                 verdict = async {
-                                    self.cancel_active_prime();
+                                    self.cancel_active_prime_if_fallbacks().await;
                                     let _slot = self.model_slot.lock().await;
                                     judge.judge(&req).await
                                 } => Some(verdict),
