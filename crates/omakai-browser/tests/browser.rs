@@ -52,6 +52,8 @@ struct MockState {
     fail_json_new: bool,
     /// Simulates `Page.resetNavigationHistory` returning a CDP error.
     fail_reset_history: bool,
+    /// Set to `true` when `Page.resetNavigationHistory` succeeds.
+    history_cleared: bool,
     /// Optional synchronization hooks to pause inside `Page.captureScreenshot`.
     screenshot_started: Option<Arc<tokio::sync::Notify>>,
     release_screenshot: Option<Arc<tokio::sync::Notify>>,
@@ -107,6 +109,7 @@ impl MockCdp {
             close_delay_ms: 0,
             fail_json_new: false,
             fail_reset_history: false,
+            history_cleared: false,
             screenshot_started: None,
             release_screenshot: None,
         }));
@@ -221,7 +224,15 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                 }
                 "Page.reload" => json!({}),
                 "Page.resetNavigationHistory" => {
-                    let fail = state.lock().unwrap().fail_reset_history;
+                    let fail = {
+                        let mut st = state.lock().unwrap();
+                        if st.fail_reset_history {
+                            true
+                        } else {
+                            st.history_cleared = true;
+                            false
+                        }
+                    };
                     if fail {
                         let resp = json!({ "id": id, "error": { "code": -32000, "message": "history reset failed" } });
                         send_ws_server_frame(&mut write, 0x1, resp.to_string().as_bytes()).await?;
@@ -241,14 +252,33 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                     }
                     json!({ "data": "/9hwYWdl" })
                 }
-                "Page.getNavigationHistory" => json!({
-                    "currentIndex": 1,
-                    "entries": [
-                        { "id": 10, "url": history_prev_url(&state) },
-                        { "id": 11, "url": "https://now.example/" },
-                        { "id": 12, "url": "https://next.example/" }
-                    ]
-                }),
+                "Page.getNavigationHistory" => {
+                    let (cleared, cur_url) = {
+                        let st = state.lock().unwrap();
+                        let u = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| t.url.clone())
+                            .unwrap_or_else(|| "about:blank".into());
+                        (st.history_cleared, u)
+                    };
+                    if cleared {
+                        json!({
+                            "currentIndex": 0,
+                            "entries": [{ "id": 1, "url": cur_url }]
+                        })
+                    } else {
+                        json!({
+                            "currentIndex": 1,
+                            "entries": [
+                                { "id": 10, "url": history_prev_url(&state) },
+                                { "id": 11, "url": "https://now.example/" },
+                                { "id": 12, "url": "https://next.example/" }
+                            ]
+                        })
+                    }
+                }
                 "Page.navigateToHistoryEntry" => {
                     let entry_id = params.get("entryId").and_then(Value::as_i64);
                     let prev = history_prev_url(&state);
@@ -2887,9 +2917,13 @@ async fn handoff_waits_for_async_tab_close_without_terminating_browser() {
     );
     assert!(!host.has_pending_owner_reset(), "needs_owner_reset must clear once async tab close finishes");
 
-    // Managed browser process must still be alive (not SIGKILLed!).
+    // Managed browser process must still be alive (portable POSIX `kill -0` check across Linux/macOS).
+    let process_alive = std::process::Command::new("kill")
+        .args(["-0", &child_pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
     assert!(
-        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        process_alive,
         "managed browser process {child_pid} must remain alive across normal async tab close"
     );
 

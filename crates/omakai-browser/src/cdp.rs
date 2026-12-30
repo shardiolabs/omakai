@@ -709,15 +709,10 @@ impl CdpClient {
         if !self.is_cdp_reachable(&base).await {
             self.clear_snapshots();
             self.set_active_id(None);
-            if self.is_managed_alive()
-                && (self.terminate_managed_browser().await.is_err() || self.is_managed_alive())
-            {
-                bail!("managed browser did not respond to reset during conversation handoff");
+            if self.is_managed_alive() {
+                let _ = self.terminate_managed_browser().await;
             }
-            if self.is_cdp_reachable(&base).await || self.has_reachable_pages(&base).await {
-                bail!("managed browser did not respond to reset during conversation handoff");
-            }
-            return Ok(());
+            bail!("managed browser did not respond to reset during conversation handoff");
         }
         let pages = self.fetch_pages(false, cancel).await?;
         if pages.is_empty() {
@@ -803,17 +798,10 @@ impl CdpClient {
                     }
                     self.clear_snapshots();
                     self.set_active_id(None);
-                    let terminated = self.terminate_managed_browser().await.unwrap_or(false);
-                    if !terminated
-                        || self.is_managed_alive()
-                        || self.is_cdp_reachable(&base).await
-                        || self.has_reachable_pages(&base).await
-                    {
-                        return Err(err.context(
-                            "failed to close previous conversation's browser tab during handoff",
-                        ));
-                    }
-                    return Ok(());
+                    let _ = self.terminate_managed_browser().await;
+                    return Err(err.context(
+                        "failed to close previous conversation's browser tab during handoff",
+                    ));
                 }
             };
             let reset_verified = nav_ok
@@ -845,15 +833,8 @@ impl CdpClient {
         }
         self.clear_snapshots();
         self.set_active_id(None);
-        let terminated = self.terminate_managed_browser().await.unwrap_or(false);
-        if !terminated
-            || self.is_managed_alive()
-            || self.is_cdp_reachable(&base).await
-            || self.has_reachable_pages(&base).await
-        {
-            return Err(anyhow!("failed to close previous conversation's browser tab during handoff"));
-        }
-        Ok(())
+        let _ = self.terminate_managed_browser().await;
+        Err(anyhow!("failed to close previous conversation's browser tab during handoff"))
     }
 
     pub(crate) fn is_taken_over(&self) -> bool {
