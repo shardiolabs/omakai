@@ -83,6 +83,10 @@ impl Drop for Cleanup {
 /// approval timeout by dropping the future.
 const NOTIFY_WAIT: Duration = Duration::from_secs(600);
 
+pub(crate) fn has_approval_notifier_in(env: &Env) -> bool {
+    env.find("omarchy-notification-send").is_some() || env.find("notify-send").is_some()
+}
+
 pub(crate) async fn notify_approval_in(
     env: &Env,
     runtime_dir: &Path,
@@ -91,19 +95,18 @@ pub(crate) async fn notify_approval_in(
 ) -> Option<Decision> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let send = env.find("omarchy-notification-send")?;
-    let dir = runtime_dir.join("approvals");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let omarchy_send = env.find("omarchy-notification-send");
+    let notify_send = if omarchy_send.is_none() { env.find("notify-send") } else { None };
+    if omarchy_send.is_none() && notify_send.is_none() {
+        return None;
+    }
+
     let cleaned: String = approval.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     if cleaned.is_empty() {
         return None;
     }
     let tag = short_hash(&approval.id);
     let safe_id = if cleaned.len() > 54 { format!("{}-{tag}", &cleaned[..54]) } else { cleaned.clone() };
-    let answer = dir.join(&safe_id);
-    let _ = tokio::fs::remove_file(&answer).await;
-
     let short_id = if cleaned.len() <= 8 { cleaned } else { tag };
     let announce_only = approval.channel.is_some() || approval.always_ask || approval.once_only;
     let offers_always = approval.allows_always();
@@ -125,51 +128,81 @@ pub(crate) async fn notify_approval_in(
         }
         (format!("Omakai: allow {}? ({short_id})", one_line(&approval.tool, 40)), body)
     };
-    let cleanup = Cleanup {
-        answer: answer.clone(),
-        dismiss: env.find("omarchy-notification-dismiss").map(|binary| (binary, headline.clone())),
-        env: env.clone(),
-    };
 
-    const WRITE: &str = r#"printf %s "$1" > "$2""#;
-    let mut cmd = env.command(&send);
-    cmd.args(["-u", "critical", "--transient"]).arg(&headline).arg(&body);
     let buttons: &[(&str, &str)] = if announce_only {
         &[("Deny", "deny")]
     } else {
         &[("Allow", "allow"), ("Allow for session", "allow_session"), ("Deny", "deny")]
     };
-    for (label, word) in buttons {
-        cmd.args(["--action", label, "sh", "-c", WRITE, "omakai-approval", word]).arg(&answer);
-    }
-    let sent = run::run(cmd, Duration::from_secs(5), 2000, &CancellationToken::new()).await;
-    if !sent.success() {
-        tracing::debug!(output = %sent.output, "approval notification could not be sent");
+
+    if let Some(send) = omarchy_send {
+        let dir = runtime_dir.join("approvals");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let answer = dir.join(&safe_id);
+        let _ = tokio::fs::remove_file(&answer).await;
+        let cleanup = Cleanup {
+            answer: answer.clone(),
+            dismiss: env.find("omarchy-notification-dismiss").map(|binary| (binary, headline.clone())),
+            env: env.clone(),
+        };
+
+        const WRITE: &str = r#"printf %s "$1" > "$2""#;
+        let mut cmd = env.command(&send);
+        cmd.args(["-u", "critical", "--transient"]).arg(&headline).arg(&body);
+        for (label, word) in buttons {
+            cmd.args(["--action", label, "sh", "-c", WRITE, "omakai-approval", word]).arg(&answer);
+        }
+        let sent = run::run(cmd, Duration::from_secs(5), 2000, &CancellationToken::new()).await;
+        if !sent.success() {
+            tracing::debug!(output = %sent.output, "approval notification could not be sent");
+            let mut cleanup = cleanup;
+            cleanup.dismiss = None;
+            return None;
+        }
+
+        let deadline = tokio::time::Instant::now() + wait;
+        let decision = loop {
+            if let Ok(text) = tokio::fs::read_to_string(&answer).await {
+                match text.trim() {
+                    "allow" if !announce_only => break Some(Decision::Allow),
+                    "allow_session" if !announce_only => break Some(Decision::AllowSession),
+                    "deny" => break Some(Decision::Deny),
+                    _ => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
         let mut cleanup = cleanup;
-        cleanup.dismiss = None;
-        return None;
+        if decision.is_some() {
+            cleanup.dismiss = None;
+        }
+        return decision;
     }
 
-    let deadline = tokio::time::Instant::now() + wait;
-    let decision = loop {
-        if let Ok(text) = tokio::fs::read_to_string(&answer).await {
-            match text.trim() {
-                "allow" if !announce_only => break Some(Decision::Allow),
-                "allow_session" if !announce_only => break Some(Decision::AllowSession),
-                "deny" => break Some(Decision::Deny),
-                _ => {}
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break None;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    };
-    let mut cleanup = cleanup;
-    if decision.is_some() {
-        cleanup.dismiss = None;
+    // Standard freedesktop `notify-send` (`libnotify` `--action=NAME=Label`, which implies `--wait`
+    // and prints the selected action name on stdout).
+    let send = notify_send?;
+    let mut cmd = env.command(&send);
+    cmd.args(["-a", "Omakai", "-u", "critical", "--transient"]);
+    for (label, word) in buttons {
+        cmd.arg(format!("--action={word}={label}"));
     }
-    decision
+    cmd.arg("--").arg(&headline).arg(&body);
+    let sent = run::run_stdout(cmd, wait, 2000, &CancellationToken::new()).await;
+    if !sent.success() {
+        tracing::debug!(output = %sent.output, "approval notification via notify-send failed");
+        return None;
+    }
+    match sent.output.trim() {
+        "allow" if !announce_only => Some(Decision::Allow),
+        "allow_session" if !announce_only => Some(Decision::AllowSession),
+        "deny" => Some(Decision::Deny),
+        _ => None,
+    }
 }
 
 pub(crate) async fn notify_approval_default(approval: &Approval) -> Option<Decision> {

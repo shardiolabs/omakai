@@ -232,6 +232,17 @@ pub async fn desktop_context_with(options: &Options) -> String {
     desktop::desktop_context_in(&options.env()).await
 }
 
+/// Whether a desktop notification sender (`omarchy-notification-send` or `notify-send`) is
+/// available for approval toasts.
+pub fn has_approval_notifier() -> bool {
+    desktop::has_approval_notifier_in(&omarchy_env())
+}
+
+/// [`has_approval_notifier`] on a machine described by `options`.
+pub fn has_approval_notifier_with(options: &Options) -> bool {
+    desktop::has_approval_notifier_in(&options.env())
+}
+
 /// Raise a desktop notification with Allow / Allow for session / Deny buttons and wait
 /// for the click. `None` when notifications are unavailable or nobody answers.
 pub async fn notify_approval(approval: &omakai_proto::Approval) -> Option<omakai_proto::Decision> {

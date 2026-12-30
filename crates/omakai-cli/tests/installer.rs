@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const INSTALLER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install/install.sh");
+const UNINSTALLER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install/uninstall.sh");
+const GET_SH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install/get.sh");
 
 /// Run the installer in a home of its own, with `omakai` and `omakaid` stubs first on `PATH`.
 /// `model_setup_check` is what the stub does for `omakai model setup --check`.
@@ -183,7 +185,19 @@ fn non_omarchy_headless_install_and_check_succeed_and_print_linger_guidance() {
     assert!(home.join(".local/bin/omakai").is_file());
     assert!(home.join(".local/bin/omakaid").is_file());
     assert!(home.join(".local/share/omakai/share/skills/quick-reference/SKILL.md").is_file());
-    assert!(home.join(".config/systemd/user/omakai.service").is_file());
+    let unit_path = home.join(".config/systemd/user/omakai.service");
+    assert!(unit_path.is_file());
+    let unit_body = std::fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit_body.contains("WantedBy=default.target"),
+        "headless/non-Omarchy unit must target default.target:\n{unit_body}"
+    );
+    assert!(
+        !unit_body.contains("WantedBy=graphical-session.target")
+            && !unit_body.contains("PartOf=graphical-session.target")
+            && !unit_body.contains("After=graphical-session.target"),
+        "headless/non-Omarchy unit must not bind graphical-session.target:\n{unit_body}"
+    );
     assert!(!home.join(".config/omarchy").exists(), "must not create Omarchy files when Omarchy is absent");
     assert!(!home.join(".config/hypr").exists(), "must not create Hyprland files when Hyprland is absent");
     assert!(install_stdout.contains("Start a chat with: omakai"), "{install_stdout}");
@@ -214,7 +228,8 @@ fn non_omarchy_headless_install_and_check_succeed_and_print_linger_guidance() {
     assert!(!check_stdout.contains("  missing  "), "nothing should be missing:\n{check_stdout}");
     assert!(check_stdout.contains("loginctl enable-linger linuxuser"), "{check_stdout}");
 
-    // 3. When a display is present (`DISPLAY=:0`), linger guidance is omitted.
+    // 3. When a display is present (`DISPLAY=:0`), linger guidance is omitted, and a non-Omarchy
+    //    desktop still uses `WantedBy=default.target`.
     let gui_check_out = Command::new("bash")
         .arg(INSTALLER)
         .args(["--check", "--no-model"])
@@ -234,4 +249,169 @@ fn non_omarchy_headless_install_and_check_succeed_and_print_linger_guidance() {
     let gui_stdout = String::from_utf8_lossy(&gui_check_out.stdout);
     assert_eq!(gui_check_out.status.code(), Some(0), "{gui_stdout}");
     assert!(!gui_stdout.contains("loginctl enable-linger"), "{gui_stdout}");
+}
+
+#[test]
+fn systemd_unit_target_follows_omarchy_graphical_vs_generic_and_uninstall_cleans_wants() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    omakai_testkit::write_executable(&stage.join("omakai"), "#!/bin/sh\nexit 0\n");
+    omakai_testkit::write_executable(&stage.join("omakaid"), "#!/bin/sh\nexit 0\n");
+
+    // 1. Non-Omarchy graphical desktop (`DISPLAY=:0`, no `omarchy`) uses `WantedBy=default.target`
+    //    without `PartOf=graphical-session.target`.
+    let generic_bin = dir.path().join("generic-bin");
+    let generic_home = dir.path().join("generic-home");
+    std::fs::create_dir_all(&generic_bin).unwrap();
+    std::fs::create_dir_all(&generic_home).unwrap();
+    omakai_testkit::write_executable(&generic_bin.join("systemctl"), "#!/bin/sh\nexit 0\n");
+
+    let out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--from-dir"])
+        .arg(&stage)
+        .arg("--no-model")
+        .env("HOME", &generic_home)
+        .env("DISPLAY", ":0")
+        .env("PATH", format!("{}:/usr/bin:/bin", generic_bin.display()))
+        .env("OMARCHY_PATH", dir.path().join("no-omarchy"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let generic_unit =
+        std::fs::read_to_string(generic_home.join(".config/systemd/user/omakai.service")).unwrap();
+    assert!(generic_unit.contains("WantedBy=default.target"), "{generic_unit}");
+    assert!(!generic_unit.contains("PartOf=graphical-session.target"), "{generic_unit}");
+    assert!(!generic_unit.contains("After=graphical-session.target"), "{generic_unit}");
+
+    // 2. Omarchy graphical desktop (`have omarchy` + `DISPLAY=:0`) retains `graphical-session.target`.
+    let omarchy_bin = dir.path().join("omarchy-bin");
+    let omarchy_home = dir.path().join("omarchy-home");
+    std::fs::create_dir_all(&omarchy_bin).unwrap();
+    std::fs::create_dir_all(&omarchy_home).unwrap();
+    omakai_testkit::write_executable(&omarchy_bin.join("systemctl"), "#!/bin/sh\nexit 0\n");
+    omakai_testkit::write_executable(&omarchy_bin.join("omarchy"), "#!/bin/sh\nexit 0\n");
+
+    let out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--from-dir"])
+        .arg(&stage)
+        .args(["--no-model", "--no-bind"])
+        .env("HOME", &omarchy_home)
+        .env("DISPLAY", ":0")
+        .env("PATH", format!("{}:/usr/bin:/bin", omarchy_bin.display()))
+        .env("OMARCHY_PATH", dir.path().join("no-omarchy"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let omarchy_unit_path = omarchy_home.join(".config/systemd/user/omakai.service");
+    let omarchy_unit = std::fs::read_to_string(&omarchy_unit_path).unwrap();
+    assert!(omarchy_unit.contains("WantedBy=graphical-session.target"), "{omarchy_unit}");
+    assert!(omarchy_unit.contains("PartOf=graphical-session.target"), "{omarchy_unit}");
+    assert!(omarchy_unit.contains("After=graphical-session.target"), "{omarchy_unit}");
+
+    // 3. `uninstall.sh` cleans up both `graphical-session.target.wants/omakai.service` and
+    //    `default.target.wants/omakai.service` symlinks even without a live user bus.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let user_units = omarchy_home.join(".config/systemd/user");
+        let graph_wants = user_units.join("graphical-session.target.wants");
+        let def_wants = user_units.join("default.target.wants");
+        std::fs::create_dir_all(&graph_wants).unwrap();
+        std::fs::create_dir_all(&def_wants).unwrap();
+        symlink(&omarchy_unit_path, graph_wants.join("omakai.service")).unwrap();
+        symlink(&omarchy_unit_path, def_wants.join("omakai.service")).unwrap();
+
+        // Simulate unreachable systemd user bus (`systemctl` exits 1).
+        omakai_testkit::write_executable(&omarchy_bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
+        let un_out = Command::new("bash")
+            .arg(UNINSTALLER)
+            .env("HOME", &omarchy_home)
+            .env("PATH", format!("{}:/usr/bin:/bin", omarchy_bin.display()))
+            .env("OMARCHY_PATH", dir.path().join("no-omarchy"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(un_out.status.code(), Some(0), "{}", String::from_utf8_lossy(&un_out.stderr));
+        assert!(
+            std::fs::symlink_metadata(graph_wants.join("omakai.service")).is_err(),
+            "graphical-session.target.wants symlink must be removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(def_wants.join("omakai.service")).is_err(),
+            "default.target.wants symlink must be removed"
+        );
+    }
+}
+
+#[test]
+fn get_sh_on_aarch64_explains_x86_64_only_tarballs_and_hints_from_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+
+    // Stub `uname` reporting Linux aarch64 and `curl` returning 404 on tarball downloads.
+    omakai_testkit::write_executable(
+        &stub_bin.join("uname"),
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; elif [ \"$1\" = \"-m\" ]; then echo aarch64; else echo Linux; fi\n",
+    );
+    omakai_testkit::write_executable(
+        &stub_bin.join("curl"),
+        "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    */releases/latest) printf 'https://github.com/example/omakai/releases/tag/v0.2.0'; exit 0 ;;\n  esac\ndone\nexit 22\n",
+    );
+
+    // 1. With `OMAKAI_VERSION` pinned on aarch64, fails with an explicit x86_64-only + `--from-source` hint.
+    let pinned = Command::new("bash")
+        .arg(GET_SH)
+        .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+        .env("OMAKAI_VERSION", "0.2.0")
+        .env_remove("OMAKAI_FROM_SOURCE")
+        .output()
+        .unwrap();
+    assert_ne!(pinned.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&pinned.stderr);
+    assert!(stderr.contains("x86_64 only"), "expected x86_64-only explanation, got:\n{stderr}");
+    assert!(stderr.contains("--from-source"), "expected --from-source hint, got:\n{stderr}");
+
+    // 2. Unpinned on aarch64 with `cargo` present logs the clear x86_64-only message and falls back to source build.
+    omakai_testkit::write_executable(&stub_bin.join("cargo"), "#!/bin/sh\nexit 0\n");
+    omakai_testkit::write_executable(
+        &stub_bin.join("git"),
+        "#!/bin/sh\necho 'stubbed git clone' >&2\nexit 1\n",
+    );
+    let fallback = Command::new("bash")
+        .arg(GET_SH)
+        .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+        .env_remove("OMAKAI_VERSION")
+        .env_remove("OMAKAI_FROM_SOURCE")
+        .output()
+        .unwrap();
+    let fb_stdout = String::from_utf8_lossy(&fallback.stdout);
+    let fb_stderr = String::from_utf8_lossy(&fallback.stderr);
+    assert!(fb_stderr.contains("x86_64 only"), "stderr:\n{fb_stderr}");
+    assert!(
+        fb_stdout.contains("Building Omakai from source") && fb_stderr.contains("stubbed git clone"),
+        "stdout:\n{fb_stdout}\nstderr:\n{fb_stderr}"
+    );
 }

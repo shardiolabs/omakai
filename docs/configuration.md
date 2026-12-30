@@ -56,7 +56,7 @@ stop_timeout_secs = 60
 [approvals]
 timeout_secs = 120             # at the desktop, an unanswered request counts as a no after this long (0 = wait until answered)
 channel_timeout_secs = 0       # the same for a question asked in a channel (0 = wait until answered or stopped)
-notify = true                  # also ask through a desktop notification (one that always asks can only be denied there; skipped on generic or headless hosts)
+notify = true                  # also ask through a desktop notification when a display and notifier (omarchy-notification-send or notify-send) exist (one that always asks can only be denied there; skipped on headless hosts)
 mode = "ask"                   # "ask" (default), "auto" (decision model via Keystone), or "bypass"
 ask_after_untrusted = true     # keep asking after reading untrusted output (MCP, browser, or matching shell prefixes), even with bypass on (auto mode always asks you after such output, whatever this says)
 untrusted_shell_prefixes = []  # shell command prefixes (e.g. ["gh issue", "curl"]) whose output marks the session tainted

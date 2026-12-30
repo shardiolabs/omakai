@@ -525,12 +525,24 @@ step_package() {
 
   work_dir
   unit="$WORK_DIR/$SERVICE"
-  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" awk '
+  local unit_mode="graphical" stale_want="$UNIT_DIR/default.target.wants/$SERVICE"
+  if ! have omarchy || is_headless; then
+    unit_mode="default"
+    stale_want="$UNIT_DIR/graphical-session.target.wants/$SERVICE"
+  fi
+  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" OMAKAI_UNIT_MODE="$unit_mode" awk '
     function sd_escape(s) {
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
       gsub(/%/, "%%", s)
       return s
+    }
+    ENVIRON["OMAKAI_UNIT_MODE"] == "default" && /^(After|PartOf)=graphical-session\.target$/ {
+      next
+    }
+    ENVIRON["OMAKAI_UNIT_MODE"] == "default" && /^WantedBy=graphical-session\.target$/ {
+      print "WantedBy=default.target"
+      next
     }
     /^ExecStart=/ {
       print "ExecStart=\"" sd_escape(ENVIRON["OMAKAI_BIN_PATH"]) "\""
@@ -541,6 +553,10 @@ step_package() {
   ' "$ASSETS/install/$SERVICE" >"$unit"
   if put_file "$unit" "$UNIT_DIR/$SERVICE" 644; then
     BINARIES_CHANGED=1
+    if [[ -L $stale_want ]]; then
+      rm -f -- "$stale_want"
+      rmdir -- "$(dirname -- "$stale_want")" 2>/dev/null || true
+    fi
     did "$SERVICE written to $UNIT_DIR"
   else
     ok "$SERVICE in $UNIT_DIR is current"

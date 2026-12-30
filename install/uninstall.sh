@@ -277,6 +277,7 @@ step_agents_panel() {
 
 step_service() {
   say "Service"
+  local want removed_wants=0
   if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null || systemctl --user is-enabled --quiet "$SERVICE" 2>/dev/null; then
       systemctl --user disable --now --quiet "$SERVICE" 2>/dev/null || true
@@ -294,6 +295,16 @@ step_service() {
     fi
   else
     say "  skipped  no systemd user manager in this session"
+  fi
+  for want in "$UNIT_DIR/graphical-session.target.wants/$SERVICE" "$UNIT_DIR/default.target.wants/$SERVICE"; do
+    if [[ -L $want ]]; then
+      rm -f -- "$want"
+      rmdir -- "$(dirname -- "$want")" 2>/dev/null || true
+      removed_wants=1
+    fi
+  done
+  if ((removed_wants)); then
+    say "  done     removed $SERVICE target wants symlink"
   fi
 }
 

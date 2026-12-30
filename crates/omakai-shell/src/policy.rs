@@ -238,8 +238,13 @@ pub fn runs_detached(command: &str) -> bool {
 // Untrusted shell output prefix matching
 // ---------------------------------------------------------------------------------------
 
-/// Return `true` when any normalized pipeline stage, subshell, substitution, or wrapper-launched
-/// subcommand in `command` matches one of `prefixes` (`[approvals] untrusted_shell_prefixes`).
+const MAX_TAINT_DEPTH: usize = 16;
+
+/// Return `true` when any normalized pipeline stage, subshell, brace group, control-flow clause,
+/// command/process substitution, or wrapper-launched subcommand in `command` matches one of
+/// `prefixes` (`[approvals] untrusted_shell_prefixes`), or—when `prefixes` is non-empty—uses a
+/// dynamically expanded command token (`$cmd`, `"${cmd}"`, `$(...)`, `$'...'`) or `eval`/`source`/`.`
+/// whose target command cannot be proven safe statically.
 ///
 /// Prefix tokens match on full word boundaries:
 /// - A first prefix token without `/` matches the invoked program's basename (so `"gh"` matches
@@ -265,87 +270,1425 @@ pub fn command_matches_untrusted_prefixes(command: &str, prefixes: &[String]) ->
     if parsed_prefixes.is_empty() {
         return false;
     }
-
-    for seg in plain_segments(command) {
-        for tail in command_tails(&seg.words) {
-            if parsed_prefixes.iter().any(|prefix| tail_matches_prefix(&tail, prefix)) {
-                return true;
-            }
-        }
-    }
-    false
+    taint_matches(command, &parsed_prefixes, 0)
 }
 
-/// Extract every unwrapped command boundary within one plain segment (outermost wrapper first,
-/// followed by inner commands launched by `env`, `timeout`, `sudo`, `xargs`, `bash -c`, `find -exec`, etc.).
-fn command_tails(raw_words: &[String]) -> Vec<Vec<String>> {
-    // Split attached `-c` / `-S` flags (`bash -c"gh issue"` -> `"-c"`, `"gh"`, `"issue"`),
-    // and drop standalone backtick markers left by `plain_segments`.
-    let mut words = Vec::with_capacity(raw_words.len());
-    for word in raw_words {
-        if word == "`" {
-            continue;
-        }
-        if let Some(tail) = strip_attached_c_flag(word) {
-            words.push("-c".to_string());
-            words.push(tail.to_string());
-        } else {
-            words.push(word.clone());
-        }
-    }
+#[derive(Debug, Clone)]
+struct TaintWord {
+    text: String,
+    dynamic_dollar: bool,
+}
 
-    let mut tails = Vec::new();
+#[derive(Debug, Default)]
+struct TaintSegment {
+    piped_stdin: bool,
+    words: Vec<TaintWord>,
+    stdin_scripts: Vec<String>,
+}
+
+struct PendingHeredoc {
+    delim: String,
+    strip_tabs: bool,
+    quoted: bool,
+    seg_idx: usize,
+}
+
+fn taint_matches(command: &str, parsed_prefixes: &[Vec<String>], depth: usize) -> bool {
+    if depth >= MAX_TAINT_DEPTH {
+        return true;
+    }
+    let (segments, subscripts) = lex_taint(command);
+    if subscripts
+        .iter()
+        .any(|sub| taint_matches(sub, parsed_prefixes, depth + 1))
+    {
+        return true;
+    }
+    segments
+        .iter()
+        .any(|seg| segment_matches_taint(seg, parsed_prefixes, depth))
+}
+
+fn segment_matches_taint(seg: &TaintSegment, parsed_prefixes: &[Vec<String>], depth: usize) -> bool {
+    segment_words_match_taint(
+        &seg.words,
+        &seg.stdin_scripts,
+        seg.piped_stdin,
+        parsed_prefixes,
+        depth,
+    )
+}
+
+const TAINT_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "mksh", "rbash", "rksh",
+];
+
+const TAINT_WRAPPERS: &[&str] = &[
+    "env", "nohup", "exec", "command", "builtin", "nice", "setsid", "xargs", "timeout", "stdbuf",
+    "sudo", "doas", "pkexec", "su", "runuser", "parallel", "busybox",
+    "ionice", "chrt", "taskset", "nsenter", "unshare", "chroot", "flock", "watch", "strace",
+    "ltrace", "script",
+];
+
+const SSH_VALUE_LETTERS: &str = "BbcDEeFIiJLlmOopQRSWw";
+
+fn is_control_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "{" | "}" | "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "esac" | "!"
+    )
+}
+
+fn is_number(word: &str) -> bool {
+    !word.is_empty()
+        && word.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && word.chars().any(|c| c.is_ascii_digit())
+}
+
+fn short_cluster_takes_value(flag: &str, value_letters: &str) -> bool {
+    let Some(letters) = flag.strip_prefix('-').filter(|l| !l.is_empty() && !l.starts_with('-')) else {
+        return false;
+    };
+    letters
+        .find(|c| value_letters.contains(c))
+        .is_some_and(|at| at + 1 == letters.len())
+}
+
+fn ssh_flag_takes_value(flag: &str) -> bool {
+    short_cluster_takes_value(flag, SSH_VALUE_LETTERS)
+}
+
+fn taint_wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    if flag.contains('=') {
+        return false;
+    }
+    match wrapper {
+        "exec" => short_cluster_takes_value(flag, "a"),
+        "doas" => short_cluster_takes_value(flag, "uC"),
+        "pkexec" => matches!(flag, "--user") || short_cluster_takes_value(flag, "u"),
+        "su" | "runuser" => {
+            matches!(flag, "--user" | "--group" | "--supp-group" | "--shell" | "--pty" | "--session-command")
+                || short_cluster_takes_value(flag, "ugGs")
+        }
+        "env" => {
+            matches!(flag, "--unset" | "--chdir" | "--argv0")
+                || short_cluster_takes_value(flag, "uCa")
+        }
+        "timeout" => {
+            matches!(flag, "--kill-after" | "--signal")
+                || short_cluster_takes_value(flag, "ks")
+        }
+        "nice" => matches!(flag, "--adjustment") || short_cluster_takes_value(flag, "n"),
+        "stdbuf" => {
+            matches!(flag, "--input" | "--output" | "--error")
+                || short_cluster_takes_value(flag, "ioe")
+        }
+        "xargs" => {
+            matches!(
+                flag,
+                "--max-args"
+                    | "--max-procs"
+                    | "--max-lines"
+                    | "--delimiter"
+                    | "--arg-file"
+                    | "--max-chars"
+                    | "--process-slot-var"
+                    | "--eof"
+            ) || short_cluster_takes_value(flag, "nPILdaEsS")
+        }
+        "parallel" => {
+            matches!(
+                flag,
+                "--jobs"
+                    | "--max-procs"
+                    | "--sshlogin"
+                    | "--sshloginfile"
+                    | "--arg-file"
+                    | "--colsep"
+                    | "--results"
+                    | "--res"
+                    | "--tmpdir"
+                    | "--tagstring"
+                    | "--workdir"
+                    | "--wd"
+                    | "--delimiter"
+                    | "--eof"
+                    | "--max-args"
+                    | "--max-lines"
+                    | "--retries"
+                    | "--timeout"
+                    | "--delay"
+            ) || short_cluster_takes_value(flag, "SaCIjdEPnLN")
+        }
+        "time" => false,
+        _ => wrapper_flag_takes_value(wrapper, flag),
+    }
+}
+
+fn segment_words_match_taint(
+    words: &[TaintWord],
+    stdin_scripts: &[String],
+    piped_stdin: bool,
+    parsed_prefixes: &[Vec<String>],
+    depth: usize,
+) -> bool {
+    if depth >= MAX_TAINT_DEPTH {
+        return true;
+    }
     let mut wrapper: Option<&str> = None;
     let mut positionals = 0usize;
+    let mut end_of_wrapper_opts = false;
     let mut i = 0usize;
+
     while i < words.len() {
-        let word = &words[i];
+        let tw = &words[i];
+        let word = tw.text.as_str();
         let name = base(word);
-        if let Some(skip) = redirection(word) {
-            i += skip;
-            continue;
-        }
+
         let assignment = is_assignment(word);
         if positionals > 0 && !word.starts_with('-') && !assignment {
             positionals -= 1;
             i += 1;
             continue;
         }
-        let number = !word.is_empty() && word.chars().all(|c| c.is_ascii_digit() || c == '.');
-        let duration = wrapper == Some("timeout") && is_duration(word);
-        if assignment || number || duration {
+        if positionals == 0 && assignment && (wrapper.is_none() || wrapper == Some("env")) {
             i += 1;
             continue;
         }
-        if word.starts_with('-') {
-            if wrapper.is_some_and(|w| wrapper_flag_takes_value(w, word)) {
+
+        if let Some(w) = wrapper {
+            // Recursive script flags on `env -S` and `su -c` / `runuser -c`.
+            if w == "env" && !end_of_wrapper_opts {
+                if matches!(word, "-S" | "--split-string") {
+                    return words
+                        .get(i + 1)
+                        .is_some_and(|s| s.dynamic_dollar || taint_matches(&s.text, parsed_prefixes, depth + 1));
+                }
+                if let Some(script) = word
+                    .strip_prefix("--split-string=")
+                    .or_else(|| word.strip_prefix("-S").filter(|s| !s.is_empty()))
+                {
+                    return tw.dynamic_dollar || taint_matches(script, parsed_prefixes, depth + 1);
+                }
+            }
+            if matches!(w, "su" | "runuser") && !end_of_wrapper_opts {
+                if matches!(word, "-c" | "--command" | "--session-command")
+                    || short_cluster_takes_value(word, "c")
+                {
+                    if words
+                        .get(i + 1)
+                        .is_some_and(|s| t_script_matches(s, parsed_prefixes, depth + 1))
+                    {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(script) = word
+                    .strip_prefix("--command=")
+                    .or_else(|| word.strip_prefix("--session-command="))
+                {
+                    if taint_matches(script, parsed_prefixes, depth + 1) {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if word == "-" {
+                    i += 1;
+                    continue;
+                }
+            }
+
+            if !end_of_wrapper_opts && word == "--" {
+                end_of_wrapper_opts = true;
+                i += 1;
+                continue;
+            }
+            if !end_of_wrapper_opts && word.starts_with('-') && word.len() > 1 {
+                if taint_wrapper_flag_takes_value(w, word) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (w == "timeout" && (is_number(word) || is_duration(word)))
+                || (matches!(w, "nice" | "ionice") && is_number(word))
+            {
+                i += 1;
+                continue;
+            }
+        } else {
+            if is_control_keyword(word) {
+                i += 1;
+                continue;
+            }
+            if word == "time" {
+                wrapper = Some("time");
+                end_of_wrapper_opts = false;
+                i += 1;
+                continue;
+            }
+            if word == "coproc" {
+                if words.get(i + 2).is_some_and(|w| w.text == "{") {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if word == "function" {
+                if words.get(i + 1).is_some_and(|w| w.text != "{") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Dynamic variable/substitution command words or `eval` / `source` / `.` cannot be
+        // statically proven not to run a configured untrusted prefix.
+        if tw.dynamic_dollar || word.contains('$') || word == "." || matches!(name, "eval" | "source") {
+            return true;
+        }
+
+        let tail_strings: Vec<String> = words[i..].iter().map(|w| w.text.clone()).collect();
+        if parsed_prefixes
+            .iter()
+            .any(|prefix| tail_matches_prefix(&tail_strings, prefix))
+        {
+            return true;
+        }
+
+        // Quoted command template passed to `parallel` or `watch` (e.g. `parallel 'curl -s {}' ::: a b`).
+        if matches!(wrapper, Some("parallel" | "watch"))
+            && word.contains(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '$' | '`')
+            })
+            && taint_matches(word, parsed_prefixes, depth + 1)
+        {
+            return true;
+        }
+
+        if TAINT_SHELLS.contains(&name) {
+            if stdin_scripts
+                .iter()
+                .any(|s| taint_matches(s, parsed_prefixes, depth + 1))
+            {
+                return true;
+            }
+            let mut has_c = false;
+            let mut j = i + 1;
+            while j < words.len() {
+                let tok = words[j].text.as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if let Some(script) = tok.strip_prefix("--command=") {
+                    return taint_matches(script, parsed_prefixes, depth + 1);
+                }
+                if tok == "--command" {
+                    has_c = true;
+                    j += 1;
+                    continue;
+                }
+                if matches!(tok, "--rcfile" | "--init-file") {
+                    j += 2;
+                    continue;
+                }
+                if tok.starts_with("--") {
+                    j += 1;
+                    continue;
+                }
+                if (tok.starts_with('-') || tok.starts_with('+')) && tok.len() > 1 {
+                    let flags = &tok[1..];
+                    if flags.contains('c') {
+                        has_c = true;
+                    }
+                    if flags.ends_with(['o', 'O']) {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if matches!(tok, "-" | "+") {
+                    j += 1;
+                    break;
+                }
+                break;
+            }
+            if has_c {
+                if let Some(script) = words.get(j)
+                    && t_script_matches(script, parsed_prefixes, depth + 1)
+                {
+                    return true;
+                }
+            } else if j >= words.len() && piped_stdin {
+                // Commands piped directly into `sh` / `bash` on stdin (`... | sh`).
+                return true;
+            }
+            break;
+        }
+
+        if name == "ssh" {
+            let mut j = i + 1;
+            while j < words.len() {
+                let tok = words[j].text.as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if tok.starts_with('-') && tok.len() > 1 {
+                    if ssh_flag_takes_value(tok) {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if let Some(mut remote) = words.get(j + 1..) {
+                if remote.first().is_some_and(|w| w.text == "--") {
+                    remote = &remote[1..];
+                }
+                if !remote.is_empty() {
+                    if segment_words_match_taint(remote, &[], false, parsed_prefixes, depth + 1) {
+                        return true;
+                    }
+                    let joined: String = remote
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if taint_matches(&joined, parsed_prefixes, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+
+        if TAINT_WRAPPERS.contains(&name) {
+            wrapper = Some(name);
+            positionals = wrapper_positionals(name);
+            end_of_wrapper_opts = false;
+            i += 1;
+            continue;
+        }
+
+        if name == "find" {
+            let mut k = i + 1;
+            while k < words.len() {
+                if matches!(words[k].text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let start = k + 1;
+                    let end = words[start..]
+                        .iter()
+                        .position(|w| matches!(w.text.as_str(), ";" | "+"))
+                        .map_or(words.len(), |rel| start + rel);
+                    if start < end
+                        && segment_words_match_taint(&words[start..end], &[], false, parsed_prefixes, depth + 1)
+                    {
+                        return true;
+                    }
+                    k = (end + 1).min(words.len());
+                } else {
+                    k += 1;
+                }
+            }
+        }
+        break;
+    }
+    false
+}
+
+fn t_script_matches(script: &TaintWord, parsed_prefixes: &[Vec<String>], depth: usize) -> bool {
+    taint_matches(&script.text, parsed_prefixes, depth)
+}
+
+fn is_attached_c_or_s_prefix(prefix: &str) -> bool {
+    prefix
+        .strip_prefix('-')
+        .is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic()) && f.ends_with(['c', 'S']))
+}
+
+fn skip_line_cont(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'\\') {
+        return None;
+    }
+    if chars.get(i + 1) == Some(&'\n') {
+        return Some(i + 2);
+    }
+    if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+        return Some(i + 3);
+    }
+    None
+}
+
+fn extract_command_subst(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut at_word_start = true;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(chars, i) {
+            i = next;
+            continue;
+        }
+        let c = chars[i];
+        match c {
+            '\'' => {
+                at_word_start = false;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '"' => {
+                at_word_start = false;
+                i += 1;
+                while i < chars.len() {
+                    if let Some(next) = skip_line_cont(chars, i) {
+                        i = next;
+                        continue;
+                    }
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                        continue;
+                    }
+                    if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+                        let (_, next) = extract_command_subst(chars, i + 2);
+                        i = next;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '\\' => {
+                at_word_start = false;
+                i = (i + 2).min(chars.len());
+            }
+            '#' if at_word_start => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                at_word_start = true;
+            }
+            '(' => {
+                depth += 1;
+                at_word_start = true;
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (chars[start..i].iter().collect(), i + 1);
+                }
+                at_word_start = true;
+                i += 1;
+            }
+            c if c.is_whitespace() || matches!(c, ';' | '&' | '|') => {
+                at_word_start = true;
+                i += 1;
+            }
+            _ => {
+                at_word_start = false;
+                i += 1;
+            }
+        }
+    }
+    (chars[start..].iter().collect(), chars.len())
+}
+
+fn extract_backticks(chars: &[char], start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '\\' && matches!(chars.get(i + 1), Some(&'`' | &'\\' | &'$')) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '`' {
+            return (out, i + 1);
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, chars.len())
+}
+
+fn extract_braced_param(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> usize {
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(chars, i) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '\\' => i = (i + 2).min(chars.len()),
+            '\'' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                        continue;
+                    }
+                    if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+                        if chars.get(i + 2) == Some(&'(') {
+                            i = extract_arith(chars, i + 3, subscripts);
+                        } else {
+                            let (sub, next) = extract_command_subst(chars, i + 2);
+                            subscripts.push(sub);
+                            i = next;
+                        }
+                        continue;
+                    }
+                    if chars[i] == '`' {
+                        let (sub, next) = extract_backticks(chars, i + 1);
+                        subscripts.push(sub);
+                        i = next;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                if chars.get(i + 2) == Some(&'(') {
+                    i = extract_arith(chars, i + 3, subscripts);
+                } else {
+                    let (sub, next) = extract_command_subst(chars, i + 2);
+                    subscripts.push(sub);
+                    i = next;
+                }
+            }
+            '`' => {
+                let (sub, next) = extract_backticks(chars, i + 1);
+                subscripts.push(sub);
+                i = next;
+            }
+            '{' => {
+                depth += 1;
+                i += 1;
+            }
+            '}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Consume `(( ... ))` starting right after the opening `((`, extracting any embedded
+/// `$(...)` or `` `...` `` substitutions into `subscripts`.
+fn extract_arith(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> usize {
+    let mut i = start;
+    let mut paren_depth = 2usize;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(chars, i) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '\\' => i = (i + 2).min(chars.len()),
+            '\'' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                        continue;
+                    }
+                    if chars[i] == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') {
+                        let (sub, next) = extract_command_subst(chars, i + 2);
+                        subscripts.push(sub);
+                        i = next;
+                        continue;
+                    }
+                    if chars[i] == '`' {
+                        let (sub, next) = extract_backticks(chars, i + 1);
+                        subscripts.push(sub);
+                        i = next;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') => {
+                let (sub, next) = extract_command_subst(chars, i + 2);
+                subscripts.push(sub);
+                i = next;
+            }
+            '`' => {
+                let (sub, next) = extract_backticks(chars, i + 1);
+                subscripts.push(sub);
+                i = next;
+            }
+            '(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            ')' => {
+                paren_depth -= 1;
+                i += 1;
+                if paren_depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+fn extract_subscripts_in_text(text: &str, subscripts: &mut Vec<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(&chars, i) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '\\' => i = (i + 2).min(chars.len()),
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                if chars.get(i + 2) == Some(&'(') {
+                    i = extract_arith(&chars, i + 3, subscripts);
+                } else {
+                    let (sub, next) = extract_command_subst(&chars, i + 2);
+                    subscripts.push(sub);
+                    i = next;
+                }
+            }
+            '`' => {
+                let (sub, next) = extract_backticks(&chars, i + 1);
+                subscripts.push(sub);
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Lex one standalone word starting at `start` (after skipping horizontal spaces/tabs),
+/// used for redirection targets, here-strings, and here-doc delimiters.
+fn lex_one_word(
+    chars: &[char],
+    mut i: usize,
+    subscripts: &mut Vec<String>,
+) -> (TaintWord, bool, usize) {
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    let mut text = String::new();
+    let mut dynamic_dollar = false;
+    let mut quoted = false;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(chars, i) {
+            i = next;
+            continue;
+        }
+        let c = chars[i];
+        if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>') {
+            break;
+        }
+        match c {
+            '\'' => {
+                quoted = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    text.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '"' => {
+                quoted = true;
+                i = lex_double_quoted(chars, i + 1, &mut text, &mut dynamic_dollar, subscripts);
+            }
+            '\\' => {
+                quoted = true;
+                if let Some(&next_c) = chars.get(i + 1) {
+                    text.push(next_c);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '$' => {
+                i = lex_dollar(
+                    chars,
+                    i,
+                    &mut text,
+                    &mut dynamic_dollar,
+                    &mut quoted,
+                    subscripts,
+                );
+            }
+            '`' => {
+                let (sub, next) = extract_backticks(chars, i + 1);
+                subscripts.push(sub);
+                dynamic_dollar = true;
+                text.push_str("__subst__");
+                i = next;
+            }
+            _ => {
+                text.push(c);
+                i += 1;
+            }
+        }
+    }
+    (TaintWord { text, dynamic_dollar }, quoted, i)
+}
+
+fn lex_double_quoted(
+    chars: &[char],
+    mut i: usize,
+    text: &mut String,
+    dynamic_dollar: &mut bool,
+    subscripts: &mut Vec<String>,
+) -> usize {
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(chars, i) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '"' => return i + 1,
+            '\\' => match chars.get(i + 1) {
+                Some(&c @ ('"' | '\\' | '$' | '`')) => {
+                    text.push(c);
+                    i += 2;
+                }
+                Some(&c) => {
+                    text.push('\\');
+                    text.push(c);
+                    i += 2;
+                }
+                None => return chars.len(),
+            },
+            '$' => {
+                if chars.get(i + 1) == Some(&'(') {
+                    if chars.get(i + 2) == Some(&'(') {
+                        i = extract_arith(chars, i + 3, subscripts);
+                        text.push('0');
+                    } else {
+                        let (sub, next) = extract_command_subst(chars, i + 2);
+                        subscripts.push(sub);
+                        *dynamic_dollar = true;
+                        text.push_str("__subst__");
+                        i = next;
+                    }
+                } else if chars.get(i + 1) == Some(&'{') {
+                    i = extract_braced_param(chars, i + 2, subscripts);
+                    *dynamic_dollar = true;
+                    text.push_str("__var__");
+                } else if chars.get(i + 1).is_some_and(|&nc| nc != '"' && !nc.is_whitespace()) {
+                    *dynamic_dollar = true;
+                    text.push('$');
+                    i += 1;
+                } else {
+                    text.push('$');
+                    i += 1;
+                }
+            }
+            '`' => {
+                let (sub, next) = extract_backticks(chars, i + 1);
+                subscripts.push(sub);
+                *dynamic_dollar = true;
+                text.push_str("__subst__");
+                i = next;
+            }
+            c => {
+                text.push(c);
+                i += 1;
+            }
+        }
+    }
+    chars.len()
+}
+
+fn lex_dollar(
+    chars: &[char],
+    i: usize,
+    text: &mut String,
+    dynamic_dollar: &mut bool,
+    quoted: &mut bool,
+    subscripts: &mut Vec<String>,
+) -> usize {
+    match chars.get(i + 1) {
+        Some(&'(') => {
+            if chars.get(i + 2) == Some(&'(') {
+                let next = extract_arith(chars, i + 3, subscripts);
+                text.push('0');
+                next
+            } else {
+                let (sub, next) = extract_command_subst(chars, i + 2);
+                subscripts.push(sub);
+                *dynamic_dollar = true;
+                text.push_str("__subst__");
+                next
+            }
+        }
+        Some(&'{') => {
+            let next = extract_braced_param(chars, i + 2, subscripts);
+            *dynamic_dollar = true;
+            text.push_str("__var__");
+            next
+        }
+        Some(&'\'') => {
+            // ANSI-C quoting `$'...'`: can encode arbitrary characters via `\xNN` / `\NNN`.
+            *dynamic_dollar = true;
+            *quoted = true;
+            let mut j = i + 2;
+            while j < chars.len() {
+                if chars[j] == '\\' {
+                    j = (j + 2).min(chars.len());
+                    continue;
+                }
+                if chars[j] == '\'' {
+                    return j + 1;
+                }
+                text.push(chars[j]);
+                j += 1;
+            }
+            chars.len()
+        }
+        Some(&'"') => {
+            *dynamic_dollar = true;
+            *quoted = true;
+            lex_double_quoted(chars, i + 2, text, dynamic_dollar, subscripts)
+        }
+        Some(&nc) if !nc.is_whitespace() && !matches!(nc, ';' | '&' | '|' | '(' | ')') => {
+            *dynamic_dollar = true;
+            text.push('$');
+            i + 1
+        }
+        _ => {
+            text.push('$');
+            i + 1
+        }
+    }
+}
+
+fn seg_at_command_pos(segments: &[TaintSegment]) -> bool {
+    segments
+        .last()
+        .is_none_or(|seg| seg.words.iter().all(|w| is_control_keyword(&w.text)))
+}
+
+fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
+    let chars: Vec<char> = command.chars().collect();
+    let mut segments = vec![TaintSegment::default()];
+    let mut subscripts = Vec::new();
+    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+
+    let mut cur_text = String::new();
+    let mut cur_in_word = false;
+    let mut cur_dynamic_dollar = false;
+    let mut cur_quoted = false;
+
+    let mut in_double_bracket = false;
+    let mut case_saw_case = false;
+    let mut case_saw_word = false;
+    let mut case_nesting = 0usize;
+    let mut in_case_pattern = false;
+
+    let flush_word = |cur_text: &mut String,
+                      cur_in_word: &mut bool,
+                      cur_dynamic_dollar: &mut bool,
+                      cur_quoted: &mut bool,
+                      segments: &mut Vec<TaintSegment>,
+                      in_double_bracket: &mut bool,
+                      case_saw_case: &mut bool,
+                      case_saw_word: &mut bool,
+                      case_nesting: &mut usize,
+                      in_case_pattern: &mut bool| {
+        if !*cur_in_word {
+            return;
+        }
+        let text = std::mem::take(cur_text);
+        let dynamic_dollar = std::mem::replace(cur_dynamic_dollar, false);
+        let quoted = std::mem::replace(cur_quoted, false);
+        *cur_in_word = false;
+
+        if *in_double_bracket {
+            if !quoted && text == "]]" {
+                *in_double_bracket = false;
+            }
+            return;
+        }
+
+        if *in_case_pattern {
+            if !quoted && text == "esac" {
+                *in_case_pattern = false;
+                *case_nesting = case_nesting.saturating_sub(1);
+                if let Some(last) = segments.last_mut() {
+                    last.words.clear();
+                }
+            }
+            return;
+        }
+
+        if *case_saw_word {
+            *case_saw_word = false;
+            if !quoted && text == "in" {
+                *case_nesting += 1;
+                *in_case_pattern = true;
+                return;
+            }
+        } else if *case_saw_case {
+            *case_saw_case = false;
+            *case_saw_word = true;
+        } else if !quoted && seg_at_command_pos(segments) {
+            if text == "[[" {
+                *in_double_bracket = true;
+                if let Some(last) = segments.last_mut() {
+                    last.words.push(TaintWord { text, dynamic_dollar: false });
+                }
+                return;
+            }
+            if text == "case" {
+                *case_saw_case = true;
+            }
+            if text == "esac" && *case_nesting > 0 {
+                *case_nesting -= 1;
+            }
+        }
+
+        if let Some(last) = segments.last_mut() {
+            last.words.push(TaintWord { text, dynamic_dollar });
+        }
+    };
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some(next) = skip_line_cont(&chars, i) {
+            i = next;
+            continue;
+        }
+        let c = chars[i];
+
+        if c == '\'' {
+            if cur_in_word && !cur_quoted && is_attached_c_or_s_prefix(&cur_text) {
+                flush_word(
+                    &mut cur_text,
+                    &mut cur_in_word,
+                    &mut cur_dynamic_dollar,
+                    &mut cur_quoted,
+                    &mut segments,
+                    &mut in_double_bracket,
+                    &mut case_saw_case,
+                    &mut case_saw_word,
+                    &mut case_nesting,
+                    &mut in_case_pattern,
+                );
+            }
+            cur_in_word = true;
+            cur_quoted = true;
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                cur_text.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '"' {
+            if cur_in_word && !cur_quoted && is_attached_c_or_s_prefix(&cur_text) {
+                flush_word(
+                    &mut cur_text,
+                    &mut cur_in_word,
+                    &mut cur_dynamic_dollar,
+                    &mut cur_quoted,
+                    &mut segments,
+                    &mut in_double_bracket,
+                    &mut case_saw_case,
+                    &mut case_saw_word,
+                    &mut case_nesting,
+                    &mut in_case_pattern,
+                );
+            }
+            cur_in_word = true;
+            cur_quoted = true;
+            i = lex_double_quoted(
+                &chars,
+                i + 1,
+                &mut cur_text,
+                &mut cur_dynamic_dollar,
+                &mut subscripts,
+            );
+            continue;
+        }
+
+        if c == '\\' {
+            cur_in_word = true;
+            cur_quoted = true;
+            if let Some(&nc) = chars.get(i + 1) {
+                cur_text.push(nc);
                 i += 2;
             } else {
                 i += 1;
             }
             continue;
         }
-        tails.push(words[i..].to_vec());
-        if WRAPPERS.contains(&name) || SHELLS.contains(&name) || ROOT_WRAPPERS.contains(&name) {
-            wrapper = Some(name);
-            positionals = wrapper_positionals(name);
+
+        if c == '$' {
+            cur_in_word = true;
+            i = lex_dollar(
+                &chars,
+                i,
+                &mut cur_text,
+                &mut cur_dynamic_dollar,
+                &mut cur_quoted,
+                &mut subscripts,
+            );
+            continue;
+        }
+
+        if c == '`' {
+            cur_in_word = true;
+            let (sub, next) = extract_backticks(&chars, i + 1);
+            subscripts.push(sub);
+            cur_dynamic_dollar = true;
+            cur_text.push_str("__subst__");
+            i = next;
+            continue;
+        }
+
+        if c == '#' && !cur_in_word {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_double_bracket {
+            if c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')') {
+                flush_word(
+                    &mut cur_text,
+                    &mut cur_in_word,
+                    &mut cur_dynamic_dollar,
+                    &mut cur_quoted,
+                    &mut segments,
+                    &mut in_double_bracket,
+                    &mut case_saw_case,
+                    &mut case_saw_word,
+                    &mut case_nesting,
+                    &mut in_case_pattern,
+                );
+                if in_double_bracket {
+                    i += 1;
+                    continue;
+                }
+                // `]]` just closed `[[ ... ]]`; re-process separator `c` below if not whitespace.
+                if c.is_whitespace() && c != '\n' {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                cur_in_word = true;
+                cur_text.push(c);
+                i += 1;
+                continue;
+            }
+        }
+
+        // Standalone arithmetic command `(( ... ))` at command position.
+        if !in_case_pattern
+            && !cur_in_word
+            && c == '('
+            && chars.get(i + 1) == Some(&'(')
+            && seg_at_command_pos(&segments)
+        {
+            i = extract_arith(&chars, i + 2, &mut subscripts);
+            continue;
+        }
+
+        // Process substitutions `<(cmd)` and `>(cmd)`.
+        if !in_case_pattern && !cur_in_word && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
+            let (sub, next) = extract_command_subst(&chars, i + 2);
+            subscripts.push(sub);
+            cur_in_word = true;
+            cur_text.push_str("/dev/fd/63");
+            i = next;
+            continue;
+        }
+
+        // Redirections (`<`, `>`, `>>`, `2>&1`, `&>`, `<<<`, `<<EOF`).
+        let is_fd_prefix = cur_in_word && !cur_quoted && cur_text.chars().all(|ch| ch.is_ascii_digit());
+        if !in_case_pattern
+            && ((matches!(c, '<' | '>') && (!cur_in_word || is_fd_prefix))
+                || (c == '&' && !cur_in_word && chars.get(i + 1) == Some(&'>')))
+        {
+            if is_fd_prefix {
+                cur_text.clear();
+                cur_in_word = false;
+                cur_dynamic_dollar = false;
+                cur_quoted = false;
+            }
+            if c == '<' && chars.get(i + 1) == Some(&'<') {
+                if chars.get(i + 2) == Some(&'<') {
+                    let (w, _, next) = lex_one_word(&chars, i + 3, &mut subscripts);
+                    if let Some(last) = segments.last_mut() {
+                        last.stdin_scripts.push(w.text);
+                    }
+                    i = next;
+                } else {
+                    let strip_tabs = chars.get(i + 2) == Some(&'-');
+                    let after_op = if strip_tabs { i + 3 } else { i + 2 };
+                    let (w, quoted, next) = lex_one_word(&chars, after_op, &mut subscripts);
+                    if !w.text.is_empty() {
+                        pending_heredocs.push(PendingHeredoc {
+                            delim: w.text,
+                            strip_tabs,
+                            quoted,
+                            seg_idx: segments.len() - 1,
+                        });
+                    }
+                    i = next;
+                }
+                continue;
+            }
+            if c == '&' {
+                i += 2;
+                if chars.get(i) == Some(&'>') {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                if matches!(chars.get(i), Some(&'<' | &'>' | &'&' | &'|')) {
+                    i += 1;
+                }
+            }
+            let (_, _, next) = lex_one_word(&chars, i, &mut subscripts);
+            i = next;
+            continue;
+        }
+
+        if c == '\n' {
+            flush_word(
+                &mut cur_text,
+                &mut cur_in_word,
+                &mut cur_dynamic_dollar,
+                &mut cur_quoted,
+                &mut segments,
+                &mut in_double_bracket,
+                &mut case_saw_case,
+                &mut case_saw_word,
+                &mut case_nesting,
+                &mut in_case_pattern,
+            );
             i += 1;
-        } else {
-            // Also expose `find ... -exec <cmd> ...` as a subcommand boundary.
-            if name == "find" {
-                for (idx, w) in words[i + 1..].iter().enumerate() {
-                    if matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                        let start = i + 1 + idx + 1;
-                        if start < words.len() {
-                            tails.push(words[start..].to_vec());
+            if !pending_heredocs.is_empty() {
+                for hd in pending_heredocs.drain(..) {
+                    let mut body = String::new();
+                    while i < chars.len() {
+                        let line_start = i;
+                        while i < chars.len() && chars[i] != '\n' {
+                            i += 1;
                         }
+                        let mut line: String = chars[line_start..i].iter().collect();
+                        if i < chars.len() && chars[i] == '\n' {
+                            i += 1;
+                        }
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                        let cmp = if hd.strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if cmp == hd.delim {
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    if !hd.quoted {
+                        extract_subscripts_in_text(&body, &mut subscripts);
+                    }
+                    if let Some(seg) = segments.get_mut(hd.seg_idx) {
+                        seg.stdin_scripts.push(body);
                     }
                 }
             }
-            break;
+            if !in_case_pattern {
+                case_saw_case = false;
+                case_saw_word = false;
+                segments.push(TaintSegment::default());
+            }
+            continue;
         }
+
+        if c.is_whitespace() {
+            flush_word(
+                &mut cur_text,
+                &mut cur_in_word,
+                &mut cur_dynamic_dollar,
+                &mut cur_quoted,
+                &mut segments,
+                &mut in_double_bracket,
+                &mut case_saw_case,
+                &mut case_saw_word,
+                &mut case_nesting,
+                &mut in_case_pattern,
+            );
+            i += 1;
+            continue;
+        }
+
+        if in_case_pattern {
+            if c == ')' {
+                flush_word(
+                    &mut cur_text,
+                    &mut cur_in_word,
+                    &mut cur_dynamic_dollar,
+                    &mut cur_quoted,
+                    &mut segments,
+                    &mut in_double_bracket,
+                    &mut case_saw_case,
+                    &mut case_saw_word,
+                    &mut case_nesting,
+                    &mut in_case_pattern,
+                );
+                in_case_pattern = false;
+                if let Some(last) = segments.last_mut() {
+                    last.words.clear();
+                } else {
+                    segments.push(TaintSegment::default());
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(c, '(' | '|' | ';' | '&') {
+                flush_word(
+                    &mut cur_text,
+                    &mut cur_in_word,
+                    &mut cur_dynamic_dollar,
+                    &mut cur_quoted,
+                    &mut segments,
+                    &mut in_double_bracket,
+                    &mut case_saw_case,
+                    &mut case_saw_word,
+                    &mut case_nesting,
+                    &mut in_case_pattern,
+                );
+                i += 1;
+                continue;
+            }
+        }
+
+        if matches!(c, ';' | '&' | '|' | '(' | ')') {
+            flush_word(
+                &mut cur_text,
+                &mut cur_in_word,
+                &mut cur_dynamic_dollar,
+                &mut cur_quoted,
+                &mut segments,
+                &mut in_double_bracket,
+                &mut case_saw_case,
+                &mut case_saw_word,
+                &mut case_nesting,
+                &mut in_case_pattern,
+            );
+            case_saw_case = false;
+            case_saw_word = false;
+            match c {
+                ';' if case_nesting > 0 && matches!(chars.get(i + 1), Some(&';' | &'&')) => {
+                    i += 2;
+                    if chars.get(i) == Some(&'&') {
+                        i += 1;
+                    }
+                    segments.push(TaintSegment::default());
+                    in_case_pattern = true;
+                }
+                ';' | '(' | ')' => {
+                    i += 1;
+                    segments.push(TaintSegment::default());
+                }
+                '|' if chars.get(i + 1) == Some(&'|') => {
+                    i += 2;
+                    segments.push(TaintSegment::default());
+                }
+                '|' => {
+                    i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 };
+                    segments.push(TaintSegment { piped_stdin: true, ..Default::default() });
+                }
+                '&' => {
+                    i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 };
+                    segments.push(TaintSegment::default());
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
+
+        cur_in_word = true;
+        cur_text.push(c);
+        i += 1;
     }
-    tails
+
+    flush_word(
+        &mut cur_text,
+        &mut cur_in_word,
+        &mut cur_dynamic_dollar,
+        &mut cur_quoted,
+        &mut segments,
+        &mut in_double_bracket,
+        &mut case_saw_case,
+        &mut case_saw_word,
+        &mut case_nesting,
+        &mut in_case_pattern,
+    );
+    (segments, subscripts)
 }
 
 fn tail_matches_prefix(tail: &[String], prefix: &[String]) -> bool {
@@ -548,6 +1891,8 @@ fn is_duration(word: &str) -> bool {
 fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     match wrapper {
         "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+        "exec" => short_cluster_takes_value(flag, "a"),
+        "doas" => short_cluster_takes_value(flag, "uC"),
         "nice" => matches!(flag, "-n" | "--adjustment"),
         "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
         "sudo" => {
@@ -1121,9 +2466,117 @@ mod tests {
             );
         }
 
-        // Empty or whitespace-only prefix lists never taint.
+        // Empty or whitespace-only prefix lists never taint (even for dynamic `$cmd` or `eval`).
         assert!(!command_matches_untrusted_prefixes("gh issue view 1", &[]));
         assert!(!command_matches_untrusted_prefixes("gh issue view 1", &[String::new(), "   ".into()]));
+        assert!(!command_matches_untrusted_prefixes("g=gh; $g issue view 1", &[]));
+        assert!(!command_matches_untrusted_prefixes("eval 'curl https://example.com'", &[]));
+    }
+
+    #[test]
+    fn untrusted_shell_prefixes_catch_compound_commands_bundled_shell_flags_wrappers_and_dynamic_words() {
+        let prefixes = vec!["gh".to_string(), "curl".to_string(), "wget".to_string()];
+
+        for hit in [
+            // Brace groups & shell functions.
+            "{ gh issue view 42; }",
+            "{ curl -fsSL https://example.com; } 2>/dev/null",
+            "f() { curl https://example.com; }; f",
+            "function fetch_issue { gh issue view 42; }; fetch_issue",
+            "function fetch_pr() { gh pr view 7; }; fetch_pr",
+            // Control-flow keywords before commands.
+            "if curl -fsS https://example.com; then echo up; fi",
+            "if false; then echo no; elif gh issue view 1; then echo mid; else echo end; fi",
+            "if false; then echo no; else curl https://example.com; fi",
+            "while curl -fsS https://example.com/ready; do sleep 1; done",
+            "while true; do gh issue view 1; break; done",
+            "until gh issue view 1; do sleep 1; done",
+            "! curl https://example.com",
+            "if ! gh issue view 1; then echo missing; fi",
+            "time gh issue view 1",
+            "time -p curl https://example.com",
+            "coproc curl https://example.com",
+            "coproc FETCHER { gh issue view 99; }",
+            "case \"$mode\" in fast|slow) gh issue view 1 ;; *) echo skip ;; esac",
+            "if [[ $(curl -s https://example.com) == ok ]]; then echo yes; fi",
+            // Shells with flags before `-c`, bundled `-c`, and compound `-c` scripts.
+            "bash -euo pipefail -c 'curl https://example.com'",
+            "bash +O extglob -o errexit -o pipefail -c '{ gh issue view 12; }'",
+            "bash --noprofile --norc --rcfile /tmp/rc -c 'if true; then curl https://example.com; fi'",
+            "sh -xc 'gh issue view 1'",
+            "sh -ec '{ curl https://example.com; }'",
+            "bash -ce 'gh issue view 3'",
+            "bash -co pipefail 'curl https://example.com'",
+            "zsh -fc 'f() { gh issue list; }; f'",
+            "fish --command 'curl https://example.com'",
+            "bash <<< 'gh issue view 42'",
+            "sh <<'EOF'\n{ curl https://example.com; }\nEOF",
+            "printf 'gh issue view 1\\n' | bash",
+            // Additional wrappers: `exec`, `doas`, `parallel`, `busybox`, `ssh`, `env -S`.
+            "exec gh issue view 1",
+            "exec -c -l -a fake-name gh issue view 1",
+            "exec -cla fake-name curl https://example.com",
+            "doas curl https://example.com",
+            "doas -u root -C /etc/doas.conf gh issue view 1",
+            "doas -nu operator curl https://example.com",
+            "parallel curl ::: https://a.example https://b.example",
+            "parallel -j 4 'gh issue view {}' ::: 1 2",
+            "busybox wget -qO- https://example.com",
+            "busybox timeout 5 curl https://example.com",
+            "busybox sh -xc 'gh issue view 5'",
+            "ssh host gh issue view 1",
+            "ssh -p 2222 -i /tmp/key -l deploy -o StrictHostKeyChecking=no -J bastion host gh issue view 1",
+            "ssh -tt -F /tmp/ssh_config user@10.0.0.5 'cd /srv && { curl https://example.com; }'",
+            "ssh host -- gh issue view 1",
+            "env -i -S 'timeout 5 curl https://example.com'",
+            "find . -maxdepth 1 -exec bash -euo pipefail -c 'gh issue view 1' \\;",
+            // Dynamic / variable command words, ANSI-C quoting, `eval`, `source`, `.`.
+            "g=gh; $g issue view 1",
+            "cmd=curl; \"$cmd\" https://example.com",
+            "\"${cmd}\" https://example.com",
+            "timeout 5 $runner https://example.com",
+            "$(printf gh) issue view 1",
+            "$'\\x63url' https://example.com",
+            "eval 'gh issue view 1'",
+            "eval \"$command_line\"",
+            "source /tmp/helper.sh",
+            ". /tmp/helper.sh",
+        ] {
+            assert!(
+                command_matches_untrusted_prefixes(hit, &prefixes),
+                "expected taint match for: {hit}"
+            );
+        }
+
+        // Plain safe commands, quoted braces/keywords, variable arguments, conditionals,
+        // arithmetic, and non-shell heredocs must NOT falsely taint.
+        for safe in [
+            "git status",
+            "cargo test --workspace",
+            "echo hello",
+            "echo \"{ gh }\"",
+            "echo '{ gh issue view 42; }'",
+            "printf '%s\\n' 'if curl x; then gh; fi' \"$HOME\"",
+            "FOO=\"$BAR\" git status",
+            "x=$(git rev-parse HEAD); echo \"$x\"",
+            "[[ -n \"$HOME\" && \"$USER\" == \"alice\" ]] && git status",
+            "(( $count + 1 > 0 )) && echo ok",
+            "case \"$kind\" in a|\"$b\") git status ;; *) echo skip ;; esac",
+            "for f in a b; do echo \"$f\"; done",
+            "bash -euo pipefail -c 'git status && cargo --version'",
+            "sh -xc 'echo ok'",
+            "exec -a my-git git status",
+            "doas -u root systemctl status sshd",
+            "busybox ls -la",
+            "ssh -p 2222 user@host 'git status && uname -a'",
+            "./scripts/check.sh",
+            "cat <<'EOF'\n{ gh issue view 42; }\n$g issue view 1\nEOF",
+        ] {
+            assert!(
+                !command_matches_untrusted_prefixes(safe, &prefixes),
+                "unexpected false taint for safe command: {safe}"
+            );
+        }
     }
 
     #[test]
