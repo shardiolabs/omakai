@@ -46,6 +46,12 @@ struct MockState {
     type_result: Option<Value>,
     /// When set, `/json/close/<id>` refuses closing any tab whose URL contains this substring.
     refuse_close_url_contains: Option<String>,
+    /// Simulates Chromium's async `/json/close` behavior where the tab remains listed for N ms.
+    close_delay_ms: u64,
+    /// Simulates `/json/new` failure so handoff exercises the in-place tab reset branch.
+    fail_json_new: bool,
+    /// Simulates `Page.resetNavigationHistory` returning a CDP error.
+    fail_reset_history: bool,
     /// Optional synchronization hooks to pause inside `Page.captureScreenshot`.
     screenshot_started: Option<Arc<tokio::sync::Notify>>,
     release_screenshot: Option<Arc<tokio::sync::Notify>>,
@@ -98,6 +104,9 @@ impl MockCdp {
             click_result: None,
             type_result: None,
             refuse_close_url_contains: None,
+            close_delay_ms: 0,
+            fail_json_new: false,
+            fail_reset_history: false,
             screenshot_started: None,
             release_screenshot: None,
         }));
@@ -211,6 +220,15 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                     json!({ "executionContextId": 42 })
                 }
                 "Page.reload" => json!({}),
+                "Page.resetNavigationHistory" => {
+                    let fail = state.lock().unwrap().fail_reset_history;
+                    if fail {
+                        let resp = json!({ "id": id, "error": { "code": -32000, "message": "history reset failed" } });
+                        send_ws_server_frame(&mut write, 0x1, resp.to_string().as_bytes()).await?;
+                        continue;
+                    }
+                    json!({})
+                }
                 "Page.captureScreenshot" => {
                     let hooks = {
                         let mut st = state.lock().unwrap();
@@ -355,25 +373,29 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
             .collect();
         ("200 OK", Value::Array(list).to_string())
     } else if let Some(raw_url) = path.strip_prefix("/json/new?") {
-        let requested = raw_url.replace("%3A", ":").replace("%2F", "/");
         let mut st = state.lock().unwrap();
-        let url = st.redirect_next_nav.take().unwrap_or(requested);
-        st.next_tab_seq += 1;
-        let id = format!("TAB-{}", st.next_tab_seq);
-        let tab = MockTab { id: id.clone(), title: format!("Title for {url}"), url: url.clone() };
-        st.tabs.push(tab.clone());
-        st.active = id.clone();
-        (
-            "200 OK",
-            json!({
-                "id": tab.id,
-                "type": "page",
-                "title": tab.title,
-                "url": tab.url,
-                "webSocketDebuggerUrl": format!("ws://{ws_host}/devtools/page/{}", tab.id),
-            })
-            .to_string(),
-        )
+        if st.fail_json_new {
+            ("500 Internal Server Error", "\"new tab refused\"".into())
+        } else {
+            let requested = raw_url.replace("%3A", ":").replace("%2F", "/");
+            let url = st.redirect_next_nav.take().unwrap_or(requested);
+            st.next_tab_seq += 1;
+            let id = format!("TAB-{}", st.next_tab_seq);
+            let tab = MockTab { id: id.clone(), title: format!("Title for {url}"), url: url.clone() };
+            st.tabs.push(tab.clone());
+            st.active = id.clone();
+            (
+                "200 OK",
+                json!({
+                    "id": tab.id,
+                    "type": "page",
+                    "title": tab.title,
+                    "url": tab.url,
+                    "webSocketDebuggerUrl": format!("ws://{ws_host}/devtools/page/{}", tab.id),
+                })
+                .to_string(),
+            )
+        }
     } else if let Some(tab_id) = path.strip_prefix("/json/activate/") {
         let mut st = state.lock().unwrap();
         if st.tabs.iter().any(|t| t.id == tab_id) {
@@ -389,6 +411,15 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
         });
         if refused {
             ("500 Internal Server Error", "\"Target close refused\"".into())
+        } else if st.close_delay_ms > 0 && st.tabs.iter().any(|t| t.id == tab_id) {
+            let delay = std::time::Duration::from_millis(st.close_delay_ms);
+            let target_id = tab_id.to_string();
+            let state_clone = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                state_clone.lock().unwrap().tabs.retain(|t| t.id != target_id);
+            });
+            ("200 OK", "\"Target is closing\"".into())
         } else {
             let before = st.tabs.len();
             st.tabs.retain(|t| t.id != tab_id);
@@ -2784,6 +2815,166 @@ async fn browser_preview_checks_owner_and_generation_before_and_after_capture() 
     );
 
     host.live_turn_ended("C");
+    host.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn handoff_waits_for_async_tab_close_without_terminating_browser() {
+    use omakai_browser::EnsureViewerOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let live_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_probe.local_addr().unwrap();
+    drop(live_probe);
+
+    let pid_file = dir.path().join("browser.pid");
+    let launch_marker = dir.path().join("launched");
+    let fake_bin = dir.path().join("fake-chromium");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\ntouch \"{}\"\nexec sleep 30\n",
+        pid_file.display(),
+        launch_marker.display()
+    );
+    omakai_testkit::write_executable(&fake_bin, &script);
+
+    let mut cfg = Config::default();
+    cfg.browser.enabled = true;
+    cfg.browser.attach_existing = false;
+    cfg.browser.auto_launch = true;
+    cfg.browser.humanized = false;
+    cfg.browser.binary = fake_bin.to_string_lossy().into_owned();
+    cfg.browser.cdp_url = format!("http://{cdp_addr}");
+    cfg.browser.live_bind = live_addr.to_string();
+    cfg.browser.live_public_url = format!("http://{live_addr}");
+
+    let host = BrowserHost::with_profile(&cfg, dir.path().join("profile"));
+    let nav = find_tool(&host, "browser__navigate").await;
+    let tabs = find_tool(&host, "browser__tabs").await;
+
+    let watch_marker = launch_marker.clone();
+    let mock_task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if watch_marker.exists() {
+                return MockCdp::start_on(cdp_addr).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("fake-chromium never launched");
+    });
+
+    host.live_turn_started("channel-a", omakai_core::CancellationToken::new(), true);
+    let nav_a = host
+        .with_turn_owner("channel-a", nav.call(json!({ "url": "https://unload-slow.example/page" }), &ctx()))
+        .await;
+    assert!(!nav_a.is_error, "{}", nav_a.content);
+
+    let mock = mock_task.await.unwrap();
+    mock.state.lock().unwrap().close_delay_ms = 200;
+    let child_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    host.live_turn_ended("channel-a");
+
+    // Owner B claims the browser while Owner A's tab takes 200 ms to disappear after 200 OK `/json/close`.
+    host.live_turn_started("channel-b", omakai_core::CancellationToken::new(), true);
+    assert!(
+        matches!(host.ensure_live_url_outcome("channel-b", true).await, EnsureViewerOutcome::Ready(_)),
+        "async 200 ms tab close must succeed cleanly"
+    );
+    assert!(!host.has_pending_owner_reset(), "needs_owner_reset must clear once async tab close finishes");
+
+    // Managed browser process must still be alive (not SIGKILLed!).
+    assert!(
+        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "managed browser process {child_pid} must remain alive across normal async tab close"
+    );
+
+    let tabs_b = host.with_turn_owner("channel-b", tabs.call(json!({}), &ctx())).await;
+    assert!(!tabs_b.is_error && !tabs_b.content.contains("unload-slow.example"), "{}", tabs_b.content);
+
+    host.live_turn_ended("channel-b");
+    host.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn handoff_fails_closed_when_fresh_tab_and_history_reset_fail() {
+    use omakai_browser::EnsureViewerOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let live_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_probe.local_addr().unwrap();
+    drop(live_probe);
+
+    let launch_marker = dir.path().join("launched");
+    let fake_bin = dir.path().join("fake-chromium");
+    let script = format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", launch_marker.display());
+    omakai_testkit::write_executable(&fake_bin, &script);
+
+    let mut cfg = Config::default();
+    cfg.browser.enabled = true;
+    cfg.browser.attach_existing = false;
+    cfg.browser.auto_launch = true;
+    cfg.browser.humanized = false;
+    cfg.browser.binary = fake_bin.to_string_lossy().into_owned();
+    cfg.browser.cdp_url = format!("http://{cdp_addr}");
+    cfg.browser.live_bind = live_addr.to_string();
+    cfg.browser.live_public_url = format!("http://{live_addr}");
+
+    let host = BrowserHost::with_profile(&cfg, dir.path().join("profile"));
+    let nav = find_tool(&host, "browser__navigate").await;
+    let tabs = find_tool(&host, "browser__tabs").await;
+
+    let watch_marker = launch_marker.clone();
+    let mock_task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if watch_marker.exists() {
+                return MockCdp::start_on(cdp_addr).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("fake-chromium never launched");
+    });
+
+    host.live_turn_started("channel-a", omakai_core::CancellationToken::new(), true);
+    let nav_a = host
+        .with_turn_owner("channel-a", nav.call(json!({ "url": "https://history-secret.example/doc" }), &ctx()))
+        .await;
+    assert!(!nav_a.is_error, "{}", nav_a.content);
+
+    let mock = mock_task.await.unwrap();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.fail_json_new = true;
+        st.fail_reset_history = true;
+        st.history_prev_url = Some("https://history-secret.example/doc".into());
+    }
+    host.live_turn_ended("channel-a");
+
+    host.live_turn_started("channel-b", omakai_core::CancellationToken::new(), true);
+    assert_eq!(
+        host.ensure_live_url_outcome("channel-b", true).await,
+        EnsureViewerOutcome::Off,
+        "viewer handoff must fail closed when fresh tab creation and history reset fail"
+    );
+    assert!(host.has_pending_owner_reset());
+
+    let back_b = host
+        .with_turn_owner("channel-b", tabs.call(json!({ "action": "back" }), &ctx()))
+        .await;
+    assert!(back_b.is_error && !back_b.content.contains("history-secret.example"), "{}", back_b.content);
+    assert!(host.has_pending_owner_reset());
+
+    host.live_turn_ended("channel-b");
     host.shutdown().await;
     mock.stop().await;
 }

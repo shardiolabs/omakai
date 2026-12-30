@@ -731,7 +731,12 @@ impl CdpClient {
             Ok(r) if r.status().is_success() => Some(r),
             _ => http.get(&endpoint).send().await.ok().filter(|r| r.status().is_success()),
         };
+        let is_blank_url = |url: &str| {
+            let trimmed = url.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+        };
         let mut opened_fresh_id: Option<String> = None;
+        let mut all_closes_accepted = true;
         let (old_ids, candidate_active_id, nav_ok) = if let Some(resp) = opened
             && let Ok(fresh) = resp.json::<TargetInfo>().await
             && !pages.iter().any(|old| old.id == fresh.id)
@@ -741,6 +746,7 @@ impl CdpClient {
             for old in &pages {
                 closed_ids.push(old.id.clone());
                 if let Err(err) = self.close_tab(&old.id, cancel).await {
+                    all_closes_accepted = false;
                     tracing::debug!(tab_id = %old.id, "failed closing tab during handoff reset: {err:#}");
                 }
             }
@@ -751,55 +757,86 @@ impl CdpClient {
             for extra in pages.iter().skip(1) {
                 closed_ids.push(extra.id.clone());
                 if let Err(err) = self.close_tab(&extra.id, cancel).await {
+                    all_closes_accepted = false;
                     tracing::debug!(tab_id = %extra.id, "failed closing extra tab during handoff reset: {err:#}");
                 }
             }
-            let nav_ok = self
+            let mut nav_ok = self
                 .send_cdp(keep, "Page.navigate", json!({ "url": "about:blank" }), cancel)
                 .await
                 .is_ok();
             if nav_ok {
-                let _ = self.send_cdp(keep, "Page.resetNavigationHistory", json!({}), cancel).await;
+                nav_ok = self
+                    .send_cdp(keep, "Page.resetNavigationHistory", json!({}), cancel)
+                    .await
+                    .is_ok();
+            }
+            if nav_ok {
+                nav_ok = self
+                    .send_cdp(keep, "Page.getNavigationHistory", json!({}), cancel)
+                    .await
+                    .ok()
+                    .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
+                    .is_some_and(|entries| {
+                        !entries.is_empty()
+                            && entries.len() <= 1
+                            && entries.iter().all(|e| {
+                                e.get("url")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(is_blank_url)
+                            })
+                    });
             }
             (closed_ids, Some(keep.id.clone()), nav_ok)
         };
 
-        let remaining = match self.fetch_pages(false, cancel).await {
-            Ok(rem) => rem,
-            Err(err) => {
-                if let Some(ref fresh_id) = opened_fresh_id {
-                    let _ = self.close_tab(fresh_id, cancel).await;
+        // Chromium's `/json/close/<id>` returns `200 "Target is closing"` asynchronously while
+        // running `unload` handlers (typically 4–300 ms). Poll briefly when every close call was
+        // accepted so normal handoffs never terminate a healthy managed browser prematurely.
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let remaining = loop {
+            let rem = match self.fetch_pages(false, cancel).await {
+                Ok(rem) => rem,
+                Err(err) => {
+                    if let Some(ref fresh_id) = opened_fresh_id {
+                        let _ = self.close_tab(fresh_id, cancel).await;
+                    }
+                    self.clear_snapshots();
+                    self.set_active_id(None);
+                    let terminated = self.terminate_managed_browser().await.unwrap_or(false);
+                    if !terminated
+                        || self.is_managed_alive()
+                        || self.is_cdp_reachable(&base).await
+                        || self.has_reachable_pages(&base).await
+                    {
+                        return Err(err.context(
+                            "failed to close previous conversation's browser tab during handoff",
+                        ));
+                    }
+                    return Ok(());
                 }
+            };
+            let reset_verified = nav_ok
+                && !rem.iter().any(|t| old_ids.iter().any(|old_id| old_id == &t.id))
+                && rem.len() <= 1
+                && rem.first().is_none_or(|t| is_blank_url(&t.url));
+            if reset_verified {
                 self.clear_snapshots();
-                self.set_active_id(None);
-                let terminated = self.terminate_managed_browser().await.unwrap_or(false);
-                if !terminated
-                    || self.is_managed_alive()
-                    || self.is_cdp_reachable(&base).await
-                    || self.has_reachable_pages(&base).await
-                {
-                    return Err(err.context("failed to close previous conversation's browser tab during handoff"));
+                let active = rem.first().map(|t| t.id.clone()).or(candidate_active_id);
+                if let Some(ref id) = active {
+                    self.replace_tab_url(id, "about:blank");
                 }
+                self.set_active_id(active);
                 return Ok(());
             }
-        };
-        let is_blank_url = |url: &str| {
-            let trimmed = url.trim();
-            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
-        };
-        let reset_verified = nav_ok
-            && !remaining.iter().any(|t| old_ids.iter().any(|old_id| old_id == &t.id))
-            && remaining.len() <= 1
-            && remaining.first().is_none_or(|t| is_blank_url(&t.url));
-        if reset_verified {
-            self.clear_snapshots();
-            let active = remaining.first().map(|t| t.id.clone()).or(candidate_active_id);
-            if let Some(ref id) = active {
-                self.replace_tab_url(id, "about:blank");
+            if !nav_ok || !all_closes_accepted || tokio::time::Instant::now() >= poll_deadline {
+                break rem;
             }
-            self.set_active_id(active);
-            return Ok(());
-        }
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        };
 
         if let Some(ref fresh_id) = opened_fresh_id
             && remaining.len() > 1
