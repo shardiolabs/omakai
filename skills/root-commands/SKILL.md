@@ -1,6 +1,7 @@
 ---
 name: root-commands
 description: Install packages, update the system or restart a service as root with sudo.
+requires: [omarchy]
 ---
 
 # Commands as root

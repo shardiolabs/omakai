@@ -4,7 +4,7 @@ use crate::frontmatter::{self, NAME_RULE, valid_name};
 use crate::manage;
 use crate::{MAX_DESCRIPTION_CHARS, MAX_SKILL_BYTES};
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::{Config, SkillMeta, SkillSource, paths};
+use omakai_core::{Config, SkillMeta, SkillSource, SystemProfile, paths};
 use omakai_proto::{SkillDetail, SkillInfo, SkillInstallParams};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,9 @@ pub struct Skills {
     user_dir: PathBuf,
     config_path: Option<PathBuf>,
     skip_omarchy: bool,
+    /// `None`: unrestricted (no capability filter). `Some(set)`: only skills whose
+    /// `requires` list is a subset of `set` are visible or loadable.
+    capabilities: Option<BTreeSet<String>>,
     state: RwLock<State>,
     mutate: Mutex<()>,
 }
@@ -135,11 +138,53 @@ impl Skills {
         )
     }
 
+    /// Like [`Self::from_config`], additionally filtering skills against `profile.capabilities()`.
+    pub fn from_config_for_profile(config: &Config, profile: SystemProfile) -> Result<Arc<Self>> {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let omarchy = std::env::var_os("OMARCHY_PATH").filter(|p| !p.is_empty()).map(PathBuf::from);
+        let config_dir = paths::config_dir();
+        let include_omarchy = profile == SystemProfile::Omarchy && config.skills.include_omarchy;
+        let sources = search_sources(
+            &config_dir,
+            home.as_deref(),
+            &paths::system_share_dir(),
+            omarchy.as_deref(),
+            include_omarchy,
+        );
+        let caps: BTreeSet<String> = profile.capabilities().iter().map(|c| (*c).to_string()).collect();
+        Self::with_sources_and_capabilities(
+            sources,
+            config_dir.join("skills"),
+            Some(Config::path()),
+            config.skills.disabled.clone(),
+            !include_omarchy,
+            Some(caps),
+        )
+    }
+
     /// Skills from exactly these directories, in priority order. Missing directories are fine.
     pub fn with_dirs(dirs: Vec<PathBuf>) -> Result<Arc<Self>> {
         let user_dir = dirs.first().cloned().unwrap_or_else(|| paths::config_dir().join("skills"));
         let sources = dirs.into_iter().map(|d| (d, SkillOrigin::User)).collect();
         Self::with_sources(sources, user_dir, None, Vec::new(), false)
+    }
+
+    /// Like [`Self::with_dirs`], filtered against `profile.capabilities()`.
+    pub fn with_dirs_for_profile(dirs: Vec<PathBuf>, profile: SystemProfile) -> Result<Arc<Self>> {
+        Self::with_dirs_and_capabilities(dirs, profile.capabilities().iter().copied())
+    }
+
+    /// Like [`Self::with_dirs`], filtered against an explicit set of capability tags.
+    pub fn with_dirs_and_capabilities<I, S>(dirs: Vec<PathBuf>, capabilities: I) -> Result<Arc<Self>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let user_dir = dirs.first().cloned().unwrap_or_else(|| paths::config_dir().join("skills"));
+        let sources = dirs.into_iter().map(|d| (d, SkillOrigin::User)).collect();
+        let caps: BTreeSet<String> = capabilities.into_iter().map(Into::into).collect();
+        let skip_omarchy = !caps.contains("omarchy");
+        Self::with_sources_and_capabilities(sources, user_dir, None, Vec::new(), skip_omarchy, Some(caps))
     }
 
     /// Like `with_dirs`, but leaves out the skills Omarchy ships for coding agents, also when
@@ -160,6 +205,17 @@ impl Skills {
         disabled: Vec<String>,
         skip_omarchy: bool,
     ) -> Result<Arc<Self>> {
+        Self::with_sources_and_capabilities(sources, user_dir, config_path, disabled, skip_omarchy, None)
+    }
+
+    pub fn with_sources_and_capabilities(
+        sources: Vec<(PathBuf, SkillOrigin)>,
+        user_dir: PathBuf,
+        config_path: Option<PathBuf>,
+        disabled: Vec<String>,
+        skip_omarchy: bool,
+        capabilities: Option<BTreeSet<String>>,
+    ) -> Result<Arc<Self>> {
         let dirs: Vec<PathBuf> = sources.iter().map(|(p, _)| p.clone()).collect();
         let disabled: BTreeSet<String> = disabled.into_iter().collect();
         let state = scan(&sources, disabled, skip_omarchy, config_path.as_deref());
@@ -169,9 +225,18 @@ impl Skills {
             user_dir,
             config_path,
             skip_omarchy,
+            capabilities,
             state: RwLock::new(state),
             mutate: Mutex::new(()),
         }))
+    }
+
+    fn supports(&self, meta: &SkillMeta) -> bool {
+        supports_capabilities(&self.capabilities, meta)
+    }
+
+    fn effective_body(&self, loaded: &Loaded) -> String {
+        effective_body_for(&self.capabilities, loaded)
     }
 
     /// The directories searched, in priority order.
@@ -184,12 +249,12 @@ impl Skills {
         self.read().warnings.clone()
     }
 
-    /// All discovered skills (both enabled and disabled), sorted by name.
-    /// Automatically picks up on-disk changes first.
+    /// All discovered skills matching the active profile capabilities (both enabled and
+    /// disabled), sorted by name. Automatically picks up on-disk changes first.
     pub fn list_all(&self) -> Vec<SkillInfo> {
         let _ = self.refresh_if_changed();
         let st = self.read();
-        list_all_from(&st)
+        list_all_from(&st, &self.capabilities)
     }
 
     /// Full metadata, companion files and body of one skill (including disabled skills).
@@ -197,7 +262,7 @@ impl Skills {
     pub fn show(&self, name: &str) -> Result<SkillDetail> {
         let _ = self.refresh_if_changed();
         let st = self.read();
-        detail_from(&st, name)
+        detail_from(&st, name, &self.capabilities)
     }
 
     /// Enable or disable a skill, persisting the change to `config.toml` when configured,
@@ -208,7 +273,10 @@ impl Skills {
 
         let next_disabled = {
             let st = self.read();
-            if !st.skills.contains_key(name) {
+            let Some(loaded) = st.skills.get(name) else {
+                bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
+            };
+            if !self.supports(&loaded.meta) {
                 bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.");
             }
             let mut set = st.disabled.clone();
@@ -226,7 +294,7 @@ impl Skills {
         }
 
         let state = scan(&self.sources, next_disabled, self.skip_omarchy, self.config_path.as_deref());
-        let list = list_all_from(&state);
+        let list = list_all_from(&state, &self.capabilities);
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         Ok(list)
     }
@@ -274,7 +342,7 @@ impl Skills {
             }
             state = scan(&self.sources, next_disabled, self.skip_omarchy, self.config_path.as_deref());
         }
-        let list = list_all_from(&state);
+        let list = list_all_from(&state, &self.capabilities);
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         Ok(list)
     }
@@ -372,7 +440,7 @@ impl Skills {
 
         let disabled = self.read_disabled_for_reload();
         let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
-        let detail = detail_from(&state, &skill_name)?;
+        let detail = detail_from(&state, &skill_name, &None)?;
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         Ok(detail)
     }
@@ -468,7 +536,7 @@ impl Skills {
 
         let disabled = self.read_disabled_for_reload();
         let state = scan(&self.sources, disabled, self.skip_omarchy, self.config_path.as_deref());
-        let detail = detail_from(&state, name)?;
+        let detail = detail_from(&state, name, &None)?;
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         Ok(detail)
     }
@@ -497,7 +565,7 @@ impl SkillSource for Skills {
         let st = self.read();
         st.skills
             .values()
-            .filter(|s| !st.disabled.contains(&s.meta.name))
+            .filter(|s| self.supports(&s.meta) && !st.disabled.contains(&s.meta.name))
             .map(|s| s.meta.clone())
             .collect()
     }
@@ -505,10 +573,13 @@ impl SkillSource for Skills {
     fn load(&self, name: &str) -> Result<String> {
         let st = self.read();
         match st.skills.get(name) {
+            Some(s) if !self.supports(&s.meta) => {
+                bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills.")
+            }
             Some(_) if st.disabled.contains(name) => {
                 bail!("The skill '{name}' is disabled. Re-enable it with: omakai skill enable {name}")
             }
-            Some(s) => Ok(s.body.clone()),
+            Some(s) => Ok(self.effective_body(s)),
             None => bail!("No skill named '{name}'. Run `omakai skill list` to see the installed skills."),
         }
     }
@@ -522,7 +593,7 @@ impl SkillSource for Skills {
 
     fn is_disabled(&self, name: &str) -> bool {
         let st = self.read();
-        st.skills.contains_key(name) && st.disabled.contains(name)
+        st.skills.get(name).is_some_and(|s| self.supports(&s.meta)) && st.disabled.contains(name)
     }
 
     fn refresh_if_changed(&self) -> Result<bool> {
@@ -541,7 +612,10 @@ impl SkillSource for Skills {
         if st.disabled.contains(name) {
             return None;
         }
-        st.skills.get(name).and_then(|s| s.approval_policy.clone())
+        st.skills
+            .get(name)
+            .filter(|s| self.supports(&s.meta))
+            .and_then(|s| s.approval_policy.clone())
     }
 
     fn untrusted(&self, name: &str) -> bool {
@@ -551,15 +625,92 @@ impl SkillSource for Skills {
         self.read()
             .skills
             .get(name)
+            .filter(|s| self.supports(&s.meta))
             .and_then(|s| s.meta.path.parent())
             .is_some_and(|dir| std::fs::symlink_metadata(dir.join(UNSEEN_MARK)).is_ok())
     }
 }
 
-fn list_all_from(state: &State) -> Vec<SkillInfo> {
+fn supports_capabilities(capabilities: &Option<BTreeSet<String>>, meta: &SkillMeta) -> bool {
+    match capabilities {
+        None => true,
+        Some(caps) => meta.requires.iter().all(|req| caps.contains(req)),
+    }
+}
+
+fn effective_body_for(capabilities: &Option<BTreeSet<String>>, loaded: &Loaded) -> String {
+    if loaded.meta.name == "quick-reference"
+        && capabilities.as_ref().is_some_and(|caps| !caps.contains("omarchy"))
+    {
+        return filter_quick_reference_without_omarchy(&loaded.body);
+    }
+    loaded.body.clone()
+}
+
+fn line_is_omarchy_only(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("omarchy")
+        || lower.contains("hyprctl")
+        || lower.contains("hyprland")
+        || lower.contains("pacman")
+}
+
+/// Filter Omarchy/Hyprland/Arch-only sections and lines out of `quick-reference` when the
+/// `"omarchy"` capability is absent, leaving `"omarchy"` sessions 100% byte-identical.
+fn filter_quick_reference_without_omarchy(body: &str) -> String {
+    let mut blocks = Vec::new();
+    for raw_block in body.trim().split("\n\n") {
+        let lines: Vec<&str> = raw_block.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let is_headed_list = lines.len() >= 2
+            && !lines[0].trim_start().starts_with("- ")
+            && lines[1..].iter().all(|l| l.trim_start().starts_with("- "));
+        if is_headed_list {
+            let heading = lines[0];
+            if line_is_omarchy_only(heading) {
+                continue;
+            }
+            let kept: Vec<&str> = lines[1..].iter().copied().filter(|l| !line_is_omarchy_only(l)).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let heading = if heading.trim() == "Keys and files" && kept.len() < lines.len() - 1 {
+                "Files"
+            } else {
+                heading
+            };
+            let mut section = String::from(heading);
+            for item in kept {
+                section.push('\n');
+                section.push_str(item);
+            }
+            blocks.push(section);
+        } else if raw_block.trim_start().starts_with("Anything not here:") && line_is_omarchy_only(raw_block) {
+            blocks.push(
+                "Anything not here: find a matching skill in the list and load it. To add a model server, load omakai-self. To schedule something, load manage-triggers. To learn something new, load create-skill."
+                    .to_string(),
+            );
+        } else {
+            let kept: Vec<&str> = lines.into_iter().filter(|l| !line_is_omarchy_only(l)).collect();
+            if !kept.is_empty() {
+                blocks.push(kept.join("\n"));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", blocks.join("\n\n"))
+    }
+}
+
+fn list_all_from(state: &State, capabilities: &Option<BTreeSet<String>>) -> Vec<SkillInfo> {
     state
         .skills
         .values()
+        .filter(|loaded| supports_capabilities(capabilities, &loaded.meta))
         .map(|loaded| SkillInfo {
             name: loaded.meta.name.clone(),
             description: loaded.meta.description.clone(),
@@ -570,10 +721,11 @@ fn list_all_from(state: &State) -> Vec<SkillInfo> {
         .collect()
 }
 
-fn detail_from(state: &State, name: &str) -> Result<SkillDetail> {
+fn detail_from(state: &State, name: &str, capabilities: &Option<BTreeSet<String>>) -> Result<SkillDetail> {
     let loaded = state
         .skills
         .get(name)
+        .filter(|loaded| supports_capabilities(capabilities, &loaded.meta))
         .ok_or_else(|| anyhow!("No skill named '{name}'. Run `omakai skill list` to see the installed skills."))?;
     Ok(SkillDetail {
         info: SkillInfo {
@@ -584,7 +736,7 @@ fn detail_from(state: &State, name: &str) -> Result<SkillDetail> {
             source: loaded.origin.as_str().to_string(),
         },
         files: loaded.files.clone(),
-        body: loaded.body.clone(),
+        body: effective_body_for(capabilities, loaded),
     })
 }
 
@@ -694,7 +846,12 @@ fn scan(
                         continue;
                     }
                     let companions = path.parent().map(manage::collect_companion_files).unwrap_or_default();
-                    let meta = SkillMeta { name: parsed.name.clone(), description: parsed.description, path };
+                    let meta = SkillMeta {
+                        name: parsed.name.clone(),
+                        description: parsed.description,
+                        path,
+                        requires: parsed.requires,
+                    };
                     state.skills.insert(
                         parsed.name,
                         Loaded {

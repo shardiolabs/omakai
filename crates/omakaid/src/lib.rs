@@ -70,8 +70,11 @@ pub(crate) fn hidden_skills(config: &Config) -> Vec<Hidden> {
         hidden.push(Hidden { name: SPACES_SKILL, says_disabled: true });
     }
     // With all of root open the skill's "only these three" is untrue; the instructions say
-    // what holds there instead.
-    if !config.sudo.enabled || config.sudo.all {
+    // what holds there instead. The narrow `omakai-root` helper is also Omarchy-only.
+    if !config.sudo.enabled
+        || config.sudo.all
+        || config.system.profile == omakai_core::SystemProfileSetting::Generic
+    {
         // Reads as a skill that does not exist: the model is not told root could be had.
         hidden.push(Hidden { name: ROOT_SKILL, says_disabled: false });
     }
@@ -227,12 +230,16 @@ pub struct Built {
 }
 
 /// Wire every crate together from the directories in `paths`.
-pub async fn build(config: Config) -> Result<Built> {
+pub async fn build(mut config: Config) -> Result<Built> {
     for dir in [paths::config_dir(), paths::data_dir(), paths::state_dir()] {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
 
-    let hub = Hub::new(&config);
+    let profile = omakai_omarchy::resolve_profile(config.system.profile);
+    config.system.profile = profile.into_setting();
+    tracing::info!(profile = profile.as_str(), "resolved system profile");
+
+    let hub = Hub::new_for_profile(&config, profile);
     let models = omakai_model::manager(&config).await?;
     let mcp = omakai_mcp::McpHost::start(&config).await?;
     let vault_store = Arc::new(omakai_vault::Vault::default_paths());
@@ -242,19 +249,43 @@ pub async fn build(config: Config) -> Result<Built> {
         .then(|| Arc::new(VaultLoginProvider(vault_store.clone())) as Arc<dyn omakai_browser::LoginProvider>);
     let browser = omakai_browser::BrowserHost::new_with_logins(&config, login_provider);
     browser.remove_stale_tailscale_rule();
-    let skills = omakai_skills::Skills::from_config(&config)?;
+    let skills = omakai_skills::Skills::from_config_for_profile(&config, profile)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
     let hidden = hidden_skills(&config);
     let model_skills: Arc<dyn SkillSource> =
         if hidden.is_empty() { skills.clone() } else { Arc::new(FilteredSkills { inner: skills.clone(), hidden }) };
 
-    let (mut core_tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
-    if config.sudo.enabled && config.sudo.full_update {
-        // A daemon killed during a full update never closed root again. In a task of its
-        // own: starting must not wait for `sudo`.
-        let config = config.clone();
-        tokio::spawn(async move { omakai_omarchy::close_stale_update_window(&config).await });
-    }
+    type ContextFn =
+        Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> + Send + Sync>;
+    let (mut core_tools, hints, context): (
+        Vec<Arc<dyn omakai_core::Tool>>,
+        Option<omakai_agent::HintsFn>,
+        ContextFn,
+    ) = match profile {
+        omakai_core::SystemProfile::Omarchy => {
+            let (tools, hints) = omakai_omarchy::core_tools_and_hints(&config).await;
+            if config.sudo.enabled && config.sudo.full_update {
+                // A daemon killed during a full update never closed root again. In a task of its
+                // own: starting must not wait for `sudo`.
+                let config = config.clone();
+                tokio::spawn(async move { omakai_omarchy::close_stale_update_window(&config).await });
+            }
+            let ctx_fn: ContextFn = Arc::new(|| Box::pin(omakai_omarchy::desktop_context()));
+            (tools, Some(hints), ctx_fn)
+        }
+        omakai_core::SystemProfile::Generic => {
+            let shell = omakai_shell::ShellTool::new(
+                Arc::new(omakai_shell::Env::default()),
+                config.agent.tool_output_bytes,
+                config.sandbox.clone(),
+                config.sudo.clone(),
+            )
+            .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone());
+            let tools: Vec<Arc<dyn omakai_core::Tool>> = vec![Arc::new(shell)];
+            let ctx_fn: ContextFn = Arc::new(|| Box::pin(omakai_shell::date_context()));
+            (tools, None, ctx_fn)
+        }
+    };
     core_tools.push(omakai_skills::load_skill_tool(model_skills.clone()));
 
     let store = Arc::new(omakai_agent::Store::open(&paths::state_dir().join("omakai.db"))?);
@@ -412,8 +443,8 @@ pub async fn build(config: Config) -> Result<Built> {
             deferred,
             skills: model_skills,
             approver: hub.clone(),
-            hints: Some(hints),
-            context: Arc::new(|| Box::pin(omakai_omarchy::desktop_context())),
+            hints,
+            context,
             space_context: Some(Arc::new(move |name: &str| {
                 spaces_for_ctx.context_block(name).unwrap_or_default()
             })),
@@ -1285,7 +1316,12 @@ mod tests {
         fn index(&self) -> Vec<SkillMeta> {
             [BROWSER_SKILL, VAULT_SKILL, ROOT_SKILL, "other"]
                 .into_iter()
-                .map(|name| SkillMeta { name: name.into(), description: String::new(), path: Default::default() })
+                .map(|name| SkillMeta {
+                    name: name.into(),
+                    description: String::new(),
+                    path: Default::default(),
+                    requires: vec![],
+                })
                 .collect()
         }
         fn load(&self, name: &str) -> Result<String> {

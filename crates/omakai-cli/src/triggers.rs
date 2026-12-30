@@ -121,6 +121,10 @@ pub struct Trigger {
     /// With `prompt`: the commands that may run, `*` standing for anything (`gio trash *`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// With `prompt`: allow `--allow`-matched state-changing calls to run even after the
+    /// unattended session reads untrusted tool output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_tainted_writes: bool,
     /// With `prompt`: bind the session to a local Space (its instructions and artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
@@ -546,6 +550,9 @@ impl Trigger {
         }
         if self.prompt.is_none() && !self.allow.is_empty() {
             bail!("--allow only goes with --prompt.");
+        }
+        if self.prompt.is_none() && self.allow_tainted_writes {
+            bail!("--allow-tainted-writes only goes with --prompt.");
         }
         if let Some(when) = &self.when
             && when.trim().is_empty()
@@ -1150,6 +1157,7 @@ mod tests {
             prompt: None,
             remind: None,
             allow: vec![],
+            allow_tainted_writes: false,
             space: None,
             channel: None,
             notify_on: NotifyOn::Always,

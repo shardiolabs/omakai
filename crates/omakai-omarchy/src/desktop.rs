@@ -1,7 +1,7 @@
 //! The desktop around the tools: live context for the prompt, approval notifications,
 //! and a terminal window the user can watch.
 
-use crate::run::{self, Env};
+use crate::run::{self, Env, format_date_lines, one_line, query_date_line};
 use anyhow::{Result, bail};
 use omakai_proto::{Approval, Decision};
 use std::path::{Path, PathBuf};
@@ -18,48 +18,11 @@ async fn query(env: &Env, program: &str, args: &[&str]) -> Option<String> {
     finished.success().then(|| finished.output.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// One line of untrusted text (a window title can say anything): no line breaks, bounded.
-fn one_line(text: &str, max_chars: usize) -> String {
-    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > max_chars {
-        let cut: String = flat.chars().take(max_chars).collect();
-        format!("{cut}…")
-    } else {
-        flat
-    }
-}
-
-/// `2026-12-04 13:05 UTC` from the system clock, for machines without `date`.
-fn utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from a day count (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
-}
-
 pub(crate) async fn desktop_context_in(env: &Env) -> String {
-    let date = async {
-        match query(env, "date", &["+%A %Y-%m-%d %H:%M %Z"]).await {
-            Some(local) => one_line(&local, 60),
-            None => utc_now(),
-        }
-    };
+    let date = query_date_line(env);
     let window = async {
         // Without an instance hyprctl would only print "Couldn't connect".
-        env.hyprland_signature()?;
+        crate::hyprland_signature(env)?;
         let json = query(env, "hyprctl", &["-j", "activewindow"]).await?;
         serde_json::from_str::<serde_json::Value>(&json).ok()
     };
@@ -69,9 +32,6 @@ pub(crate) async fn desktop_context_in(env: &Env) -> String {
     };
     let (date, window, theme) = tokio::join!(date, window, theme);
 
-    // Steadiest first, and the clock on a line of its own at the very end: the agent
-    // sends that line after the user's words, so everything before them can be read by
-    // the model ahead of time and stays valid when the minute changes.
     let mut lines = Vec::new();
     if let Some(theme) = theme {
         lines.push(format!("Theme: {theme}"));
@@ -89,15 +49,7 @@ pub(crate) async fn desktop_context_in(env: &Env) -> String {
             lines.push(format!("Active window: {} — {}", one_line(class, 60), one_line(title, 100)));
         }
     }
-    // "Friday 2026-12-04 14:03 CET": the last two words are the time.
-    let words: Vec<&str> = date.split_whitespace().collect();
-    if words.len() >= 4 {
-        let (day, time) = words.split_at(words.len() - 2);
-        lines.push(format!("Date: {}", day.join(" ")));
-        lines.push(format!("Time: {}", time.join(" ")));
-    } else {
-        lines.push(format!("Date: {date}"));
-    }
+    lines.extend(format_date_lines(&date));
     lines.join("\n")
 }
 
@@ -118,7 +70,6 @@ impl Drop for Cleanup {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            // Best effort: the toast is transient and disappears with the shell anyway.
             if let Ok(mut child) = cmd.spawn() {
                 std::thread::spawn(move || {
                     let _ = child.wait();
@@ -132,6 +83,10 @@ impl Drop for Cleanup {
 /// approval timeout by dropping the future.
 const NOTIFY_WAIT: Duration = Duration::from_secs(600);
 
+pub(crate) fn has_approval_notifier_in(env: &Env) -> bool {
+    env.find("omarchy-notification-send").is_some() || env.find("notify-send").is_some()
+}
+
 pub(crate) async fn notify_approval_in(
     env: &Env,
     runtime_dir: &Path,
@@ -140,25 +95,19 @@ pub(crate) async fn notify_approval_in(
 ) -> Option<Decision> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let send = env.find("omarchy-notification-send")?;
-    let dir = runtime_dir.join("approvals");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let omarchy_send = env.find("omarchy-notification-send");
+    let notify_send = if omarchy_send.is_none() { env.find("notify-send") } else { None };
+    if omarchy_send.is_none() && notify_send.is_none() {
+        return None;
+    }
+
     let cleaned: String = approval.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     if cleaned.is_empty() {
         return None;
     }
     let tag = short_hash(&approval.id);
-    // Keep a deterministic hash suffix so approvals in the same session never collide on
-    // file path or notification headline, even when the session id is long.
     let safe_id = if cleaned.len() > 54 { format!("{}-{tag}", &cleaned[..54]) } else { cleaned.clone() };
-    let answer = dir.join(&safe_id);
-    let _ = tokio::fs::remove_file(&answer).await;
-
     let short_id = if cleaned.len() <= 8 { cleaned } else { tag };
-    // A toast cuts long text, so it must not offer to allow what it may not show in full.
-    // An approval that always asks is only announced here: it can be refused from the
-    // toast, and is allowed where the whole command is shown.
     let announce_only = approval.channel.is_some() || approval.always_ask || approval.once_only;
     let offers_always = approval.allows_always();
     let (headline, body) = if announce_only {
@@ -179,60 +128,85 @@ pub(crate) async fn notify_approval_in(
         }
         (format!("Omakai: allow {}? ({short_id})", one_line(&approval.tool, 40)), body)
     };
-    let cleanup = Cleanup {
-        answer: answer.clone(),
-        dismiss: env.find("omarchy-notification-dismiss").map(|binary| (binary, headline.clone())),
-        env: env.clone(),
-    };
 
-    // Each button writes its word into the answer file. The words are literals and the
-    // path is passed as an argument, so nothing from the approval reaches a shell.
-    const WRITE: &str = r#"printf %s "$1" > "$2""#;
-    let mut cmd = env.command(&send);
-    // critical: stays until answered. transient: not restored after a shell restart.
-    cmd.args(["-u", "critical", "--transient"]).arg(&headline).arg(&body);
     let buttons: &[(&str, &str)] = if announce_only {
         &[("Deny", "deny")]
     } else {
         &[("Allow", "allow"), ("Allow for session", "allow_session"), ("Deny", "deny")]
     };
-    for (label, word) in buttons {
-        cmd.args(["--action", label, "sh", "-c", WRITE, "omakai-approval", word]).arg(&answer);
-    }
-    let sent = run::run(cmd, Duration::from_secs(5), 2000, &CancellationToken::new()).await;
-    if !sent.success() {
-        tracing::debug!(output = %sent.output, "approval notification could not be sent");
-        // Nothing to dismiss.
+
+    if let Some(send) = omarchy_send {
+        let dir = runtime_dir.join("approvals");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let answer = dir.join(&safe_id);
+        let _ = tokio::fs::remove_file(&answer).await;
+        let cleanup = Cleanup {
+            answer: answer.clone(),
+            dismiss: env.find("omarchy-notification-dismiss").map(|binary| (binary, headline.clone())),
+            env: env.clone(),
+        };
+
+        const WRITE: &str = r#"printf %s "$1" > "$2""#;
+        let mut cmd = env.command(&send);
+        cmd.args(["-u", "critical", "--transient"]).arg(&headline).arg(&body);
+        for (label, word) in buttons {
+            cmd.args(["--action", label, "sh", "-c", WRITE, "omakai-approval", word]).arg(&answer);
+        }
+        let sent = run::run(cmd, Duration::from_secs(5), 2000, &CancellationToken::new()).await;
+        if !sent.success() {
+            tracing::debug!(output = %sent.output, "approval notification could not be sent");
+            let mut cleanup = cleanup;
+            cleanup.dismiss = None;
+            return None;
+        }
+
+        let deadline = tokio::time::Instant::now() + wait;
+        let decision = loop {
+            if let Ok(text) = tokio::fs::read_to_string(&answer).await {
+                match text.trim() {
+                    "allow" if !announce_only => break Some(Decision::Allow),
+                    "allow_session" if !announce_only => break Some(Decision::AllowSession),
+                    "deny" => break Some(Decision::Deny),
+                    _ => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
         let mut cleanup = cleanup;
-        cleanup.dismiss = None;
-        return None;
+        if decision.is_some() {
+            cleanup.dismiss = None;
+        }
+        return decision;
     }
 
-    let deadline = tokio::time::Instant::now() + wait;
-    let decision = loop {
-        if let Ok(text) = tokio::fs::read_to_string(&answer).await {
-            match text.trim() {
-                "allow" if !announce_only => break Some(Decision::Allow),
-                "allow_session" if !announce_only => break Some(Decision::AllowSession),
-                "deny" => break Some(Decision::Deny),
-                _ => {}
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break None;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    };
-    let mut cleanup = cleanup;
-    if decision.is_some() {
-        // The click already closed the toast.
-        cleanup.dismiss = None;
+    // Standard freedesktop `notify-send` (`libnotify` `--action=NAME=Label`, which implies `--wait`
+    // and prints the selected action name on stdout).
+    let send = notify_send?;
+    let mut cmd = env.command(&send);
+    cmd.args(["-a", "Omakai", "-u", "critical", "--transient"]);
+    for (label, word) in buttons {
+        cmd.arg(format!("--action={word}={label}"));
     }
-    decision
+    cmd.arg("--").arg(&headline).arg(&body);
+    let sent = run::run_stdout(cmd, wait, 2000, &CancellationToken::new()).await;
+    if !sent.success() {
+        tracing::debug!(output = %sent.output, "approval notification via notify-send failed");
+        return None;
+    }
+    match sent.output.trim() {
+        "allow" if !announce_only => Some(Decision::Allow),
+        "allow_session" if !announce_only => Some(Decision::AllowSession),
+        "deny" => Some(Decision::Deny),
+        _ => None,
+    }
 }
 
 pub(crate) async fn notify_approval_default(approval: &Approval) -> Option<Decision> {
-    notify_approval_in(&Env::default(), &omakai_proto::paths::runtime_dir(), approval, NOTIFY_WAIT).await
+    notify_approval_in(&crate::omarchy_env(), &omakai_proto::paths::runtime_dir(), approval, NOTIFY_WAIT).await
 }
 
 /// Deterministic 8-hex-digit tag (FNV-1a 32-bit) for distinguishing approvals in a session.
@@ -266,8 +240,6 @@ pub(crate) async fn open_work_window_in(env: &Env, task: &str, command: &str) ->
     };
     let mut cmd = env.command(&launcher);
     cmd.arg(format!("--app-id=org.omakai.{slug}")).args(["bash", "-lc", command]);
-    // The launcher may stay alive as long as the terminal does. Only an early exit with
-    // an error means the window did not open.
     let finished = run::launch(cmd, env.launch_grace(), 2000).await;
     match finished.outcome {
         run::Outcome::Launched | run::Outcome::Exited(0) => Ok(()),
@@ -277,23 +249,5 @@ pub(crate) async fn open_work_window_in(env: &Env, task: &str, command: &str) ->
         ),
         run::Outcome::NotStarted(why) => bail!("the work window did not open: {why}"),
         other => bail!("the work window did not open: omarchy-launch-tui ended unexpectedly ({other:?})"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_line_flattens_and_bounds() {
-        assert_eq!(one_line("a\nb\t c\u{7}", 20), "a b c");
-        assert_eq!(one_line("abcdef", 3), "abc…");
-    }
-
-    #[test]
-    fn utc_now_has_the_expected_shape() {
-        let now = utc_now();
-        assert_eq!(now.len(), "2026-12-04 13:05 UTC".len(), "{now}");
-        assert!(now.starts_with("20") && now.ends_with(" UTC"));
     }
 }

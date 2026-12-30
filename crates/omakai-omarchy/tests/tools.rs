@@ -706,6 +706,49 @@ async fn notify_approval_is_none_when_unavailable_or_unanswered() {
 }
 
 #[tokio::test]
+async fn notify_approval_falls_back_to_freedesktop_notify_send_on_generic_desktops() {
+    let stub = r#"#!/usr/bin/env bash
+here=$(cd "$(dirname "$0")" && pwd)
+printf '%s\n' "$@" > "$here/notify-send.log"
+cat "$here/reply"
+"#;
+
+    let empty = Machine::new();
+    assert!(!omakai_omarchy::has_approval_notifier_with(&empty.options()));
+
+    for (reply, want) in [
+        ("allow\n", Some(Decision::Allow)),
+        ("allow_session\n", Some(Decision::AllowSession)),
+        ("deny\n", Some(Decision::Deny)),
+        ("\n", None),
+    ] {
+        let machine = Machine::new();
+        machine.stub("notify-send", stub);
+        assert!(omakai_omarchy::has_approval_notifier_with(&machine.options()));
+        std::fs::write(machine.bin().join("reply"), reply).unwrap();
+        let got = omakai_omarchy::notify_approval_with(&approval(), &machine.options(), Duration::from_secs(5)).await;
+        assert_eq!(got, want, "reply={reply:?}");
+        let log = std::fs::read_to_string(machine.bin().join("notify-send.log")).unwrap();
+        assert!(log.contains("--action=allow=Allow"), "{log}");
+        assert!(log.contains("--action=allow_session=Allow for session"), "{log}");
+        assert!(log.contains("--action=deny=Deny"), "{log}");
+    }
+
+    // Always-ask approvals offer only `--action=deny=Deny` and ignore spoofed `allow` stdout.
+    let always = Approval { always_ask: true, once_only: true, ..approval() };
+    for (reply, want) in [("allow\n", None), ("allow_session\n", None), ("deny\n", Some(Decision::Deny))] {
+        let machine = Machine::new();
+        machine.stub("notify-send", stub);
+        std::fs::write(machine.bin().join("reply"), reply).unwrap();
+        let got = omakai_omarchy::notify_approval_with(&always, &machine.options(), Duration::from_secs(2)).await;
+        assert_eq!(got, want, "reply={reply:?}");
+        let log = std::fs::read_to_string(machine.bin().join("notify-send.log")).unwrap();
+        assert!(!log.contains("--action=allow"), "{log}");
+        assert!(log.contains("--action=deny=Deny"), "{log}");
+    }
+}
+
+#[tokio::test]
 async fn work_window_uses_launch_tui_with_the_omakai_app_id() {
     let machine = Machine::new();
     let log = machine.dir.path().join("tui.log");

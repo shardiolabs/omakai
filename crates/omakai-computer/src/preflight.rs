@@ -121,15 +121,15 @@ pub fn is_terminal_window(win: &WindowInfo) -> bool {
     crate::tools::is_omakai_window(win) || is_terminal_class(&win.class)
 }
 
-/// Screen text intended to be typed into a terminal window against `omakai-omarchy`'s
-/// shell deny policy (`policy.rs`).
+/// Screen text intended to be typed into a terminal window against `omakai-shell`'s
+/// universal shell deny policy (`policy.rs`).
 ///
 /// Normalizes carriage returns (`\r`, which execute commands in terminals) into newlines and
 /// also checks a quote/backslash-stripped form so trivial shell evasion (`r''m -rf /`,
 /// `s\udo reboot`, `curl x | b'a'sh`) cannot slip past.
 pub fn terminal_text_deny_reason(text: &str) -> Option<String> {
     let normalized = text.replace('\r', "\n");
-    if let Some(reason) = omakai_omarchy::policy::shell_deny_reason(&normalized) {
+    if let Some(reason) = omakai_shell::policy::shell_deny_reason(&normalized) {
         return Some(reason);
     }
     let deobfuscated: String = normalized
@@ -137,7 +137,7 @@ pub fn terminal_text_deny_reason(text: &str) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, '\'' | '"' | '\\'))
         .collect();
-    omakai_omarchy::policy::shell_deny_reason(&deobfuscated)
+    omakai_shell::policy::shell_deny_reason(&deobfuscated)
 }
 
 /// Comparable snapshot of one monitor's geometry, scale, and rotation.

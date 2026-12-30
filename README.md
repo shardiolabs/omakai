@@ -2,9 +2,9 @@
   <img src="docs/header.svg" width="424" alt="Omakai">
 </p>
 
-**Your local-first desktop assistant for Omarchy.**
+**Your local-first assistant for Linux and the Omarchy desktop.**
 
-Omakai puts a model you own in charge of everyday desktop work — switching themes, managing Hyprland windows, browsing the web, building versioned Spaces & Artifacts, and running scheduled chores — without handing your machine to the cloud. Reach it from your status bar, terminal, or phone over Telegram and WhatsApp. By default, Omakai asks before changing your system.
+Omakai puts a model you own in charge of everyday desktop and system work — shell automation, browsing the web, building versioned Spaces & Artifacts, running scheduled chores, and on Omarchy switching themes and managing Hyprland windows — without handing your machine to the cloud. Reach it from your status bar, terminal, or phone over Telegram and WhatsApp. By default, Omakai asks before changing your system.
 
 ![Omakai planning a trip to the Daytona 24 with a local model: the terminal chat, live browser control, Wayland computer use with an approval at the pointer, and a versioned Space artifact](docs/demo.gif)
 
@@ -24,7 +24,7 @@ Omakai puts a model you own in charge of everyday desktop work — switching the
 
 ## Requirements
 
-- **An Omarchy desktop** (Hyprland on Wayland). Omakai's tools, bar widget and menu entries are built for it.
+- **Linux with systemd** (any systemd Linux desktop or headless server, with full bar widget, menu, `omarchy` and `hyprctl` integration on an Omarchy desktop). At startup `[system] profile = "auto"` selects `"omarchy"` when Omarchy is installed and `"generic"` otherwise.
 - **A model.** Any one of:
   - **A local model, set up by `omakai model setup`.** An NVIDIA GPU with 8 GB of memory or more, 20 GB of RAM (16 GB with a 12 GB GPU) and about 25 GB of disk. The setup builds llama.cpp with CUDA and downloads the model, which needs the CUDA toolkit, `cmake`, `git`, a C++ compiler, `make` and `uv`: `sudo pacman -S cuda cmake git gcc make uv`. It names what is missing and installs no system package itself.
   - **Omarchy's local models** (`omarchy models`), on any machine that runs them.
@@ -36,13 +36,13 @@ Building Omakai from source instead of installing a release also needs Rust 1.90
 
 ## Install
 
-On an Omarchy desktop, as your user:
+As your user (never with `sudo`):
 
 ```bash
 curl -fsSL https://labs.shardio.ai/omakai/install.sh | bash
 ```
 
-The installer downloads the latest release and checks it against its checksum (or builds from source when there is no release for your machine), sets up the `omakai.service` user service (running `omakaid`), installs the Omarchy bar widget, desktop overlay and menu entries, and adds Hyprland bindings that are skipped when the keys are already taken: `SUPER + ALT + O` for the chat, `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for the emergency stop. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
+The installer downloads the latest release and checks it against its checksum (or builds from source when there is no release for your machine), installs `omakai`, `omakaid`, bundled skills and recipes, and sets up the `omakai.service` user service. When Omarchy and Hyprland are present, it also installs the Omarchy bar widget, desktop overlay, menu entries and Hyprland bindings (`SUPER + ALT + O` for chat, `SUPER + SHIFT + ALT + O` for the floating capsule and `SUPER + ALT + ESCAPE` for emergency stop, skipping any key that is already taken). On a headless machine (`DISPLAY` and `WAYLAND_DISPLAY` unset), run `loginctl enable-linger $USER` so your user service and trigger timers stay active after logout. You also need a model: a local one run by [Keystone](https://github.com/shardiolabs/keystone), Omarchy's local models, or any OpenAI-compatible endpoint. Set up a local model with:
 
 ```bash
 omakai model setup
@@ -87,7 +87,7 @@ omakai doctor                     verify your installation
 
 ## Enabling optional features
 
-A new install has the chat and the `omarchy`, `hyprctl` and `shell` tools. The browser, desktop control and Space artifacts in the recording above, and the credential vault, are off until you turn them on. Add what you want to `~/.config/omakai/config.toml`:
+A new install has the chat and the `shell` tool (plus `omarchy` and `hyprctl` under the `omarchy` profile). The browser, desktop control and Space artifacts in the recording above, and the credential vault, are off until you turn them on. Add what you want to `~/.config/omakai/config.toml`:
 
 ```toml
 [browser]

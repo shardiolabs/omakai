@@ -1,6 +1,7 @@
 ---
 name: omarchy-themes
 description: Change or list Omarchy themes, wallpapers (backgrounds), fonts, text size, window corners, transparency and the bar. Use for any look or color request.
+requires: [omarchy]
 ---
 
 # Omarchy themes, backgrounds, fonts

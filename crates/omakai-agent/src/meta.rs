@@ -2,7 +2,7 @@
 //! `call_tool` runs one. Their specs never change, so MCP servers can come and go
 //! without touching the cached prompt.
 
-use omakai_core::{Tool, ToolOutput, ToolSpec};
+use omakai_core::{SystemProfile, Tool, ToolOutput, ToolSpec};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -294,14 +294,18 @@ pub(crate) fn find_tools(
     tools: &[(ToolSpec, Arc<dyn Tool>)],
     query: &str,
     has_omarchy_hints: bool,
+    profile: SystemProfile,
 ) -> (ToolOutput, bool) {
     if tools.is_empty() {
-        return (
-            ToolOutput::ok(
-                "No extra tools are installed (the user has no MCP servers connected). Use omarchy, hyprctl or shell, or tell the user that this needs an MCP server: omakai mcp add <name> <command-or-url>.",
-            ),
-            false,
-        );
+        let msg = match profile {
+            SystemProfile::Omarchy => {
+                "No extra tools are installed (the user has no MCP servers connected). Use omarchy, hyprctl or shell, or tell the user that this needs an MCP server: omakai mcp add <name> <command-or-url>."
+            }
+            SystemProfile::Generic => {
+                "No extra tools are installed (the user has no MCP servers connected). Use shell, or tell the user that this needs an MCP server: omakai mcp add <name> <command-or-url>."
+            }
+        };
+        return (ToolOutput::ok(msg), false);
     }
     let query_words = words(query);
     if query_words.is_empty() {
@@ -614,7 +618,7 @@ mod tests {
             vec!["a__item", "b__item", "c__item", "d__item", "e__item", "m__item", "z__item"]
         );
 
-        let (out, _) = find_tools(&tools, "fetch item", false);
+        let (out, _) = find_tools(&tools, "fetch item", false, SystemProfile::Omarchy);
         assert!(!out.is_error);
         // Full schemas are emitted for at most MAX_RESULTS (5) tools.
         assert_eq!(out.content.matches("\narguments schema: ").count(), MAX_RESULTS);

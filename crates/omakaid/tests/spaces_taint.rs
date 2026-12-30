@@ -456,7 +456,7 @@ async fn instructions_a_tool_wrote_are_shown_and_taint_later_turns_in_that_space
     assert!(rig.tainted(&later));
 
     // So does a trigger bound to the Space: its session is marked too.
-    let unattended = Unattended { allow: vec![], pretend: false };
+    let unattended = Unattended { allow: vec![], pretend: false, allow_tainted_writes: false };
     let trigger = rig.turn_from(None, Some(unattended), None, vec![Step::Say("nothing to do")]).await;
     assert!(rig.tainted(&trigger));
 
@@ -485,15 +485,25 @@ async fn a_read_only_channel_and_a_trigger_cannot_write_an_artifact_unasked() {
 
     let rig = Rig::new();
     rig.seed_trip();
-    let nothing = Unattended { allow: vec!["tool:artifact__read".into()], pretend: false };
+    let nothing = Unattended { allow: vec!["tool:artifact__read".into()], pretend: false, allow_tainted_writes: false };
     rig.turn_from(None, Some(nothing), None, steps()).await;
     assert!(!written(&rig), "a trigger that does not allow the write must not write");
     assert!(rig.asked().is_empty());
 
+    // After `artifact__read` taints the session, `unattended_refuse_writes_when_tainted` (on by
+    // default) still refuses `artifact__write` even when `--allow` matches, unless the trigger
+    // explicitly sets `allow_tainted_writes = true`.
     let rig = Rig::new();
     rig.seed_trip();
-    let allowed = Unattended { allow: vec!["tool:artifact__write".into()], pretend: false };
+    let tainted_blocked = Unattended { allow: vec!["tool:artifact__write".into()], pretend: false, allow_tainted_writes: false };
+    rig.turn_from(None, Some(tainted_blocked), None, steps()).await;
+    assert!(!written(&rig), "tainted unattended session must refuse writes by default even when allowlisted");
+    assert!(rig.asked().is_empty());
+
+    let rig = Rig::new();
+    rig.seed_trip();
+    let allowed = Unattended { allow: vec!["tool:artifact__write".into()], pretend: false, allow_tainted_writes: true };
     rig.turn_from(None, Some(allowed), None, steps()).await;
-    assert!(written(&rig), "a trigger that allows the write may write");
+    assert!(written(&rig), "a trigger that opts into allow_tainted_writes may write after reading");
     assert!(rig.asked().is_empty());
 }

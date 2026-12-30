@@ -211,7 +211,7 @@ impl Skills {
         Arc::new(Self(Mutex::new(
             items
                 .iter()
-                .map(|(n, d)| SkillMeta { name: n.to_string(), description: d.to_string(), path: "/x/SKILL.md".into() })
+                .map(|(n, d)| SkillMeta { name: n.to_string(), description: d.to_string(), path: "/x/SKILL.md".into(), requires: vec![] })
                 .collect(),
         )))
     }

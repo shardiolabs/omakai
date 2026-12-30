@@ -130,8 +130,9 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
     std::fs::write(skill.join("SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nDo the demo.\n").unwrap();
 
     let mut config = omakai_core::Config::default();
+    config.system.profile = omakai_core::SystemProfileSetting::Omarchy;
     config.model.provider = "endpoint".into();
-    config.model.endpoint.base_url = url;
+    config.model.endpoint.base_url = url.clone();
     config.approvals.notify = false;
 
     let built = omakaid::build(config).await.unwrap();
@@ -233,5 +234,90 @@ async fn a_turn_with_an_approved_tool_call_runs_end_to_end() {
 
     assert_eq!(client.call(8, Call::Shutdown).await, Reply::Ok);
     serving.await.unwrap().unwrap();
+    assert!(!socket.exists());
+
+    // Restarting under the `generic` profile serves 4 core tools, clean generic instructions,
+    // and advises `/new` without mutating the stored 6-tool Omarchy session.
+    let (generic_url, generic_seen) = fake_model().await;
+    let mut generic_cfg = omakai_core::Config::default();
+    generic_cfg.system.profile = omakai_core::SystemProfileSetting::Generic;
+    generic_cfg.model.provider = "endpoint".into();
+    generic_cfg.model.endpoint.base_url = generic_url;
+    generic_cfg.approvals.notify = false;
+
+    let built_generic = omakaid::build(generic_cfg).await.unwrap();
+    let daemon_generic = built_generic.daemon.clone();
+    let serving_generic = {
+        let socket = socket.clone();
+        tokio::spawn(async move { daemon_generic.serve(&socket).await })
+    };
+    let mut g_client = Client::connect(&socket).await;
+    let mut g_approver = Client::connect(&socket).await;
+
+    // Resuming the Omarchy 6-tool session on Generic returns a plain error advising `/new`.
+    g_client
+        .send(
+            20,
+            Call::Prompt(PromptParams {
+                session: Some(session.clone()),
+                text: "resume old session".into(),
+                cwd: Some(home.path().display().to_string()),
+                ..PromptParams::default()
+            }),
+        )
+        .await;
+    let resume_err = loop {
+        match g_client.next().await {
+            Frame::Error { id: 20, error } => break error,
+            Frame::Result { id: 20, result } => panic!("expected incompatible session error, got {result:?}"),
+            _ => {}
+        }
+    };
+    assert!(resume_err.message.contains("/new"), "{}", resume_err.message);
+    assert!(resume_err.message.contains("omarchy"), "{}", resume_err.message);
+
+    // Starting a new session on Generic sends 4 core tools and zero Omarchy/Hyprland instructions.
+    g_client
+        .send(
+            21,
+            Call::Prompt(PromptParams {
+                session: None,
+                text: "say hi".into(),
+                cwd: Some(home.path().display().to_string()),
+                ..PromptParams::default()
+            }),
+        )
+        .await;
+    let g_reply = loop {
+        match g_client.next().await {
+            Frame::Event { event: Event::ApprovalRequested { approval }, .. } => {
+                assert_eq!(
+                    g_approver.call(22, Call::Approve { approval_id: approval.id, decision: Decision::Allow }).await,
+                    Reply::Ok
+                );
+            }
+            Frame::Result { id: 21, result } => break result,
+            Frame::Error { id: 21, error } => panic!("generic turn failed: {error:?}"),
+            _ => {}
+        }
+    };
+    let Reply::Turn { stopped: g_stopped, .. } = g_reply else { panic!("expected turn") };
+    assert_eq!(g_stopped, StopReason::Done);
+
+    let g_bodies = generic_seen.lock().unwrap().clone();
+    assert_eq!(g_bodies.len(), 2);
+    let g_first: serde_json::Value = serde_json::from_str(&g_bodies[0]).unwrap();
+    let g_names: Vec<_> = g_first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(g_names, ["shell", "load_skill", "find_tools", "call_tool"]);
+    let g_sys = g_first["messages"][0]["content"].as_str().unwrap().to_lowercase();
+    assert!(!g_sys.contains("omarchy") && !g_sys.contains("hyprland"), "{g_sys}");
+
+    assert_eq!(g_client.call(23, Call::Shutdown).await, Reply::Ok);
+    serving_generic.await.unwrap().unwrap();
     assert!(!socket.exists());
 }

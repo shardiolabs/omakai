@@ -84,7 +84,8 @@ usage() {
   cat <<USAGE
 Usage: install.sh [--check|--now] [options]
 
-Installs the Omakai assistant for the current user. Run it as your desktop
+Installs the Omakai assistant for the current user on systemd Linux (with optional
+Omarchy desktop widget, menu and Hyprland keybinding integration). Run it as your
 user, without sudo.
 
 Modes:
@@ -92,7 +93,8 @@ Modes:
   --check               Change nothing. List what is missing; exit 1 if anything is.
 
 Where the binaries come from:
-  (default)             The AUR package $PACKAGE, through 'omarchy pkg aur add'.
+  (default)             On Omarchy, the AUR package $PACKAGE via 'omarchy pkg aur add'
+                        (or binaries beside this script in an unpacked release tarball).
   --from-dir <path>     A local build: <path> (or <path>/bin, <path>/target/release)
                         holds omakai and omakaid. skills/, recipes/ and
                         shell-plugin/ are taken from <path> or from the checkout
@@ -442,6 +444,20 @@ user_systemd() {
   have systemctl && systemctl --user show-environment >/dev/null 2>&1
 }
 
+is_headless() {
+  [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]
+}
+
+linger_user() {
+  if [[ -n ${USER:-} ]]; then
+    printf '%s' "$USER"
+  elif id -un >/dev/null 2>&1; then
+    id -un
+  else
+    printf '$USER'
+  fi
+}
+
 # --- 1. binaries, skills, recipes, unit ------------------------------------------------
 
 step_package() {
@@ -472,7 +488,7 @@ step_package() {
     elif have omarchy; then
       omarchy pkg aur add "$PACKAGE" || die "could not install $PACKAGE. Until it is published, install a local build with: install.sh --from-dir <path>"
     else
-      die "this is not an Omarchy system (no omarchy command), so $PACKAGE cannot be installed. Install a local build with: install.sh --from-dir <path>"
+      die "this is not an Omarchy system (no omarchy command), so $PACKAGE cannot be installed from AUR. Install a release tarball or local build with: install.sh --from-dir <path> (or --from-release <tarball-or-url>)"
     fi
     BINARIES_CHANGED=1
     did "$PACKAGE installed"
@@ -509,12 +525,24 @@ step_package() {
 
   work_dir
   unit="$WORK_DIR/$SERVICE"
-  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" awk '
+  local unit_mode="graphical" stale_want="$UNIT_DIR/default.target.wants/$SERVICE"
+  if ! have omarchy; then
+    unit_mode="default"
+    stale_want="$UNIT_DIR/graphical-session.target.wants/$SERVICE"
+  fi
+  OMAKAI_BIN_PATH="$BIN_DIR/omakaid" OMAKAI_SHARE_PATH="$SHARE_DIR" OMAKAI_UNIT_MODE="$unit_mode" awk '
     function sd_escape(s) {
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
       gsub(/%/, "%%", s)
       return s
+    }
+    ENVIRON["OMAKAI_UNIT_MODE"] == "default" && /^(After|PartOf)=graphical-session\.target$/ {
+      next
+    }
+    ENVIRON["OMAKAI_UNIT_MODE"] == "default" && /^WantedBy=graphical-session\.target$/ {
+      print "WantedBy=default.target"
+      next
     }
     /^ExecStart=/ {
       print "ExecStart=\"" sd_escape(ENVIRON["OMAKAI_BIN_PATH"]) "\""
@@ -525,6 +553,10 @@ step_package() {
   ' "$ASSETS/install/$SERVICE" >"$unit"
   if put_file "$unit" "$UNIT_DIR/$SERVICE" 644; then
     BINARIES_CHANGED=1
+    if [[ -L $stale_want ]]; then
+      rm -f -- "$stale_want"
+      rmdir -- "$(dirname -- "$stale_want")" 2>/dev/null || true
+    fi
     did "$SERVICE written to $UNIT_DIR"
   else
     ok "$SERVICE in $UNIT_DIR is current"
@@ -550,12 +582,18 @@ step_service() {
     else
       skipped "no systemd user manager in this session. Start Omakai later with: systemctl --user enable --now $SERVICE"
     fi
+    if is_headless; then
+      say "  note     headless session: keep user services active without a graphical login with: loginctl enable-linger $(linger_user)"
+    fi
     return 0
   fi
 
   if checking; then
     if systemctl --user is-enabled --quiet "$SERVICE" 2>/dev/null; then ok "$SERVICE is enabled"; else missing "$SERVICE is not enabled"; fi
     if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then ok "$SERVICE is running"; else missing "$SERVICE is not running"; fi
+    if is_headless; then
+      say "  note     headless session: keep user services active after logout with: loginctl enable-linger $(linger_user)"
+    fi
     return 0
   fi
 
@@ -572,6 +610,9 @@ step_service() {
     did "$SERVICE enabled and started"
   else
     warn "$SERVICE did not start. See why with: journalctl --user -u $SERVICE -n 50"
+  fi
+  if is_headless; then
+    say "  note     headless session: keep user services active after logout with: loginctl enable-linger $(linger_user)"
   fi
 }
 
@@ -610,11 +651,7 @@ step_plugin() {
   say "Bar widget"
 
   if ! have omarchy; then
-    if checking; then
-      missing "this is not an Omarchy desktop (no omarchy command), so there is no bar to add the widget to"
-    else
-      skipped "this is not an Omarchy desktop (no omarchy command)"
-    fi
+    skipped "this is not an Omarchy desktop (no omarchy command)"
     return 0
   fi
   have jq || die "jq is needed to set up the bar widget"
@@ -704,7 +741,7 @@ step_menu() {
   say "Menu entry"
 
   if ! have omarchy; then
-    if checking; then missing "this is not an Omarchy desktop, so there is no menu to extend"; else skipped "this is not an Omarchy desktop (no omarchy command)"; fi
+    skipped "this is not an Omarchy desktop (no omarchy command)"
     return 0
   fi
 
@@ -770,7 +807,7 @@ step_desktop_entry() {
   say "App launcher entry"
 
   if ! have omarchy; then
-    if checking; then missing "this is not an Omarchy desktop, so there is no app launcher entry to add"; else skipped "this is not an Omarchy desktop (no omarchy command)"; fi
+    skipped "this is not an Omarchy desktop (no omarchy command)"
     return 0
   fi
 
@@ -953,6 +990,9 @@ step_keybinding() {
   elif [[ -f $HYPR_CONF ]]; then
     target="$HYPR_CONF"
     comment="#"
+  elif ! have omarchy; then
+    skipped "no Hyprland bindings file (~/.config/hypr/bindings.lua or bindings.conf) found"
+    return 0
   else
     if checking; then
       missing "no ~/.config/hypr/bindings.lua to add the keybinding to"
@@ -1208,6 +1248,11 @@ step_keybinding() {
 step_agents_panel() {
   local apply="$ASSETS/install/agents-panel/apply.sh"
   [[ -f $apply ]] || return 0
+  if ! have omarchy; then
+    say "Agents panel"
+    skipped "this is not an Omarchy desktop (no omarchy command)"
+    return 0
+  fi
   if checking; then
     bash "$apply" --check || MISSING=1
     return 0
@@ -1315,11 +1360,22 @@ main() {
   parse_args "$@"
 
   if ((EUID == 0)); then
-    echo "Run this command as your desktop user, without sudo." >&2
+    echo "Run this command as your user, without sudo." >&2
     exit 1
   fi
 
   find_omarchy
+
+  # Unpacked release tarballs carry omakai and omakaid beside install/install.sh;
+  # use them automatically when AUR/Omarchy is absent.
+  if [[ $SOURCE == "aur" ]] && ! checking && ! have omarchy; then
+    local here
+    here=$(script_dir)
+    if [[ -n $here && -f $here/../omakai && -f $here/../omakaid ]]; then
+      SOURCE="dir"
+      FROM_DIR=$(cd -- "$here/.." && pwd)
+    fi
+  fi
 
   if [[ $SOURCE == "release" ]] && ! checking; then
     fetch_release
@@ -1362,7 +1418,14 @@ main() {
   fi
 
   say ""
-  say "Omakai is installed. Click the samurai in the bar, or run: omakai"
+  if have omarchy; then
+    say "Omakai is installed. Click the samurai in the bar, or run: omakai"
+  else
+    say "Omakai is installed. Start a chat with: omakai"
+  fi
+  if is_headless; then
+    say "Keep the user service active without an open login session: loginctl enable-linger $(linger_user)"
+  fi
   local undo="$ASSETS/install/uninstall.sh"
   if [[ -f $SHARE_DIR/install/uninstall.sh ]]; then
     undo="$SHARE_DIR/install/uninstall.sh"

@@ -47,6 +47,24 @@ pub fn landlock_abi() -> Option<i32> {
     }
 }
 
+/// Validate a probed Landlock ABI version and fail closed with an actionable error message
+/// when the host OS or kernel cannot enforce ABI 3+ write guarding.
+pub fn check_abi_supported(probed_abi: Option<i32>) -> Result<(), String> {
+    match probed_abi {
+        Some(abi) if abi >= MIN_ABI => Ok(()),
+        Some(abi) => Err(format!(
+            "Landlock write guard is enabled (`[sandbox] write_guard = true`), but this kernel \
+             only supports Landlock ABI {abi} (ABI {MIN_ABI}+ is required for truncate protection). \
+             Upgrade the kernel (Linux 6.2+) or set `[sandbox] write_guard = false` in `~/.config/omakai/config.toml`."
+        )),
+        None => Err(format!(
+            "Landlock write guard is enabled (`[sandbox] write_guard = true`), but this host \
+             does not support Landlock (requires Linux 6.2+ with Landlock ABI {MIN_ABI}+ enabled). \
+             Enable Landlock in the kernel or set `[sandbox] write_guard = false` in `~/.config/omakai/config.toml`."
+        )),
+    }
+}
+
 /// Returns whether `dir` may automatically be granted write access as a `Scoped` `cwd`.
 ///
 /// Reuses `run::should_bind_cwd_rw` (rejecting `/`, `$HOME`, and any parent of sensitive
@@ -143,7 +161,7 @@ pub(crate) fn resolve_allowed_paths(scope: &WriteScope, cwd: Option<&Path>) -> R
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{MIN_ABI, WriteScope, landlock_abi, resolve_allowed_paths};
+    use super::{WriteScope, check_abi_supported, landlock_abi, resolve_allowed_paths};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -202,23 +220,7 @@ mod linux {
 
     impl PreparedRuleset {
         pub(crate) fn build(scope: &WriteScope, cwd: Option<&Path>) -> Result<Self, String> {
-            match landlock_abi() {
-                Some(abi) if abi >= MIN_ABI => {}
-                Some(abi) => {
-                    return Err(format!(
-                        "Landlock write guard is enabled (`[sandbox] write_guard = true`), but this kernel \
-                         only supports Landlock ABI {abi} (ABI {MIN_ABI}+ is required for truncate protection). \
-                         Upgrade the kernel (Linux 6.2+) or set `[sandbox] write_guard = false` in `~/.config/omakai/config.toml`."
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "Landlock write guard is enabled (`[sandbox] write_guard = true`), but this kernel \
-                         does not support Landlock (requires Linux 6.2+ with Landlock ABI {MIN_ABI}+ enabled). \
-                         Enable Landlock in the kernel or set `[sandbox] write_guard = false` in `~/.config/omakai/config.toml`."
-                    ));
-                }
-            }
+            check_abi_supported(landlock_abi())?;
 
             let allowed = resolve_allowed_paths(scope, cwd)?;
 
@@ -329,17 +331,15 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod non_linux {
-    use super::{MIN_ABI, WriteScope};
+    use super::{WriteScope, check_abi_supported};
     use std::path::Path;
 
     pub(crate) struct PreparedRuleset;
 
     impl PreparedRuleset {
         pub(crate) fn build(_scope: &WriteScope, _cwd: Option<&Path>) -> Result<Self, String> {
-            Err(format!(
-                "Landlock write guard is enabled (`[sandbox] write_guard = true`), but Landlock is only \
-                 supported on Linux (ABI {MIN_ABI}+). Set `[sandbox] write_guard = false` in `~/.config/omakai/config.toml`."
-            ))
+            check_abi_supported(None)?;
+            unreachable!()
         }
     }
 }
@@ -352,6 +352,16 @@ pub(crate) use non_linux::PreparedRuleset;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_abi_fails_closed_when_missing_or_below_min_abi() {
+        let missing = check_abi_supported(None).unwrap_err();
+        assert!(missing.contains("write_guard = false"), "{missing}");
+        let old = check_abi_supported(Some(2)).unwrap_err();
+        assert!(old.contains("ABI 2") && old.contains("ABI 3+"), "{old}");
+        assert!(check_abi_supported(Some(MIN_ABI)).is_ok());
+        assert!(check_abi_supported(Some(5)).is_ok());
+    }
 
     #[test]
     fn can_allow_cwd_rw_rejects_root_home_and_sensitive_dirs() {
@@ -401,8 +411,6 @@ mod tests {
             return;
         }
 
-        // Create both `allowed_cwd` and `outside` inside the test binary's target directory
-        // (guaranteed writable by the test runner and outside `/tmp`, `/var/tmp`, and `/dev/shm`).
         let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
         let allowed_cwd = tempfile::tempdir_in(&exe_dir).unwrap();
         let outside = tempfile::tempdir_in(&exe_dir).unwrap();
@@ -468,7 +476,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        // Reading files and writing to /dev/null (and /dev/shm when present) succeed.
         let shm_probe = PathBuf::from(format!("/dev/shm/omakai-landlock-test-{}", std::process::id()));
         let ok_script = if Path::new("/dev/shm").is_dir() {
             format!(
@@ -488,7 +495,6 @@ mod tests {
         assert!(ok.success(), "expected ReadOnly /dev/null + /dev/shm writes to succeed, got: {ok:?}");
         assert_eq!(ok.output, "read-ok");
 
-        // Writing inside cwd (/tmp/...) is blocked under ReadOnly.
         let blocked = dir.path().join("nope.txt");
         let mut deny_cmd = tokio::process::Command::new("/bin/bash");
         deny_cmd

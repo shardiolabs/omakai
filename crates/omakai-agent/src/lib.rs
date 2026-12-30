@@ -14,8 +14,11 @@ mod prompt;
 mod recall;
 mod store;
 
-pub use agent::{Agent, AgentDeps, SpaceUntrustedFn, Steer};
-pub use prompt::{INSTRUCTIONS, system_prompt};
+pub use agent::{Agent, AgentDeps, HintsFn, SpaceUntrustedFn, Steer};
+pub use prompt::{
+    GENERIC_INSTRUCTIONS, INSTRUCTIONS, meta_tool_specs, meta_tool_specs_for, system_prompt,
+    system_prompt_for, system_prompt_with, system_prompt_with_for,
+};
 pub use recall::SessionRecallProvider;
 pub use store::{
     DEFAULT_AUDIT_LIMIT, DEFAULT_AUDIT_RETENTION, MAX_AUDIT_LIMIT, NewAuditEntry, Origin, SUBAGENT_ORIGIN_PREFIX,

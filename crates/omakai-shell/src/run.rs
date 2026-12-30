@@ -2,7 +2,6 @@
 //! how their output is bounded.
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -11,36 +10,81 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-/// Where Omarchy keeps its commands when they are not on `PATH` (a systemd user service
-/// starts with a short `PATH`).
-const OMARCHY_BIN_FALLBACKS: &[&str] = &["/usr/share/omarchy/bin", "~/.local/share/omarchy/bin"];
-
 /// Standard directories appended to `PATH` when missing so non-login shells
 /// (`bash --noprofile --norc -c`) still find user-local and system binaries without
 /// sourcing `~/.bash_profile` or `~/.profile`.
 const SHELL_PATH_FALLBACKS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 
+/// Hook allowing a system profile to inject extra environment variables into spawned commands.
+pub type CommandHook = Arc<dyn Fn(&Env, &Path, &mut Command) + Send + Sync>;
+
 /// The machine as the tools see it. Tests replace the directories; nothing here reads
 /// the graphical environment from the process, because the daemon is a systemd service.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Env {
     /// When set, programs are looked up *only* here (tests put stub scripts in it).
     /// Children still get these directories in front of the inherited `PATH`.
     pub bin_dirs: Option<Vec<PathBuf>>,
-    /// Replaces `$XDG_RUNTIME_DIR` when looking for the Hyprland and Wayland sockets.
-    /// When set, `HYPRLAND_INSTANCE_SIGNATURE` from the process environment is ignored.
+    /// Replaces `$XDG_RUNTIME_DIR` when looking for runtime sockets.
     pub runtime_dir: Option<PathBuf>,
     /// How long a launched program is watched for an immediate failure before it is
     /// reported as launched. Default 1.5 s.
     pub launch_grace: Option<Duration>,
+    fallback_dirs: Vec<String>,
+    command_hook: Option<CommandHook>,
+}
+
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Env")
+            .field("bin_dirs", &self.bin_dirs)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("launch_grace", &self.launch_grace)
+            .field("fallback_dirs", &self.fallback_dirs)
+            .finish()
+    }
 }
 
 impl Env {
+    pub fn new(
+        bin_dirs: Option<Vec<PathBuf>>,
+        runtime_dir: Option<PathBuf>,
+        launch_grace: Option<Duration>,
+    ) -> Self {
+        Self {
+            bin_dirs,
+            runtime_dir,
+            launch_grace,
+            fallback_dirs: Vec::new(),
+            command_hook: None,
+        }
+    }
+
+    /// Extra fallback directories appended after `$PATH` when `bin_dirs` is `None`.
+    /// Entries starting with `~/` expand against `$HOME`.
+    pub fn with_fallback_dirs<I, S>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.fallback_dirs = dirs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Profile-specific environment hook invoked on every [`Self::command`].
+    pub fn with_command_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&Env, &Path, &mut Command) + Send + Sync + 'static,
+    {
+        self.command_hook = Some(Arc::new(hook));
+        self
+    }
+
     pub fn launch_grace(&self) -> Duration {
         self.launch_grace.unwrap_or(Duration::from_millis(1500))
     }
 
-    fn home() -> Option<PathBuf> {
+    pub fn home() -> Option<PathBuf> {
         std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
     }
 
@@ -50,7 +94,7 @@ impl Env {
         }
         let mut dirs: Vec<PathBuf> =
             std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        for fallback in OMARCHY_BIN_FALLBACKS {
+        for fallback in &self.fallback_dirs {
             let dir = match fallback.strip_prefix("~/") {
                 Some(rest) => match Self::home() {
                     Some(home) => home.join(rest),
@@ -73,7 +117,7 @@ impl Env {
         self.search_dirs().into_iter().map(|dir| dir.join(program)).find(|path| is_executable(path))
     }
 
-    fn xdg_runtime_dir(&self) -> Option<PathBuf> {
+    pub fn xdg_runtime_dir(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.runtime_dir {
             return Some(dir.clone());
         }
@@ -86,34 +130,7 @@ impl Env {
         dir.is_dir().then_some(dir)
     }
 
-    /// The running Hyprland instance. Taken from the environment when present; otherwise
-    /// from the directory name inside `$XDG_RUNTIME_DIR/hypr` (the newest one that has a
-    /// control socket, because crashed instances leave their directory behind).
-    pub fn hyprland_signature(&self) -> Option<String> {
-        if self.runtime_dir.is_none()
-            && let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty())
-        {
-            return Some(sig);
-        }
-        let hypr = self.xdg_runtime_dir()?.join("hypr");
-        let mut best: Option<(bool, std::time::SystemTime, String)> = None;
-        for entry in std::fs::read_dir(hypr).ok()?.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
-            let has_socket = path.join(".socket.sock").exists();
-            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-            let candidate = (has_socket, modified, name);
-            if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
-                best = Some(candidate);
-            }
-        }
-        best.map(|(_, _, name)| name)
-    }
-
-    fn wayland_display(&self) -> Option<String> {
+    pub fn wayland_display(&self) -> Option<String> {
         if self.runtime_dir.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return None; // already inherited
         }
@@ -128,9 +145,8 @@ impl Env {
         names.into_iter().next()
     }
 
-    /// A command for `program` with the desktop environment filled in: stub/Omarchy
-    /// directories on `PATH`, the Hyprland instance, the Wayland display and
-    /// `OMARCHY_PATH` when the process does not have them.
+    /// Build a `Command` for `program` with usable `PATH`, runtime/Wayland variables, and
+    /// any profile-specific command hook applied.
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         let mut path: Vec<PathBuf> = self.bin_dirs.clone().unwrap_or_default();
@@ -161,9 +177,6 @@ impl Env {
         if let Ok(joined) = std::env::join_paths(path) {
             cmd.env("PATH", joined);
         }
-        if let Some(sig) = self.hyprland_signature() {
-            cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
-        }
         if let Some(display) = self.wayland_display() {
             cmd.env("WAYLAND_DISPLAY", display);
         }
@@ -174,34 +187,90 @@ impl Env {
         {
             cmd.env("XDG_RUNTIME_DIR", dir);
         }
-        if std::env::var_os("OMARCHY_PATH").is_none()
-            && let Some(root) = omarchy_root(program)
-        {
-            cmd.env("OMARCHY_PATH", root);
+        if let Some(hook) = &self.command_hook {
+            hook(self, program, &mut cmd);
         }
         cmd
     }
 }
 
-/// Omarchy's scripts read `$OMARCHY_PATH`. The packaged install is `/usr/share/omarchy`;
-/// a checkout is the parent of the `bin` directory the program was found in, when that
-/// parent holds Omarchy's `default` directory.
-fn omarchy_root(program: &Path) -> Option<OsString> {
-    let bin = program.parent()?;
-    if bin.file_name().is_some_and(|n| n == "bin") {
-        // `/usr/bin/omarchy` also sits in a `bin`, so ask for the `default` directory that only
-        // an Omarchy tree has; otherwise `/usr` would be taken for the root.
-        if let Some(root) = bin.parent().filter(|r| r.join("bin").join("omarchy").exists() && r.join("default").is_dir()) {
-            return Some(root.as_os_str().to_owned());
-        }
-    }
-    let packaged = Path::new("/usr/share/omarchy");
-    packaged.is_dir().then(|| packaged.as_os_str().to_owned())
-}
-
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Date / time context
+// ---------------------------------------------------------------------------------------
+
+/// Collapse untrusted text onto a single bounded line without control characters.
+pub fn one_line(text: &str, max_chars: usize) -> String {
+    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max_chars {
+        let cut: String = flat.chars().take(max_chars).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
+}
+
+/// `2026-12-04 13:05 UTC` from the system clock, for machines without `date`.
+pub fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+}
+
+/// Query local date/time via `date`, falling back to [`utc_now`].
+pub async fn query_date_line(env: &Env) -> String {
+    if let Some(binary) = env.find("date") {
+        let mut cmd = env.command(&binary);
+        cmd.arg("+%A %Y-%m-%d %H:%M %Z");
+        let finished = run_stdout(cmd, Duration::from_secs(2), 16_000, &CancellationToken::new()).await;
+        if finished.success() {
+            let trimmed = finished.output.trim();
+            if !trimmed.is_empty() {
+                return one_line(trimmed, 60);
+            }
+        }
+    }
+    utc_now()
+}
+
+/// Split a formatted date string into `Date:` and optional trailing `Time:` lines.
+pub fn format_date_lines(date: &str) -> Vec<String> {
+    let words: Vec<&str> = date.split_whitespace().collect();
+    if words.len() >= 4 {
+        let (day, time) = words.split_at(words.len() - 2);
+        vec![format!("Date: {}", day.join(" ")), format!("Time: {}", time.join(" "))]
+    } else {
+        vec![format!("Date: {date}")]
+    }
+}
+
+/// OS-neutral late context for a user turn: current local date and time.
+pub async fn date_context() -> String {
+    date_context_in(&Env::default()).await
+}
+
+/// [`date_context`] using `env`.
+pub async fn date_context_in(env: &Env) -> String {
+    let date = query_date_line(env).await;
+    format_date_lines(&date).join("\n")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -347,9 +416,9 @@ async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) 
 
 /// The tasks reading a child's output. Dropping them closes the pipes, which is right for
 /// a command that was killed: whatever it left behind stops at its next write. A command
-/// that may run as root cannot be killed, and a `pacman` that dies of a closed pipe in the
-/// middle of a transaction leaves the system half updated. Its readers are left to run
-/// until it ends by itself, also when the call that started it is stopped or dropped.
+/// that may run as root cannot be killed, and a package manager that dies of a closed pipe
+/// in the middle of a transaction leaves the system half updated. Its readers are left to
+/// run until it ends by itself, also when the call that started it is stopped or dropped.
 struct Pumps {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     outlive_the_call: bool,
@@ -402,6 +471,7 @@ impl Drop for ProcessGroupGuard {
 /// Build a `bwrap` (bubblewrap) wrapper around `program` and `args`: read-only `/`,
 /// private `/tmp`, writable `sandbox.rw_paths` and non-home `cwd`, optional `--unshare-net`,
 /// `--die-with-parent`, and `--tmpfs` masks applied last so parent binds never uncover them.
+/// Fails closed if `bwrap` cannot be enforced on the host.
 pub fn wrap_bwrap(
     env: &Env,
     sandbox: &omakai_core::config::SandboxConfig,
@@ -417,9 +487,20 @@ pub fn wrap_bwrap(
                 path.display()
             ));
         }
-        None => env.find("bwrap").ok_or_else(|| {
-            "Sandbox enabled, but `bwrap` (bubblewrap) was not found on PATH. Install bubblewrap (`sudo pacman -S bubblewrap`) or set `[sandbox] shell = false`.".to_string()
-        })?,
+        None => {
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(
+                    "Sandbox enabled (`[sandbox] shell = true`), but `bwrap` (bubblewrap) is only supported on Linux. Set `[sandbox] shell = false`.".to_string(),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                env.find("bwrap").ok_or_else(|| {
+                    "Sandbox enabled, but `bwrap` (bubblewrap) was not found on PATH. Install bubblewrap or set `[sandbox] shell = false`.".to_string()
+                })?
+            }
+        }
     };
     let masks = sensitive_sandbox_masks();
     let mut cmd = env.command(&bwrap);
@@ -726,12 +807,6 @@ fn is_bwrap_unshared_pid(cmd: &Command) -> bool {
 }
 
 /// Lightweight Linux `PR_SET_CHILD_SUBREAPER` supervisor for non-root, non-`bwrap` commands.
-///
-/// A dedicated forked supervisor child enables `PR_SET_CHILD_SUBREAPER` on *itself* (never on
-/// `omakaid` or the test runner) and spawns the actual worker command. On timeout, cancellation,
-/// dropped future, or parent crash, closing the control pipe signals the supervisor to SIGKILL
-/// and reap the worker and every surviving descendant — including `setsid()` / `setpgid()`
-/// grandchildren and double-forked orphans — using only async-signal-safe syscalls.
 #[cfg(target_os = "linux")]
 mod linux_subreaper {
     use super::{Capture, Finished, Outcome, Pumps, is_executable, pump};
@@ -761,8 +836,6 @@ mod linux_subreaper {
 
         fn signal_teardown(&mut self) {
             if let Some(fd) = self.ctrl_write.take() {
-                // Write a wake byte before closing so the supervisor's `poll()` gets `POLLIN`
-                // immediately even if another concurrent fork hasn't closed inherited fds yet.
                 // SAFETY: non-blocking 1-byte write to an owned pipe fd.
                 let _ = unsafe { libc::write(fd.as_raw_fd(), b"K".as_ptr() as *const libc::c_void, 1) };
             }
@@ -902,8 +975,6 @@ mod linux_subreaper {
         err_r: OwnedFd,
     }
 
-    /// Build exec arguments/env and `fork()` the supervisor synchronously so no raw
-    /// `*const c_char` pointers ever live across an `.await` point.
     fn spawn_supervised_sync(
         cmd: &Command,
         ruleset: Option<PreparedRuleset>,
@@ -968,8 +1039,6 @@ mod linux_subreaper {
             return Err(format!("could not start {program_lossy}: {e}"));
         }
         if supervisor_pid == 0 {
-            // Child process: close all unrelated inherited fds so this long-lived supervisor
-            // never pins parent sockets, files, or sibling supervisors' control pipes open.
             unsafe {
                 close_unneeded_fds(&[
                     devnull.as_raw_fd(),
@@ -997,7 +1066,6 @@ mod linux_subreaper {
             }
         }
 
-        // Parent process: close child-only fds immediately and arm guard before returning.
         drop(out_w);
         drop(err_w);
         drop(ctrl_r);
@@ -1058,7 +1126,6 @@ mod linux_subreaper {
             }
         };
 
-        // Check whether the worker's `chdir` / `prctl` / `landlock` / `execve` succeeded.
         let mut exec_buf = [0u8; 4];
         let mut exec_n = 0usize;
         while exec_n < exec_buf.len() {
@@ -1175,11 +1242,9 @@ mod linux_subreaper {
             }
 
             if worker_pid == 0 {
-                // Worker process: wire stdio, apply NO_NEW_PRIVS + optional Landlock, then execve.
                 libc::close(ctrl_r);
                 libc::close(status_w);
                 let _ = libc::setpgid(0, 0);
-                // Restore default SIGPIPE (Rust's runtime ignores it in the parent).
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
 
                 if libc::dup2(devnull_fd, 0) < 0 || libc::dup2(out_w, 1) < 0 || libc::dup2(err_w, 2) < 0 {
@@ -1209,7 +1274,6 @@ mod linux_subreaper {
                 libc::_exit(127);
             }
 
-            // Supervisor process: release worker-only write fds so EOF propagates on worker exit.
             libc::close(devnull_fd);
             libc::close(out_w);
             libc::close(err_w);
@@ -1222,7 +1286,6 @@ mod linux_subreaper {
             let pidfd = libc::syscall(libc::SYS_pidfd_open, worker_pid, 0u32) as libc::c_int;
 
             loop {
-                // Reap any already-exited child; deliver worker exit status immediately.
                 loop {
                     let mut st: libc::c_int = 0;
                     let reaped = libc::waitpid(-1, &mut st, libc::WNOHANG);
@@ -1261,9 +1324,6 @@ mod linux_subreaper {
         }
     }
 
-    /// Close every inherited fd >= 3 not listed in `keep`, using only async-signal-safe
-    /// syscalls and fixed stack buffers. Runs in batches after closing the directory fd so
-    /// closing fds never perturbs an in-progress `/proc/self/fd` scan.
     unsafe fn close_unneeded_fds(keep: &[RawFd]) {
         let is_kept = |fd: RawFd| keep.contains(&fd);
 
@@ -1388,10 +1448,6 @@ mod linux_subreaper {
         unsafe {
             kill_pid_and_group(worker_pid, self_pid, parent_pgid);
 
-            // As a subreaper, every orphaned descendant (including `setsid()` / `setpgid()`
-            // grandchildren and double-forked processes) is reparented to `self_pid` as its
-            // parent exits. Killing direct children of `self_pid` and reaping in a loop walks
-            // the entire subtree with O(1) stack memory until `waitpid` reports `ECHILD`.
             for _round in 0..100 {
                 if reap_until_idle() {
                     return;
@@ -1430,8 +1486,6 @@ mod linux_subreaper {
         out
     }
 
-    /// Fast path: read `/proc/<self_pid>/task/<self_pid>/children` (available when
-    /// `CONFIG_PROC_CHILDREN=y`) and SIGKILL every direct child listed.
     unsafe fn kill_children_from_proc_children(self_pid: libc::pid_t, parent_pgid: libc::pid_t) -> bool {
         if self_pid <= 0 {
             return false;
@@ -1485,8 +1539,6 @@ mod linux_subreaper {
         killed_any
     }
 
-    /// Fallback path: stream `/proc` via `getdents64` with fixed stack buffers and SIGKILL
-    /// every process whose `/proc/<pid>/stat` reports `ppid == self_pid`.
     unsafe fn kill_direct_children_from_proc_scan(self_pid: libc::pid_t, parent_pgid: libc::pid_t) {
         let dir_fd = unsafe {
             libc::open(
@@ -1572,25 +1624,19 @@ mod linux_subreaper {
         parse_stat_ppid(&stat_buf[..n as usize])
     }
 
-    /// Parse the `ppid` field (field 4) from Linux `/proc/<pid>/stat` contents.
-    /// Searches backwards for the last `)` so command names containing spaces or nested
-    /// parentheses are parsed accurately.
     pub(super) fn parse_stat_ppid(stat: &[u8]) -> Option<libc::pid_t> {
         let rparen = stat.iter().rposition(|&b| b == b')')?;
         let rest = &stat[rparen + 1..];
         let mut i = 0usize;
-        // Skip whitespace after `)`.
         while i < rest.len() && rest[i] == b' ' {
             i += 1;
         }
-        // Skip single-token state field (e.g. 'S', 'R', 'Z').
         if i >= rest.len() {
             return None;
         }
         while i < rest.len() && rest[i] != b' ' {
             i += 1;
         }
-        // Skip whitespace before ppid.
         while i < rest.len() && rest[i] == b' ' {
             i += 1;
         }
@@ -1608,8 +1654,6 @@ mod linux_subreaper {
 pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Output goes to an unlinked file, not a pipe: a pipe would break the program the
-    // moment nobody reads it any more.
     let path = std::env::temp_dir().join(format!("omakai-launch-{}-{n}.log", std::process::id()));
     let files = (|| -> std::io::Result<(std::fs::File, std::fs::File, std::fs::File)> {
         let out = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
@@ -1642,8 +1686,6 @@ pub async fn launch(mut cmd: Command, grace: Duration, cap: usize) -> Finished {
         Err(_) => Outcome::Launched,
     };
     let output = if let Some(mut log) = log {
-        // Bound the snapshot read and run it on a blocking thread so a chatty launched
-        // process can neither hang `launch()` nor block a Tokio worker.
         let read_limit = cap.saturating_mul(4).clamp(64 * 1024, 2 * 1024 * 1024);
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
@@ -1696,7 +1738,6 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .expect("a cut marker with a byte count");
         let kept: usize = capped.split("\n[... ").next().unwrap().len() + capped.split("...]\n").nth(1).unwrap().len();
-        // The head loses its trailing newline to the marker line.
         assert!(cut + kept == text.len() || cut + kept + 1 == text.len(), "{cut} + {kept} vs {}", text.len());
     }
 
@@ -1721,16 +1762,22 @@ mod tests {
     }
 
     #[test]
-    fn hyprland_signature_comes_from_the_runtime_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = Env { bin_dirs: Some(vec![]), runtime_dir: Some(dir.path().to_path_buf()), launch_grace: None };
-        assert_eq!(env.hyprland_signature(), None);
-        let hypr = dir.path().join("hypr");
-        std::fs::create_dir_all(hypr.join("stale_111")).unwrap();
-        std::fs::create_dir_all(hypr.join("live_222")).unwrap();
-        std::fs::write(hypr.join("live_222").join(".socket.sock"), "").unwrap();
-        std::fs::write(hypr.join("a-file"), "").unwrap();
-        assert_eq!(env.hyprland_signature().as_deref(), Some("live_222"));
+    fn one_line_flattens_and_bounds() {
+        assert_eq!(one_line("a\nb\t c\u{7}", 20), "a b c");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn utc_now_has_the_expected_shape() {
+        let now = utc_now();
+        assert_eq!(now.len(), "2026-12-04 13:05 UTC".len(), "{now}");
+        assert!(now.starts_with("20") && now.ends_with(" UTC"));
+    }
+
+    #[tokio::test]
+    async fn date_context_produces_date_and_optional_time_lines() {
+        let ctx = date_context().await;
+        assert!(ctx.starts_with("Date: "), "{ctx}");
     }
 
     #[tokio::test]
@@ -1748,9 +1795,6 @@ mod tests {
         assert!(err.output.contains("out") && err.output.contains("boom"), "output was: {}", err.output);
     }
 
-    /// A killed process whose new parent never waits for it stays in the process table, and
-    /// `kill(pid, 0)` still finds it. That is the case in a container without an init, where the
-    /// release is built.
     fn is_zombie(pid: libc::pid_t) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
@@ -1758,15 +1802,11 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// A root process cannot be killed, so it outlives a timeout. Stood in for here by a
-    /// job in a process group of its own, which the kill does not reach either.
     #[tokio::test]
     async fn a_command_that_outlives_its_stop_keeps_its_output_pipe_only_when_it_may_be_root() {
         for (as_root, survives) in [(true, true), (false, false)] {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("finished");
-            // `set -m` gives the background job its own process group. It writes after the
-            // stop: with the pipe closed that write kills it before it reaches the marker.
             let script = format!("set -m; (sleep 1; echo late; echo late; touch {}) & wait", marker.display());
             let mut cmd = Command::new("bash");
             cmd.args(["-c", &script]);
@@ -1792,7 +1832,6 @@ mod tests {
         {
             let fut = run(cmd, Duration::from_secs(30), 4096, &cancel);
             tokio::pin!(fut);
-            // Poll `fut` until the shell has written its grandchild pid, then drop `fut`.
             let wait_pid = async {
                 loop {
                     if std::fs::read_to_string(&pid_file).ok().is_some_and(|s| !s.trim().is_empty()) {
@@ -1808,7 +1847,6 @@ mod tests {
         }
         let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
         let pid: libc::pid_t = pid_text.trim().parse().expect("valid pid");
-        // Give the kernel a short moment to reap the SIGKILLed process group.
         let mut dead = false;
         for _ in 0..20 {
             // SAFETY: kill(pid, 0) checks process existence without sending a signal.
@@ -1848,12 +1886,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn bash_command_with_sandbox_wraps_nonlogin_bash_in_bwrap() {
+    fn bash_command_with_sandbox_wraps_nonlogin_bash_in_bwrap_and_fails_closed_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bwrap = dir.path().join("fake-bwrap");
         omakai_testkit::write_executable(&fake_bwrap, "#!/bin/sh\nexit 0\n");
 
-        let env = Env::default();
+        let env = Env::new(Some(vec![dir.path().to_path_buf()]), None, None);
         let mut sandbox = omakai_core::config::SandboxConfig {
             shell: true,
             bwrap_binary: Some(fake_bwrap.clone()),
@@ -1878,6 +1916,12 @@ mod tests {
         let cmd_no_net = bash_command(&env, &sandbox, "echo offline", Some(dir.path())).unwrap();
         let args_no_net: Vec<String> = cmd_no_net.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args_no_net.iter().any(|a| a == "--unshare-net"), "{args_no_net:?}");
+
+        // Missing bwrap on PATH fails closed with an OS-neutral message.
+        sandbox.bwrap_binary = None;
+        let err = bash_command(&env, &sandbox, "echo nope", Some(dir.path())).unwrap_err();
+        assert!(err.contains("bwrap") && err.contains("shell = false"), "{err}");
+        assert!(!err.contains("pacman"), "must be OS-neutral: {err}");
     }
 
     #[cfg(target_os = "linux")]
@@ -1896,9 +1940,6 @@ mod tests {
     async fn subreaper_kills_setsid_grandchild_on_timeout_and_does_not_mark_parent() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("detached.pid");
-        // Double-fork inside `setsid` so the grandchild has its own session, its own process
-        // group, and an already-exited intermediate parent (forcing reparenting to our
-        // supervisor subreaper rather than PID 1).
         let script = format!(
             "(setsid sh -c 'echo $$ > \"{}\"; exec sleep 30' </dev/null >/dev/null 2>&1 &); sleep 30",
             pid_file.display()
@@ -1924,7 +1965,6 @@ mod tests {
         }
         assert!(dead, "setsid grandchild pid {pid} survived timeout");
 
-        // Ensure `PR_SET_CHILD_SUBREAPER` was NOT set on the test runner / daemon process itself.
         let mut is_subreaper: libc::c_int = -1;
         // SAFETY: `PR_GET_CHILD_SUBREAPER` writes a c_int into the provided pointer.
         let rc = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut is_subreaper as *mut libc::c_int, 0, 0, 0) };

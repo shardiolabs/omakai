@@ -1,6 +1,7 @@
 ---
 name: omarchy-keybindings
 description: Show, add, change or remove keyboard shortcuts (hotkeys, keybindings) on Omarchy. Use when the user asks what a key does or wants a shortcut.
+requires: [omarchy]
 ---
 
 # Omarchy keybindings

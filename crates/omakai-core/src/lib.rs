@@ -10,7 +10,7 @@ pub mod skill;
 pub mod tool;
 pub mod voice;
 
-pub use config::Config;
+pub use config::{Config, SystemConfig, SystemProfile, SystemProfileSetting};
 pub use message::{AudioPart, ImagePart, Message, Role, ToolCall, ToolSpec};
 pub use model::{Agreement, ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
 pub use omakai_proto as proto;

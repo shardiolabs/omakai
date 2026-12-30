@@ -1,7 +1,9 @@
 //! Shared daemon state: what the status line shows, and approvals waiting for an answer.
 
 use async_trait::async_trait;
-use omakai_core::{Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester};
+use omakai_core::{
+    Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester, SystemProfile,
+};
 use omakai_proto::{Approval, ApprovalMode, Decision, KeepMode, SecretRequest, State, Status};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,8 @@ pub struct Hub {
     timeout: Option<Duration>,
     channel_timeout: Option<Duration>,
     notify: bool,
+    has_display: Option<bool>,
+    has_notifier: Option<bool>,
     computer_enabled: bool,
     /// Active approval mode (`ask`, `auto`, or `bypass`). Persisted in `mode_file`.
     approval_mode: Mutex<ApprovalMode>,
@@ -129,12 +133,41 @@ impl Drop for PendingSecretGuard<'_> {
     }
 }
 
+pub fn env_has_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || omakai_shell::Env::default().wayland_display().is_some()
+}
+
 impl Hub {
     pub fn new(config: &Config) -> Arc<Self> {
         Self::new_in(config, &omakai_core::paths::state_dir())
     }
 
+    pub fn new_for_profile(config: &Config, _profile: SystemProfile) -> Arc<Self> {
+        Self::new_in_opts(config, &omakai_core::paths::state_dir(), None, None)
+    }
+
     pub fn new_in(config: &Config, state_dir: &std::path::Path) -> Arc<Self> {
+        Self::new_in_opts(config, state_dir, Some(true), Some(true))
+    }
+
+    pub fn new_in_with(
+        config: &Config,
+        state_dir: &std::path::Path,
+        _profile: SystemProfile,
+        has_display: bool,
+        has_notifier: bool,
+    ) -> Arc<Self> {
+        Self::new_in_opts(config, state_dir, Some(has_display), Some(has_notifier))
+    }
+
+    fn new_in_opts(
+        config: &Config,
+        state_dir: &std::path::Path,
+        has_display: Option<bool>,
+        has_notifier: Option<bool>,
+    ) -> Arc<Self> {
         let mode_file = state_dir.join("approval_mode");
         let initial_mode = match std::fs::read_to_string(&mode_file) {
             Ok(raw) => ApprovalMode::parse(&raw).unwrap_or_else(|| {
@@ -153,6 +186,8 @@ impl Hub {
             timeout: (config.approvals.timeout_secs > 0).then(|| Duration::from_secs(config.approvals.timeout_secs)),
             channel_timeout: (config.approvals.channel_timeout_secs > 0).then(|| Duration::from_secs(config.approvals.channel_timeout_secs)),
             notify: config.approvals.notify,
+            has_display,
+            has_notifier,
             computer_enabled: config.computer.enabled,
             approval_mode: Mutex::new(initial_mode),
             mode_file,
@@ -622,13 +657,26 @@ impl Hub {
         true
     }
 
+    fn has_display(&self) -> bool {
+        self.has_display.unwrap_or_else(env_has_display)
+    }
+
+    fn has_notifier(&self) -> bool {
+        self.has_notifier.unwrap_or_else(omakai_omarchy::has_approval_notifier)
+    }
+
+    fn desktop_notifications_available(&self) -> bool {
+        self.notify && self.has_display() && self.has_notifier()
+    }
+
     /// Whether a desktop notification toast should be sent for `approval`.
-    /// Skipped for `computer__*` approvals only when `[computer] enabled = true` AND at least
-    /// one live `watch` subscriber (such as the bar widget / desktop overlay) is connected; if
-    /// no watcher is running, the toast still fires so approvals are never silently missed.
+    /// Skipped when headless (`DISPLAY` and `WAYLAND_DISPLAY` unset and no Wayland socket),
+    /// when no notification sender (`omarchy-notification-send` or `notify-send`) is available,
+    /// and for `computer__*` approvals when `[computer] enabled = true` AND at least one live
+    /// `watch` subscriber (such as the bar widget / desktop overlay) is connected.
     fn should_notify_approval(&self, approval: &Approval) -> bool {
         let overlay_watcher_active = self.computer_enabled && self.changed.receiver_count() > 0;
-        self.notify
+        self.desktop_notifications_available()
             && !(overlay_watcher_active
                 && approval.channel.is_none()
                 && approval.tool.starts_with("computer__"))
@@ -637,13 +685,13 @@ impl Hub {
     /// Whether an approval raised during a non-interactive web request (`POST /t/<token>/api/ask`)
     /// has a realistic way to be answered by the desktop user:
     /// - an interactive `Call::Subscribe` watcher (e.g. bar widget / overlay) is attached, OR
-    /// - desktop notifications are enabled AND the approval is not `always_ask` (a toast can
+    /// - desktop notifications are available AND the approval is not `always_ask` (a toast can
     ///   never allow an `always_ask` action).
     pub fn can_answer_web_approval(&self, approval: &Approval) -> bool {
         if self.changed.receiver_count() > 0 {
             return true;
         }
-        self.notify && !approval.always_ask
+        self.desktop_notifications_available() && !approval.always_ask
     }
 
     /// Configured desktop approval timeout, if bounded.
@@ -1491,6 +1539,44 @@ mod tests {
         assert!(hub_quiet.status(&models).await.computer_enabled);
         assert!(!hub_quiet.should_notify_approval(&computer_approval));
         assert!(!hub_quiet.should_notify_approval(&shell_approval));
+
+        // Generic profile graphical desktops (GNOME/KDE/Sway) get approval toasts when a display
+        // and notifier (`notify-send` / `omarchy-notification-send`) exist, while headless hosts
+        // or hosts without a notifier return false cleanly.
+        let mut cfg_generic = Config::default();
+        cfg_generic.approvals.notify = true;
+        let hub_generic_desktop =
+            Hub::new_in_with(&cfg_generic, dir.path(), SystemProfile::Generic, true, true);
+        assert!(hub_generic_desktop.should_notify_approval(&shell_approval));
+        assert!(hub_generic_desktop.can_answer_web_approval(&Approval {
+            always_ask: false,
+            ..shell_approval.clone()
+        }));
+        assert!(!hub_generic_desktop.can_answer_web_approval(&shell_approval));
+
+        let hub_generic_no_notifier =
+            Hub::new_in_with(&cfg_generic, dir.path(), SystemProfile::Generic, true, false);
+        assert!(!hub_generic_no_notifier.should_notify_approval(&shell_approval));
+        assert!(!hub_generic_no_notifier.can_answer_web_approval(&Approval {
+            always_ask: false,
+            ..shell_approval.clone()
+        }));
+
+        let hub_generic_headless =
+            Hub::new_in_with(&cfg_generic, dir.path(), SystemProfile::Generic, false, true);
+        assert!(!hub_generic_headless.should_notify_approval(&shell_approval));
+        assert!(!hub_generic_headless.can_answer_web_approval(&Approval {
+            always_ask: false,
+            ..shell_approval.clone()
+        }));
+
+        let hub_headless =
+            Hub::new_in_with(&cfg_generic, dir.path(), SystemProfile::Omarchy, false, true);
+        assert!(!hub_headless.should_notify_approval(&shell_approval));
+        assert!(!hub_headless.can_answer_web_approval(&Approval {
+            always_ask: false,
+            ..shell_approval
+        }));
     }
 
     #[tokio::test]
