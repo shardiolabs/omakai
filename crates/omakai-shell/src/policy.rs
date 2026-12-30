@@ -283,7 +283,7 @@ struct TaintWord {
 struct TaintSegment {
     piped_stdin: bool,
     words: Vec<TaintWord>,
-    stdin_scripts: Vec<String>,
+    stdin_scripts: Vec<TaintWord>,
 }
 
 struct PendingHeredoc {
@@ -324,10 +324,10 @@ const TAINT_SHELLS: &[&str] = &[
 ];
 
 const TAINT_WRAPPERS: &[&str] = &[
-    "env", "nohup", "exec", "command", "builtin", "nice", "setsid", "xargs", "timeout", "stdbuf",
-    "sudo", "doas", "pkexec", "su", "runuser", "parallel", "busybox",
-    "ionice", "chrt", "taskset", "nsenter", "unshare", "chroot", "flock", "watch", "strace",
-    "ltrace", "script",
+    "env", "nohup", "time", "exec", "command", "builtin", "nice", "setsid", "xargs", "timeout",
+    "stdbuf", "sudo", "doas", "pkexec", "su", "runuser", "run0", "systemd-run", "parallel",
+    "busybox", "ionice", "chrt", "taskset", "nsenter", "unshare", "chroot", "flock", "watch",
+    "strace", "ltrace", "script",
 ];
 
 const SSH_VALUE_LETTERS: &str = "BbcDEeFIiJLlmOopQRSWw";
@@ -337,6 +337,45 @@ fn is_control_keyword(word: &str) -> bool {
         word,
         "{" | "}" | "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "esac" | "!"
     )
+}
+
+fn has_glob_or_brace_meta(word: &str) -> bool {
+    if matches!(word, "[" | "[[" | "/bin/[" | "/usr/bin/[") {
+        return false;
+    }
+    word.contains(['*', '?', '[', '{'])
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Match a short option `target` (such as `-S` on `env` or `-c` on `su`/`flock`/`script`)
+/// inside a short option cluster where `other_value_letters` also consume the rest of the
+/// cluster when encountered earlier:
+/// - `Some(None)` when `target` is at the end of the cluster (value is the next argv word)
+/// - `Some(Some(tail))` when `target` carries an attached non-empty value (`-S<arg>`, `-c<cmd>`)
+/// - `None` when `target` is absent or an earlier value-taking letter consumed it.
+fn short_target_flag<'a>(
+    flag: &'a str,
+    target: char,
+    other_value_letters: &str,
+) -> Option<Option<&'a str>> {
+    let letters = flag
+        .strip_prefix('-')
+        .filter(|l| !l.is_empty() && !l.starts_with('-'))?;
+    let (at, ch) = letters
+        .char_indices()
+        .find(|&(_, c)| c == target || other_value_letters.contains(c))?;
+    if ch != target {
+        return None;
+    }
+    let tail = &letters[at + len_utf8(ch)..];
+    Some((!tail.is_empty()).then_some(tail))
+}
+
+const fn len_utf8(c: char) -> usize {
+    c.len_utf8()
 }
 
 fn is_number(word: &str) -> bool {
@@ -367,8 +406,54 @@ fn taint_wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
         "doas" => short_cluster_takes_value(flag, "uC"),
         "pkexec" => matches!(flag, "--user") || short_cluster_takes_value(flag, "u"),
         "su" | "runuser" => {
-            matches!(flag, "--user" | "--group" | "--supp-group" | "--shell" | "--pty" | "--session-command")
-                || short_cluster_takes_value(flag, "ugGs")
+            matches!(
+                flag,
+                "--user" | "--group" | "--supp-group" | "--shell" | "--whitelist-environment"
+            ) || short_cluster_takes_value(flag, "ugGsw")
+        }
+        "run0" => {
+            matches!(
+                flag,
+                "--user"
+                    | "--group"
+                    | "--nice"
+                    | "--chdir"
+                    | "--setenv"
+                    | "--background"
+                    | "--unit"
+                    | "--property"
+                    | "--description"
+                    | "--slice"
+                    | "--machine"
+                    | "--host"
+                    | "--shell-prompt-prefix"
+            ) || short_cluster_takes_value(flag, "ugDMH")
+        }
+        "systemd-run" => {
+            matches!(
+                flag,
+                "--unit"
+                    | "--property"
+                    | "--description"
+                    | "--slice"
+                    | "--setenv"
+                    | "--working-directory"
+                    | "--chdir"
+                    | "--uid"
+                    | "--gid"
+                    | "--nice"
+                    | "--service-type"
+                    | "--machine"
+                    | "--host"
+                    | "--on-active"
+                    | "--on-boot"
+                    | "--on-startup"
+                    | "--on-unit-active"
+                    | "--on-unit-inactive"
+                    | "--on-calendar"
+                    | "--timer-property"
+                    | "--capsule"
+            ) || short_cluster_takes_value(flag, "upEMH")
         }
         "env" => {
             matches!(flag, "--unset" | "--chdir" | "--argv0")
@@ -420,14 +505,30 @@ fn taint_wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
                     | "--delay"
             ) || short_cluster_takes_value(flag, "SaCIjdEPnLN")
         }
-        "time" => false,
+        "flock" => {
+            matches!(flag, "--wait" | "--timeout" | "--conflict-exit-code")
+                || short_cluster_takes_value(flag, "wE")
+        }
+        "script" => {
+            matches!(
+                flag,
+                "--log-in"
+                    | "--log-out"
+                    | "--log-io"
+                    | "--log-timing"
+                    | "--logging-format"
+                    | "--output-limit"
+                    | "--echo"
+            ) || short_cluster_takes_value(flag, "IOBTmoE")
+        }
+        "time" => matches!(flag, "--format" | "--output") || short_cluster_takes_value(flag, "fo"),
         _ => wrapper_flag_takes_value(wrapper, flag),
     }
 }
 
 fn segment_words_match_taint(
     words: &[TaintWord],
-    stdin_scripts: &[String],
+    stdin_scripts: &[TaintWord],
     piped_stdin: bool,
     parsed_prefixes: &[Vec<String>],
     depth: usize,
@@ -438,6 +539,9 @@ fn segment_words_match_taint(
     let mut wrapper: Option<&str> = None;
     let mut positionals = 0usize;
     let mut end_of_wrapper_opts = false;
+    let mut su_saw_user = false;
+    let mut script_saw_file = false;
+    let mut script_has_c = false;
     let mut i = 0usize;
 
     while i < words.len() {
@@ -446,58 +550,189 @@ fn segment_words_match_taint(
         let name = base(word);
 
         let assignment = is_assignment(word);
-        if positionals > 0 && !word.starts_with('-') && !assignment {
+        if positionals > 0
+            && (end_of_wrapper_opts || !word.starts_with('-'))
+            && (!assignment || matches!(wrapper, None | Some("env" | "sudo")))
+        {
             positionals -= 1;
             i += 1;
             continue;
         }
-        if positionals == 0 && assignment && (wrapper.is_none() || wrapper == Some("env")) {
+        if positionals == 0 && assignment && matches!(wrapper, None | Some("env" | "sudo")) {
             i += 1;
             continue;
         }
 
         if let Some(w) = wrapper {
-            // Recursive script flags on `env -S` and `su -c` / `runuser -c`.
+            // `env -S` / `--split-string`: combine `<arg>` with any remaining argv words.
             if w == "env" && !end_of_wrapper_opts {
-                if matches!(word, "-S" | "--split-string") {
-                    return words
-                        .get(i + 1)
-                        .is_some_and(|s| s.dynamic_dollar || taint_matches(&s.text, parsed_prefixes, depth + 1));
-                }
-                if let Some(script) = word
-                    .strip_prefix("--split-string=")
-                    .or_else(|| word.strip_prefix("-S").filter(|s| !s.is_empty()))
-                {
-                    return tw.dynamic_dollar || taint_matches(script, parsed_prefixes, depth + 1);
+                let split = if word == "--split-string" {
+                    Some(None)
+                } else if let Some(attached) = word.strip_prefix("--split-string=") {
+                    Some(Some(attached))
+                } else {
+                    short_target_flag(word, 'S', "uCa")
+                };
+                if let Some(attached) = split {
+                    let (split_arg, arg_dynamic, rest) = match attached {
+                        Some(s) => (s, tw.dynamic_dollar, &words[i + 1..]),
+                        None => {
+                            let Some(next) = words.get(i + 1) else {
+                                return false;
+                            };
+                            (
+                                next.text.as_str(),
+                                tw.dynamic_dollar || next.dynamic_dollar,
+                                &words[i + 2..],
+                            )
+                        }
+                    };
+                    if arg_dynamic || rest.iter().any(|r| r.dynamic_dollar) {
+                        return true;
+                    }
+                    let mut combined = String::from("env ");
+                    combined.push_str(split_arg);
+                    for r in rest {
+                        combined.push(' ');
+                        combined.push_str(&shell_single_quote(&r.text));
+                    }
+                    return taint_matches(&combined, parsed_prefixes, depth + 1);
                 }
             }
-            if matches!(w, "su" | "runuser") && !end_of_wrapper_opts {
-                if matches!(word, "-c" | "--command" | "--session-command")
-                    || short_cluster_takes_value(word, "c")
-                {
-                    if words
-                        .get(i + 1)
-                        .is_some_and(|s| t_script_matches(s, parsed_prefixes, depth + 1))
+
+            if matches!(w, "su" | "runuser") {
+                if !end_of_wrapper_opts || (w == "su" && su_saw_user) {
+                    let cmd_opt = if matches!(word, "--command" | "--session-command") {
+                        Some(None)
+                    } else if let Some(s) = word
+                        .strip_prefix("--command=")
+                        .or_else(|| word.strip_prefix("--session-command="))
                     {
-                        return true;
+                        Some(Some(s))
+                    } else {
+                        short_target_flag(word, 'c', "ugGsw")
+                    };
+                    if let Some(attached) = cmd_opt {
+                        match attached {
+                            Some(s) => {
+                                if tw.dynamic_dollar || taint_matches(s, parsed_prefixes, depth + 1)
+                                {
+                                    return true;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            None => {
+                                if words
+                                    .get(i + 1)
+                                    .is_some_and(|s| t_script_matches(s, parsed_prefixes, depth + 1))
+                                {
+                                    return true;
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
                     }
-                    i += 2;
-                    continue;
                 }
-                if let Some(script) = word
-                    .strip_prefix("--command=")
-                    .or_else(|| word.strip_prefix("--session-command="))
+                if !end_of_wrapper_opts {
+                    if matches!(word, "-u" | "--user")
+                        || word.starts_with("--user=")
+                        || short_target_flag(word, 'u', "gGswc").is_some()
+                    {
+                        su_saw_user = true;
+                    }
+                    if word == "-" {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if !su_saw_user && !tw.dynamic_dollar && (end_of_wrapper_opts || !word.starts_with('-'))
                 {
-                    if taint_matches(script, parsed_prefixes, depth + 1) {
-                        return true;
+                    su_saw_user = true;
+                    i += 1;
+                    continue;
+                }
+            }
+
+            if w == "flock" && !end_of_wrapper_opts {
+                let cmd_opt = if word == "--command" {
+                    Some(None)
+                } else if let Some(s) = word.strip_prefix("--command=") {
+                    Some(Some(s))
+                } else {
+                    short_target_flag(word, 'c', "wE")
+                };
+                if let Some(attached) = cmd_opt {
+                    match attached {
+                        Some(s) => {
+                            if tw.dynamic_dollar || taint_matches(s, parsed_prefixes, depth + 1) {
+                                return true;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        None => {
+                            if words
+                                .get(i + 1)
+                                .is_some_and(|s| t_script_matches(s, parsed_prefixes, depth + 1))
+                            {
+                                return true;
+                            }
+                            i += 2;
+                            continue;
+                        }
                     }
+                }
+            }
+
+            if w == "script" {
+                if !end_of_wrapper_opts {
+                    let cmd_opt = if word == "--command" {
+                        Some(None)
+                    } else if let Some(s) = word.strip_prefix("--command=") {
+                        Some(Some(s))
+                    } else {
+                        short_target_flag(word, 'c', "IOBTmoE")
+                    };
+                    if let Some(attached) = cmd_opt {
+                        script_has_c = true;
+                        match attached {
+                            Some(s) => {
+                                if tw.dynamic_dollar || taint_matches(s, parsed_prefixes, depth + 1)
+                                {
+                                    return true;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            None => {
+                                if words
+                                    .get(i + 1)
+                                    .is_some_and(|s| t_script_matches(s, parsed_prefixes, depth + 1))
+                                {
+                                    return true;
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if (script_has_c || (!script_saw_file && !tw.dynamic_dollar))
+                    && (end_of_wrapper_opts || !word.starts_with('-'))
+                {
+                    script_saw_file = true;
                     i += 1;
                     continue;
                 }
-                if word == "-" {
-                    i += 1;
-                    continue;
-                }
+            }
+
+            if w == "time" && is_control_keyword(word) {
+                wrapper = None;
+                end_of_wrapper_opts = false;
+                i += 1;
+                continue;
             }
 
             if !end_of_wrapper_opts && word == "--" {
@@ -524,12 +759,6 @@ fn segment_words_match_taint(
                 i += 1;
                 continue;
             }
-            if word == "time" {
-                wrapper = Some("time");
-                end_of_wrapper_opts = false;
-                i += 1;
-                continue;
-            }
             if word == "coproc" {
                 if words.get(i + 2).is_some_and(|w| w.text == "{") {
                     i += 3;
@@ -548,9 +777,24 @@ fn segment_words_match_taint(
             }
         }
 
-        // Dynamic variable/substitution command words or `eval` / `source` / `.` cannot be
-        // statically proven not to run a configured untrusted prefix.
-        if tw.dynamic_dollar || word.contains('$') || word == "." || matches!(name, "eval" | "source") {
+        // Multi-word quoted command template passed to `parallel` or `watch`
+        // (e.g. `parallel 'curl -s {}' ::: a b`).
+        if matches!(wrapper, Some("parallel" | "watch"))
+            && word.contains(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')')
+            })
+        {
+            return t_script_matches(tw, parsed_prefixes, depth + 1);
+        }
+
+        // Dynamic variable/substitution command words, glob/brace-expanded program words, or
+        // `eval` / `source` / `.` cannot be statically proven not to run an untrusted prefix.
+        if tw.dynamic_dollar
+            || word.contains('$')
+            || has_glob_or_brace_meta(word)
+            || word == "."
+            || matches!(name, "eval" | "source")
+        {
             return true;
         }
 
@@ -562,20 +806,10 @@ fn segment_words_match_taint(
             return true;
         }
 
-        // Quoted command template passed to `parallel` or `watch` (e.g. `parallel 'curl -s {}' ::: a b`).
-        if matches!(wrapper, Some("parallel" | "watch"))
-            && word.contains(|c: char| {
-                c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '$' | '`')
-            })
-            && taint_matches(word, parsed_prefixes, depth + 1)
-        {
-            return true;
-        }
-
         if TAINT_SHELLS.contains(&name) {
             if stdin_scripts
                 .iter()
-                .any(|s| taint_matches(s, parsed_prefixes, depth + 1))
+                .any(|s| t_script_matches(s, parsed_prefixes, depth + 1))
             {
                 return true;
             }
@@ -588,7 +822,8 @@ fn segment_words_match_taint(
                     break;
                 }
                 if let Some(script) = tok.strip_prefix("--command=") {
-                    return taint_matches(script, parsed_prefixes, depth + 1);
+                    return words[j].dynamic_dollar
+                        || taint_matches(script, parsed_prefixes, depth + 1);
                 }
                 if tok == "--command" {
                     has_c = true;
@@ -606,6 +841,9 @@ fn segment_words_match_taint(
                 if (tok.starts_with('-') || tok.starts_with('+')) && tok.len() > 1 {
                     let flags = &tok[1..];
                     if flags.contains('c') {
+                        if words[j].dynamic_dollar {
+                            return true;
+                        }
                         has_c = true;
                     }
                     if flags.ends_with(['o', 'O']) {
@@ -634,6 +872,39 @@ fn segment_words_match_taint(
             break;
         }
 
+        if name == "trap" {
+            let mut list_or_print = false;
+            let mut j = i + 1;
+            while j < words.len() {
+                let tok = words[j].text.as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if tok.starts_with('-') && tok.len() > 1 {
+                    if words[j].dynamic_dollar {
+                        return true;
+                    }
+                    if (!tok.starts_with("--") && tok[1..].contains(['l', 'p']))
+                        || matches!(tok, "--list" | "--print")
+                    {
+                        list_or_print = true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if !list_or_print
+                && let Some(action) = words.get(j)
+                && (action.dynamic_dollar || action.text != "-")
+                && t_script_matches(action, parsed_prefixes, depth + 1)
+            {
+                return true;
+            }
+            break;
+        }
+
         if name == "ssh" {
             let mut j = i + 1;
             while j < words.len() {
@@ -657,7 +928,7 @@ fn segment_words_match_taint(
                     remote = &remote[1..];
                 }
                 if !remote.is_empty() {
-                    if segment_words_match_taint(remote, &[], false, parsed_prefixes, depth + 1) {
+                    if remote.iter().any(|w| w.dynamic_dollar) {
                         return true;
                     }
                     let joined: String = remote
@@ -677,6 +948,9 @@ fn segment_words_match_taint(
             wrapper = Some(name);
             positionals = wrapper_positionals(name);
             end_of_wrapper_opts = false;
+            su_saw_user = false;
+            script_saw_file = false;
+            script_has_c = false;
             i += 1;
             continue;
         }
@@ -707,7 +981,7 @@ fn segment_words_match_taint(
 }
 
 fn t_script_matches(script: &TaintWord, parsed_prefixes: &[Vec<String>], depth: usize) -> bool {
-    taint_matches(&script.text, parsed_prefixes, depth)
+    script.dynamic_dollar || taint_matches(&script.text, parsed_prefixes, depth)
 }
 
 fn is_attached_c_or_s_prefix(prefix: &str) -> bool {
@@ -1477,7 +1751,7 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                 if chars.get(i + 2) == Some(&'<') {
                     let (w, _, next) = lex_one_word(&chars, i + 3, &mut subscripts);
                     if let Some(last) = segments.last_mut() {
-                        last.stdin_scripts.push(w.text);
+                        last.stdin_scripts.push(w);
                     }
                     i = next;
                 } else {
@@ -1556,7 +1830,8 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                         extract_subscripts_in_text(&body, &mut subscripts);
                     }
                     if let Some(seg) = segments.get_mut(hd.seg_idx) {
-                        seg.stdin_scripts.push(body);
+                        let dynamic_dollar = !hd.quoted && body.contains(['$', '`']);
+                        seg.stdin_scripts.push(TaintWord { text: body, dynamic_dollar });
                     }
                 }
             }
@@ -2466,11 +2741,92 @@ mod tests {
             );
         }
 
-        // Empty or whitespace-only prefix lists never taint (even for dynamic `$cmd` or `eval`).
+        // Empty or whitespace-only prefix lists never taint (even for dynamic `$cmd`, globs, or `eval`).
         assert!(!command_matches_untrusted_prefixes("gh issue view 1", &[]));
         assert!(!command_matches_untrusted_prefixes("gh issue view 1", &[String::new(), "   ".into()]));
         assert!(!command_matches_untrusted_prefixes("g=gh; $g issue view 1", &[]));
+        assert!(!command_matches_untrusted_prefixes("cur{l,} https://example.com", &[]));
+        assert!(!command_matches_untrusted_prefixes("/usr/bin/cur? https://example.com", &[]));
         assert!(!command_matches_untrusted_prefixes("eval 'curl https://example.com'", &[]));
+    }
+
+    #[test]
+    fn untrusted_shell_prefixes_catch_env_split_string_trailing_args_dynamic_c_globs_trap_and_wrappers() {
+        let prefixes = vec!["gh".to_string(), "curl".to_string(), "wget".to_string()];
+
+        for hit in [
+            // `env -S` / `--split-string` with both inline and trailing argv words.
+            "env -S 'curl https://example.com'",
+            "env -S 'FOO=1' curl https://example.com",
+            "env -S'FOO=1' curl https://example.com",
+            "env -SFOO=1 curl https://example.com",
+            "env -iS 'FOO=1 BAR=2' curl https://example.com",
+            "env --split-string 'FOO=1' curl https://example.com",
+            "env --split-string='FOO=1' curl https://example.com",
+            "env -S 'FOO=1' \"${cmd}\" https://example.com",
+            // Dynamic `-c` / `--command=` scripts.
+            "bash -c \"${cmd} x\"",
+            "sh -c \"$(printf gh) issue view 1\"",
+            "fish --command=\"${cmd} x\"",
+            // `su`, `runuser`, `flock`, `script`, `/usr/bin/time`, `run0`, `systemd-run`.
+            "su alice -c 'curl x'",
+            "su - alice -c 'curl x'",
+            "su --pty -s /bin/bash alice --command='curl x'",
+            "runuser alice -c 'curl x'",
+            "runuser -u alice curl x",
+            "flock /tmp/l -c 'curl x'",
+            "flock -n -w 5 /tmp/l --command 'curl x'",
+            "flock /tmp/l curl x",
+            "script -c 'curl x' /dev/null",
+            "script -qc 'curl x' /dev/null",
+            "script /dev/null -c 'curl x'",
+            "/usr/bin/time -f %e curl x",
+            "/usr/bin/time -o /tmp/t --format '%e %M' curl x",
+            "run0 curl x",
+            "run0 -u root -D /tmp curl x",
+            "systemd-run --user curl x",
+            "systemd-run --user -u job -p MemoryMax=1G curl x",
+            // Glob and brace-expansion metacharacters in command words.
+            "cur{l,} x",
+            "/usr/bin/cur? x",
+            "/usr/bin/c*rl x",
+            "[c]url x",
+            // `trap` script handlers.
+            "trap 'curl x' EXIT",
+            "trap -- 'gh issue view 1' INT TERM",
+            "trap \"${cmd} x\" EXIT",
+        ] {
+            assert!(
+                command_matches_untrusted_prefixes(hit, &prefixes),
+                "expected taint match for: {hit}"
+            );
+        }
+
+        for safe in [
+            "git status",
+            "echo curl",
+            "git log --grep='curl x'",
+            "env -S 'FOO=1' git log --grep='curl x'",
+            "env --split-string='FOO=1' echo curl",
+            "su alice -c 'git status'",
+            "flock /tmp/l -c 'git status'",
+            "flock /tmp/l git status",
+            "script -c 'git status' /dev/null",
+            "/usr/bin/time -f %e -o /tmp/t git status",
+            "run0 -u root git status",
+            "systemd-run --user -u check git status",
+            "trap 'rm -f /tmp/lock' EXIT",
+            "trap - EXIT",
+            "trap '' INT TERM",
+            "[ -f /tmp/foo ] && git status",
+            "parallel 'echo {}' ::: a b",
+            "ssh user@host 'ls *.txt && { git status; }'",
+        ] {
+            assert!(
+                !command_matches_untrusted_prefixes(safe, &prefixes),
+                "unexpected false taint for safe command: {safe}"
+            );
+        }
     }
 
     #[test]

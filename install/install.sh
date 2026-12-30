@@ -526,7 +526,7 @@ step_package() {
   work_dir
   unit="$WORK_DIR/$SERVICE"
   local unit_mode="graphical" stale_want="$UNIT_DIR/default.target.wants/$SERVICE"
-  if ! have omarchy || is_headless; then
+  if ! have omarchy; then
     unit_mode="default"
     stale_want="$UNIT_DIR/graphical-session.target.wants/$SERVICE"
   fi

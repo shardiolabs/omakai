@@ -327,7 +327,86 @@ fn systemd_unit_target_follows_omarchy_graphical_vs_generic_and_uninstall_cleans
     assert!(omarchy_unit.contains("PartOf=graphical-session.target"), "{omarchy_unit}");
     assert!(omarchy_unit.contains("After=graphical-session.target"), "{omarchy_unit}");
 
-    // 3. `uninstall.sh` cleans up both `graphical-session.target.wants/omakai.service` and
+    // 3. Re-running/upgrading an Omarchy desktop over SSH (`DISPLAY` and `WAYLAND_DISPLAY`
+    //    both unset, while `omarchy` is on `PATH`) MUST retain `graphical-session.target`
+    //    rather than rewriting the unit to `default.target`.
+    let ssh_out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--from-dir"])
+        .arg(&stage)
+        .args(["--no-model", "--no-bind"])
+        .env("HOME", &omarchy_home)
+        .env("PATH", format!("{}:/usr/bin:/bin", omarchy_bin.display()))
+        .env("OMARCHY_PATH", dir.path().join("no-omarchy"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        ssh_out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ssh_out.stdout),
+        String::from_utf8_lossy(&ssh_out.stderr)
+    );
+    let omarchy_ssh_unit = std::fs::read_to_string(&omarchy_unit_path).unwrap();
+    assert!(
+        omarchy_ssh_unit.contains("WantedBy=graphical-session.target"),
+        "Omarchy over SSH must retain WantedBy=graphical-session.target:\n{omarchy_ssh_unit}"
+    );
+    assert!(
+        omarchy_ssh_unit.contains("PartOf=graphical-session.target"),
+        "Omarchy over SSH must retain PartOf=graphical-session.target:\n{omarchy_ssh_unit}"
+    );
+    assert!(
+        omarchy_ssh_unit.contains("After=graphical-session.target"),
+        "Omarchy over SSH must retain After=graphical-session.target:\n{omarchy_ssh_unit}"
+    );
+    assert!(
+        !omarchy_ssh_unit.contains("WantedBy=default.target"),
+        "Omarchy over SSH must not rewrite unit to default.target:\n{omarchy_ssh_unit}"
+    );
+
+    // 4. Fresh install over SSH on an Omarchy machine (`DISPLAY`/`WAYLAND_DISPLAY` unset)
+    //    also writes `graphical-session.target`.
+    let omarchy_ssh_fresh_home = dir.path().join("omarchy-ssh-fresh-home");
+    std::fs::create_dir_all(&omarchy_ssh_fresh_home).unwrap();
+    let fresh_ssh_out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--from-dir"])
+        .arg(&stage)
+        .args(["--no-model", "--no-bind"])
+        .env("HOME", &omarchy_ssh_fresh_home)
+        .env("PATH", format!("{}:/usr/bin:/bin", omarchy_bin.display()))
+        .env("OMARCHY_PATH", dir.path().join("no-omarchy"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        fresh_ssh_out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fresh_ssh_out.stdout),
+        String::from_utf8_lossy(&fresh_ssh_out.stderr)
+    );
+    let fresh_ssh_unit = std::fs::read_to_string(
+        omarchy_ssh_fresh_home.join(".config/systemd/user/omakai.service"),
+    )
+    .unwrap();
+    assert!(fresh_ssh_unit.contains("WantedBy=graphical-session.target"), "{fresh_ssh_unit}");
+    assert!(fresh_ssh_unit.contains("PartOf=graphical-session.target"), "{fresh_ssh_unit}");
+    assert!(fresh_ssh_unit.contains("After=graphical-session.target"), "{fresh_ssh_unit}");
+
+    // 5. `uninstall.sh` cleans up both `graphical-session.target.wants/omakai.service` and
     //    `default.target.wants/omakai.service` symlinks even without a live user bus.
     #[cfg(unix)]
     {
