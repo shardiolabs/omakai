@@ -1300,7 +1300,7 @@ impl Runner {
                 if host.browser_has_live_viewer(&name) {
                     return false;
                 }
-                let Some(mut preview) = host.browser_preview().await else { return false };
+                let Some(mut preview) = host.browser_preview(&name).await else { return false };
                 preview.live_url = host.browser_live_url(&name);
                 // A picture that cannot be sent is not worth a message: the answer still comes.
                 // The link counts as sent only once the picture carrying it arrived.

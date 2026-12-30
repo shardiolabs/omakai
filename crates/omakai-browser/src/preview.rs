@@ -26,16 +26,13 @@ pub struct Preview {
 }
 
 pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Option<Preview> {
-    if cdp.uses_external_browser() {
-        return None;
-    }
-    if cdp.flush_pending_owner_reset(cancel).await.is_err() || cdp.has_pending_owner_reset() {
+    if cdp.uses_external_browser() || cdp.has_pending_owner_reset() {
         return None;
     }
     // Never launches: no browser means the agent is not on a page. And only looks: the
     // agent's refs and its choice of tab are not this picture's to change.
     let page = cdp.peek_active_page(cancel).await.ok()?;
-    if cdp.is_devtools_url(&page.url) || cdp.is_blocked_origin_url(&page.url) {
+    if cdp.has_pending_owner_reset() || cdp.is_devtools_url(&page.url) || cdp.is_blocked_origin_url(&page.url) {
         return None;
     }
     let host = host_of(&page.url)?;
@@ -48,6 +45,9 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
         )
         .await
         .ok()?;
+    if cdp.has_pending_owner_reset() {
+        return None;
+    }
     let jpeg = base64::engine::general_purpose::STANDARD.decode(shot.get("data").and_then(Value::as_str)?).ok()?;
     if jpeg.is_empty() || jpeg.len() > MAX_BYTES {
         return None;

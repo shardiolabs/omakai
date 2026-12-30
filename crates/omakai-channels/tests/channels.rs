@@ -267,7 +267,7 @@ impl Host for Daemon {
         taken
     }
 
-    async fn browser_preview(&self) -> Option<Preview> {
+    async fn browser_preview(&self, _channel: &str) -> Option<Preview> {
         *self.pictures.lock().unwrap() += 1;
         let slow = self.slow_picture.lock().unwrap().take();
         if let Some(slow) = slow {

@@ -252,8 +252,9 @@ pub trait Host: Send + Sync {
     fn unsteer(&self, _channel: &str, _session: &str) -> Vec<String> {
         Vec::new()
     }
-    /// A picture of the page the agent's browser is on, when there is one to show.
-    async fn browser_preview(&self) -> Option<Preview> {
+    /// A picture of the page the agent's browser is on for `channel`, when `channel` owns
+    /// the browser and there is one to show.
+    async fn browser_preview(&self, _channel: &str) -> Option<Preview> {
         None
     }
     /// A turn of `channel` began that may show the browser. Until `browser_turn_ended`,

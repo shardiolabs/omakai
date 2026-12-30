@@ -645,6 +645,35 @@ impl CdpClient {
         self.needs_owner_reset.load(Ordering::Acquire)
     }
 
+    pub(crate) fn current_owner_and_gen(&self) -> (Option<String>, u64) {
+        let ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        (ownership.cdp_owner.clone(), ownership.claim_gen)
+    }
+
+    pub(crate) fn undisturbed_viewer_owner(
+        &self,
+        owner: &str,
+    ) -> Option<(u64, Option<(CancellationToken, bool)>)> {
+        if is_non_channel_owner(owner)
+            || self.has_pending_owner_reset()
+            || self.is_controlled_by_other(owner)
+            || self.has_other_running_live_turn(owner)
+        {
+            return None;
+        }
+        let ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        if ownership.is_busy_for_inner(owner) {
+            return None;
+        }
+        if ownership.cdp_owner.as_deref() != Some(owner)
+            || ownership.last_cdp_owner.as_deref() != Some(owner)
+            || ownership.viewer_owner.as_deref() != Some(owner)
+        {
+            return None;
+        }
+        Some((ownership.claim_gen, ownership.active_turn_for(owner)))
+    }
+
     pub(crate) async fn flush_pending_owner_reset(&self, cancel: &CancellationToken) -> Result<()> {
         if !self.needs_owner_reset.load(Ordering::Acquire) {
             return Ok(());
@@ -658,7 +687,15 @@ impl CdpClient {
         }
         self.clear_snapshots();
         self.set_active_id(None);
-        if self.uses_external_browser() || !self.is_managed_alive() {
+        if self.uses_external_browser() {
+            self.needs_owner_reset.store(false, Ordering::Release);
+            return Ok(());
+        }
+        let base = self.base_url()?;
+        if !self.is_managed_alive()
+            && !self.is_cdp_reachable(&base).await
+            && !self.has_reachable_pages(&base).await
+        {
             self.needs_owner_reset.store(false, Ordering::Release);
             return Ok(());
         }
@@ -672,6 +709,14 @@ impl CdpClient {
         if !self.is_cdp_reachable(&base).await {
             self.clear_snapshots();
             self.set_active_id(None);
+            if self.is_managed_alive()
+                && (self.terminate_managed_browser().await.is_err() || self.is_managed_alive())
+            {
+                bail!("managed browser did not respond to reset during conversation handoff");
+            }
+            if self.is_cdp_reachable(&base).await || self.has_reachable_pages(&base).await {
+                bail!("managed browser did not respond to reset during conversation handoff");
+            }
             return Ok(());
         }
         let pages = self.fetch_pages(false, cancel).await?;
@@ -686,27 +731,91 @@ impl CdpClient {
             Ok(r) if r.status().is_success() => Some(r),
             _ => http.get(&endpoint).send().await.ok().filter(|r| r.status().is_success()),
         };
-        if let Some(resp) = opened
+        let mut opened_fresh_id: Option<String> = None;
+        let (old_ids, candidate_active_id, nav_ok) = if let Some(resp) = opened
             && let Ok(fresh) = resp.json::<TargetInfo>().await
             && !pages.iter().any(|old| old.id == fresh.id)
         {
+            opened_fresh_id = Some(fresh.id.clone());
+            let mut closed_ids = Vec::with_capacity(pages.len());
             for old in &pages {
-                let _ = self.close_tab(&old.id, cancel).await;
+                closed_ids.push(old.id.clone());
+                if let Err(err) = self.close_tab(&old.id, cancel).await {
+                    tracing::debug!(tab_id = %old.id, "failed closing tab during handoff reset: {err:#}");
+                }
             }
+            (closed_ids, Some(fresh.id), true)
+        } else {
+            let keep = &pages[0];
+            let mut closed_ids = Vec::with_capacity(pages.len().saturating_sub(1));
+            for extra in pages.iter().skip(1) {
+                closed_ids.push(extra.id.clone());
+                if let Err(err) = self.close_tab(&extra.id, cancel).await {
+                    tracing::debug!(tab_id = %extra.id, "failed closing extra tab during handoff reset: {err:#}");
+                }
+            }
+            let nav_ok = self
+                .send_cdp(keep, "Page.navigate", json!({ "url": "about:blank" }), cancel)
+                .await
+                .is_ok();
+            if nav_ok {
+                let _ = self.send_cdp(keep, "Page.resetNavigationHistory", json!({}), cancel).await;
+            }
+            (closed_ids, Some(keep.id.clone()), nav_ok)
+        };
+
+        let remaining = match self.fetch_pages(false, cancel).await {
+            Ok(rem) => rem,
+            Err(err) => {
+                if let Some(ref fresh_id) = opened_fresh_id {
+                    let _ = self.close_tab(fresh_id, cancel).await;
+                }
+                self.clear_snapshots();
+                self.set_active_id(None);
+                let terminated = self.terminate_managed_browser().await.unwrap_or(false);
+                if !terminated
+                    || self.is_managed_alive()
+                    || self.is_cdp_reachable(&base).await
+                    || self.has_reachable_pages(&base).await
+                {
+                    return Err(err.context("failed to close previous conversation's browser tab during handoff"));
+                }
+                return Ok(());
+            }
+        };
+        let is_blank_url = |url: &str| {
+            let trimmed = url.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+        };
+        let reset_verified = nav_ok
+            && !remaining.iter().any(|t| old_ids.iter().any(|old_id| old_id == &t.id))
+            && remaining.len() <= 1
+            && remaining.first().is_none_or(|t| is_blank_url(&t.url));
+        if reset_verified {
             self.clear_snapshots();
-            self.replace_tab_url(&fresh.id, "about:blank");
-            self.set_active_id(Some(fresh.id));
+            let active = remaining.first().map(|t| t.id.clone()).or(candidate_active_id);
+            if let Some(ref id) = active {
+                self.replace_tab_url(id, "about:blank");
+            }
+            self.set_active_id(active);
             return Ok(());
         }
-        let keep = &pages[0];
-        for extra in pages.iter().skip(1) {
-            let _ = self.close_tab(&extra.id, cancel).await;
+
+        if let Some(ref fresh_id) = opened_fresh_id
+            && remaining.len() > 1
+        {
+            let _ = self.close_tab(fresh_id, cancel).await;
         }
-        self.send_cdp(keep, "Page.navigate", json!({ "url": "about:blank" }), cancel).await?;
-        let _ = self.send_cdp(keep, "Page.resetNavigationHistory", json!({}), cancel).await;
         self.clear_snapshots();
-        self.replace_tab_url(&keep.id, "about:blank");
-        self.set_active_id(Some(keep.id.clone()));
+        self.set_active_id(None);
+        let terminated = self.terminate_managed_browser().await.unwrap_or(false);
+        if !terminated
+            || self.is_managed_alive()
+            || self.is_cdp_reachable(&base).await
+            || self.has_reachable_pages(&base).await
+        {
+            return Err(anyhow!("failed to close previous conversation's browser tab during handoff"));
+        }
         Ok(())
     }
 
@@ -850,6 +959,7 @@ impl CdpClient {
         if self.uses_external_browser() {
             bail!("remote control is only available for Omakai's managed browser");
         }
+        self.flush_pending_owner_reset(cancel).await?;
         let page = self.peek_active_page(cancel).await?;
         self.person_may_act_on(&page.url)?;
         Ok(page)
@@ -1111,11 +1221,11 @@ impl CdpClient {
 
     /// Check synchronously whether a browser process launched by Omakai is still alive.
     pub(crate) fn is_managed_alive(&self) -> bool {
-        let Ok(mut guard) = self.managed_child.lock() else { return false };
+        let mut guard = self.managed_child.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) | Err(_) => {
+                Ok(None) | Err(_) => true,
+                Ok(Some(_)) => {
                     *guard = None;
                     false
                 }
@@ -1242,6 +1352,19 @@ impl CdpClient {
         }
         let Ok(v) = resp.json::<Value>().await else { return false };
         v.get("Browser").is_some() || v.get("Protocol-Version").is_some() || v.get("webSocketDebuggerUrl").is_some()
+    }
+
+    async fn has_reachable_pages(&self, base: &str) -> bool {
+        let Ok(http) = self.http() else { return false };
+        let Ok(resp) = http
+            .get(format!("{base}/json/list"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        resp.status().is_success()
     }
 
     async fn is_port_occupied(&self, host: &str, port: u16) -> bool {
@@ -1686,13 +1809,45 @@ impl CdpClient {
         Ok(())
     }
 
+    /// Terminate and reap any Chromium process launched by Omakai, returning `Ok(true)` if a
+    /// managed child existed and was verified stopped, `Ok(false)` if none existed, or `Err`
+    /// if termination could not be verified (leaving the handle tracked as alive).
+    async fn terminate_managed_browser(&self) -> Result<bool> {
+        let child = {
+            let mut guard = self.managed_child.lock().unwrap_or_else(|p| p.into_inner());
+            guard.take()
+        };
+        let Some(mut child) = child else {
+            return Ok(false);
+        };
+        if let Ok(Some(_)) = child.try_wait() {
+            return Ok(true);
+        }
+        let kill_ok = child.start_kill().is_ok();
+        let reaped = if kill_ok {
+            matches!(
+                tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
+                Ok(Ok(_))
+            )
+        } else {
+            false
+        };
+        if !reaped {
+            let mut guard = self.managed_child.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(child);
+            }
+            bail!("managed browser did not respond to reset during conversation handoff");
+        }
+        if self.is_managed_alive() {
+            bail!("managed browser did not respond to reset during conversation handoff");
+        }
+        Ok(true)
+    }
+
     /// Stop any Chromium process launched by Omakai itself. Never touches an external browser.
     pub(crate) async fn shutdown(&self) {
-        let child = self.managed_child.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
+        let _ = self.terminate_managed_browser().await;
     }
 }
 

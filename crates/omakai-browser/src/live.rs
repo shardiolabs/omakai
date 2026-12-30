@@ -1261,7 +1261,11 @@ impl LiveServer {
                 f.activity = activity;
             });
         }
-        let _ = self.shared.cdp.flush_pending_owner_reset(&self.shared.stop).await;
+        if let Err(err) = self.shared.cdp.flush_pending_owner_reset(&self.shared.stop).await {
+            tracing::warn!(owner = %owner, "failed to reset managed browser tabs during live view handoff: {err:#}");
+            self.shared.end_session(owner);
+            return EnsureViewerOutcome::Off;
+        }
         if self.shared.stop.is_cancelled() {
             return EnsureViewerOutcome::Off;
         }
@@ -1278,20 +1282,68 @@ impl LiveServer {
         }
     }
 
-    /// The link for the channel's running turn: claims viewer ownership if idle, reuses the
-    /// link while it lasts, and mints a new one once it ran out or the conversation ended.
-    /// Nothing when `owner` has no running turn, when `share_mode = "off"`, when another
-    /// conversation owns the browser, when using an external browser, or when no public URL is active.
+    /// The link for the channel's current viewer session or running turn: reuses or mints the
+    /// link when `owner` already holds undisturbed `active_owner` viewer ownership (including
+    /// the deferred post-turn final picture sent immediately after `turn_ended`), or claims
+    /// viewer ownership when `owner` has a running turn and the browser is idle.
+    /// Nothing when `owner` neither owns the current viewer session nor has a running turn,
+    /// when `share_mode = "off"`, when another conversation owns the browser, when using an
+    /// external browser, or when no public URL is active.
     pub(crate) fn viewer_url(&self, owner: &str) -> Option<String> {
         if !self.shared.share_enabled() || self.shared.cdp.uses_external_browser() {
             return None;
         }
         let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
-        let (claim_gen, (active_cancel, active_may_ctrl)) =
-            self.shared.cdp.try_claim_for_running_viewer(owner).ok()?;
-        let effective_may_control = active_may_ctrl && self.shared.takeover_enabled();
         let now = Instant::now();
         let share_ttl = self.shared.share_ttl;
+        let takeover_enabled = self.shared.takeover_enabled();
+        if let Some((claim_gen, active_turn)) = self.shared.cdp.undisturbed_viewer_owner(owner) {
+            let existing = {
+                let mut turns = lock(&self.shared.turns);
+                if claim_gen >= turns.applied_claim_gen
+                    && turns.active_owner.as_deref() == Some(owner)
+                    && let Some(at) = turns.list.iter().position(|t| t.owner == owner && t.alive())
+                {
+                    turns.applied_claim_gen = claim_gen;
+                    let current_gen = turns.owner_gen;
+                    let turn = &mut turns.list[at];
+                    turn.owner_gen = current_gen;
+                    if let Some((active_cancel, active_may_ctrl)) = active_turn {
+                        turn.cancel = Some(active_cancel);
+                        turn.may_control = active_may_ctrl && takeover_enabled;
+                    } else {
+                        turn.may_control = turn.may_control && takeover_enabled;
+                    }
+                    match &turn.link {
+                        Some(link) if link.expires_at > now => Some((link.token.clone(), false)),
+                        slot => {
+                            let had_expired = slot.is_some();
+                            new_token().map(|token| {
+                                turn.link = Some(Link {
+                                    token: token.clone(),
+                                    created_at: now,
+                                    expires_at: extended_share_expiry(now, now, share_ttl),
+                                });
+                                (token, had_expired)
+                            })
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((token, expired_old_link)) = existing {
+                if expired_old_link
+                    && lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner)
+                {
+                    self.shared.release_control();
+                }
+                return Some(format!("{base}/s/{token}"));
+            }
+        }
+        let (claim_gen, (active_cancel, active_may_ctrl)) =
+            self.shared.cdp.try_claim_for_running_viewer(owner).ok()?;
+        let effective_may_control = active_may_ctrl && takeover_enabled;
         let (token, expired_old_link, changed_owner, new_gen) = {
             let mut turns = lock(&self.shared.turns);
             if claim_gen < turns.applied_claim_gen {
@@ -1359,10 +1411,13 @@ impl LiveServer {
             });
         }
         if self.shared.cdp.has_pending_owner_reset() && tokio::runtime::Handle::try_current().is_ok() {
-            let cdp = self.shared.cdp.clone();
-            let stop = self.shared.stop.clone();
+            let shared_bg = self.shared.clone();
+            let owner_bg = owner.to_string();
             tokio::spawn(async move {
-                let _ = cdp.flush_pending_owner_reset(&stop).await;
+                if let Err(err) = shared_bg.cdp.flush_pending_owner_reset(&shared_bg.stop).await {
+                    tracing::warn!(owner = %owner_bg, "failed to reset managed browser tabs during handoff: {err:#}");
+                    shared_bg.end_session(&owner_bg);
+                }
             });
         }
         Some(format!("{base}/s/{token}"))
@@ -1613,18 +1668,24 @@ async fn frame_pump(shared: Arc<Shared>) {
                 _ = shared.wake_pump.notified() => continue,
             }
         }
-        let gen_before = shared.current_owner_gen();
-        if let Some(shot) = preview::capture(&shared.cdp, &shared.stop).await {
-            let activity = lock(&shared.activity).clone();
-            let current_gen = shared.current_owner_gen();
-            if current_gen == gen_before {
-                shared.frames_tx.send_modify(|f| {
-                    if f.owner_gen == gen_before {
-                        f.seq = f.seq.saturating_add(1);
-                        f.preview = Some(shot);
-                        f.activity = activity;
-                    }
-                });
+        if !shared.cdp.has_pending_owner_reset() {
+            let gen_before = shared.current_owner_gen();
+            let cdp_before = shared.cdp.current_owner_and_gen();
+            if let Some(shot) = preview::capture(&shared.cdp, &shared.stop).await
+                && !shared.cdp.has_pending_owner_reset()
+                && shared.cdp.current_owner_and_gen() == cdp_before
+            {
+                let activity = lock(&shared.activity).clone();
+                let current_gen = shared.current_owner_gen();
+                if current_gen == gen_before {
+                    shared.frames_tx.send_modify(|f| {
+                        if f.owner_gen == gen_before {
+                            f.seq = f.seq.saturating_add(1);
+                            f.preview = Some(shot);
+                            f.activity = activity;
+                        }
+                    });
+                }
             }
         }
         tokio::select! {

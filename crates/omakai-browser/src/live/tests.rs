@@ -2623,3 +2623,54 @@ async fn late_turn_promotion_wires_stop_cancel_and_text_only_turns_preserve_idle
 
     live.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn viewer_url_survives_turn_ended_for_undisturbed_active_owner_final_picture() {
+    let live = start();
+
+    // 1. Owner A starts a turn, obtains a viewer link mid-turn, and finishes its turn (`turn_ended("A")`).
+    //    Immediately calling `viewer_url("A")` (as the channel runner does for the deferred post-turn
+    //    final picture) still returns `Some(url)` while A remains the undisturbed `active_owner`.
+    let (_cancel_a, url_a_mid) = live.turn("A", true);
+    assert_eq!(live.get(&url_a_mid).await, 200);
+    live.server.turn_ended("A");
+
+    let url_a_post = live
+        .server
+        .viewer_url("A")
+        .expect("undisturbed active_owner A must retain viewer_url right after turn_ended");
+    assert_eq!(url_a_post, url_a_mid);
+    assert_eq!(live.get(&url_a_post).await, 200);
+    assert_eq!(
+        live.server.viewer_url("B"),
+        None,
+        "non-active conversation B without a running turn must not acquire viewer_url"
+    );
+
+    // 2. Fast browser turn where A2 used a `browser__*` tool (claiming `active_owner` via
+    //    `enter_tool_for_owner`) and finished BEFORE any mid-turn picture minted `turn.link`:
+    //    calling `viewer_url("A2")` right after `turn_ended("A2")` still mints and returns `Some(url)`!
+    let cancel_a2 = CancellationToken::new();
+    live.server.turn_started("A2", cancel_a2.clone(), true);
+    {
+        let _lease = live.cdp.enter_tool_for_owner("A2", &cancel_a2).await.unwrap();
+    }
+    live.server.turn_ended("A2");
+    let url_a2_post = live
+        .server
+        .viewer_url("A2")
+        .expect("fast browser turn on undisturbed active_owner A2 must mint viewer_url post-turn");
+    assert_eq!(live.get(&url_a2_post).await, 200);
+
+    // 3. Once another conversation claims the browser (or `session_ended` runs), post-turn
+    //    `viewer_url` for the superseded owner returns `None`.
+    let url_b = live.server.ensure_viewer_url("B", true).await.expect("B claims idle viewer");
+    assert_eq!(live.get(&url_b).await, 200);
+    assert_eq!(live.server.viewer_url("A2"), None);
+    assert_eq!(live.get(&url_a2_post).await, 403);
+
+    live.server.session_ended("B");
+    assert_eq!(live.server.viewer_url("B"), None);
+
+    live.server.shutdown().await;
+}

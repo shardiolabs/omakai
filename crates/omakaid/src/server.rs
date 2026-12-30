@@ -139,9 +139,9 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().map(|d| d.parts.agent.unsteer(session, &origin)).unwrap_or_default()
     }
 
-    async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
+    async fn browser_preview(&self, channel: &str) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
-        let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
+        let shot = daemon.parts.browser.browser_preview(Some(channel), &daemon.shutdown_token).await?;
         Some(omakai_channels::Preview {
             title: shot.title,
             host: shot.host,

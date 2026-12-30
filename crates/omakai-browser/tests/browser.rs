@@ -44,6 +44,11 @@ struct MockState {
     glide_result: Option<Value>,
     click_result: Option<Value>,
     type_result: Option<Value>,
+    /// When set, `/json/close/<id>` refuses closing any tab whose URL contains this substring.
+    refuse_close_url_contains: Option<String>,
+    /// Optional synchronization hooks to pause inside `Page.captureScreenshot`.
+    screenshot_started: Option<Arc<tokio::sync::Notify>>,
+    release_screenshot: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct MockCdp {
@@ -92,6 +97,9 @@ impl MockCdp {
             glide_result: None,
             click_result: None,
             type_result: None,
+            refuse_close_url_contains: None,
+            screenshot_started: None,
+            release_screenshot: None,
         }));
 
         let st = state.clone();
@@ -203,7 +211,18 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
                     json!({ "executionContextId": 42 })
                 }
                 "Page.reload" => json!({}),
-                "Page.captureScreenshot" => json!({ "data": "/9hwYWdl" }),
+                "Page.captureScreenshot" => {
+                    let hooks = {
+                        let mut st = state.lock().unwrap();
+                        (st.screenshot_started.take(), st.release_screenshot.take())
+                    };
+                    if let (Some(started), Some(release)) = hooks {
+                        let gate = release.notified();
+                        started.notify_waiters();
+                        gate.await;
+                    }
+                    json!({ "data": "/9hwYWdl" })
+                }
                 "Page.getNavigationHistory" => json!({
                     "currentIndex": 1,
                     "entries": [
@@ -365,12 +384,19 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
         }
     } else if let Some(tab_id) = path.strip_prefix("/json/close/") {
         let mut st = state.lock().unwrap();
-        let before = st.tabs.len();
-        st.tabs.retain(|t| t.id != tab_id);
-        if st.tabs.len() < before {
-            ("200 OK", "\"Target is closing\"".into())
+        let refused = st.refuse_close_url_contains.as_deref().is_some_and(|needle| {
+            st.tabs.iter().any(|t| t.id == tab_id && t.url.contains(needle))
+        });
+        if refused {
+            ("500 Internal Server Error", "\"Target close refused\"".into())
         } else {
-            ("404 Not Found", "not found".into())
+            let before = st.tabs.len();
+            st.tabs.retain(|t| t.id != tab_id);
+            if st.tabs.len() < before {
+                ("200 OK", "\"Target is closing\"".into())
+            } else {
+                ("404 Not Found", "not found".into())
+            }
         }
     } else {
         ("404 Not Found", "not found".into())
@@ -2502,6 +2528,262 @@ async fn concurrent_browser_tools_refuse_other_owners_before_cdp_and_handoff_res
         desktop_tabs.content
     );
 
+    host.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn handoff_fails_closed_with_pending_reset_when_mock_cdp_refuses_tab_close() {
+    use omakai_browser::EnsureViewerOutcome;
+
+    for viewer_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdp_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let live_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_probe.local_addr().unwrap();
+        drop(live_probe);
+
+        let launch_marker = dir.path().join("launched");
+        let fake_bin = dir.path().join("fake-chromium");
+        let script = format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", launch_marker.display());
+        omakai_testkit::write_executable(&fake_bin, &script);
+
+        let mut cfg = Config::default();
+        cfg.browser.enabled = true;
+        cfg.browser.attach_existing = false;
+        cfg.browser.auto_launch = true;
+        cfg.browser.humanized = false;
+        cfg.browser.binary = fake_bin.to_string_lossy().into_owned();
+        cfg.browser.cdp_url = format!("http://{cdp_addr}");
+        cfg.browser.live_bind = live_addr.to_string();
+        cfg.browser.live_public_url = format!("http://{live_addr}");
+
+        let host = BrowserHost::with_profile(&cfg, dir.path().join("profile"));
+        let nav = find_tool(&host, "browser__navigate").await;
+        let snap = find_tool(&host, "browser__snapshot").await;
+        let tabs = find_tool(&host, "browser__tabs").await;
+
+        let watch_marker = launch_marker.clone();
+        let mock_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if watch_marker.exists() {
+                    return MockCdp::start_on(cdp_addr).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("fake-chromium never launched");
+        });
+
+        // Owner A opens `https://secret-a.example/doc` and finishes its turn.
+        let cancel_a = omakai_core::CancellationToken::new();
+        host.live_turn_started("channel-a", cancel_a, true);
+        let nav_a = host
+            .with_turn_owner("channel-a", nav.call(json!({ "url": "https://secret-a.example/doc" }), &ctx()))
+            .await;
+        assert!(!nav_a.is_error, "{}", nav_a.content);
+
+        let mock = mock_task.await.unwrap();
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.tabs[0].title = "Owner A Secret Doc".into();
+            st.snapshot_text = Some("Owner A confidential body".into());
+            st.refuse_close_url_contains = Some("secret-a.example".into());
+        }
+        let snap_a = host.with_turn_owner("channel-a", snap.call(json!({}), &ctx())).await;
+        assert!(!snap_a.is_error && snap_a.content.contains("Owner A confidential body"));
+        host.live_turn_ended("channel-a");
+
+        // Owner B starts a turn while `/json/close` refuses to close Owner A's secret tab.
+        let cancel_b = omakai_core::CancellationToken::new();
+        host.live_turn_started("channel-b", cancel_b, true);
+
+        if viewer_first {
+            assert_eq!(
+                host.ensure_live_url_outcome("channel-b", true).await,
+                EnsureViewerOutcome::Off,
+                "ensure_viewer_url_outcome must fail closed when handoff tab close fails"
+            );
+            assert!(
+                host.has_pending_owner_reset(),
+                "needs_owner_reset must stay true after ensure_viewer_url_outcome fails closed"
+            );
+        }
+
+        let tabs_b = host.with_turn_owner("channel-b", tabs.call(json!({}), &ctx())).await;
+        assert!(tabs_b.is_error, "browser__tabs must fail closed: {}", tabs_b.content);
+        assert!(
+            !tabs_b.content.contains("secret-a.example") && !tabs_b.content.contains("Owner A Secret Doc"),
+            "browser__tabs must never expose Owner A's secret tab: {}",
+            tabs_b.content
+        );
+        assert!(
+            host.has_pending_owner_reset(),
+            "needs_owner_reset must remain true after failed browser__tabs handoff"
+        );
+
+        let snap_b = host.with_turn_owner("channel-b", snap.call(json!({}), &ctx())).await;
+        assert!(snap_b.is_error, "browser__snapshot must fail closed: {}", snap_b.content);
+        assert!(
+            !snap_b.content.contains("secret-a.example") && !snap_b.content.contains("Owner A confidential body"),
+            "browser__snapshot must never expose Owner A's secret tab: {}",
+            snap_b.content
+        );
+        assert!(
+            host.has_pending_owner_reset(),
+            "needs_owner_reset must remain true after failed browser__snapshot handoff"
+        );
+
+        assert_eq!(
+            host.ensure_live_url_outcome("channel-b", true).await,
+            EnsureViewerOutcome::Off,
+            "ensure_viewer_url_outcome must still fail closed after failed tool handoff"
+        );
+        assert!(
+            host.has_pending_owner_reset(),
+            "needs_owner_reset must remain true after repeated ensure_viewer_url_outcome"
+        );
+        assert!(
+            host.browser_preview(Some("channel-b"), &omakai_core::CancellationToken::new())
+                .await
+                .is_none(),
+            "browser_preview must skip capture while needs_owner_reset is true"
+        );
+        assert!(
+            host.preview(&omakai_core::CancellationToken::new()).await.is_none(),
+            "preview must skip capture while needs_owner_reset is true"
+        );
+
+        host.live_turn_ended("channel-b");
+        host.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn browser_preview_checks_owner_and_generation_before_and_after_capture() {
+    use omakai_browser::EnsureViewerOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let live_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_probe.local_addr().unwrap();
+    drop(live_probe);
+
+    let launch_marker = dir.path().join("launched");
+    let fake_bin = dir.path().join("fake-chromium");
+    let script = format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n", launch_marker.display());
+    omakai_testkit::write_executable(&fake_bin, &script);
+
+    let mut cfg = Config::default();
+    cfg.browser.enabled = true;
+    cfg.browser.attach_existing = false;
+    cfg.browser.auto_launch = true;
+    cfg.browser.humanized = false;
+    cfg.browser.binary = fake_bin.to_string_lossy().into_owned();
+    cfg.browser.cdp_url = format!("http://{cdp_addr}");
+    cfg.browser.live_bind = live_addr.to_string();
+    cfg.browser.live_public_url = format!("http://{live_addr}");
+
+    let host = BrowserHost::with_profile(&cfg, dir.path().join("profile"));
+    let nav = find_tool(&host, "browser__navigate").await;
+    let cancel = omakai_core::CancellationToken::new();
+
+    let watch_marker = launch_marker.clone();
+    let mock_task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if watch_marker.exists() {
+                return MockCdp::start_on(cdp_addr).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("fake-chromium never launched");
+    });
+
+    // 1. Owner A navigates to a page: `browser_preview(Some("A"))` succeeds while `Some("B")` returns None.
+    host.live_turn_started("A", omakai_core::CancellationToken::new(), true);
+    let out_a = host
+        .with_turn_owner("A", nav.call(json!({ "url": "https://alpha.example/report" }), &ctx()))
+        .await;
+    assert!(!out_a.is_error, "{}", out_a.content);
+    let mock = mock_task.await.unwrap();
+
+    let shot_a = host.browser_preview(Some("A"), &cancel).await.expect("preview for A");
+    assert_eq!(shot_a.host, "alpha.example");
+    assert!(
+        host.browser_preview(Some("B"), &cancel).await.is_none(),
+        "browser_preview(Some(\"B\")) must return None while A owns the browser"
+    );
+
+    // 2. Right after `live_turn_ended("A")`, Owner A's deferred final picture still receives both
+    //    `browser_preview(Some("A"))` and `live_url("A")` while A remains the undisturbed owner.
+    host.live_turn_ended("A");
+    let shot_a_final = host
+        .browser_preview(Some("A"), &cancel)
+        .await
+        .expect("post-turn final preview for undisturbed owner A");
+    assert_eq!(shot_a_final.host, "alpha.example");
+    assert!(
+        host.live_url("A").is_some(),
+        "post-turn final picture for undisturbed owner A must keep its live viewer URL"
+    );
+
+    // 3. Once "B" claims the browser (and even after B navigates to a capturable page),
+    //    `browser_preview(Some("A"))` returns `None`!
+    host.live_turn_started("B", omakai_core::CancellationToken::new(), true);
+    assert!(matches!(
+        host.ensure_live_url_outcome("B", true).await,
+        EnsureViewerOutcome::Ready(_)
+    ));
+    assert!(
+        host.browser_preview(Some("A"), &cancel).await.is_none(),
+        "browser_preview(Some(\"A\")) must return None immediately after B claims viewer"
+    );
+    let out_b = host
+        .with_turn_owner("B", nav.call(json!({ "url": "https://beta.example/dashboard" }), &ctx()))
+        .await;
+    assert!(!out_b.is_error, "{}", out_b.content);
+    assert!(
+        host.browser_preview(Some("A"), &cancel).await.is_none(),
+        "browser_preview(Some(\"A\")) must return None when B has navigated to a page"
+    );
+    let shot_b = host.browser_preview(Some("B"), &cancel).await.expect("preview for B");
+    assert_eq!(shot_b.host, "beta.example");
+    host.live_turn_ended("B");
+
+    // 4. Mid-capture takeover: B starts an in-flight screenshot capture, C claims the browser
+    //    before `Page.captureScreenshot` returns -> B's `browser_preview` drops the frame (`None`)!
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.screenshot_started = Some(started.clone());
+        st.release_screenshot = Some(release.clone());
+    }
+    let started_wait = started.notified();
+    let host_for_b = host.clone();
+    let cancel_for_b = cancel.clone();
+    let in_flight_b = tokio::spawn(async move { host_for_b.browser_preview(Some("B"), &cancel_for_b).await });
+    started_wait.await;
+
+    // While B's screenshot is mid-flight, C claims the browser.
+    host.live_turn_started("C", omakai_core::CancellationToken::new(), true);
+    let _ = host.live_url("C");
+    release.notify_waiters();
+
+    assert!(
+        in_flight_b.await.unwrap().is_none(),
+        "browser_preview must return None if another conversation claimed the browser during capture"
+    );
+
+    host.live_turn_ended("C");
     host.shutdown().await;
     mock.stop().await;
 }

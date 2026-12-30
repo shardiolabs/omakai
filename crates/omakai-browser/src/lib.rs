@@ -159,12 +159,47 @@ impl BrowserHost {
     }
 
     /// A picture of the page the agent is on, for a client that cannot show the browser
-    /// window (a chat on a phone). `None` when there is nothing to show; see `preview.rs`.
-    pub async fn preview(&self, cancel: &omakai_core::CancellationToken) -> Option<Preview> {
-        if !self.enabled {
+    /// window (a chat on a phone). `None` when there is nothing to show, when a conversation
+    /// handoff tab reset is pending, or when `owner` is `Some` and another conversation owns
+    /// (or claimed during capture) the managed browser; see `preview.rs`.
+    pub async fn browser_preview(
+        &self,
+        owner: Option<&str>,
+        cancel: &omakai_core::CancellationToken,
+    ) -> Option<Preview> {
+        if !self.enabled || self.cdp.has_pending_owner_reset() {
             return None;
         }
-        preview::capture(&self.cdp, cancel).await
+        let (before_owner, before_gen) = self.cdp.current_owner_and_gen();
+        if let Some(expected) = owner
+            && before_owner.as_deref() != Some(expected)
+        {
+            return None;
+        }
+        let shot = preview::capture(&self.cdp, cancel).await?;
+        if self.cdp.has_pending_owner_reset() {
+            return None;
+        }
+        let (after_owner, after_gen) = self.cdp.current_owner_and_gen();
+        if after_gen != before_gen || after_owner != before_owner {
+            return None;
+        }
+        if let Some(expected) = owner
+            && after_owner.as_deref() != Some(expected)
+        {
+            return None;
+        }
+        Some(shot)
+    }
+
+    /// Unscoped preview capture (used when no channel owner check is requested).
+    pub async fn preview(&self, cancel: &omakai_core::CancellationToken) -> Option<Preview> {
+        self.browser_preview(None, cancel).await
+    }
+
+    /// True while a conversation handoff tab reset is pending (or failed closed).
+    pub fn has_pending_owner_reset(&self) -> bool {
+        self.cdp.has_pending_owner_reset()
     }
 
     /// Scope `fut` so every `browser__*` tool executed inside it knows the calling turn's
