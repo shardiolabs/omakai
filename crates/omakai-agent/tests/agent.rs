@@ -1060,6 +1060,42 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
 }
 
 #[tokio::test]
+async fn real_turn_immediately_cancels_in_flight_stalled_prime_and_acquires_model_slot() {
+    let h = std::sync::Arc::new(harness(Opts::default()));
+    h.model.push(vec![
+        Step::Say("turn-1"),
+        Step::Hang, // in-flight background prime hangs until cancelled!
+        Step::Say("turn-2"),
+    ]);
+
+    let t1 = h.turn(None, "first question").await;
+    assert_eq!(t1.text, "turn-1");
+
+    let h_prime = h.clone();
+    let sid = t1.session.clone();
+    let prime_task = tokio::spawn(async move {
+        h_prime.agent.prime(Some(&sid), std::time::Duration::ZERO).await
+    });
+
+    // Wait until background `prime()` has acquired `model_slot` and entered `ModelClient::chat`.
+    while h.model.requests().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(h.model.requests()[1].prime_only);
+
+    // Starting Turn 2 must immediately cancel the hung `prime()` via `prime_cancel`,
+    // release `model_slot`, and complete Turn 2 without hanging.
+    let t2 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        h.turn(Some(&t1.session), "second question"),
+    )
+    .await
+    .expect("real turn must preempt stalled prime without hanging");
+    assert_eq!(t2.text, "turn-2");
+    prime_task.await.unwrap().expect("cancelled prime returns Ok(()) cleanly");
+}
+
+#[tokio::test]
 async fn tainted_turn_forces_approval_even_with_bypass_and_blocks_allow_session() {
     let h = harness(Opts { decisions: vec![Decision::AllowSession, Decision::Allow], ..Opts::default() });
 

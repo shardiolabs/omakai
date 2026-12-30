@@ -1309,13 +1309,13 @@ async fn half_open_probe_allows_single_concurrent_probe_and_context_skip_rescues
 
 #[tokio::test]
 async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties() {
-    // 1. Slow local prefill exceeding `first_token_timeout` succeeds on `prime_only` and never hits leg 1.
-    let slow_local = serve(vec![Resp {
+    // 1. Healthy primary within `first_token_timeout` primes leg 0 and never hits leg 1.
+    let healthy_local = serve(vec![Resp {
         status: 200,
         content_type: "text/event-stream",
         headers: vec![],
         steps: vec![
-            Step::Sleep(110),
+            Step::Sleep(15),
             Step::Send(text_chunk("p")),
             Step::Send(STOP.into()),
             Step::Send(DONE.into()),
@@ -1329,9 +1329,9 @@ async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties(
             name: "local".into(),
             context_tokens: 32768,
             is_local: true,
-            client: OpenAiClient::new(&slow_local.url, None, "local-m")
+            client: OpenAiClient::new(&healthy_local.url, None, "local-m")
                 .with_retry_policy(no_retry())
-                .with_first_token_timeout(Duration::from_millis(40)),
+                .with_first_token_timeout(Duration::from_millis(120)),
         },
         FallbackLeg {
             name: "cloud".into(),
@@ -1349,7 +1349,48 @@ async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties(
     assert_eq!(out.unwrap().message.content, "p");
     assert!(cloud_fb.requests.lock().unwrap().is_empty(), "prime_only must never touch cloud fallback");
 
-    // 2. Failing `prime_only` neither fails over to leg 1 nor trips leg 0's circuit breaker (even with threshold = 1).
+    // 2. Healthy primary that accepts TCP and stalls past `first_token_timeout` times out
+    // quickly on `prime_only` without failing over or tripping leg 0's breaker.
+    let stalled_then_live = serve(vec![
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![Step::Hang],
+            drop_before_headers: false,
+        },
+        Resp::sse(&[&text_chunk("recovered-on-local"), STOP, DONE]),
+    ])
+    .await;
+    let chain_stall = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&stalled_then_live.url, None, "local-m")
+                .with_retry_policy(no_retry())
+                .with_first_token_timeout(Duration::from_millis(50)),
+        },
+        FallbackLeg {
+            name: "cloud".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&cloud_fb.url, Some("sk-cloud".into()), "cloud-m")
+                .with_retry_policy(no_retry()),
+        },
+    ])
+    .with_failure_threshold(1)
+    .with_cooldown(Duration::from_secs(60));
+
+    let started = Instant::now();
+    let (stall_err, _) = run_model_client(&chain_stall, prime_req.clone(), CancellationToken::new()).await;
+    assert!(stall_err.is_err(), "hanging leg 0 must time out on prime_only");
+    assert!(started.elapsed() < Duration::from_secs(2), "prime_only must enforce bounded first_token_timeout");
+    assert!(cloud_fb.requests.lock().unwrap().is_empty(), "timed-out prime_only must never fail over");
+    let (next_turn, _) = run_model_client(&chain_stall, request(), CancellationToken::new()).await;
+    assert_eq!(next_turn.unwrap().message.content, "recovered-on-local");
+
+    // 3. Failing `prime_only` neither fails over to leg 1 nor trips leg 0's circuit breaker (even with threshold = 1).
     let flaky_local = serve(vec![
         Resp::json(503, r#"{"error":{"message":"warming"}}"#),
         Resp::sse(&[&text_chunk("real-turn-on-local"), STOP, DONE]),
@@ -1372,7 +1413,7 @@ async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties(
     .with_failure_threshold(1)
     .with_cooldown(Duration::from_secs(60));
 
-    let (prime_err, _) = run_model_client(&chain2, prime_req, CancellationToken::new()).await;
+    let (prime_err, _) = run_model_client(&chain2, prime_req.clone(), CancellationToken::new()).await;
     assert!(prime_err.is_err());
     assert_eq!(flaky_local.requests.lock().unwrap().len(), 1, "prime_only must not retry");
     assert!(cloud_fb.requests.lock().unwrap().is_empty(), "failing prime_only must never fail over to cloud");
@@ -1381,6 +1422,283 @@ async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties(
     let (turn_out, _) = run_model_client(&chain2, request(), CancellationToken::new()).await;
     assert_eq!(turn_out.unwrap().message.content, "real-turn-on-local");
     assert!(cloud_fb.requests.lock().unwrap().is_empty());
+
+    // 4. Once leg 0 has failed or traffic is serving on a fallback leg, `prime_only` skips
+    // immediately with 0 network calls so a hanging leg 0 never stalls post-turn priming.
+    let hanging_primary = serve(vec![Resp {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: vec![],
+        steps: vec![Step::Hang],
+        drop_before_headers: false,
+    }])
+    .await;
+    let live_fb = serve(vec![
+        Resp::sse(&[&text_chunk("turn-1-fb"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("turn-2-fb"), STOP, DONE]),
+    ])
+    .await;
+    let chain3 = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&hanging_primary.url, None, "local-m")
+                .with_retry_policy(no_retry())
+                .with_first_token_timeout(Duration::from_millis(40)),
+        },
+        FallbackLeg {
+            name: "cloud".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&live_fb.url, Some("sk-cloud".into()), "cloud-m")
+                .with_retry_policy(no_retry()),
+        },
+    ])
+    .with_failure_threshold(3);
+
+    let (t1, _) = run_model_client(&chain3, request(), CancellationToken::new()).await;
+    assert_eq!(t1.unwrap().message.content, "turn-1-fb");
+    assert_eq!(hanging_primary.requests.lock().unwrap().len(), 1);
+
+    let prime_started = Instant::now();
+    let (prime_skipped, _) = run_model_client(&chain3, prime_req, CancellationToken::new()).await;
+    assert!(prime_skipped.is_ok(), "degraded leg 0 prime_only must succeed as a no-op");
+    assert!(prime_started.elapsed() < Duration::from_millis(20));
+    assert_eq!(hanging_primary.requests.lock().unwrap().len(), 1, "prime_only must make 0 calls when leg 0 is degraded");
+    assert_eq!(live_fb.requests.lock().unwrap().len(), 1, "prime_only must make 0 calls to fallback");
+}
+
+#[tokio::test]
+async fn context_rescue_is_single_flight_during_cooldown_and_half_open_probe() {
+    // (a) Delayed half-open probe on primary + concurrent oversized request:
+    // only the half-open probe may hit primary; the concurrent oversized request must NOT stampede primary.
+    let small_backup = serve(vec![
+        Resp::sse(&[&text_chunk("small-1"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("small-2"), STOP, DONE]),
+    ])
+    .await;
+    let delayed_primary = serve(vec![
+        Resp::json(401, r#"{"error":{"message":"expired key"}}"#),
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![
+                Step::Sleep(120),
+                Step::Send(text_chunk("probe-primary")),
+                Step::Send(STOP.into()),
+                Step::Send(DONE.into()),
+            ],
+            drop_before_headers: false,
+        },
+        Resp::sse(&[&text_chunk("stampede-bug"), STOP, DONE]),
+    ])
+    .await;
+
+    let chain = std::sync::Arc::new(
+        FallbackClient::new(vec![
+            FallbackLeg {
+                name: "big-primary".into(),
+                context_tokens: 65536,
+                is_local: true,
+                client: OpenAiClient::new(&delayed_primary.url, None, "m-big").with_retry_policy(no_retry()),
+            },
+            FallbackLeg {
+                name: "small-backup".into(),
+                context_tokens: 256,
+                is_local: false,
+                client: OpenAiClient::new(&small_backup.url, None, "m-small").with_retry_policy(no_retry()),
+            },
+        ])
+        .with_cooldown(Duration::from_millis(60)),
+    );
+
+    // Trip primary into 60ms cooldown.
+    let (s1, _) = run_model_client(chain.as_ref(), request(), CancellationToken::new()).await;
+    assert_eq!(s1.unwrap().message.content, "small-1");
+    assert_eq!(delayed_primary.requests.lock().unwrap().len(), 1);
+
+    // Let cooldown expire, then start a slow half-open probe on primary.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let c_probe = chain.clone();
+    let probe_task = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        c_probe.chat(request(), tx, CancellationToken::new()).await
+    });
+    while delayed_primary.requests.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // While the half-open probe is in flight on primary, send an oversized request (> 256 tokens):
+    // it skips small-backup for context AND must NOT launch a concurrent context_rescue on primary!
+    let mut large_prompt = request();
+    large_prompt.messages.push(Message::user("z".repeat(1800)));
+    let (concurrent_large, _) = run_model_client(chain.as_ref(), large_prompt.clone(), CancellationToken::new()).await;
+    assert!(concurrent_large.is_err(), "oversized call must fail fast while primary probe is already in flight");
+    assert_eq!(
+        delayed_primary.requests.lock().unwrap().len(),
+        2,
+        "only 1 concurrent request (the half-open probe) may hit primary"
+    );
+    assert_eq!(probe_task.await.unwrap().unwrap().message.content, "probe-primary");
+
+    // (b) Two concurrent oversized requests while primary is actively cooling: only 1 rescue hits primary.
+    let cooling_primary = serve(vec![
+        Resp::json(401, r#"{"error":{"message":"expired key"}}"#),
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![
+                Step::Sleep(120),
+                Step::Send(text_chunk("single-rescue")),
+                Step::Send(STOP.into()),
+                Step::Send(DONE.into()),
+            ],
+            drop_before_headers: false,
+        },
+        Resp::sse(&[&text_chunk("second-rescue-bug"), STOP, DONE]),
+    ])
+    .await;
+    let chain2 = std::sync::Arc::new(
+        FallbackClient::new(vec![
+            FallbackLeg {
+                name: "big-primary".into(),
+                context_tokens: 65536,
+                is_local: true,
+                client: OpenAiClient::new(&cooling_primary.url, None, "m-big").with_retry_policy(no_retry()),
+            },
+            FallbackLeg {
+                name: "small-backup".into(),
+                context_tokens: 256,
+                is_local: false,
+                client: OpenAiClient::new(&small_backup.url, None, "m-small").with_retry_policy(no_retry()),
+            },
+        ])
+        .with_cooldown(Duration::from_secs(30)),
+    );
+
+    // Open 30s cooldown on cooling_primary.
+    let (s2, _) = run_model_client(chain2.as_ref(), request(), CancellationToken::new()).await;
+    assert_eq!(s2.unwrap().message.content, "small-2");
+    assert_eq!(cooling_primary.requests.lock().unwrap().len(), 1);
+
+    let c_r1 = chain2.clone();
+    let lp1 = large_prompt.clone();
+    let r1 = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        c_r1.chat(lp1, tx, CancellationToken::new()).await
+    });
+    while cooling_primary.requests.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (r2, _) = run_model_client(chain2.as_ref(), large_prompt, CancellationToken::new()).await;
+    assert!(r2.is_err(), "second concurrent oversized request must not stampede cooling primary");
+    assert_eq!(r1.await.unwrap().unwrap().message.content, "single-rescue");
+    assert_eq!(
+        cooling_primary.requests.lock().unwrap().len(),
+        2,
+        "only 1 concurrent context_rescue request may hit cooling primary"
+    );
+}
+
+#[tokio::test]
+async fn single_shot_attempts_do_not_retry_reasoning_effort_and_fallback_400_preserves_primary_error() {
+    // 1. Single-shot `prime_only` and `context_rescue` (`allow_retries: false`) make at most 1 HTTP request
+    // even when the endpoint refuses `reasoning_effort` with `supported levels: ...`.
+    let effort_refusal = r#"{"error":{"message":"invalid reasoning_effort; supported levels: low, medium, high"}}"#;
+    let primary_prime = serve(vec![
+        Resp::json(400, effort_refusal),
+        Resp::sse(&[&text_chunk("unexpected-second-request"), STOP, DONE]),
+    ])
+    .await;
+    let backup = serve(vec![Resp::sse(&[&text_chunk("small-ok"), STOP, DONE])]).await;
+    let prime_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 65536,
+            is_local: true,
+            client: OpenAiClient::new(&primary_prime.url, None, "local-m").with_retry_policy(fast_retry()),
+        },
+        FallbackLeg {
+            name: "small-backup".into(),
+            context_tokens: 256,
+            is_local: false,
+            client: OpenAiClient::new(&backup.url, None, "small-m").with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let mut prime_req = request();
+    prime_req.prime_only = true;
+    prime_req.reasoning_effort = Some("minimal".into());
+    let (prime_res, _) = run_model_client(&prime_chain, prime_req, CancellationToken::new()).await;
+    assert!(prime_res.is_err());
+    assert_eq!(
+        primary_prime.requests.lock().unwrap().len(),
+        1,
+        "prime_only must make at most 1 HTTP request without reasoning_effort retry"
+    );
+
+    // Same for single-shot `context_rescue`:
+    let primary_rescue = serve(vec![
+        Resp::json(401, r#"{"error":{"message":"auth down"}}"#),
+        Resp::json(400, effort_refusal),
+        Resp::sse(&[&text_chunk("unexpected-rescue-retry"), STOP, DONE]),
+    ])
+    .await;
+    let rescue_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 65536,
+            is_local: true,
+            client: OpenAiClient::new(&primary_rescue.url, None, "local-m").with_retry_policy(fast_retry()),
+        },
+        FallbackLeg {
+            name: "small-backup".into(),
+            context_tokens: 256,
+            is_local: false,
+            client: OpenAiClient::new(&backup.url, None, "small-m").with_retry_policy(no_retry()),
+        },
+    ])
+    .with_cooldown(Duration::from_secs(30));
+
+    assert!(run_model_client(&rescue_chain, request(), CancellationToken::new()).await.0.is_ok());
+    assert_eq!(primary_rescue.requests.lock().unwrap().len(), 1);
+
+    let mut large_req = request();
+    large_req.reasoning_effort = Some("minimal".into());
+    large_req.messages.push(Message::user("w".repeat(1800)));
+    let (rescue_res, _) = run_model_client(&rescue_chain, large_req, CancellationToken::new()).await;
+    assert!(rescue_res.is_err());
+    assert_eq!(
+        primary_rescue.requests.lock().unwrap().len(),
+        2,
+        "single-shot context_rescue must make at most 1 HTTP request without reasoning_effort retry"
+    );
+
+    // 2. When primary fails with an outage error and the final fallback rejects with 400/413/422,
+    // the returned error preserves the primary outage cause alongside the fallback rejection.
+    let down_primary = serve(vec![Resp::json(503, r#"{"error":{"message":"primary gpu offline"}}"#)]).await;
+    let incompatible_fb = serve(vec![Resp::json(422, r#"{"error":{"message":"unsupported tool schema"}}"#)]).await;
+    let err_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "primary".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&down_primary.url, None, "m0").with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "strict-fb".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&incompatible_fb.url, Some("k".into()), "m1").with_retry_policy(no_retry()),
+        },
+    ]);
+    let err = run_model_client(&err_chain, request(), CancellationToken::new()).await.0.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("primary gpu offline"), "must preserve primary outage cause: {msg}");
+    assert!(msg.contains("unsupported tool schema"), "must include fallback rejection context: {msg}");
 }
 
 #[tokio::test]

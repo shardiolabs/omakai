@@ -102,16 +102,20 @@ pub fn nearest_effort(error: &str, asked: &str) -> Option<String> {
     (level.1 != asked).then(|| level.1.clone())
 }
 
+/// Default pre-token deadline applied to `FallbackClient` background `prime_only` calls
+/// when the primary leg has no shorter `first_token_timeout` configured.
+const DEFAULT_PRIME_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy)]
 struct AttemptOptions {
     allow_retries: bool,
-    enforce_first_token_timeout: bool,
+    max_first_token_timeout: Option<Duration>,
 }
 
 impl AttemptOptions {
     const DEFAULT: Self = Self {
         allow_retries: true,
-        enforce_first_token_timeout: true,
+        max_first_token_timeout: None,
     };
 }
 
@@ -368,11 +372,13 @@ impl OpenAiClient {
             .as_ref()
             .map_err(|e| AttemptFailure::PermanentRequest(anyhow!("cannot set up the HTTP client: {e}")))?;
         let started = Instant::now();
-        let pre_token = if opts.enforce_first_token_timeout && !request.prime_only {
-            self.first_token_timeout.map(|d| (d, started + d))
-        } else {
-            None
+        let effective_timeout = match (self.first_token_timeout, opts.max_first_token_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
+        let pre_token = effective_timeout.map(|d| (d, started + d));
         // Serialize once so every pre-stream retry transmits byte-identical JSON, preserving
         // the server's prompt cache.
         let body = self.request_body(request);
@@ -504,6 +510,9 @@ impl OpenAiClient {
             };
             tracing::info!(model = %self.model, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
             *self.effort.lock().unwrap_or_else(|p| p.into_inner()) = Some((asked, level.clone()));
+            if !opts.allow_retries {
+                return first;
+            }
             request.reasoning_effort = Some(level);
             self.run_classified(&request, events, opts, cancel)
                 .await
@@ -852,42 +861,24 @@ impl FallbackClient {
         None
     }
 
-    fn find_context_rescue_leg(&self, now: Instant, estimated_tokens: u32) -> Option<usize> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        self.legs
+    fn try_acquire_context_rescue_leg(
+        &self,
+        now: Instant,
+        estimated_tokens: u32,
+    ) -> Option<(usize, LegAttemptGuard<'_>)> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (idx, (_, health)) = self
+            .legs
             .iter()
-            .zip(state.legs.iter())
+            .zip(state.legs.iter_mut())
             .enumerate()
             .find(|(_, (leg, health))| {
-                health.is_actively_cooling(now)
+                health.cooled_until.is_some_and(|until| now < until)
+                    && !health.probe_in_flight
                     && (leg.context_tokens == 0 || leg.context_tokens >= estimated_tokens)
-            })
-            .map(|(idx, _)| idx)
-    }
-
-    fn record_rescue_success(&self, idx: usize, session_key: Option<&str>) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(health) = state.legs.get_mut(idx) {
-            health.consecutive_failures = 0;
-            health.cooled_until = None;
-            health.probe_in_flight = false;
-            health.key_rejected = false;
-        }
-        state.last_served_leg = Some(idx);
-        state.set_sticky(session_key, idx);
-    }
-
-    fn record_rescue_failure(&self, idx: usize, now: Instant, auth_rejected: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(health) = state.legs.get_mut(idx) {
-            health.consecutive_failures = health.consecutive_failures.saturating_add(1);
-            if auth_rejected {
-                health.key_rejected = true;
-            }
-            if !self.cooldown.is_zero() {
-                health.cooled_until = Some(now + self.cooldown);
-            }
-        }
+            })?;
+        health.probe_in_flight = true;
+        Some((idx, LegAttemptGuard { client: self, idx, is_probe: true, settled: false }))
     }
 
     fn request_for_leg(&self, leg: &FallbackLeg, request: &ChatRequest) -> ChatRequest {
@@ -972,6 +963,23 @@ impl ModelClient for FallbackClient {
             bail!("the model call was cancelled");
         }
         if request.prime_only {
+            {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let skip = state.last_served_leg.is_some_and(|i| i != 0)
+                    || state.legs.first().is_some_and(|health| {
+                        health.consecutive_failures > 0
+                            || health.cooled_until.is_some()
+                            || health.probe_in_flight
+                            || health.key_rejected
+                    });
+                if skip {
+                    return Ok(ChatOutcome {
+                        message: Message::assistant(String::new(), Vec::new()),
+                        usage: Usage::default(),
+                        finish_reason: "stop".into(),
+                    });
+                }
+            }
             let leg = &self.legs[0];
             let req = self.request_for_leg(leg, &request);
             return leg
@@ -982,7 +990,7 @@ impl ModelClient for FallbackClient {
                     &cancel,
                     AttemptOptions {
                         allow_retries: false,
-                        enforce_first_token_timeout: false,
+                        max_first_token_timeout: Some(DEFAULT_PRIME_FIRST_TOKEN_TIMEOUT),
                     },
                 )
                 .await
@@ -1051,7 +1059,13 @@ impl ModelClient for FallbackClient {
                             reason = %format!("{err:#}"),
                             "fallback endpoint rejected request before first token; trying next fallback leg if available"
                         );
-                        last_error = Some(err);
+                        last_error = Some(match last_error.take() {
+                            Some(prev) => anyhow!(
+                                "{prev:#}; fallback `{}` rejected the request ({err:#})",
+                                leg.name
+                            ),
+                            None => err,
+                        });
                         continue;
                     }
                     return Err(err);
@@ -1091,7 +1105,7 @@ impl ModelClient for FallbackClient {
             if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
                 bail!("the model call was cancelled");
             }
-            if let Some(rescue_idx) = self.find_context_rescue_leg(Instant::now(), estimated_tokens) {
+            if let Some((rescue_idx, guard)) = self.try_acquire_context_rescue_leg(Instant::now(), estimated_tokens) {
                 let leg = &self.legs[rescue_idx];
                 tracing::warn!(
                     endpoint = %leg.name,
@@ -1107,22 +1121,27 @@ impl ModelClient for FallbackClient {
                         &cancel,
                         AttemptOptions {
                             allow_retries: false,
-                            enforce_first_token_timeout: true,
+                            max_first_token_timeout: None,
                         },
                     )
                     .await
                 {
                     Ok(outcome) => {
-                        self.record_rescue_success(rescue_idx, session_key);
+                        guard.succeed(session_key);
                         return Ok(outcome);
                     }
-                    Err(AttemptFailure::Cancelled(err))
-                    | Err(AttemptFailure::CommittedStream(err))
-                    | Err(AttemptFailure::PermanentRequest(err)) => {
+                    Err(AttemptFailure::Cancelled(err)) => {
+                        return Err(err);
+                    }
+                    Err(AttemptFailure::CommittedStream(err)) => {
+                        guard.rearm_probe(Instant::now());
+                        return Err(err);
+                    }
+                    Err(AttemptFailure::PermanentRequest(err)) => {
                         return Err(err);
                     }
                     Err(AttemptFailure::FailoverEligible { error, auth_rejected }) => {
-                        self.record_rescue_failure(rescue_idx, Instant::now(), auth_rejected);
+                        guard.fail(Instant::now(), auth_rejected);
                         last_error = Some(error);
                     }
                 }
