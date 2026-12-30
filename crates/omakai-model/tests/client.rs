@@ -17,6 +17,8 @@ fn request() -> ChatRequest {
         max_tokens: Some(64),
         temperature: None,
         reasoning_effort: None,
+        session_key: None,
+        prime_only: false,
     }
 }
 
@@ -38,7 +40,18 @@ const DONE: &str = "data: [DONE]\n\n";
 async fn text_only_stream() {
     let role = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n";
     let reasoning = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n";
-    let fake = serve(vec![Resp::sse(&[role, reasoning, &text_chunk("Hel"), &text_chunk("lo ✓"), STOP, DONE])]).await;
+    let null_reasoning_content =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":null,\"reasoning\":\"!\"}}]}\n\n";
+    let fake = serve(vec![Resp::sse(&[
+        role,
+        reasoning,
+        null_reasoning_content,
+        &text_chunk("Hel"),
+        &text_chunk("lo ✓"),
+        STOP,
+        DONE,
+    ])])
+    .await;
     let (out, events) = run(&fake.url, request()).await;
     let out = out.unwrap();
     assert_eq!(out.message, Message::assistant("Hello ✓", vec![]));
@@ -46,7 +59,12 @@ async fn text_only_stream() {
     assert!(out.usage.ttft_ms.is_some());
     assert_eq!(
         events,
-        vec![ModelEvent::ReasoningDelta("hmm".into()), ModelEvent::TextDelta("Hel".into()), ModelEvent::TextDelta("lo ✓".into())]
+        vec![
+            ModelEvent::ReasoningDelta("hmm".into()),
+            ModelEvent::ReasoningDelta("!".into()),
+            ModelEvent::TextDelta("Hel".into()),
+            ModelEvent::TextDelta("lo ✓".into()),
+        ]
     );
 }
 
@@ -260,7 +278,10 @@ async fn request_body_is_fixed_and_has_no_rejected_fields() {
 #[tokio::test]
 async fn no_tools_omits_the_tools_field() {
     let client = OpenAiClient::new("http://127.0.0.1:1/v1", None, "m");
-    let body = client.request_body(&ChatRequest { messages: vec![Message::user("x")], tools: vec![], max_tokens: None, temperature: None, reasoning_effort: None });
+    let body = client.request_body(&ChatRequest {
+        messages: vec![Message::user("x")],
+        ..Default::default()
+    });
     assert_eq!(body, r#"{"model":"m","messages":[{"role":"user","content":"x"}],"stream":true,"stream_options":{"include_usage":true}}"#);
 }
 
@@ -270,10 +291,7 @@ async fn multimodal_user_message_serializes_openai_image_url_parts() {
     let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
     let body = client.request_body(&ChatRequest {
         messages: vec![Message::system("be brief"), Message::user_with_images("what is this?", vec![img])],
-        tools: vec![],
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: None,
+        ..Default::default()
     });
     let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
     // System message remains a plain string; multimodal user message uses OpenAI parts array.
@@ -298,10 +316,8 @@ async fn multimodal_user_message_serializes_openai_image_url_parts() {
     let img = omakai_core::ImagePart { mime: "image/png".into(), data_base64: "iVBORw0=".into() };
     let req = ChatRequest {
         messages: vec![Message::user_with_images("describe", vec![img])],
-        tools: vec![],
         max_tokens: Some(32),
-        temperature: None,
-        reasoning_effort: None,
+        ..Default::default()
     };
     let (res, _) = run(&fake.url, req).await;
     let err = format!("{:#}", res.unwrap_err());
@@ -319,10 +335,7 @@ async fn multimodal_user_audio_and_combined_media_serialize_and_tts_wraps_pcm16(
             Message::user_with_audio("listen", vec![clip.clone()]),
             Message::user_with_media("both", vec![img], vec![clip]),
         ],
-        tools: vec![],
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: None,
+        ..Default::default()
     });
     let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["messages"][0]["content"], "be brief");
@@ -354,10 +367,8 @@ async fn multimodal_user_audio_and_combined_media_serialize_and_tts_wraps_pcm16(
     let clip = omakai_core::AudioPart { format: "wav".into(), data_base64: "UklGRg==".into() };
     let req = ChatRequest {
         messages: vec![Message::user_with_audio("listen", vec![clip])],
-        tools: vec![],
         max_tokens: Some(32),
-        temperature: None,
-        reasoning_effort: None,
+        ..Default::default()
     };
     let (res, _) = run(&fake_err.url, req).await;
     let err = format!("{:#}", res.unwrap_err());
@@ -711,11 +722,13 @@ async fn fallback_client_fails_over_before_first_token_and_never_follows_redirec
             FallbackLeg {
                 name: "primary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&primary.url, Some("key-p".into()), "model-p").with_retry_policy(no_retry()),
             },
             FallbackLeg {
                 name: "secondary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&secondary.url, Some("key-s".into()), "model-s").with_retry_policy(no_retry()),
             },
         ]);
@@ -752,6 +765,7 @@ async fn fallback_client_fails_over_before_first_token_and_never_follows_redirec
         FallbackLeg {
             name: "dead".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&closed_url, None, "m0")
                 .with_retry_policy(no_retry())
                 .with_first_token_timeout(Duration::from_millis(60)),
@@ -759,6 +773,7 @@ async fn fallback_client_fails_over_before_first_token_and_never_follows_redirec
         FallbackLeg {
             name: "stalled".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&stalled.url, None, "m1")
                 .with_retry_policy(no_retry())
                 .with_first_token_timeout(Duration::from_millis(60)),
@@ -766,6 +781,7 @@ async fn fallback_client_fails_over_before_first_token_and_never_follows_redirec
         FallbackLeg {
             name: "backup".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&backup.url, None, "m2")
                 .with_retry_policy(no_retry())
                 .with_first_token_timeout(Duration::from_secs(2)),
@@ -792,11 +808,13 @@ async fn fallback_client_never_fails_over_after_first_token_or_partial_tool_delt
             FallbackLeg {
                 name: "primary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&primary.url, None, "m0").with_retry_policy(no_retry()),
             },
             FallbackLeg {
                 name: "secondary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&secondary.url, None, "m1").with_retry_policy(no_retry()),
             },
         ]);
@@ -839,11 +857,13 @@ async fn fallback_client_never_fails_over_on_permanent_errors_or_cancellation() 
             FallbackLeg {
                 name: "primary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&primary.url, None, "m0").with_retry_policy(no_retry()),
             },
             FallbackLeg {
                 name: "secondary".into(),
                 context_tokens: 32768,
+                is_local: true,
                 client: OpenAiClient::new(&secondary.url, None, "m1").with_retry_policy(no_retry()),
             },
         ]);
@@ -852,7 +872,7 @@ async fn fallback_client_never_fails_over_on_permanent_errors_or_cancellation() 
         assert!(secondary.requests.lock().unwrap().is_empty(), "status {status} must not fail over");
     }
 
-    // Cancellation and retry_stop both stop without failing over.
+    // Cancellation and retry_stop both stop without failing over, including mid-first-token wait.
     let stop = CancellationToken::new();
     stop.cancel();
     let primary = serve(vec![Resp::json(503, r#"{"error":{"message":"down"}}"#)]).await;
@@ -861,6 +881,7 @@ async fn fallback_client_never_fails_over_on_permanent_errors_or_cancellation() 
         FallbackLeg {
             name: "primary".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&primary.url, None, "m0")
                 .with_retry_policy(no_retry())
                 .with_retry_stop(stop.clone()),
@@ -868,18 +889,69 @@ async fn fallback_client_never_fails_over_on_permanent_errors_or_cancellation() 
         FallbackLeg {
             name: "secondary".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&secondary.url, None, "m1")
                 .with_retry_policy(no_retry())
-                .with_retry_stop(stop),
+                .with_retry_stop(stop.clone()),
         },
-    ]);
+    ])
+    .with_retry_stop(stop);
     let (out, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
     assert!(out.is_err());
+    assert!(primary.requests.lock().unwrap().is_empty(), "pre-cancelled retry_stop must not send");
     assert!(secondary.requests.lock().unwrap().is_empty(), "retry_stop must prevent failover");
+
+    // In-flight retry_stop during a hanging pre-token stream aborts immediately without trying leg 1.
+    let stop_live = CancellationToken::new();
+    let stalled_primary = serve(vec![Resp {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: vec![],
+        steps: vec![Step::Send(": keep-alive\n\n".into()), Step::Hang],
+        drop_before_headers: false,
+    }])
+    .await;
+    let unused_secondary = serve(vec![Resp::sse(&[&text_chunk("never"), STOP, DONE])]).await;
+    let chain = std::sync::Arc::new(
+        FallbackClient::new(vec![
+            FallbackLeg {
+                name: "stalled".into(),
+                context_tokens: 32768,
+                is_local: true,
+                client: OpenAiClient::new(&stalled_primary.url, None, "m0")
+                    .with_retry_policy(no_retry())
+                    .with_first_token_timeout(Duration::from_secs(10))
+                    .with_retry_stop(stop_live.clone()),
+            },
+            FallbackLeg {
+                name: "backup".into(),
+                context_tokens: 32768,
+                is_local: true,
+                client: OpenAiClient::new(&unused_secondary.url, None, "m1")
+                    .with_retry_policy(no_retry())
+                    .with_retry_stop(stop_live.clone()),
+            },
+        ])
+        .with_retry_stop(stop_live.clone()),
+    );
+    let chain_task = chain.clone();
+    let task = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        chain_task.chat(request(), tx, CancellationToken::new()).await
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stalled_primary.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "stalled primary never received request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop_live.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    assert!(out.is_err());
+    assert!(unused_secondary.requests.lock().unwrap().is_empty(), "in-flight retry_stop must never fail over");
 }
 
 #[tokio::test]
-async fn fallback_client_skips_undersized_context_legs_and_maintains_cooldown_stickiness() {
+async fn fallback_client_skips_undersized_context_legs_and_maintains_per_session_stickiness() {
     // 1. Undersized fallback leg (context_tokens = 64) is skipped for a ~400-token prompt.
     let primary_down = serve(vec![Resp::json(503, r#"{"error":{"message":"down"}}"#)]).await;
     let tiny = serve(vec![Resp::sse(&[&text_chunk("tiny"), STOP, DONE])]).await;
@@ -888,75 +960,466 @@ async fn fallback_client_skips_undersized_context_legs_and_maintains_cooldown_st
         FallbackLeg {
             name: "primary".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&primary_down.url, None, "m0").with_retry_policy(no_retry()),
         },
         FallbackLeg {
             name: "tiny".into(),
             context_tokens: 64,
+            is_local: true,
             client: OpenAiClient::new(&tiny.url, None, "m1").with_retry_policy(no_retry()),
         },
         FallbackLeg {
             name: "large".into(),
             context_tokens: 16384,
+            is_local: true,
             client: OpenAiClient::new(&large.url, None, "m2").with_retry_policy(no_retry()),
         },
-    ]);
+    ])
+    .with_failure_threshold(1);
     let mut big_req = request();
     big_req.messages.push(Message::user("x".repeat(1600)));
     let (out, _) = run_model_client(&chain, big_req, CancellationToken::new()).await;
     assert_eq!(out.unwrap().message.content, "large");
     assert!(tiny.requests.lock().unwrap().is_empty(), "undersized fallback leg must be skipped");
 
-    // 2. Cooldown stickiness + mid-turn tool stickiness + post-cooldown primary recovery.
+    // 2. Cooldown stickiness + per-session isolation + post-cooldown primary recovery.
     let primary = serve(vec![
         Resp::json(503, r#"{"error":{"message":"brief outage"}}"#),
-        Resp::sse(&[&text_chunk("primary-recovered"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("primary-for-b"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("primary-recovered-a"), STOP, DONE]),
     ])
     .await;
     let secondary = serve(vec![
         Resp::sse(&[&text_chunk("sec-1"), STOP, DONE]),
         Resp::sse(&[&text_chunk("sec-2"), STOP, DONE]),
-        Resp::sse(&[&text_chunk("sec-3-tool-step"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("sec-3-tool-step-a"), STOP, DONE]),
     ])
     .await;
     let chain = FallbackClient::new(vec![
         FallbackLeg {
             name: "primary".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&primary.url, None, "m0").with_retry_policy(no_retry()),
         },
         FallbackLeg {
             name: "secondary".into(),
             context_tokens: 32768,
+            is_local: true,
             client: OpenAiClient::new(&secondary.url, None, "m1").with_retry_policy(no_retry()),
         },
     ])
+    .with_failure_threshold(1)
     .with_cooldown(Duration::from_millis(80));
 
-    // Turn 1 fails over to secondary and starts primary's 80ms cooldown.
-    let (out1, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
+    let req_for = |sess: &str| ChatRequest {
+        session_key: Some(sess.to_string()),
+        ..request()
+    };
+
+    // Session A Turn 1 fails over to secondary and starts primary's 80ms cooldown.
+    let (out1, _) = run_model_client(&chain, req_for("sess-a"), CancellationToken::new()).await;
     assert_eq!(out1.unwrap().message.content, "sec-1");
     assert_eq!(primary.requests.lock().unwrap().len(), 1);
+    assert_eq!(chain.active_fallback_leg().as_deref(), Some("secondary"));
 
     // Immediate next user call during cooldown goes straight to secondary without probing primary.
-    let (out2, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
+    let (out2, _) = run_model_client(&chain, req_for("sess-a"), CancellationToken::new()).await;
     assert_eq!(out2.unwrap().message.content, "sec-2");
     assert_eq!(primary.requests.lock().unwrap().len(), 1);
 
-    // Even after cooldown expires, an in-flight multi-step tool continuation (Role::Tool) stays sticky on secondary.
+    // Cooldown expires. Session B runs a fresh user turn (`!continuing_turn`), which probes and recovers primary.
+    // Session B's fresh turn MUST NOT clobber Session A's in-flight tool-step stickiness on secondary!
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut mid_turn = request();
-    mid_turn.messages.push(Message::assistant(
+    let (out_b, _) = run_model_client(&chain, req_for("sess-b"), CancellationToken::new()).await;
+    assert_eq!(out_b.unwrap().message.content, "primary-for-b");
+    assert_eq!(primary.requests.lock().unwrap().len(), 2);
+
+    // Session A's in-flight multi-step tool continuation (Role::Tool) STILL stays sticky on secondary!
+    let mut mid_turn_a = req_for("sess-a");
+    mid_turn_a.messages.push(Message::assistant(
         "",
         vec![ToolCall { id: "c1".into(), name: "shell".into(), arguments: "{\"command\":\"pwd\"}".into() }],
     ));
-    mid_turn.messages.push(Message::tool_result("c1", "/tmp"));
-    let (out3, _) = run_model_client(&chain, mid_turn, CancellationToken::new()).await;
-    assert_eq!(out3.unwrap().message.content, "sec-3-tool-step");
-    assert_eq!(primary.requests.lock().unwrap().len(), 1);
+    mid_turn_a.messages.push(Message::tool_result("c1", "/tmp"));
+    let (out3, _) = run_model_client(&chain, mid_turn_a, CancellationToken::new()).await;
+    assert_eq!(out3.unwrap().message.content, "sec-3-tool-step-a");
+    assert_eq!(primary.requests.lock().unwrap().len(), 2, "Session A tool step must remain sticky on secondary");
 
-    // Next fresh user turn after cooldown probes primary again and recovers.
-    let (out4, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
-    assert_eq!(out4.unwrap().message.content, "primary-recovered");
-    assert_eq!(primary.requests.lock().unwrap().len(), 2);
+    // Next fresh user turn on Session A returns to primary.
+    let (out4, _) = run_model_client(&chain, req_for("sess-a"), CancellationToken::new()).await;
+    assert_eq!(out4.unwrap().message.content, "primary-recovered-a");
+    assert_eq!(primary.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn circuit_breaker_requires_three_consecutive_failures_resets_on_success_and_fast_fails_total_outage() {
+    // (a) 3-consecutive-failures threshold + reset on success.
+    let primary = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"blip 1"}}"#),
+        Resp::json(503, r#"{"error":{"message":"blip 2"}}"#),
+        Resp::sse(&[&text_chunk("primary-ok"), STOP, DONE]), // resets counter from 2 -> 0
+        Resp::json(503, r#"{"error":{"message":"fail 1"}}"#),
+        Resp::json(503, r#"{"error":{"message":"fail 2"}}"#),
+        Resp::json(503, r#"{"error":{"message":"fail 3 -> trip"}}"#),
+        Resp::sse(&[&text_chunk("must-not-hit-while-cooling"), STOP, DONE]),
+    ])
+    .await;
+    let secondary = serve(vec![
+        Resp::sse(&[&text_chunk("fb-1"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-2"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-3"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-4"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-5"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-while-primary-cools"), STOP, DONE]),
+    ])
+    .await;
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "primary".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&primary.url, None, "m0").with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "secondary".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&secondary.url, None, "m1").with_retry_policy(no_retry()),
+        },
+    ])
+    .with_cooldown(Duration::from_secs(30));
+
+    // Two blips do NOT open cooldown; call 3 tries primary and succeeds, resetting the counter.
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "fb-1");
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "fb-2");
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "primary-ok");
+    assert_eq!(primary.requests.lock().unwrap().len(), 3);
+
+    // After reset, two more failures still do not trip; the third consecutive failure trips cooldown.
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "fb-3");
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "fb-4");
+    assert_eq!(primary.requests.lock().unwrap().len(), 5);
+    assert_eq!(run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content, "fb-5");
+    assert_eq!(primary.requests.lock().unwrap().len(), 6);
+
+    // Next call sees primary actively cooling and skips straight to secondary.
+    assert_eq!(
+        run_model_client(&chain, request(), CancellationToken::new()).await.0.unwrap().message.content,
+        "fb-while-primary-cools"
+    );
+    assert_eq!(primary.requests.lock().unwrap().len(), 6, "cooling primary must not be called");
+
+    // (b) Total-outage fast-fail: when ALL legs are actively cooling, make 0 network calls.
+    let dead_a = serve(vec![Resp::json(503, r#"{"error":{"message":"down a"}}"#)]).await;
+    let dead_b = serve(vec![Resp::json(503, r#"{"error":{"message":"down b"}}"#)]).await;
+    let outage_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "a".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&dead_a.url, None, "ma").with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "b".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&dead_b.url, None, "mb").with_retry_policy(no_retry()),
+        },
+    ])
+    .with_failure_threshold(1)
+    .with_cooldown(Duration::from_secs(20));
+
+    // Trip both legs in call 1.
+    let (first_err, _) = run_model_client(&outage_chain, request(), CancellationToken::new()).await;
+    assert!(first_err.is_err());
+    assert_eq!(dead_a.requests.lock().unwrap().len(), 1);
+    assert_eq!(dead_b.requests.lock().unwrap().len(), 1);
+
+    // Subsequent calls during total outage immediately fail with 0 network calls.
+    let (outage_err, _) = run_model_client(&outage_chain, request(), CancellationToken::new()).await;
+    let msg = format!("{:#}", outage_err.unwrap_err());
+    assert!(
+        msg.contains("all model endpoints in the fallback chain are cooling down after repeated failures (retry in"),
+        "{msg}"
+    );
+    assert_eq!(dead_a.requests.lock().unwrap().len(), 1, "total outage must make 0 calls to dead_a");
+    assert_eq!(dead_b.requests.lock().unwrap().len(), 1, "total outage must make 0 calls to dead_b");
+}
+
+#[tokio::test]
+async fn half_open_probe_allows_single_concurrent_probe_and_context_skip_rescues_large_prompt() {
+    // (c) Single half-open probe under concurrency + probe failure immediately re-arming cooldown + cancelled probe release.
+    let primary = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"trip 1"}}"#),
+        Resp::json(503, r#"{"error":{"message":"trip 2"}}"#),
+        Resp::json(503, r#"{"error":{"message":"trip 3 -> open"}}"#),
+        Resp::json(503, r#"{"error":{"message":"failed half-open probe -> immediate re-open"}}"#),
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![Step::Send(": keep-alive\n\n".into()), Step::Hang],
+            drop_before_headers: false,
+        },
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![
+                Step::Sleep(120),
+                Step::Send(text_chunk("probe-winner")),
+                Step::Send(STOP.into()),
+                Step::Send(DONE.into()),
+            ],
+            drop_before_headers: false,
+        },
+    ])
+    .await;
+    let secondary = serve(vec![
+        Resp::sse(&[&text_chunk("fb-1"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-2"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-3"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-after-failed-probe"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("fb-while-rearmed"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("concurrent-fb"), STOP, DONE]),
+    ])
+    .await;
+    let chain = std::sync::Arc::new(
+        FallbackClient::new(vec![
+            FallbackLeg {
+                name: "primary".into(),
+                context_tokens: 32768,
+                is_local: true,
+                client: OpenAiClient::new(&primary.url, None, "m0").with_retry_policy(no_retry()),
+            },
+            FallbackLeg {
+                name: "secondary".into(),
+                context_tokens: 32768,
+                is_local: true,
+                client: OpenAiClient::new(&secondary.url, None, "m1").with_retry_policy(no_retry()),
+            },
+        ])
+        .with_failure_threshold(3)
+        .with_cooldown(Duration::from_millis(80)),
+    );
+
+    // 3 failures open primary's 80ms cooldown.
+    for _ in 0..3 {
+        assert!(run_model_client(chain.as_ref(), request(), CancellationToken::new()).await.0.is_ok());
+    }
+    assert_eq!(primary.requests.lock().unwrap().len(), 3);
+
+    // Wait for cooldown to expire; a single failed half-open probe immediately re-arms cooldown!
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        run_model_client(chain.as_ref(), request(), CancellationToken::new()).await.0.unwrap().message.content,
+        "fb-after-failed-probe"
+    );
+    assert_eq!(primary.requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        run_model_client(chain.as_ref(), request(), CancellationToken::new()).await.0.unwrap().message.content,
+        "fb-while-rearmed"
+    );
+    assert_eq!(primary.requests.lock().unwrap().len(), 4, "failed half-open probe must immediately re-arm cooldown");
+
+    // Wait for cooldown to expire again; cancel an in-flight probe and verify it clears probe_in_flight without extending cooldown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancel_probe = CancellationToken::new();
+    let c_cancel = chain.clone();
+    let cancel_tok = cancel_probe.clone();
+    let probe_task = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        c_cancel.chat(request(), tx, cancel_tok).await
+    });
+    while primary.requests.lock().unwrap().len() < 5 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cancel_probe.cancel();
+    assert!(probe_task.await.unwrap().is_err());
+
+    // Immediately launch two concurrent calls without waiting another 80ms:
+    // because user cancellation did NOT extend cooldown, ONE call probes primary while the concurrent call uses secondary.
+    let c1 = chain.clone();
+    let c2 = chain.clone();
+    let t1 = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        c1.chat(request(), tx, CancellationToken::new()).await.unwrap().message.content
+    });
+    while primary.requests.lock().unwrap().len() < 6 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let t2 = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        c2.chat(request(), tx, CancellationToken::new()).await.unwrap().message.content
+    });
+    let (ans1, ans2) = tokio::join!(t1, t2);
+    let mut answers = vec![ans1.unwrap(), ans2.unwrap()];
+    answers.sort();
+    assert_eq!(answers, vec!["concurrent-fb".to_string(), "probe-winner".to_string()]);
+    assert_eq!(primary.requests.lock().unwrap().len(), 6, "only one half-open probe request may hit primary");
+
+    // (d) Small-fallback context rescue: cooling 64k primary + healthy 256-token fallback rescues a ~500-token prompt
+    // with a single-shot attempt (0 internal retries even when OpenAiClient has fast_retry()).
+    let small_backup = serve(vec![Resp::sse(&[&text_chunk("small-ok"), STOP, DONE])]).await;
+    // First call uses 401 so big_primary fails without internal retries (401 is non-retryable) and opens 30s cooldown!
+    let big_primary = serve(vec![
+        Resp::json(401, r#"{"error":{"message":"expired token"}}"#),
+        Resp::json(503, r#"{"error":{"message":"single-shot rescue fails without fast_retry"}}"#),
+        Resp::sse(&[&text_chunk("rescued-by-big-primary"), STOP, DONE]),
+    ])
+    .await;
+    let rescue_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "big-primary".into(),
+            context_tokens: 65536,
+            is_local: true,
+            client: OpenAiClient::new(&big_primary.url, None, "m-big").with_retry_policy(fast_retry()),
+        },
+        FallbackLeg {
+            name: "small-backup".into(),
+            context_tokens: 256,
+            is_local: false,
+            client: OpenAiClient::new(&small_backup.url, None, "m-small").with_retry_policy(no_retry()),
+        },
+    ])
+    .with_cooldown(Duration::from_secs(30));
+
+    // Small prompt (< 256 tokens) fails over to small-backup and puts big-primary into 30s cooldown.
+    let (s_out, _) = run_model_client(&rescue_chain, request(), CancellationToken::new()).await;
+    assert_eq!(s_out.unwrap().message.content, "small-ok");
+    assert_eq!(big_primary.requests.lock().unwrap().len(), 1);
+    assert_eq!(small_backup.requests.lock().unwrap().len(), 1);
+
+    // Large prompt (~500 tokens > 256) skips healthy small-backup and runs ONE single-shot rescue on cooling big-primary:
+    // the 503 response does NOT trigger fast_retry's 3 internal retries!
+    let mut large_prompt = request();
+    large_prompt.messages.push(Message::user("y".repeat(1800)));
+    let (failed_rescue, _) = run_model_client(&rescue_chain, large_prompt.clone(), CancellationToken::new()).await;
+    assert!(failed_rescue.is_err());
+    assert_eq!(big_primary.requests.lock().unwrap().len(), 2, "rescue attempt must be single-shot with 0 internal retries");
+
+    // Next large prompt rescues cleanly once big-primary answers.
+    let (rescued, _) = run_model_client(&rescue_chain, large_prompt, CancellationToken::new()).await;
+    assert_eq!(rescued.unwrap().message.content, "rescued-by-big-primary");
+    assert_eq!(small_backup.requests.lock().unwrap().len(), 1, "undersized backup must still be skipped");
+    assert_eq!(big_primary.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn prime_only_calls_primary_without_timeout_failover_or_breaker_penalties() {
+    // 1. Slow local prefill exceeding `first_token_timeout` succeeds on `prime_only` and never hits leg 1.
+    let slow_local = serve(vec![Resp {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: vec![],
+        steps: vec![
+            Step::Sleep(110),
+            Step::Send(text_chunk("p")),
+            Step::Send(STOP.into()),
+            Step::Send(DONE.into()),
+        ],
+        drop_before_headers: false,
+    }])
+    .await;
+    let cloud_fb = serve(vec![Resp::sse(&[&text_chunk("cloud-leak"), STOP, DONE])]).await;
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&slow_local.url, None, "local-m")
+                .with_retry_policy(no_retry())
+                .with_first_token_timeout(Duration::from_millis(40)),
+        },
+        FallbackLeg {
+            name: "cloud".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&cloud_fb.url, Some("sk-cloud".into()), "cloud-m")
+                .with_retry_policy(no_retry()),
+        },
+    ])
+    .with_failure_threshold(1);
+
+    let mut prime_req = request();
+    prime_req.prime_only = true;
+    let (out, _) = run_model_client(&chain, prime_req.clone(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "p");
+    assert!(cloud_fb.requests.lock().unwrap().is_empty(), "prime_only must never touch cloud fallback");
+
+    // 2. Failing `prime_only` neither fails over to leg 1 nor trips leg 0's circuit breaker (even with threshold = 1).
+    let flaky_local = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"warming"}}"#),
+        Resp::sse(&[&text_chunk("real-turn-on-local"), STOP, DONE]),
+    ])
+    .await;
+    let chain2 = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&flaky_local.url, None, "local-m").with_retry_policy(fast_retry()),
+        },
+        FallbackLeg {
+            name: "cloud".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&cloud_fb.url, Some("sk-cloud".into()), "cloud-m").with_retry_policy(no_retry()),
+        },
+    ])
+    .with_failure_threshold(1)
+    .with_cooldown(Duration::from_secs(60));
+
+    let (prime_err, _) = run_model_client(&chain2, prime_req, CancellationToken::new()).await;
+    assert!(prime_err.is_err());
+    assert_eq!(flaky_local.requests.lock().unwrap().len(), 1, "prime_only must not retry");
+    assert!(cloud_fb.requests.lock().unwrap().is_empty(), "failing prime_only must never fail over to cloud");
+
+    // Next real user turn still hits leg 0 because prime_only did not open leg 0's breaker!
+    let (turn_out, _) = run_model_client(&chain2, request(), CancellationToken::new()).await;
+    assert_eq!(turn_out.unwrap().message.content, "real-turn-on-local");
+    assert!(cloud_fb.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cloud_fallback_strips_local_reasoning_effort_and_continues_past_fallback_400() {
+    let local_primary = serve(vec![Resp::json(503, r#"{"error":{"message":"local down"}}"#)]).await;
+    let strict_cloud_1 = serve(vec![Resp::json(422, r#"{"error":{"message":"tool schema unsupported on fb1"}}"#)]).await;
+    let cloud_2 = serve(vec![Resp::sse(&[&text_chunk("from-cloud-2"), STOP, DONE])]).await;
+
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "local".into(),
+            context_tokens: 32768,
+            is_local: true,
+            client: OpenAiClient::new(&local_primary.url, None, "local-m").with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "cloud-1".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&strict_cloud_1.url, Some("k1".into()), "c1-m").with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "cloud-2".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&cloud_2.url, Some("k2".into()), "c2-m").with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let mut req = request();
+    req.reasoning_effort = Some("minimal".into());
+    let (out, _) = run_model_client(&chain, req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "from-cloud-2");
+
+    // Local leg received reasoning_effort="minimal"; non-local fallback legs had reasoning_effort stripped!
+    let local_json: serde_json::Value = serde_json::from_str(&local_primary.requests.lock().unwrap()[0]).unwrap();
+    let fb1_json: serde_json::Value = serde_json::from_str(&strict_cloud_1.requests.lock().unwrap()[0]).unwrap();
+    let fb2_json: serde_json::Value = serde_json::from_str(&cloud_2.requests.lock().unwrap()[0]).unwrap();
+    assert_eq!(local_json["reasoning_effort"], "minimal");
+    assert!(fb1_json.get("reasoning_effort").is_none(), "cloud fallback 1 must omit reasoning_effort: {fb1_json}");
+    assert!(fb2_json.get("reasoning_effort").is_none(), "cloud fallback 2 must omit reasoning_effort: {fb2_json}");
 }

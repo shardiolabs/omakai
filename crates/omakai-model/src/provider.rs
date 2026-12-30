@@ -95,6 +95,7 @@ pub struct FallbackTarget {
     pub key: KeySource,
     pub model: String,
     pub context_tokens: u32,
+    pub is_local: bool,
 }
 
 /// How to reach a model that is serving.
@@ -109,7 +110,9 @@ pub struct Serving {
     /// `local` or `cloud`.
     pub location: String,
     pub fallbacks: Vec<FallbackTarget>,
+    pub skipped_fallbacks: Vec<String>,
     pub first_token_timeout_secs: Option<u64>,
+    pub breaker_failures: Option<u32>,
 }
 
 /// A model that holds memory now.

@@ -325,10 +325,46 @@ impl Manager {
     }
 
     fn build_client(serving: &Serving, retry_stop: CancellationToken) -> Result<Arc<dyn ModelClient>> {
-        if serving.fallbacks.is_empty() {
+        if serving.fallbacks.is_empty() && serving.skipped_fallbacks.is_empty() {
             return Ok(Arc::new(
                 OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model).with_retry_stop(retry_stop),
             ));
+        }
+        let mut skipped = serving.skipped_fallbacks.clone();
+        let mut usable_fallbacks = Vec::with_capacity(serving.fallbacks.len());
+        for fb in &serving.fallbacks {
+            match fb.key.read_strict() {
+                Ok(api_key) => usable_fallbacks.push((fb, api_key)),
+                Err(err) => {
+                    tracing::warn!(
+                        primary = %serving.name,
+                        fallback = %fb.name,
+                        error = %format!("{err:#}"),
+                        "skipping fallback endpoint `{}` because its API key is unavailable",
+                        fb.name
+                    );
+                    skipped.push(format!("{} ({err:#})", fb.name));
+                }
+            }
+        }
+        let primary_key = if serving.location == "local" {
+            serving.key.read()?
+        } else {
+            serving.key.read_strict()?
+        };
+        if usable_fallbacks.is_empty() {
+            let primary = FallbackLeg {
+                name: serving.name.clone(),
+                context_tokens: serving.context_tokens,
+                is_local: serving.location == "local",
+                client: OpenAiClient::new(&serving.base_url, primary_key, &serving.model)
+                    .with_retry_stop(retry_stop.clone()),
+            };
+            let chain = FallbackClient::new(vec![primary])
+                .with_cooldown(Duration::ZERO)
+                .with_retry_stop(retry_stop)
+                .with_skipped_fallbacks(skipped);
+            return Ok(Arc::new(chain));
         }
         let ttft_timeout = Duration::from_secs(serving.first_token_timeout_secs.unwrap_or(45).max(1));
         let fast_retry = RetryPolicy {
@@ -337,19 +373,20 @@ impl Manager {
             max_backoff: Duration::from_secs(1),
             total_budget: Duration::from_secs(3),
         };
-        let mut legs = Vec::with_capacity(1 + serving.fallbacks.len());
+        let mut legs = Vec::with_capacity(1 + usable_fallbacks.len());
         legs.push(FallbackLeg {
             name: serving.name.clone(),
             context_tokens: serving.context_tokens,
-            client: OpenAiClient::new(&serving.base_url, serving.key.read_strict()?, &serving.model)
+            is_local: serving.location == "local",
+            client: OpenAiClient::new(&serving.base_url, primary_key, &serving.model)
                 .with_retry_policy(fast_retry)
                 .with_first_token_timeout(ttft_timeout)
                 .with_retry_stop(retry_stop.clone()),
         });
-        let total_fallbacks = serving.fallbacks.len();
-        for (idx, fb) in serving.fallbacks.iter().enumerate() {
+        let total_fallbacks = usable_fallbacks.len();
+        for (idx, (fb, api_key)) in usable_fallbacks.into_iter().enumerate() {
             let is_last = idx + 1 == total_fallbacks;
-            let mut client = OpenAiClient::new(&fb.base_url, fb.key.read_strict()?, &fb.model)
+            let mut client = OpenAiClient::new(&fb.base_url, api_key, &fb.model)
                 .with_first_token_timeout(ttft_timeout)
                 .with_retry_stop(retry_stop.clone());
             if !is_last {
@@ -358,10 +395,17 @@ impl Manager {
             legs.push(FallbackLeg {
                 name: fb.name.clone(),
                 context_tokens: fb.context_tokens,
+                is_local: fb.is_local,
                 client,
             });
         }
-        Ok(Arc::new(FallbackClient::new(legs)))
+        let mut chain = FallbackClient::new(legs)
+            .with_retry_stop(retry_stop)
+            .with_skipped_fallbacks(skipped);
+        if let Some(n) = serving.breaker_failures {
+            chain = chain.with_failure_threshold(n);
+        }
+        Ok(Arc::new(chain))
     }
 
     /// One chat call with a single tool; the model must call it.
@@ -380,6 +424,8 @@ impl Manager {
             max_tokens: Some(512),
             temperature: Some(0.0),
             reasoning_effort: None,
+            session_key: None,
+            prime_only: false,
         };
         let (events, receiver) = mpsc::channel(1);
         drop(receiver); // nobody watches the check; sends fail at once and are ignored
@@ -445,11 +491,15 @@ impl ModelManager for Manager {
                 waits_for[index] = provider.needs_setup().await;
             }
         }
+        let notice = self.health_notice();
         let mut rows: Vec<RecipeInfo> = catalog
             .rows
             .into_iter()
-            .map(|(choice, info)| {
+            .map(|(choice, mut info)| {
                 let is_active = active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name);
+                if is_active && let Some(ref note) = notice {
+                    info.description = format!("{} — {note}", info.description);
+                }
                 // A model that is serving waits for nothing, whatever a slow answer suggested.
                 let needs_setup = waits_for[choice.provider]
                     .clone()
@@ -599,5 +649,9 @@ impl ModelManager for Manager {
             self.set_active(None);
         }
         Ok(())
+    }
+
+    fn health_notice(&self) -> Option<String> {
+        self.state().client.as_ref().and_then(|c| c.health_notice())
     }
 }

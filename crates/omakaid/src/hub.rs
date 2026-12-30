@@ -693,7 +693,7 @@ impl Hub {
             approval_mode: self.approval_mode(),
             keep: inner.keep,
             asleep: if model_running { None } else { inner.asleep.clone() },
-            model_problem: inner.model_problem.clone(),
+            model_problem: inner.model_problem.clone().or_else(|| models.health_notice()),
             artifacts_url: inner.artifacts_url.clone(),
             fixed_prompt_tokens: None,
             computer_enabled: self.computer_enabled,

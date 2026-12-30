@@ -38,6 +38,7 @@ context_tokens = 32768
 # fallbacks = ["backup"]       # ordered sibling endpoint names (up to 3); newer keys below require current omakaid because config rejects unknown fields
 # allow_cross_origin_fallback = false  # set true when a fallback uses a different host/origin than base_url
 # first_token_timeout_secs = 45        # pre-first-token deadline in seconds (active only when fallbacks is non-empty)
+# breaker_failures = 3                 # consecutive pre-token failures before cooling down a leg for 60s
 
 [keystone]
 binary = "keystone"            # a path, or a name looked for on PATH and in ~/.local/bin

@@ -726,6 +726,8 @@ impl Agent {
                 max_tokens: Some(self.deps.config.agent.max_output_tokens),
                 temperature: None,
                 reasoning_effort: reasoning_effort.clone(),
+                session_key: Some(session.id.clone()),
+                prime_only: false,
             };
 
             // Serialize model calls across sessions and primes (single-slot local server),
@@ -1046,6 +1048,8 @@ impl Agent {
             max_tokens: Some(1),
             temperature: None,
             reasoning_effort: self.reasoning_effort(&active),
+            session_key: session.map(str::to_string),
+            prime_only: true,
         };
         let client = self.deps.models.client().await?;
         let _one_at_a_time = self.model_slot.lock().await;

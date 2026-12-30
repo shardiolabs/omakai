@@ -489,6 +489,9 @@ async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable(
     let reqs = h.model.requests();
     assert_eq!(reqs.len(), 6);
     let (primed, turns): (Vec<_>, Vec<_>) = reqs.iter().enumerate().partition(|(n, _)| *n == 3);
+    assert!(primed[0].1.prime_only);
+    assert_eq!(primed[0].1.session_key.as_deref(), Some(t.session.as_str()));
+    assert!(turns.iter().all(|(_, r)| !r.prime_only && r.session_key.as_deref() == Some(t.session.as_str())));
     let wires: Vec<String> = turns.iter().map(|(_, r)| wire(r)).collect();
     for (n, pair) in wires.windows(2).enumerate() {
         assert!(pair[1].as_bytes().starts_with(pair[0].as_bytes()), "request {} does not start with request {n}", n + 1);

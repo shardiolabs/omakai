@@ -163,6 +163,9 @@ pub struct EndpointEntry {
     /// Pre-first-token deadline in seconds, used only when `fallbacks` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_timeout_secs: Option<u64>,
+    /// Consecutive pre-first-token failures on a leg before opening its cooldown breaker (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_failures: Option<u32>,
 }
 
 impl Default for EndpointEntry {
@@ -177,6 +180,7 @@ impl Default for EndpointEntry {
             fallbacks: Vec::new(),
             allow_cross_origin_fallback: false,
             first_token_timeout_secs: None,
+            breaker_failures: None,
         }
     }
 }

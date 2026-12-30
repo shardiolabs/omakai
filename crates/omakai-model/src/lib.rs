@@ -19,7 +19,10 @@ pub mod provider;
 pub mod recipe;
 pub mod tts;
 
-pub use client::{DEFAULT_FALLBACK_COOLDOWN, FallbackClient, FallbackLeg, OpenAiClient, RetryPolicy, nearest_effort};
+pub use client::{
+    DEFAULT_FAILURE_THRESHOLD, DEFAULT_FALLBACK_COOLDOWN, FallbackClient, FallbackLeg, OpenAiClient, RetryPolicy,
+    nearest_effort,
+};
 pub use decision::KeystoneDecisionJudge;
 pub use browse::add_recipes;
 pub use manager::{built_in_default, manager, manager_with, preferred_recipe, recommended};

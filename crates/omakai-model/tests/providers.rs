@@ -518,7 +518,10 @@ async fn the_old_single_endpoint_config_still_gives_that_model() {
     assert!(list.iter().any(|r| r.name == FAST) && list.iter().any(|r| r.name == FOLD));
 
     let (tx, _rx) = mpsc::channel(8);
-    let req = omakai_core::ChatRequest { messages: vec![omakai_core::Message::user("x")], tools: vec![], max_tokens: None, temperature: None, reasoning_effort: None };
+    let req = omakai_core::ChatRequest {
+        messages: vec![omakai_core::Message::user("x")],
+        ..Default::default()
+    };
     let out = m.client().await.unwrap().chat(req, tx, omakai_core::CancellationToken::new()).await.unwrap();
     assert_eq!(out.message.tool_calls[0].name, "ping");
     // The last request: the first was the manager asking whether the server is there.
@@ -632,10 +635,8 @@ async fn endpoint_fallbacks_enforce_cross_origin_consent_strict_keys_and_keep_ac
     let (tx, _rx) = mpsc::channel(8);
     let req = omakai_core::ChatRequest {
         messages: vec![omakai_core::Message::user("hello")],
-        tools: vec![],
         max_tokens: Some(64),
-        temperature: None,
-        reasoning_effort: None,
+        ..Default::default()
     };
     let out = again.client().await.unwrap().chat(req, tx, omakai_core::CancellationToken::new()).await.unwrap();
     assert_eq!(out.message.tool_calls[0].name, "ping");
@@ -643,4 +644,60 @@ async fn endpoint_fallbacks_enforce_cross_origin_consent_strict_keys_and_keep_ac
     let last_body: serde_json::Value = serde_json::from_str(backup.requests.lock().unwrap().last().unwrap()).unwrap();
     assert!(last_head.contains("authorization: bearer sk-backup"), "{last_head}");
     assert_eq!(last_body["model"], "backup-model");
+    let notice = again.health_notice().unwrap();
+    assert!(notice.contains("serving via fallback `backup`"), "{notice}");
+
+    // 4. A healthy primary still starts and serves when a configured fallback key or fallback endpoint is missing!
+    let healthy_primary_srv = serve(vec![calls_the_tool(), calls_the_tool()]).await;
+    let unused_fb_srv = serve(vec![calls_the_tool()]).await;
+    let mut w_graceful = world(DEAD, DEAD);
+    w_graceful.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    let mut hp = w_graceful.endpoint("healthy-primary", &healthy_primary_srv.url);
+    hp.fallbacks = vec!["unconfigured-fb".into(), "nonexistent-fb".into()];
+    hp.allow_cross_origin_fallback = true;
+    let mut unconf_fb = w_graceful.endpoint("unconfigured-fb", &unused_fb_srv.url);
+    unconf_fb.api_key_env = "OMAKAI_TEST_MISSING_FALLBACK_KEY_A2".into();
+    w_graceful.config.model.endpoints = vec![hp, unconf_fb];
+
+    let m_graceful = w_graceful.manager().await;
+    let active = switch(&m_graceful, "healthy-primary").await.0.unwrap();
+    assert_eq!(active.recipe, "healthy-primary");
+    let (tx, _rx) = mpsc::channel(8);
+    let out = m_graceful
+        .client()
+        .await
+        .unwrap()
+        .chat(
+            omakai_core::ChatRequest {
+                messages: vec![omakai_core::Message::user("hi")],
+                ..Default::default()
+            },
+            tx,
+            omakai_core::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.message.tool_calls[0].name, "ping");
+    assert!(
+        unused_fb_srv.requests.lock().unwrap().is_empty(),
+        "fallback with missing key must never receive an unauthenticated request"
+    );
+    let skipped_notice = m_graceful.health_notice().unwrap();
+    assert!(skipped_notice.contains("unconfigured-fb") && skipped_notice.contains("nonexistent-fb"), "{skipped_notice}");
+
+    // 5. Removing an endpoint listed in another endpoint's `fallbacks` is refused naming the dependent endpoint.
+    let w_dep = world(DEAD, DEAD);
+    let m_dep = w_dep.manager().await;
+    let fb_srv = tool_caller().await;
+    let pri_srv = tool_caller().await;
+    m_dep.add_endpoint(w_dep.endpoint("fb-target", &fb_srv.url)).await.unwrap();
+    let mut pri_entry = w_dep.endpoint("pri-dep", &pri_srv.url);
+    pri_entry.fallbacks = vec!["fb-target".into()];
+    pri_entry.allow_cross_origin_fallback = true;
+    m_dep.add_endpoint(pri_entry).await.unwrap();
+
+    let remove_err = format!("{:#}", m_dep.remove_endpoint("fb-target").await.unwrap_err());
+    assert!(remove_err.contains("pri-dep") && remove_err.contains("fallbacks"), "{remove_err}");
+    m_dep.remove_endpoint("pri-dep").await.unwrap();
+    m_dep.remove_endpoint("fb-target").await.unwrap();
 }

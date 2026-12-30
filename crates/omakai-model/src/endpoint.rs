@@ -182,18 +182,33 @@ impl Endpoints {
         if entry.first_token_timeout_secs == Some(0) {
             bail!("first_token_timeout_secs must be greater than 0 seconds.");
         }
+        if entry.breaker_failures == Some(0) {
+            bail!("breaker_failures must be at least 1.");
+        }
         let known = self.known();
         if known.iter().any(|k| k.entry.name == name) {
             bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
         }
         let candidate = Known { entry: entry.clone(), cloud: false };
-        let _ = resolve_fallbacks(&candidate, &known)?;
+        let _ = resolve_fallbacks(&candidate, &known, true)?;
         let mut added = self.added_strict()?;
         added.push(entry);
         self.write(added)
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
+        let known = self.known();
+        let dependents: Vec<&str> = known
+            .iter()
+            .filter(|k| k.entry.name != name && k.entry.fallbacks.iter().any(|fb| fb.trim() == name))
+            .map(|k| k.entry.name.as_str())
+            .collect();
+        if !dependents.is_empty() {
+            let list = dependents.join(", ");
+            bail!(
+                "Cannot remove endpoint `{name}` because it is listed in `fallbacks` on `{list}`. Update or remove `{list}` first."
+            );
+        }
         let mut added = self.added_strict()?;
         let mut removed_keys = Vec::new();
         let before = added.len();
@@ -208,7 +223,7 @@ impl Endpoints {
             }
         });
         if added.len() == before {
-            if self.known().iter().any(|k| k.entry.name == name) {
+            if known.iter().any(|k| k.entry.name == name) {
                 bail!("The endpoint {name} is defined in config.toml, not added from the command line. Remove it there.");
             }
             bail!("There is no endpoint named `{name}`. `omakai model list` shows them.");
@@ -265,7 +280,7 @@ fn key_source(e: &EndpointEntry) -> KeySource {
     }
 }
 
-fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarget>> {
+fn resolve_fallbacks(primary: &Known, all: &[Known], strict_missing: bool) -> Result<(Vec<FallbackTarget>, Vec<String>)> {
     let entry = &primary.entry;
     if entry.first_token_timeout_secs == Some(0) {
         bail!(
@@ -273,8 +288,14 @@ fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarge
             entry.name
         );
     }
+    if entry.breaker_failures == Some(0) {
+        bail!(
+            "Endpoint `{}` sets `breaker_failures = 0`; use a value of at least 1.",
+            entry.name
+        );
+    }
     if entry.fallbacks.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let primary_origin = canonical_origin(&entry.base_url).ok_or_else(|| {
         anyhow!("Endpoint `{}` has an invalid base_url `{}`.", entry.name, entry.base_url)
@@ -282,6 +303,8 @@ fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarge
     let mut seen = std::collections::BTreeSet::new();
     seen.insert(entry.name.clone());
     let mut targets = Vec::new();
+    let mut skipped = Vec::new();
+    let mut total_unique = 0usize;
     for raw_name in &entry.fallbacks {
         let fb_name = raw_name.trim();
         if fb_name.is_empty() {
@@ -295,19 +318,39 @@ fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarge
             );
             continue;
         }
-        if targets.len() >= MAX_FALLBACKS {
+        total_unique += 1;
+        if total_unique > MAX_FALLBACKS {
             bail!(
                 "Endpoint `{}` configures more than {MAX_FALLBACKS} fallbacks.",
                 entry.name
             );
         }
-        let fb = all
-            .iter()
-            .find(|k| k.entry.name == fb_name)
-            .ok_or_else(|| anyhow!("Endpoint `{}` names unknown fallback endpoint `{fb_name}`.", entry.name))?;
-        let fb_origin = canonical_origin(&fb.entry.base_url).ok_or_else(|| {
-            anyhow!("Fallback endpoint `{fb_name}` has an invalid base_url `{}`.", fb.entry.base_url)
-        })?;
+        let Some(fb) = all.iter().find(|k| k.entry.name == fb_name) else {
+            if strict_missing {
+                bail!("Endpoint `{}` names unknown fallback endpoint `{fb_name}`.", entry.name);
+            }
+            tracing::warn!(
+                endpoint = %entry.name,
+                fallback = %fb_name,
+                "skipping missing fallback endpoint configured on `{}`",
+                entry.name
+            );
+            skipped.push(format!("{fb_name} (endpoint not found)"));
+            continue;
+        };
+        let Some(fb_origin) = canonical_origin(&fb.entry.base_url) else {
+            if strict_missing {
+                bail!("Fallback endpoint `{fb_name}` has an invalid base_url `{}`.", fb.entry.base_url);
+            }
+            tracing::warn!(
+                endpoint = %entry.name,
+                fallback = %fb_name,
+                base_url = %fb.entry.base_url,
+                "skipping fallback endpoint with invalid base_url"
+            );
+            skipped.push(format!("{fb_name} (invalid base_url `{}`)", fb.entry.base_url));
+            continue;
+        };
         if fb_origin != primary_origin && !entry.allow_cross_origin_fallback {
             bail!(
                 "Endpoint `{}` configures cross-origin fallback `{fb_name}` ({}), which sends conversation history to another host. Set `allow_cross_origin_fallback = true` on `{}` to allow this.",
@@ -316,18 +359,20 @@ fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarge
                 entry.name
             );
         }
+        let fb_is_local = !fb.cloud && location(&fb.entry.base_url) == "local";
         targets.push(FallbackTarget {
             name: fb.entry.name.clone(),
             base_url: fb.entry.base_url.clone(),
             key: key_source(&fb.entry),
             model: fb.entry.model.clone(),
             context_tokens: fb.entry.context_tokens,
+            is_local: fb_is_local,
         });
     }
-    Ok(targets)
+    Ok((targets, skipped))
 }
 
-fn reach(known: &Known, fallbacks: Vec<FallbackTarget>) -> Serving {
+fn reach(known: &Known, fallbacks: Vec<FallbackTarget>, skipped_fallbacks: Vec<String>) -> Serving {
     let e = &known.entry;
     let key = key_source(e);
     let location = if known.cloud { "cloud" } else { location(&e.base_url) };
@@ -344,7 +389,9 @@ fn reach(known: &Known, fallbacks: Vec<FallbackTarget>) -> Serving {
         context_tokens: e.context_tokens,
         location: location.into(),
         fallbacks,
+        skipped_fallbacks,
         first_token_timeout_secs,
+        breaker_failures: e.breaker_failures,
     }
 }
 
@@ -373,7 +420,7 @@ impl Provider for Endpoints {
             .map(|k| {
                 let loc = if k.cloud { "cloud" } else { location(&k.entry.base_url) };
                 let what = if loc == "cloud" { "Model off this machine" } else { "OpenAI-compatible server" };
-                let needs_setup = resolve_fallbacks(k, &all).err().map(|e| format!("{e:#}"));
+                let needs_setup = resolve_fallbacks(k, &all, false).err().map(|e| format!("{e:#}"));
                 RecipeInfo {
                     name: k.entry.name.clone(),
                     description: format!("{what} at {} ({})", k.entry.base_url, k.entry.model),
@@ -400,13 +447,13 @@ impl Provider for Endpoints {
             .iter()
             .find(|k| k.entry.name == name)
             .ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))?;
-        let fallbacks = resolve_fallbacks(known, &all)?;
-        Ok(reach(known, fallbacks))
+        let (fallbacks, skipped_fallbacks) = resolve_fallbacks(known, &all, false)?;
+        Ok(reach(known, fallbacks, skipped_fallbacks))
     }
 
     /// Any answer at all counts, also a refusal for want of a key: the server is there.
-    /// When fallbacks are configured and valid, an answering fallback keeps the endpoint
-    /// usable while the primary is unreachable.
+    /// When fallbacks are configured, valid, and have readable credentials, an answering
+    /// fallback keeps the endpoint usable while the primary is unreachable.
     async fn answers(&self, name: &str) -> bool {
         let all = self.known();
         let Some(known) = all.iter().find(|k| k.entry.name == name) else { return false };
@@ -420,11 +467,11 @@ impl Provider for Endpoints {
         if url_answers(&client, &known.entry.base_url).await {
             return true;
         }
-        let Ok(fallbacks) = resolve_fallbacks(known, &all) else {
+        let Ok((fallbacks, _)) = resolve_fallbacks(known, &all, false) else {
             return false;
         };
         for fb in &fallbacks {
-            if url_answers(&client, &fb.base_url).await {
+            if fb.key.read_strict().is_ok() && url_answers(&client, &fb.base_url).await {
                 return true;
             }
         }

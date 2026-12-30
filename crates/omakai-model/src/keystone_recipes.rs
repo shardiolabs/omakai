@@ -47,7 +47,9 @@ impl KeystoneRecipes {
             context_tokens,
             location: "local".into(),
             fallbacks: Vec::new(),
+            skipped_fallbacks: Vec::new(),
             first_token_timeout_secs: None,
+            breaker_failures: None,
         }
     }
 
