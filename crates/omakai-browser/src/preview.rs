@@ -29,6 +29,9 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
     if cdp.uses_external_browser() {
         return None;
     }
+    if cdp.flush_pending_owner_reset(cancel).await.is_err() || cdp.has_pending_owner_reset() {
+        return None;
+    }
     // Never launches: no browser means the agent is not on a page. And only looks: the
     // agent's refs and its choice of tab are not this picture's to change.
     let page = cdp.peek_active_page(cancel).await.ok()?;

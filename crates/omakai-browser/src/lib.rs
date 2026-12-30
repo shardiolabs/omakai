@@ -11,13 +11,34 @@ mod tailscale;
 mod tools;
 mod ws;
 
-pub use cdp::{find_browser_binary, parse_blocked_origin, validate_navigation_url};
+pub use cdp::{BrowserToolLease, BrowserTurnGuard, find_browser_binary, parse_blocked_origin, validate_navigation_url};
 pub use live::{
     ApprovalProvider, ArtifactFile, ArtifactProvider, DesktopApproval, DesktopProvider,
     DesktopVoiceReply, EnsureViewerOutcome, LiveApproval, ModeProvider, SecretHandler,
     SecretSubmission,
 };
 pub use preview::Preview;
+
+/// Browser owner key used for interactive desktop / TUI turns.
+pub const DESKTOP_BROWSER_OWNER: &str = "__desktop__";
+
+/// Browser owner key used for unattended scheduled trigger turns.
+pub const TRIGGER_BROWSER_OWNER: &str = "__trigger__";
+
+/// Fallback browser owner key used when browser tools run directly in standalone unit tests.
+pub(crate) const DEFAULT_BROWSER_OWNER: &str = "__default__";
+
+tokio::task_local! {
+    static TURN_BROWSER_OWNER: String;
+}
+
+/// Return the conversation owner key bound to the current async task (`"<channel>"`,
+/// [`DESKTOP_BROWSER_OWNER`], [`TRIGGER_BROWSER_OWNER`], or `"__default__"` outside a turn scope).
+pub fn current_turn_owner() -> String {
+    TURN_BROWSER_OWNER
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| DEFAULT_BROWSER_OWNER.to_string())
+}
 
 use async_trait::async_trait;
 use cdp::CdpClient;
@@ -146,10 +167,36 @@ impl BrowserHost {
         preview::capture(&self.cdp, cancel).await
     }
 
-    /// A channel turn began: until it ends, `live_url` gives that channel a link to the
-    /// live view. `may_control` is false for a read-only channel, whose link only watches.
-    /// Does nothing unless the live view is on.
+    /// Scope `fut` so every `browser__*` tool executed inside it knows the calling turn's
+    /// conversation owner (`"<channel>"`, [`DESKTOP_BROWSER_OWNER`], or [`TRIGGER_BROWSER_OWNER`]).
+    pub async fn with_turn_owner<F, T>(&self, owner: impl Into<String>, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        TURN_BROWSER_OWNER.scope(owner.into(), fut).await
+    }
+
+    /// Register an active running turn (channel, desktop, or trigger) in the browser ownership
+    /// registry for the lifetime of the returned [`BrowserTurnGuard`].
+    pub fn register_turn(&self, owner: &str, cancel: omakai_core::CancellationToken) -> BrowserTurnGuard {
+        self.cdp.register_turn(owner, cancel)
+    }
+
+    /// Synchronously check and acquire exclusive managed-browser ownership for `owner` before
+    /// touching CDP, resetting managed browser tabs to `about:blank` across conversation handoffs.
+    pub async fn acquire_browser_for_turn(
+        &self,
+        owner: &str,
+        cancel: &omakai_core::CancellationToken,
+    ) -> anyhow::Result<BrowserToolLease<'_>> {
+        self.cdp.enter_tool_for_owner(owner, cancel).await
+    }
+
+    /// A channel turn began: record its cancellation token and `may_control` preference so
+    /// `/browser`, `browser__share_live`, or `browser__*` tools can bind it to the viewer's
+    /// Stop button without revoking another channel's idle viewer link on text-only turns.
     pub fn live_turn_started(&self, channel: &str, cancel: omakai_core::CancellationToken, may_control: bool) {
+        self.cdp.record_turn_started(channel, cancel.clone(), may_control);
         if let Some(live) = &self.live {
             live.turn_started(channel, cancel, may_control);
         }
@@ -160,6 +207,8 @@ impl BrowserHost {
     pub fn live_turn_ended(&self, channel: &str) {
         if let Some(live) = &self.live {
             live.turn_ended(channel);
+        } else {
+            let _ = self.cdp.record_turn_ended(channel);
         }
     }
 
@@ -168,6 +217,8 @@ impl BrowserHost {
     pub fn live_session_ended(&self, channel: &str) {
         if let Some(live) = &self.live {
             live.session_ended(channel);
+        } else {
+            self.cdp.record_session_ended(channel);
         }
     }
 
@@ -208,20 +259,20 @@ impl BrowserHost {
     /// Mint or reuse a `/s/<token>` viewer URL for `channel` on demand (`/browser` or
     /// `browser__share_live`), returning a typed [`EnsureViewerOutcome`] distinguishing
     /// `Busy` (another conversation owns the browser) from `Off`.
-    pub fn ensure_live_url_outcome(&self, channel: &str, may_control: bool) -> EnsureViewerOutcome {
+    pub async fn ensure_live_url_outcome(&self, channel: &str, may_control: bool) -> EnsureViewerOutcome {
         if !self.enabled {
             return EnsureViewerOutcome::Off;
         }
         let Some(live) = &self.live else {
             return EnsureViewerOutcome::Off;
         };
-        live.ensure_viewer_url_outcome(channel, may_control)
+        live.ensure_viewer_url_outcome(channel, may_control).await
     }
 
     /// Mint or reuse a `/s/<token>` viewer URL for `channel` on demand (`/browser` or
     /// `browser__share_live`), even when continuous `previews` screenshots are off.
-    pub fn ensure_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
-        match self.ensure_live_url_outcome(channel, may_control) {
+    pub async fn ensure_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        match self.ensure_live_url_outcome(channel, may_control).await {
             EnsureViewerOutcome::Ready(url) => Some(url),
             EnsureViewerOutcome::Busy | EnsureViewerOutcome::Off => None,
         }

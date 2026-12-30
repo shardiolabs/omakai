@@ -303,7 +303,7 @@ impl Host for Daemon {
         (*self.offer_live.lock().unwrap() && open).then(|| format!("https://box.example/s/view{ended}"))
     }
 
-    fn ensure_browser_live_url(&self, _channel: &str, _may_control: bool) -> Option<String> {
+    async fn ensure_browser_live_url(&self, _channel: &str, _may_control: bool) -> Option<String> {
         if !*self.offer_live.lock().unwrap() {
             return None;
         }

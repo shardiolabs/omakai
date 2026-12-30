@@ -9,10 +9,111 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
+
+/// Returned when another conversation currently holds active ownership or control of Omakai's managed browser.
+pub(crate) const BROWSER_BUSY_MSG: &str =
+    "The managed browser is currently in use by another conversation. Wait for that task to finish before using browser tools here.";
+
+pub(crate) fn is_non_channel_owner(owner: &str) -> bool {
+    matches!(
+        owner,
+        crate::DESKTOP_BROWSER_OWNER | crate::TRIGGER_BROWSER_OWNER | crate::DEFAULT_BROWSER_OWNER
+    )
+}
+
+struct RunningOwner {
+    /// `(registration_seq, cancel_token, from_channel_turn_started)`
+    tokens: Vec<(u64, CancellationToken, bool)>,
+    may_control: bool,
+}
+
+#[derive(Default)]
+struct CdpOwnership {
+    running_turns: HashMap<String, RunningOwner>,
+    next_turn_seq: u64,
+    cdp_owner: Option<String>,
+    last_cdp_owner: Option<String>,
+    viewer_owner: Option<String>,
+    in_flight_tools: HashMap<String, usize>,
+    claim_gen: u64,
+}
+
+impl CdpOwnership {
+    fn has_alive_turn(&self, owner: &str) -> bool {
+        self.running_turns
+            .get(owner)
+            .is_some_and(|r| r.tokens.iter().any(|(_, c, _)| !c.is_cancelled()))
+    }
+
+    fn active_turn_for(&self, owner: &str) -> Option<(CancellationToken, bool)> {
+        let entry = self.running_turns.get(owner)?;
+        let preferred = entry
+            .tokens
+            .iter()
+            .rev()
+            .find(|(_, c, from_turn_started)| *from_turn_started && !c.is_cancelled())
+            .or_else(|| entry.tokens.iter().rev().find(|(_, c, _)| !c.is_cancelled()))?;
+        Some((preferred.1.clone(), entry.may_control))
+    }
+
+    fn is_busy_for_inner(&self, owner: &str) -> bool {
+        self.in_flight_tools.iter().any(|(k, &n)| k != owner && n > 0)
+            || self
+                .cdp_owner
+                .as_deref()
+                .is_some_and(|other| other != owner && self.has_alive_turn(other))
+            || self
+                .viewer_owner
+                .as_deref()
+                .is_some_and(|other| other != owner && self.has_alive_turn(other))
+    }
+}
+
+/// RAII guard unregistering an active running turn from [`CdpClient`] when dropped.
+pub struct BrowserTurnGuard {
+    cdp: Arc<CdpClient>,
+    owner: String,
+    seq: u64,
+}
+
+impl Drop for BrowserTurnGuard {
+    fn drop(&mut self) {
+        self.cdp.unregister_turn_seq(&self.owner, self.seq);
+    }
+}
+
+struct InFlightToolGuard<'a> {
+    cdp: &'a CdpClient,
+    owner: String,
+}
+
+impl Drop for InFlightToolGuard<'_> {
+    fn drop(&mut self) {
+        let mut ownership = self.cdp.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        let remove = match ownership.in_flight_tools.get_mut(&self.owner) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if remove {
+            ownership.in_flight_tools.remove(&self.owner);
+        }
+    }
+}
+
+/// Exclusive per-tool-call lease proving the calling conversation owns the managed browser
+/// and holding the shared `driving` lock against concurrent viewer takeover.
+pub struct BrowserToolLease<'a> {
+    _in_flight: InFlightToolGuard<'a>,
+    _driving: tokio::sync::RwLockReadGuard<'a, ()>,
+}
 
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 const BROWSER_CANDIDATES: &[&str] = &[
@@ -252,6 +353,15 @@ pub(crate) struct CdpClient {
     takeover_notify: Notify,
     /// Held (shared) by every running tool call, so a takeover can wait for them.
     driving: tokio::sync::RwLock<()>,
+    /// Unified conversation ownership and running-turn registry shared across `browser__*`
+    /// tools and `LiveServer` (leaf mutex — never held across `.await` or nested locks).
+    ownership: std::sync::Mutex<CdpOwnership>,
+    /// Set whenever ownership transitions from `Some(prev)` to a different conversation (or a
+    /// session ends), forcing `flush_pending_owner_reset` to reset managed tabs to `about:blank`
+    /// before the next tool runs or `frame_pump` captures a frame.
+    needs_owner_reset: AtomicBool,
+    reset_lock: Mutex<()>,
+    live_observer: std::sync::Mutex<Option<Weak<crate::live::Shared>>>,
 }
 
 impl CdpClient {
@@ -291,7 +401,313 @@ impl CdpClient {
             next_takeover: AtomicU64::new(1),
             takeover_notify: Notify::new(),
             driving: tokio::sync::RwLock::new(()),
+            ownership: std::sync::Mutex::new(CdpOwnership::default()),
+            needs_owner_reset: AtomicBool::new(false),
+            reset_lock: Mutex::new(()),
+            live_observer: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn attach_live(&self, live: Weak<crate::live::Shared>) {
+        *self.live_observer.lock().unwrap_or_else(|p| p.into_inner()) = Some(live);
+    }
+
+    fn live_shared(&self) -> Option<Arc<crate::live::Shared>> {
+        self.live_observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn register_turn(self: &Arc<Self>, owner: &str, cancel: CancellationToken) -> BrowserTurnGuard {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        ownership.next_turn_seq = ownership.next_turn_seq.saturating_add(1);
+        let seq = ownership.next_turn_seq;
+        let entry = ownership
+            .running_turns
+            .entry(owner.to_string())
+            .or_insert_with(|| RunningOwner { tokens: Vec::new(), may_control: true });
+        entry.tokens.retain(|(_, c, _)| !c.is_cancelled());
+        entry.tokens.push((seq, cancel, false));
+        BrowserTurnGuard { cdp: self.clone(), owner: owner.to_string(), seq }
+    }
+
+    fn unregister_turn_seq(&self, owner: &str, seq: u64) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        let empty = match ownership.running_turns.get_mut(owner) {
+            Some(entry) => {
+                entry.tokens.retain(|(s, c, _)| *s != seq && !c.is_cancelled());
+                entry.tokens.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            ownership.running_turns.remove(owner);
+        }
+    }
+
+    pub(crate) fn record_turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        ownership.next_turn_seq = ownership.next_turn_seq.saturating_add(1);
+        let seq = ownership.next_turn_seq;
+        let entry = ownership
+            .running_turns
+            .entry(owner.to_string())
+            .or_insert_with(|| RunningOwner { tokens: Vec::new(), may_control });
+        entry.may_control = may_control;
+        entry.tokens.retain(|(_, c, from_turn_started)| !*from_turn_started && !c.is_cancelled());
+        entry.tokens.push((seq, cancel, true));
+    }
+
+    /// Remove `from_turn_started` token(s) for `owner`, returning `true` if any removed token
+    /// had been cancelled before finishing.
+    pub(crate) fn record_turn_ended(&self, owner: &str) -> bool {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        let mut was_cancelled = false;
+        let empty = match ownership.running_turns.get_mut(owner) {
+            Some(entry) => {
+                entry.tokens.retain(|(_, c, from_turn_started)| {
+                    if *from_turn_started {
+                        if c.is_cancelled() {
+                            was_cancelled = true;
+                        }
+                        false
+                    } else {
+                        !c.is_cancelled()
+                    }
+                });
+                entry.tokens.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            ownership.running_turns.remove(owner);
+        }
+        was_cancelled
+    }
+
+    pub(crate) fn record_session_ended(&self, owner: &str) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        if ownership.viewer_owner.as_deref() == Some(owner) {
+            ownership.viewer_owner = None;
+        }
+        if ownership.cdp_owner.as_deref() == Some(owner) {
+            ownership.cdp_owner = None;
+        }
+        let empty = match ownership.running_turns.get_mut(owner) {
+            Some(entry) => {
+                entry.tokens.retain(|(_, c, from_turn_started)| !*from_turn_started && !c.is_cancelled());
+                entry.tokens.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            ownership.running_turns.remove(owner);
+        }
+        if ownership.last_cdp_owner.as_deref() == Some(owner) {
+            self.needs_owner_reset.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn clear_ownership(&self) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        *ownership = CdpOwnership::default();
+    }
+
+    pub(crate) fn active_cancel_for(&self, owner: &str) -> Option<CancellationToken> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_turn_for(owner)
+            .map(|(c, _)| c)
+    }
+
+    pub(crate) fn is_controlled_by_other(&self, owner: &str) -> bool {
+        self.live_shared().is_some_and(|live| live.is_controlled_by_other(owner))
+    }
+
+    fn has_other_running_live_turn(&self, owner: &str) -> bool {
+        self.live_shared().is_some_and(|live| live.has_other_running_live_turn(owner))
+    }
+
+    pub(crate) fn is_busy_for_owner(&self, owner: &str) -> bool {
+        if self.is_controlled_by_other(owner) || self.has_other_running_live_turn(owner) {
+            return true;
+        }
+        self.ownership.lock().unwrap_or_else(|p| p.into_inner()).is_busy_for_inner(owner)
+    }
+
+    pub(crate) fn check_not_busy_for_current_turn(&self) -> Result<()> {
+        if self.is_busy_for_owner(&crate::current_turn_owner()) {
+            bail!("{BROWSER_BUSY_MSG}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_claim_for_viewer(&self, owner: &str) -> std::result::Result<(u64, Option<(CancellationToken, bool)>), ()> {
+        if self.is_controlled_by_other(owner) || self.has_other_running_live_turn(owner) {
+            return Err(());
+        }
+        let (claim_gen, active_turn, switched) = {
+            let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if ownership.is_busy_for_inner(owner) {
+                return Err(());
+            }
+            let switched = ownership.last_cdp_owner.as_deref().is_some_and(|prev| prev != owner);
+            let changed = ownership.cdp_owner.as_deref() != Some(owner)
+                || ownership.viewer_owner.as_deref() != Some(owner)
+                || switched;
+            ownership.cdp_owner = Some(owner.to_string());
+            ownership.last_cdp_owner = Some(owner.to_string());
+            ownership.viewer_owner = Some(owner.to_string());
+            if changed {
+                ownership.claim_gen = ownership.claim_gen.saturating_add(1);
+            }
+            if switched {
+                self.needs_owner_reset.store(true, Ordering::SeqCst);
+            }
+            (ownership.claim_gen, ownership.active_turn_for(owner), switched)
+        };
+        if switched {
+            self.clear_snapshots();
+            self.set_active_id(None);
+        }
+        Ok((claim_gen, active_turn))
+    }
+
+    pub(crate) fn try_claim_for_running_viewer(&self, owner: &str) -> std::result::Result<(u64, (CancellationToken, bool)), ()> {
+        if self.is_controlled_by_other(owner) || self.has_other_running_live_turn(owner) {
+            return Err(());
+        }
+        let (claim_gen, active_turn, switched) = {
+            let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(active_turn) = ownership.active_turn_for(owner) else {
+                return Err(());
+            };
+            if ownership.is_busy_for_inner(owner) {
+                return Err(());
+            }
+            let switched = ownership.last_cdp_owner.as_deref().is_some_and(|prev| prev != owner);
+            let changed = ownership.cdp_owner.as_deref() != Some(owner)
+                || ownership.viewer_owner.as_deref() != Some(owner)
+                || switched;
+            ownership.cdp_owner = Some(owner.to_string());
+            ownership.last_cdp_owner = Some(owner.to_string());
+            ownership.viewer_owner = Some(owner.to_string());
+            if changed {
+                ownership.claim_gen = ownership.claim_gen.saturating_add(1);
+            }
+            if switched {
+                self.needs_owner_reset.store(true, Ordering::SeqCst);
+            }
+            (ownership.claim_gen, active_turn, switched)
+        };
+        if switched {
+            self.clear_snapshots();
+            self.set_active_id(None);
+        }
+        Ok((claim_gen, active_turn))
+    }
+
+    pub(crate) fn try_claim_for_non_channel(&self, owner: &str) -> std::result::Result<u64, ()> {
+        if self.is_controlled_by_other(owner) || self.has_other_running_live_turn(owner) {
+            return Err(());
+        }
+        let (claim_gen, switched) = {
+            let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if ownership.is_busy_for_inner(owner) {
+                return Err(());
+            }
+            let switched = ownership.last_cdp_owner.as_deref().is_some_and(|prev| prev != owner);
+            let changed = ownership.cdp_owner.as_deref() != Some(owner)
+                || ownership.viewer_owner.is_some()
+                || switched;
+            ownership.cdp_owner = Some(owner.to_string());
+            ownership.last_cdp_owner = Some(owner.to_string());
+            ownership.viewer_owner = None;
+            if changed {
+                ownership.claim_gen = ownership.claim_gen.saturating_add(1);
+            }
+            if switched {
+                self.needs_owner_reset.store(true, Ordering::SeqCst);
+            }
+            (ownership.claim_gen, switched)
+        };
+        if switched {
+            self.clear_snapshots();
+            self.set_active_id(None);
+        }
+        Ok(claim_gen)
+    }
+
+    pub(crate) fn has_pending_owner_reset(&self) -> bool {
+        self.needs_owner_reset.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn flush_pending_owner_reset(&self, cancel: &CancellationToken) -> Result<()> {
+        if !self.needs_owner_reset.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = tokio::select! {
+            _ = cancel.cancelled() => bail!("Stopped: the user cancelled."),
+            g = self.reset_lock.lock() => g,
+        };
+        if !self.needs_owner_reset.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.clear_snapshots();
+        self.set_active_id(None);
+        if self.uses_external_browser() || !self.is_managed_alive() {
+            self.needs_owner_reset.store(false, Ordering::Release);
+            return Ok(());
+        }
+        self.reset_managed_tabs_to_blank(cancel).await?;
+        self.needs_owner_reset.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    async fn reset_managed_tabs_to_blank(&self, cancel: &CancellationToken) -> Result<()> {
+        let base = self.base_url()?;
+        if !self.is_cdp_reachable(&base).await {
+            self.clear_snapshots();
+            self.set_active_id(None);
+            return Ok(());
+        }
+        let pages = self.fetch_pages(false, cancel).await?;
+        if pages.is_empty() {
+            self.clear_snapshots();
+            self.set_active_id(None);
+            return Ok(());
+        }
+        let endpoint = format!("{base}/json/new?{}", percent_encode("about:blank"));
+        let http = self.http()?;
+        let opened = match http.put(&endpoint).send().await {
+            Ok(r) if r.status().is_success() => Some(r),
+            _ => http.get(&endpoint).send().await.ok().filter(|r| r.status().is_success()),
+        };
+        if let Some(resp) = opened
+            && let Ok(fresh) = resp.json::<TargetInfo>().await
+            && !pages.iter().any(|old| old.id == fresh.id)
+        {
+            for old in &pages {
+                let _ = self.close_tab(&old.id, cancel).await;
+            }
+            self.clear_snapshots();
+            self.replace_tab_url(&fresh.id, "about:blank");
+            self.set_active_id(Some(fresh.id));
+            return Ok(());
+        }
+        let keep = &pages[0];
+        for extra in pages.iter().skip(1) {
+            let _ = self.close_tab(&extra.id, cancel).await;
+        }
+        self.send_cdp(keep, "Page.navigate", json!({ "url": "about:blank" }), cancel).await?;
+        let _ = self.send_cdp(keep, "Page.resetNavigationHistory", json!({}), cancel).await;
+        self.clear_snapshots();
+        self.replace_tab_url(&keep.id, "about:blank");
+        self.set_active_id(Some(keep.id.clone()));
+        Ok(())
     }
 
     pub(crate) fn is_taken_over(&self) -> bool {
@@ -349,11 +765,62 @@ impl CdpClient {
         }
     }
 
-    /// Every browser tool call holds this while it runs. It waits while the person has
-    /// control in the live viewer, and a takeover waits for the calls that hold it.
-    pub(crate) async fn enter_tool(&self, cancel: &CancellationToken) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
-        loop {
+    /// Every browser tool call holds this while it runs: synchronously verifies no other
+    /// conversation owns or is driving the managed browser, resets managed tabs to `about:blank`
+    /// on conversation handoff, waits while the owning user has viewer takeover control, and
+    /// holds `driving` so a new takeover waits for in-flight tool steps.
+    pub(crate) async fn enter_tool(&self, cancel: &CancellationToken) -> Result<BrowserToolLease<'_>> {
+        let owner = crate::current_turn_owner();
+        self.enter_tool_for_owner(&owner, cancel).await
+    }
+
+    pub(crate) async fn enter_tool_for_owner(
+        &self,
+        owner: &str,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserToolLease<'_>> {
+        if self.is_controlled_by_other(owner) || self.has_other_running_live_turn(owner) {
+            bail!("{BROWSER_BUSY_MSG}");
+        }
+        let (claim_gen, active_turn, switched) = {
+            let mut ownership = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if ownership.is_busy_for_inner(owner) {
+                bail!("{BROWSER_BUSY_MSG}");
+            }
+            let switched = ownership.last_cdp_owner.as_deref().is_some_and(|prev| prev != owner);
+            let next_viewer = (!is_non_channel_owner(owner)).then(|| owner.to_string());
+            let changed = ownership.cdp_owner.as_deref() != Some(owner)
+                || ownership.viewer_owner != next_viewer
+                || switched;
+            ownership.cdp_owner = Some(owner.to_string());
+            ownership.last_cdp_owner = Some(owner.to_string());
+            ownership.viewer_owner = next_viewer;
+            if changed {
+                ownership.claim_gen = ownership.claim_gen.saturating_add(1);
+            }
+            *ownership.in_flight_tools.entry(owner.to_string()).or_insert(0) += 1;
+            if switched {
+                self.needs_owner_reset.store(true, Ordering::SeqCst);
+            }
+            (ownership.claim_gen, ownership.active_turn_for(owner), switched)
+        };
+        let in_flight = InFlightToolGuard { cdp: self, owner: owner.to_string() };
+        if switched {
+            self.clear_snapshots();
+            self.set_active_id(None);
+        }
+        if let Some(live) = self.live_shared() {
+            if is_non_channel_owner(owner) {
+                live.apply_non_channel_claim(claim_gen);
+            } else {
+                live.apply_channel_tool_claim(owner, claim_gen, active_turn);
+            }
+        }
+        let driving = loop {
             while self.is_taken_over() {
+                if self.is_controlled_by_other(owner) {
+                    bail!("{BROWSER_BUSY_MSG}");
+                }
                 let notified = self.takeover_notify.notified();
                 if !self.is_taken_over() {
                     break;
@@ -369,9 +836,11 @@ impl CdpClient {
             };
             // A takeover that began while this call waited for the lock goes first.
             if !self.is_taken_over() {
-                return Ok(driving);
+                break driving;
             }
-        }
+        };
+        self.flush_pending_owner_reset(cancel).await?;
+        Ok(BrowserToolLease { _in_flight: in_flight, _driving: driving })
     }
 
     /// The page the person in the live viewer acts on: the tab the agent is on, in the
@@ -704,7 +1173,20 @@ impl CdpClient {
         }
     }
 
+    fn cache_readable_by_current_turn(&self) -> bool {
+        let owner = crate::current_turn_owner();
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_cdp_owner
+            .as_deref()
+            == Some(owner.as_str())
+    }
+
     pub(crate) fn cached_ref_for_tab(&self, tab_id: &str, ref_id: u64) -> Option<(String, CachedRef)> {
+        if !self.cache_readable_by_current_turn() {
+            return None;
+        }
         let guard = self.snapshot_cache.lock().ok()?;
         let snap = guard.get(tab_id)?;
         let item = snap.refs.get(&ref_id)?.clone();
@@ -717,6 +1199,9 @@ impl CdpClient {
     }
 
     pub(crate) fn cached_url_for_tab(&self, tab_id: &str) -> Option<String> {
+        if !self.cache_readable_by_current_turn() {
+            return None;
+        }
         let guard = self.snapshot_cache.lock().ok()?;
         guard.get(tab_id).map(|s| s.url.clone())
     }

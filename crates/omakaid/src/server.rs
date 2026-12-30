@@ -179,8 +179,9 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade()?.parts.browser.live_url(channel)
     }
 
-    fn ensure_browser_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
-        self.0.upgrade()?.parts.browser.ensure_live_url(channel, may_control)
+    async fn ensure_browser_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        let daemon = self.0.upgrade()?;
+        daemon.parts.browser.ensure_live_url(channel, may_control).await
     }
 
     fn browser_live_busy(&self, channel: &str) -> bool {
@@ -1228,10 +1229,22 @@ impl Daemon {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
         }
 
+        let turn_owner_key = match &origin {
+            Origin::Channel(ch) => ch.clone(),
+            Origin::Trigger => omakai_browser::TRIGGER_BROWSER_OWNER.to_string(),
+            Origin::Desktop | Origin::Subagent(_) => omakai_browser::DESKTOP_BROWSER_OWNER.to_string(),
+        };
+        let browser_turn_guard = p.browser.register_turn(&turn_owner_key, cancel.clone());
         let turn = {
             let agent = p.agent.clone();
+            let browser = p.browser.clone();
             let cancel = cancel.clone();
-            tokio::spawn(async move { agent.run_turn_from(origin, params, tx, cancel).await })
+            tokio::spawn(async move {
+                let _browser_turn_guard = browser_turn_guard;
+                browser
+                    .with_turn_owner(turn_owner_key, agent.run_turn_from(origin, params, tx, cancel))
+                    .await
+            })
         };
 
         while let Some(event) = events.recv().await {
@@ -1239,11 +1252,6 @@ impl Daemon {
                 p.hub.begin_origin(session, browser_owner.as_deref());
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 cleanup.session = Some(session.clone());
-            }
-            if let Event::ToolStarted { ref tool, .. } = event
-                && tool.starts_with("browser__")
-            {
-                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`. A client that stopped reading holds
             // this send for at most `CLIENT_STALL_TIMEOUT`: its writer then gives up, every

@@ -207,7 +207,7 @@ impl omakai_browser::LiveShareSender for DaemonLiveShareSender {
             );
         }
         let watch_only = self.browser.share_mode() == omakai_core::config::BrowserShareMode::View;
-        let url = match self.browser.ensure_live_url_outcome(&channel, !watch_only) {
+        let url = match self.browser.ensure_live_url_outcome(&channel, !watch_only).await {
             omakai_browser::EnsureViewerOutcome::Ready(url) => url,
             omakai_browser::EnsureViewerOutcome::Busy => {
                 return Err("Live browser view is busy in another conversation right now.".into());

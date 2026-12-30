@@ -30,7 +30,7 @@ pub(crate) fn all_tools(
         Arc::new(PressTool { cdp: cdp.clone() }),
         Arc::new(HistoryTool { cdp: cdp.clone() }),
         Arc::new(ShareLiveTool { cdp: cdp.clone(), sender: live_share }),
-        Arc::new(CloseLiveTool),
+        Arc::new(CloseLiveTool { cdp: cdp.clone() }),
     ];
     if let Some(logins) = logins {
         tools.push(Arc::new(FillLoginTool {
@@ -1101,17 +1101,18 @@ impl Tool for FillLoginTool {
                 "Refused: `browser__fill_login` only runs against a local loopback CDP endpoint (127.0.0.1, [::1], or localhost).",
             );
         }
-        // Taken before anything else can fail, so a record is used once or not at all. Without
-        // one nothing was shown to the person for this session, and nothing below can be checked
-        // against what they allowed.
-        let Some(approved) = self.take_pin(&ctx.session) else {
-            return ToolOutput::error(
-                "Refused: no approval is on record for this sign-in. Call browser__snapshot, then call browser__fill_login again so it can be asked about.",
-            );
-        };
+        let pinned = self.take_pin(&ctx.session);
         let _driving = match self.cdp.enter_tool(&ctx.cancel).await {
             Ok(driving) => driving,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
+        // Taken before anything else can fail, so a record is used once or not at all. Without
+        // one nothing was shown to the person for this session, and nothing below can be checked
+        // against what they allowed.
+        let Some(approved) = pinned else {
+            return ToolOutput::error(
+                "Refused: no approval is on record for this sign-in. Call browser__snapshot, then call browser__fill_login again so it can be asked about.",
+            );
         };
         let Some(entry) = args.get("entry").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return ToolOutput::error("Missing required `entry` argument.");
@@ -1690,6 +1691,9 @@ impl Tool for ShareLiveTool {
         if self.cdp.share_mode() == omakai_core::config::BrowserShareMode::Off {
             return ToolOutput::error("Live browser sharing is disabled (`[browser] share_mode = \"off\"`).");
         }
+        if let Err(e) = self.cdp.check_not_busy_for_current_turn() {
+            return ToolOutput::error(format!("{e:#}"));
+        }
         let sender = self.sender.read().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(sender) = sender else {
             return ToolOutput::error("Refused: browser__share_live is only available in a channel conversation.");
@@ -1705,7 +1709,9 @@ impl Tool for ShareLiveTool {
 // browser__close_live (Ask: closes the user's live browser view once the task is done)
 // ---------------------------------------------------------------------------------------
 
-struct CloseLiveTool;
+struct CloseLiveTool {
+    cdp: Arc<CdpClient>,
+}
 
 #[async_trait]
 impl Tool for CloseLiveTool {
@@ -1726,6 +1732,9 @@ impl Tool for CloseLiveTool {
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+        if let Err(e) = self.cdp.check_not_busy_for_current_turn() {
+            return ToolOutput::error(format!("{e:#}"));
+        }
         ToolOutput::ok("Live browser view will close once your reply is sent.")
     }
 }

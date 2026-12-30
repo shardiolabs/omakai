@@ -273,7 +273,7 @@ pub trait Host: Send + Sync {
     }
     /// Mint or reuse a live browser view link for `channel` on demand (e.g. `/browser` even
     /// while idle between turns). Defaults to [`Self::browser_live_url`].
-    fn ensure_browser_live_url(&self, channel: &str, _may_control: bool) -> Option<String> {
+    async fn ensure_browser_live_url(&self, channel: &str, _may_control: bool) -> Option<String> {
         self.browser_live_url(channel)
     }
     /// True when the live browser viewer is active and currently busy in another conversation.

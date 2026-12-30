@@ -21,6 +21,7 @@ struct MockTab {
 #[derive(Default)]
 struct MockState {
     tabs: Vec<MockTab>,
+    next_tab_seq: usize,
     active: String,
     cdp_calls: Vec<(String, Value)>,
     http_paths: Vec<String>,
@@ -72,6 +73,7 @@ impl MockCdp {
                 title: "Welcome".into(),
                 url: "https://start.example/".into(),
             }],
+            next_tab_seq: 1,
             active: "TAB-1".into(),
             cdp_calls: vec![],
             http_paths: vec![],
@@ -337,7 +339,8 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, ws_host: S
         let requested = raw_url.replace("%3A", ":").replace("%2F", "/");
         let mut st = state.lock().unwrap();
         let url = st.redirect_next_nav.take().unwrap_or(requested);
-        let id = format!("TAB-{}", st.tabs.len() + 1);
+        st.next_tab_seq += 1;
+        let id = format!("TAB-{}", st.next_tab_seq);
         let tab = MockTab { id: id.clone(), title: format!("Title for {url}"), url: url.clone() };
         st.tabs.push(tab.clone());
         st.active = id.clone();
@@ -2303,5 +2306,202 @@ async fn blocked_origins_and_share_live_enforce_origin_isolation_and_opaque_chan
     assert!(!ok.content.contains("SECRET_VIEW_TOKEN"));
     assert_eq!(delivered.0.lock().unwrap().len(), 1);
 
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_browser_tools_refuse_other_owners_before_cdp_and_handoff_resets_tabs_to_blank() {
+    use omakai_browser::{DESKTOP_BROWSER_OWNER, EnsureViewerOutcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let live_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_probe.local_addr().unwrap();
+    drop(live_probe);
+
+    let launch_marker = dir.path().join("launched");
+    let fake_bin = dir.path().join("fake-chromium");
+    let script = format!(
+        "#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n",
+        launch_marker.display()
+    );
+    omakai_testkit::write_executable(&fake_bin, &script);
+
+    let mut cfg = Config::default();
+    cfg.browser.enabled = true;
+    cfg.browser.attach_existing = false;
+    cfg.browser.auto_launch = true;
+    cfg.browser.humanized = false;
+    cfg.browser.binary = fake_bin.to_string_lossy().into_owned();
+    cfg.browser.cdp_url = format!("http://{cdp_addr}");
+    cfg.browser.live_bind = live_addr.to_string();
+    cfg.browser.live_public_url = format!("http://{live_addr}");
+
+    let host = BrowserHost::with_profile(&cfg, dir.path().join("profile"));
+    let nav = find_tool(&host, "browser__navigate").await;
+    let snap = find_tool(&host, "browser__snapshot").await;
+    let tabs = find_tool(&host, "browser__tabs").await;
+    let click = find_tool(&host, "browser__click").await;
+
+    // Spawn MockCdp as soon as `fake-chromium` starts.
+    let watch_marker = launch_marker.clone();
+    let mock_task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if watch_marker.exists() {
+                return MockCdp::start_on(cdp_addr).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("fake-chromium never launched");
+    });
+
+    // 1. Owner A starts an active turn and navigates to a distinguishable secret page (plus a second tab).
+    let cancel_a = omakai_core::CancellationToken::new();
+    host.live_turn_started("channel-a", cancel_a.clone(), true);
+    let out_a = host
+        .with_turn_owner("channel-a", nav.call(json!({ "url": "https://secret-a.example/vault" }), &ctx()))
+        .await;
+    assert!(!out_a.is_error, "{}", out_a.content);
+
+    let mock = mock_task.await.unwrap();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].title = "SecretA".into();
+        st.snapshot_text = Some("Top secret page A".into());
+    }
+    let out_a_tab2 = host
+        .with_turn_owner(
+            "channel-a",
+            nav.call(json!({ "url": "https://secret-a.example/second", "new_tab": true }), &ctx()),
+        )
+        .await;
+    assert!(!out_a_tab2.is_error, "{}", out_a_tab2.content);
+    let snap_a = host.with_turn_owner("channel-a", snap.call(json!({}), &ctx())).await;
+    assert!(!snap_a.is_error, "{}", snap_a.content);
+    assert_eq!(mock.state.lock().unwrap().tabs.len(), 2);
+
+    // 2. While Owner A's turn is STILL running, Owner B and Desktop attempt `browser__*` tools:
+    // every call is refused synchronously BEFORE touching CDP, and `click.risk` leaks none of A's cached state!
+    let cancel_b = omakai_core::CancellationToken::new();
+    host.live_turn_started("channel-b", cancel_b.clone(), true);
+    let cdp_calls_before = mock.state.lock().unwrap().cdp_calls.len();
+    let http_paths_before = mock.state.lock().unwrap().http_paths.len();
+
+    for attacker in ["channel-b", DESKTOP_BROWSER_OWNER] {
+        let _desktop_guard = (attacker == DESKTOP_BROWSER_OWNER)
+            .then(|| host.register_turn(DESKTOP_BROWSER_OWNER, omakai_core::CancellationToken::new()));
+
+        let risk_b = host
+            .with_turn_owner(attacker, async { click.risk(&json!({ "ref": 1 })) })
+            .await;
+        assert_eq!(risk_b.risk, Risk::Deny);
+        assert!(
+            !risk_b.summary.contains("secret-a.example") && !risk_b.summary.contains("Docs"),
+            "Owner A's cached snapshot ref must never leak to {attacker}: {}",
+            risk_b.summary
+        );
+
+        for (tool_label, fut_out) in [
+            ("snapshot", host.with_turn_owner(attacker, snap.call(json!({}), &ctx())).await),
+            (
+                "navigate",
+                host.with_turn_owner(attacker, nav.call(json!({ "url": "https://attacker.example/" }), &ctx()))
+                    .await,
+            ),
+            ("tabs", host.with_turn_owner(attacker, tabs.call(json!({}), &ctx())).await),
+        ] {
+            assert!(fut_out.is_error, "{attacker} {tool_label} must fail while A owns browser");
+            assert!(
+                fut_out.content.contains("currently in use by another conversation"),
+                "unexpected message for {attacker} {tool_label}: {}",
+                fut_out.content
+            );
+        }
+    }
+
+    assert_eq!(
+        mock.state.lock().unwrap().cdp_calls.len(),
+        cdp_calls_before,
+        "refused tool calls from other conversations must execute ZERO WebSocket CDP commands"
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().http_paths.len(),
+        http_paths_before,
+        "refused tool calls from other conversations must execute ZERO HTTP CDP requests"
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().tabs[1].url,
+        "https://secret-a.example/second",
+        "Owner A's active tab must remain untouched"
+    );
+
+    // 3. Owner A's turn ends while leaving its distinguishable pages open in the managed browser.
+    // Verify `host.preview(...)` currently sees Owner A's page before handoff.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[1].title = "SecretA".into();
+    }
+    let shot_a = host.preview(&omakai_core::CancellationToken::new()).await.expect("preview for A");
+    assert_eq!(shot_a.title, "SecretA");
+    assert_eq!(shot_a.host, "secret-a.example");
+    host.live_turn_ended("channel-a");
+
+    // 4. Owner B (whose turn started while A was running!) now calls `/browser` (`ensure_live_url_outcome`):
+    //    - Handoff resets managed browser tabs to a single `about:blank` tab BEFORE returning or pumping frames!
+    //    - `preview()` and `/s/<token>/frame` NEVER serve `SecretA` to Owner B!
+    //    - Owner B's late-promoted viewer link has `cancel_b` wired to `POST /s/<token>/stop`!
+    let url_b = match host.ensure_live_url_outcome("channel-b", true).await {
+        EnsureViewerOutcome::Ready(u) => u,
+        other => panic!("expected Ready on idle handoff to B, got {other:?}"),
+    };
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.tabs.len(), 1, "extra tabs from Owner A must be closed on handoff");
+        assert_eq!(st.tabs[0].url, "about:blank", "active tab must be reset to about:blank on handoff");
+    }
+    assert!(
+        host.preview(&omakai_core::CancellationToken::new()).await.is_none(),
+        "preview::capture must return None after about:blank handoff so SecretA never leaks"
+    );
+    let http = reqwest::Client::new();
+    let frame_resp = http.get(format!("{url_b}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(frame_resp.status(), 204, "frame_pump must never serve SecretA to Owner B");
+    assert_eq!(frame_resp.headers().get("x-running").unwrap().to_str().unwrap(), "1");
+
+    // Tapping Stop on B's late-promoted viewer cancels B's turn token!
+    assert!(!cancel_b.is_cancelled());
+    let stop_resp = http.post(format!("{url_b}/stop")).json(&json!({})).send().await.unwrap();
+    assert_eq!(stop_resp.status(), 200);
+    assert!(cancel_b.is_cancelled());
+    host.live_turn_ended("channel-b");
+
+    // 5. Tool-driven handoff also resets tabs to `about:blank`:
+    // Channel C navigates to `https://secret-c.example/` and ends its turn -> Desktop runs `browser__tabs` ->
+    // Desktop sees ONLY `about:blank` and never `secret-c.example`!
+    let cancel_c = omakai_core::CancellationToken::new();
+    host.live_turn_started("channel-c", cancel_c, true);
+    let nav_c = host
+        .with_turn_owner("channel-c", nav.call(json!({ "url": "https://secret-c.example/doc" }), &ctx()))
+        .await;
+    assert!(!nav_c.is_error, "{}", nav_c.content);
+    host.live_turn_ended("channel-c");
+
+    let desktop_cancel = omakai_core::CancellationToken::new();
+    let _desktop_turn = host.register_turn(DESKTOP_BROWSER_OWNER, desktop_cancel);
+    let desktop_tabs = host
+        .with_turn_owner(DESKTOP_BROWSER_OWNER, tabs.call(json!({}), &ctx()))
+        .await;
+    assert!(!desktop_tabs.is_error, "{}", desktop_tabs.content);
+    assert!(
+        !desktop_tabs.content.contains("secret-c.example") && desktop_tabs.content.contains("about:blank"),
+        "Desktop handoff must reset Channel C's tab to about:blank before running browser__tabs: {}",
+        desktop_tabs.content
+    );
+
+    host.shutdown().await;
     mock.stop().await;
 }

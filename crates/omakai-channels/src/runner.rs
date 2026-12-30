@@ -1456,7 +1456,7 @@ impl Runner {
                 .await;
             return;
         }
-        let Some(url) = self.host.ensure_browser_live_url(&self.name, !self.read_only) else {
+        let Some(url) = self.host.ensure_browser_live_url(&self.name, !self.read_only).await else {
             if self.host.browser_live_busy(&self.name) {
                 let _ = self
                     .say("Live browser view is busy in another conversation right now.")
