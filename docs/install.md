@@ -2,8 +2,8 @@
 
 ## What you need
 
-- An Omarchy desktop. Omakai's tools, widget and menu entries are built for it.
-- Only when building from source: Rust 1.90 or later, `git`, a C toolchain (`gcc`) and `cmake`. On Omarchy: `sudo pacman -S rust git gcc cmake`.
+- Linux with systemd (desktop or headless). On an Omarchy desktop, Omakai also installs its bar widget, menu entries and Hyprland bindings and enables the `omarchy` and `hyprctl` tools. On any other Linux machine, it installs the binaries, skills, recipes and `systemd --user` service without requiring `pacman` or the AUR.
+- Only when building from source: Rust 1.90 or later, `git`, a C toolchain (`gcc`) and `cmake` (for example on Arch/Omarchy: `sudo pacman -S rust git gcc cmake`).
 - A model. Any one of:
   - a local model run by [Keystone](https://github.com/shardiolabs/keystone), which `omakai model setup` sets up for you (see [A local model](#a-local-model)),
   - Omarchy's local models (`omarchy models`),
@@ -26,7 +26,13 @@ cargo build --release -p omakaid -p omakai-cli
 install/install.sh --from-dir .
 ```
 
-Run it as your desktop user, not as root. Running it again is safe: each step first looks at what is already there.
+Run it as your user, not as root. Running it again is safe: each step first looks at what is already there. On non-Omarchy machines, the bar widget, menu, launcher, Agents panel and Hyprland `bindings.lua` steps are skipped cleanly (including under `install.sh --check`).
+
+On a headless server or SSH host (`DISPLAY` and `WAYLAND_DISPLAY` unset), enable user lingering so `omakai.service` and scheduled trigger timers stay active without an open login session:
+
+```
+loginctl enable-linger "$USER"
+```
 
 | Option | Effect |
 |---|---|

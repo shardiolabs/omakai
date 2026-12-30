@@ -46,13 +46,13 @@ Bundled, `~/.agents/skills`, and Omarchy skills are never deleted by `remove`; u
 
 | Skill | For |
 |---|---|
-| `omarchy-themes` | Themes, wallpapers, fonts |
-| `omarchy-packages` | Installing and finding software |
-| `omarchy-keybindings` | Keyboard shortcuts |
-| `omarchy-displays` | Monitors, scale, resolution |
-| `omarchy-windows` | Windows and workspaces |
-| `omarchy-troubleshooting` | Wi-Fi, Bluetooth, sound and other problems |
-| `root-commands` | Installing packages, updating the system and restarting services as root; only while [root is turned on](sudo.md) |
+| `omarchy-themes` | Themes, wallpapers, fonts (`omarchy` profile) |
+| `omarchy-packages` | Installing and finding software (`omarchy` profile) |
+| `omarchy-keybindings` | Keyboard shortcuts (`omarchy` profile) |
+| `omarchy-displays` | Monitors, scale, resolution (`omarchy` profile) |
+| `omarchy-windows` | Windows and workspaces (`omarchy` profile) |
+| `omarchy-troubleshooting` | Wi-Fi, Bluetooth, sound and other problems (`omarchy` profile) |
+| `root-commands` | Installing packages, updating the system and restarting services as root; only on the `omarchy` profile while [root is turned on](sudo.md) |
 | `find-files` | Finding files by name, content, size or date |
 | `manage-triggers` | Chores on a schedule |
 | `browser-navigation` | Navigating web pages, reading content, clicking and typing in Chromium/Chrome (listed only when `[browser] enabled = true`) |
@@ -102,7 +102,8 @@ What makes a skill work:
 
 - The description decides whether the skill is ever loaded. Say when to use it, in under 160 characters.
 - The body is short imperative steps with exact commands, under 6,000 bytes (about 900 words). What is past that is cut off when the skill is loaded.
-- Commands are written as tool calls: `shell: ...`, `omarchy: ...`, `hyprctl: ...`.
+- Commands are written as tool calls: `shell: ...` (and `omarchy: ...`, `hyprctl: ...` on Omarchy).
+- Optional `requires: [omarchy]` in the YAML frontmatter restricts a skill to profiles that provide those capabilities (`omarchy` provides `["omarchy"]`; `generic` provides none). Skills whose `requires` are not met are omitted from new chat prompts and refused by `load_skill`.
 - No passwords or keys in a skill.
 
 Your skills live in `~/.config/omakai/skills/`. One with the same name as a bundled skill replaces it. A directory there whose name starts with `.` is skipped.

@@ -1,6 +1,7 @@
 ---
 name: omarchy-windows
 description: Control windows and workspaces with hyprctl: list, focus, close, move, float, fullscreen, resize windows, switch workspace, open or focus an app.
+requires: [omarchy]
 ---
 
 # Omarchy windows and workspaces (Hyprland)

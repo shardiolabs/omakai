@@ -221,6 +221,9 @@ enum Cmd {
         /// With --unattended, for the benchmark: what would be refused is still not run, but the model is told it was accepted
         #[arg(long, hide = true, requires = "unattended")]
         pretend: bool,
+        /// With --unattended: allow `--allow`-matched state-changing calls even after reading untrusted output
+        #[arg(long, requires = "unattended")]
+        allow_tainted_writes: bool,
         #[arg(value_name = "TEXT")]
         text: Vec<String>,
     },
@@ -726,6 +729,9 @@ pub struct TriggerAddArgs {
     /// With --prompt: a command that may run, `*` for anything (repeat for more)
     #[arg(long, value_name = "PATTERN")]
     pub allow: Vec<String>,
+    /// With --prompt: allow `--allow`-matched state-changing calls even after reading untrusted output
+    #[arg(long)]
+    pub allow_tainted_writes: bool,
     /// With --prompt: bind the run to this Space (its instructions and artifacts)
     #[arg(long, value_name = "SPACE")]
     pub space: Option<String>,
@@ -905,7 +911,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Resume => commands::resume().await?,
         Cmd::Voice { max_secs, json } => commands::voice(max_secs, json).await?,
         Cmd::Watch { json } => commands::watch(json).await?,
-        Cmd::Ask { json, session, continue_last, space, image, audio, voice, unattended, allow, pretend, text } => {
+        Cmd::Ask { json, session, continue_last, space, image, audio, voice, unattended, allow, pretend, allow_tainted_writes, text } => {
             if text.iter().all(|t| t.trim().is_empty()) && image.is_empty() && audio.is_empty() && voice.is_none() {
                 return Err(Usage(
                     "Give a prompt, attach an image with --image <FILE>, attach audio with --audio <FILE>, or pass --voice <AUDIO_FILE>.".into(),
@@ -916,7 +922,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 let mut client = Client::connect().await?;
                 let images = resolve_cli_images(&image)?;
                 let audio = resolve_cli_audio(&audio)?;
-                let unattended = Some(omakai_proto::Unattended { allow, pretend });
+                let unattended = Some(omakai_proto::Unattended { allow, pretend, allow_tainted_writes });
                 return oneshot::run(
                     &mut client,
                     oneshot::Turn { text: text.join(" "), images, audio, audio_path: voice, session, space, json, unattended },

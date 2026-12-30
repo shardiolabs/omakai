@@ -2254,6 +2254,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 prompt,
                 remind,
                 allow,
+                allow_tainted_writes,
                 space,
                 channel,
                 notify_on,
@@ -2298,6 +2299,7 @@ pub async fn trigger(action: Option<TriggerCmd>) -> Result<i32> {
                 prompt,
                 remind,
                 allow,
+                allow_tainted_writes,
                 space,
                 channel,
                 notify_on: notify_on.into(),
@@ -2510,7 +2512,18 @@ async fn run_trigger(trigger: &Trigger, force: bool) -> Outcome {
                     Some(cond) => triggers::wrap_conditional_prompt(cond, &with_watch),
                     None => with_watch,
                 };
-                match tokio::time::timeout(timeout, ask_unattended(&effective_prompt, &trigger.allow, trigger.space.as_deref(), trigger.condition.is_some())).await {
+                match tokio::time::timeout(
+                    timeout,
+                    ask_unattended(
+                        &effective_prompt,
+                        &trigger.allow,
+                        trigger.allow_tainted_writes,
+                        trigger.space.as_deref(),
+                        trigger.condition.is_some(),
+                    ),
+                )
+                .await
+                {
                     Ok(Ok(outcome)) => outcome,
                     Ok(Err(e)) => Outcome { ok: false, skipped: false, summary: triggers::summarise(false, &format!("{e:#}")), output: format!("{e:#}"), message: String::new() },
                     Err(_) => Outcome { ok: false, skipped: false, summary: format!("stopped: it ran longer than {} s", timeout.as_secs()), output: String::new(), message: String::new() },
@@ -2534,7 +2547,13 @@ async fn run_trigger(trigger: &Trigger, force: bool) -> Outcome {
 }
 
 /// Ask Omakai with nobody to approve. The log gets every command it ran and its answer.
-async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, conditional: bool) -> Result<Outcome> {
+async fn ask_unattended(
+    prompt: &str,
+    allow: &[String],
+    allow_tainted_writes: bool,
+    space: Option<&str>,
+    conditional: bool,
+) -> Result<Outcome> {
     // The daemon would run without the Space's instructions and say nothing about it.
     if let Some(sp) = space
         && omakai_spaces::Spaces::default_dir().get_space(sp)?.is_none()
@@ -2550,7 +2569,7 @@ async fn ask_unattended(prompt: &str, allow: &[String], space: Option<&str>, con
         cwd: std::env::var("HOME").ok(),
         space: space.map(str::to_string),
         audio_path: None,
-        unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false }),
+        unattended: Some(omakai_proto::Unattended { allow: allow.to_vec(), pretend: false, allow_tainted_writes }),
         asking: None,
     };
     let mut log = String::new();

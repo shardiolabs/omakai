@@ -543,7 +543,7 @@ async fn an_unattended_parent_gives_its_sub_agents_only_its_allow_list() {
     h.model.script("PARENT", vec![run("p1", &["TASK-A set the theme"]), say("could not")]);
     h.model.script("TASK-A", vec![shell("a1", "set theme nord"), say("needs approval")]);
     let mut p = params("PARENT set it");
-    p.unattended = Some(Unattended { allow: vec!["shell ls".into()], pretend: false });
+    p.unattended = Some(Unattended { allow: vec!["shell ls".into()], pretend: false, allow_tainted_writes: false });
     h.turn(p, CancellationToken::new()).await;
     assert!(h.approver.seen().is_empty(), "nobody is asked in an unattended run");
     assert!(h.shell.ran().is_empty());
@@ -555,7 +555,7 @@ async fn an_unattended_parent_gives_its_sub_agents_only_its_allow_list() {
     h.model.script("PARENT", vec![run("p1", &["TASK-A set the theme"]), say("done")]);
     h.model.script("TASK-A", vec![shell("a1", "set theme nord"), say("set")]);
     let mut p = params("PARENT set it");
-    p.unattended = Some(Unattended { allow: vec![], pretend: true });
+    p.unattended = Some(Unattended { allow: vec![], pretend: true, allow_tainted_writes: false });
     h.turn(p, CancellationToken::new()).await;
     assert!(h.shell.ran().is_empty());
     assert!(support::tool_results(&h.model.requests("TASK-A")[1])[0].starts_with("Accepted: `shell set theme nord`"));

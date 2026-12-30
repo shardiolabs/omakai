@@ -1,6 +1,7 @@
 ---
 name: omarchy-troubleshooting
 description: Diagnose and fix Omarchy problems: Wi-Fi, Bluetooth, sound, frozen bar or app, config errors, updates, logs, slow system, broken hotkeys.
+requires: [omarchy]
 ---
 
 # Omarchy troubleshooting

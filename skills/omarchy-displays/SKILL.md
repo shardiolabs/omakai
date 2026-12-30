@@ -1,6 +1,7 @@
 ---
 name: omarchy-displays
 description: Monitors and screens on Omarchy: scale, resolution, refresh rate, rotation, brightness, night light, laptop screen on/off, mirroring, text size.
+requires: [omarchy]
 ---
 
 # Omarchy displays

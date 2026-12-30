@@ -1904,6 +1904,8 @@ struct TriggerFile {
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
+    allow_tainted_writes: bool,
+    #[serde(default)]
     space: Option<String>,
     #[serde(default)]
     channel: Option<String>,
@@ -2114,6 +2116,9 @@ impl Tool for TriggerShowTool {
         if !t.allow.is_empty() {
             lines.push(format!("Allow: {}", t.allow.join(", ")));
         }
+        if t.allow_tainted_writes {
+            lines.push("Allow tainted writes: yes".into());
+        }
         if let Some(when) = &t.when {
             lines.push(format!("When: {when}"));
         }
@@ -2234,6 +2239,7 @@ impl TriggerAddTool {
         let notify_on = str_opt("notify_on");
         let timeout = args.get("timeout").and_then(Value::as_u64);
         let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        let allow_tainted_writes = args.get("allow_tainted_writes").and_then(Value::as_bool).unwrap_or(false);
         let allow: Vec<String> = args
             .get("allow")
             .and_then(Value::as_array)
@@ -2260,7 +2266,7 @@ impl TriggerAddTool {
         // what the shell tool would refuse outright is refused here before anyone is asked.
         for (field, text) in [("when", &when), ("command", &command)] {
             if let Some(text) = text {
-                let verdict = omakai_omarchy::policy::shell_risk(text);
+                let verdict = omakai_shell::policy::shell_risk(text);
                 if verdict.risk == Risk::Deny {
                     return Err(format!(
                         "the `{field}` command cannot be scheduled: {}. Nothing was saved.",
@@ -2318,9 +2324,9 @@ impl TriggerAddTool {
             let s = format!("command: {v}");
             argv.push(opt("--command", &v));
             s
-        } else if let Some(v) = prompt {
+        } else if let Some(ref v) = prompt {
             let s = format!("prompt: {v}");
-            argv.push(opt("--prompt", &v));
+            argv.push(opt("--prompt", v));
             s
         } else if let Some(v) = remind {
             let s = format!("remind: {v}");
@@ -2338,6 +2344,13 @@ impl TriggerAddTool {
         }
         if !allow.is_empty() {
             notes.push(format!("[allow: {}]", allow.join(", ")));
+        }
+        if allow_tainted_writes {
+            if prompt.is_none() {
+                return Err("`allow_tainted_writes` only applies to `prompt` triggers.".into());
+            }
+            notes.push("[allows writes after untrusted input]".into());
+            argv.push("--allow-tainted-writes".into());
         }
         if let Some(v) = space {
             notes.push(format!("[space: {v}]"));
@@ -2392,6 +2405,7 @@ impl Tool for TriggerAddTool {
                     "prompt": { "type": "string", "description": "Unattended prompt for Omakai; mutually exclusive with `command`/`remind`" },
                     "remind": { "type": "string", "description": "Plain reminder notification text (no shell/model)" },
                     "allow": { "type": "array", "items": { "type": "string" }, "description": "With `prompt`: command patterns allowed unattended (smallest needed set)" },
+                    "allow_tainted_writes": { "type": "boolean", "description": "With `prompt`: allow `--allow`-matched state-changing calls even after reading untrusted output (default false)" },
                     "description": { "type": "string", "description": "Short summary of what this trigger does" },
                     "space": { "type": "string", "description": "With `prompt`: bind the trigger session to a Space slug" },
                     "channel": { "type": "string", "description": "Optional channel name (e.g. `telegram` or `whatsapp`) to notify" },
@@ -3203,6 +3217,13 @@ mod tests {
     fn the_question_about_a_trigger_shows_what_it_may_run_unattended() {
         let summary = add_summary(json!({"allow": ["df *", "gio trash *"]}), false);
         assert!(summary.contains("[allow: df *, gio trash *]"), "{summary}");
+        let (tainted_summary, argv) = TriggerAddTool::build_args(
+            &json!({"name": "disk-watch", "every": "1m", "prompt": "Check the disk.", "allow": ["df *"], "allow_tainted_writes": true}),
+            false,
+        )
+        .unwrap();
+        assert!(tainted_summary.contains("[allows writes after untrusted input]"), "{tainted_summary}");
+        assert!(argv.contains(&"--allow-tainted-writes".to_string()), "{argv:?}");
     }
 
     #[test]

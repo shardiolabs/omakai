@@ -132,3 +132,106 @@ fn check_reports_desktop_entry_and_icon_state_on_omarchy() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("ok       the app icon is in"), "{stdout}");
 }
+
+#[test]
+fn non_omarchy_headless_install_and_check_succeed_and_print_linger_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub_bin = dir.path().join("stub-bin");
+    let stage = dir.path().join("stage");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Stage prebuilt binaries (`--from-dir` picks up skills/recipes/install from the repo checkout).
+    omakai_testkit::write_executable(
+        &stage.join("omakai"),
+        "#!/bin/sh\nif [ \"$1\" = \"status\" ] || [ \"$1\" = \"doctor\" ]; then exit 0; fi\nexit 0\n",
+    );
+    omakai_testkit::write_executable(&stage.join("omakaid"), "#!/bin/sh\nexit 0\n");
+
+    // Stub `systemctl --user` so unit installation and status checks run deterministically without a live bus.
+    omakai_testkit::write_executable(
+        &stub_bin.join("systemctl"),
+        "#!/bin/sh\necho \"systemctl $*\" >> \"$SYSTEMCTL_LOG\"\nexit 0\n",
+    );
+    let systemctl_log = dir.path().join("systemctl.log");
+    let no_omarchy = dir.path().join("no-omarchy");
+
+    // 1. Headless `--from-dir` install on a non-Omarchy machine (no pacman, no omarchy, no Hyprland).
+    let install_out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--from-dir"])
+        .arg(&stage)
+        .arg("--no-model")
+        .env("HOME", &home)
+        .env("USER", "linuxuser")
+        .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+        .env("OMARCHY_PATH", &no_omarchy)
+        .env("SYSTEMCTL_LOG", &systemctl_log)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let install_stdout = String::from_utf8_lossy(&install_out.stdout);
+    let install_stderr = String::from_utf8_lossy(&install_out.stderr);
+    assert_eq!(install_out.status.code(), Some(0), "stdout:\n{install_stdout}\nstderr:\n{install_stderr}");
+    assert!(home.join(".local/bin/omakai").is_file());
+    assert!(home.join(".local/bin/omakaid").is_file());
+    assert!(home.join(".local/share/omakai/share/skills/quick-reference/SKILL.md").is_file());
+    assert!(home.join(".config/systemd/user/omakai.service").is_file());
+    assert!(!home.join(".config/omarchy").exists(), "must not create Omarchy files when Omarchy is absent");
+    assert!(!home.join(".config/hypr").exists(), "must not create Hyprland files when Hyprland is absent");
+    assert!(install_stdout.contains("Start a chat with: omakai"), "{install_stdout}");
+    assert!(!install_stdout.contains("samurai in the bar"), "{install_stdout}");
+    assert!(install_stdout.contains("loginctl enable-linger linuxuser"), "{install_stdout}");
+
+    // 2. `--check` on that non-Omarchy headless install exits 0, skips desktop hooks, and shows linger guidance.
+    let local_bin = home.join(".local/bin");
+    let check_out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--check", "--no-model"])
+        .env("HOME", &home)
+        .env("USER", "linuxuser")
+        .env("PATH", format!("{}:{}:/usr/bin:/bin", local_bin.display(), stub_bin.display()))
+        .env("OMARCHY_PATH", &no_omarchy)
+        .env("SYSTEMCTL_LOG", &systemctl_log)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert_eq!(check_out.status.code(), Some(0), "{check_stdout}");
+    assert!(check_stdout.contains("Omakai is installed."), "{check_stdout}");
+    assert!(!check_stdout.contains("  missing  "), "nothing should be missing:\n{check_stdout}");
+    assert!(check_stdout.contains("loginctl enable-linger linuxuser"), "{check_stdout}");
+
+    // 3. When a display is present (`DISPLAY=:0`), linger guidance is omitted.
+    let gui_check_out = Command::new("bash")
+        .arg(INSTALLER)
+        .args(["--check", "--no-model"])
+        .env("HOME", &home)
+        .env("USER", "linuxuser")
+        .env("DISPLAY", ":0")
+        .env("PATH", format!("{}:{}:/usr/bin:/bin", local_bin.display(), stub_bin.display()))
+        .env("OMARCHY_PATH", &no_omarchy)
+        .env("SYSTEMCTL_LOG", &systemctl_log)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let gui_stdout = String::from_utf8_lossy(&gui_check_out.stdout);
+    assert_eq!(gui_check_out.status.code(), Some(0), "{gui_stdout}");
+    assert!(!gui_stdout.contains("loginctl enable-linger"), "{gui_stdout}");
+}

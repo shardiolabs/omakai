@@ -263,6 +263,10 @@ pub struct Unattended {
     /// be graded by what it tried. Nothing runs that would not have run without this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pretend: bool,
+    /// Allow `--allow`-matched state-changing calls to run during this unattended turn even
+    /// after the session has read untrusted tool output. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_tainted_writes: bool,
 }
 
 impl Unattended {
@@ -905,7 +909,7 @@ pub struct AuditEntry {
     /// Who authorized or refused the call (`read_only`, `deny`, `person_allow`,
     /// `person_allow_session`, `person_deny`, `bypass`, `auto_judge_allow`, `site_grant`,
     /// `session_allow`, `computer_session`, `unattended_allow`, `unattended_pretend`,
-    /// `unattended_refuse`, `read_only_channel`, `cancelled`).
+    /// `unattended_refuse`, `unattended_tainted_refuse`, `read_only_channel`, `cancelled`).
     pub decided_by: String,
     /// Calibrated probability when the `auto` decision model authorized the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1186,7 +1190,11 @@ mod tests {
 
     #[test]
     fn an_unattended_turn_allows_only_what_its_patterns_cover() {
-        let u = Unattended { allow: vec!["gio trash *".into(), "fd *".into(), "uptime".into()], pretend: false };
+        let u = Unattended {
+            allow: vec!["gio trash *".into(), "fd *".into(), "uptime".into()],
+            pretend: false,
+            allow_tainted_writes: false,
+        };
         assert!(u.allows("shell", "gio trash /tmp/a b"));
         assert!(u.allows("shell", "fd -t f . ~/Downloads"));
         assert!(u.allows("shell", "uptime"));
@@ -1199,13 +1207,25 @@ mod tests {
         for sneaky in ["gio trash x; rm -rf ~", "gio trash x && rm -rf ~", "gio trash x | sh", "gio trash $(rm -rf ~)", "gio trash `rm -rf ~`", "gio trash x > ~/.bashrc", "gio trash x\nrm -rf ~"] {
             assert!(!u.allows("shell", sneaky), "{sneaky}");
         }
-        let whole_tool = Unattended { allow: vec!["tool:shell".into()], pretend: false };
+        let whole_tool = Unattended {
+            allow: vec!["tool:shell".into()],
+            pretend: false,
+            allow_tainted_writes: false,
+        };
         assert!(whole_tool.allows("shell", "anything; at all") && !whole_tool.allows("omarchy", "theme set nord"));
         assert!(glob("a*c*e", "abcde") && !glob("a*c*e", "abcd") && glob("*", "anything") && glob("a*", "a") && !glob("*", "a;b"));
         // Reject `$()` even when `$` falls at the boundary before `(`.
         assert!(!glob("echo *(id)", "echo $(id)"));
         // Multi-wildcard mismatch must not backtrack exponentially.
         assert!(!glob("a*a*a*a*a*a*a*a*a*z", &"a".repeat(80)));
+
+        // `allow_tainted_writes` is omitted when false and round-trips when true.
+        let plain_wire = serde_json::to_value(&u).unwrap();
+        assert!(plain_wire.get("allow_tainted_writes").is_none());
+        let override_u = Unattended { allow_tainted_writes: true, ..u };
+        let override_wire = serde_json::to_value(&override_u).unwrap();
+        assert_eq!(override_wire["allow_tainted_writes"], true);
+        assert_eq!(serde_json::from_value::<Unattended>(override_wire).unwrap(), override_u);
     }
 
     #[test]

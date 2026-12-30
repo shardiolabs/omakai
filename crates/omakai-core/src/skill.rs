@@ -1,11 +1,14 @@
 use anyhow::Result;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SkillMeta {
     pub name: String,
     pub description: String,
     /// Path of the SKILL.md file.
     pub path: std::path::PathBuf,
+    /// Profile capabilities required by this skill (from `requires:` in `SKILL.md` frontmatter).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
 }
 
 /// Skills as the agent sees them: an index that goes in the prompt, and bodies loaded on demand.

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub system: SystemConfig,
     pub agent: AgentConfig,
     pub model: ModelConfig,
     pub keystone: KeystoneConfig,
@@ -23,6 +25,76 @@ pub struct Config {
     pub sudo: SudoConfig,
     pub subagents: SubagentsConfig,
     pub voice: VoiceConfig,
+}
+
+/// Configured system/desktop profile (`[system] profile = "auto" | "generic" | "omarchy"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemProfileSetting {
+    /// Detect Omarchy once at daemon startup; fall back to `generic`.
+    #[default]
+    Auto,
+    /// Portable Linux / headless / non-Omarchy profile (4 core tools).
+    Generic,
+    /// Omarchy / Arch Linux / Hyprland desktop profile (6 core tools).
+    Omarchy,
+}
+
+impl SystemProfileSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Generic => "generic",
+            Self::Omarchy => "omarchy",
+        }
+    }
+}
+
+/// Resolved runtime profile pinned once for the lifetime of a daemon run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemProfile {
+    Generic,
+    #[default]
+    Omarchy,
+}
+
+impl SystemProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Omarchy => "omarchy",
+        }
+    }
+
+    /// Capability tags active under this profile for filtering `SKILL.md` `requires` lists.
+    pub fn capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Generic => &[],
+            Self::Omarchy => &["omarchy"],
+        }
+    }
+
+    /// Convert into an explicit [`SystemProfileSetting`] so `Config` can pin the resolved choice.
+    pub fn into_setting(self) -> SystemProfileSetting {
+        match self {
+            Self::Generic => SystemProfileSetting::Generic,
+            Self::Omarchy => SystemProfileSetting::Omarchy,
+        }
+    }
+}
+
+/// Host OS and desktop profile configuration (`[system]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemConfig {
+    /// `"auto"` (default), `"generic"`, or `"omarchy"`.
+    #[serde(default)]
+    pub profile: SystemProfileSetting,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,8 +318,18 @@ pub struct ApprovalConfig {
     /// `omakai mode <ask|auto|bypass>` changes it without editing this file.
     pub mode: omakai_proto::ApprovalMode,
     /// Ask for approval on state-changing tools after a session reads untrusted MCP tool
-    /// output or metadata, even when `bypass`, `auto`, or session-allow is on.
+    /// output, untrusted shell command output, or untrusted metadata, even when `bypass`,
+    /// `auto`, or session-allow is on.
     pub ask_after_untrusted: bool,
+    /// Command prefixes (e.g. `["gh", "curl", "git log"]`) whose `shell` tool output is
+    /// marked untrusted so `ask_after_untrusted` taints the session. Empty by default.
+    #[serde(default)]
+    pub untrusted_shell_prefixes: Vec<String>,
+    /// During unattended trigger runs, refuse subsequent state-changing (`Risk::Ask`) tool
+    /// calls once the session is tainted by untrusted output, even when matched by `--allow`
+    /// (unless `allow_tainted_writes = true` is set on that trigger). On by default.
+    #[serde(default = "default_true")]
+    pub unattended_refuse_writes_when_tainted: bool,
     /// Decision model settings used when approval mode is `auto`.
     pub decision: DecisionModelConfig,
 }
@@ -260,6 +342,8 @@ impl Default for ApprovalConfig {
             notify: true,
             mode: omakai_proto::ApprovalMode::Ask,
             ask_after_untrusted: true,
+            untrusted_shell_prefixes: Vec::new(),
+            unattended_refuse_writes_when_tainted: true,
             decision: DecisionModelConfig::default(),
         }
     }
@@ -744,6 +828,34 @@ mod tests {
         assert_eq!(c.approvals.timeout_secs, 30);
         assert_eq!(c.approvals.channel_timeout_secs, 0, "a channel waits unless told otherwise");
         assert_eq!(c.approvals.mode, omakai_proto::ApprovalMode::Ask, "and asking stays on");
+        assert!(c.approvals.untrusted_shell_prefixes.is_empty());
+        assert!(c.approvals.unattended_refuse_writes_when_tainted);
+    }
+
+    #[test]
+    fn system_profile_and_shell_taint_approvals_parse_and_keep_defaults() {
+        let def = Config::default();
+        assert_eq!(def.system.profile, SystemProfileSetting::Auto);
+        assert!(def.approvals.untrusted_shell_prefixes.is_empty());
+        assert!(def.approvals.unattended_refuse_writes_when_tainted);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[system]\nprofile = \"generic\"\n\n[approvals]\nuntrusted_shell_prefixes = [\"gh\", \"curl\"]\nunattended_refuse_writes_when_tainted = false\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.system.profile, SystemProfileSetting::Generic);
+        assert_eq!(c.approvals.untrusted_shell_prefixes, vec!["gh", "curl"]);
+        assert!(!c.approvals.unattended_refuse_writes_when_tainted);
+
+        std::fs::write(&p, "[system]\nprofile = \"omarchy\"\n").unwrap();
+        assert_eq!(Config::load_from(&p).unwrap().system.profile, SystemProfileSetting::Omarchy);
+
+        std::fs::write(&p, "[system]\nprofile = \"unknown\"\n").unwrap();
+        assert!(Config::load_from(&p).is_err(), "unknown system profile must be rejected");
     }
 
     #[test]

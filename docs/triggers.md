@@ -57,6 +57,7 @@ For a file of up to 4 MiB, Omakai keeps a private copy of it as it was at the la
 omakai trigger list
 omakai trigger add clean-downloads --every 3d --command '<command>'
 omakai trigger add morning-report --at 08:00 --days weekdays --prompt '<request>' --allow '<pattern>'
+omakai trigger add triage-notes --every 1h --prompt '<request>' --allow 'artifact write triage/*' --allow-tainted-writes
 omakai trigger add take-vitamins --at 07:00 --remind 'Take your vitamins'
 omakai trigger add check-oven --in 30m --remind 'Check the oven'
 omakai trigger add watch-expenses --watch ~/Documents/expenses.csv --prompt 'Say which rows were added' --allow 'diff *'
@@ -92,6 +93,7 @@ Nobody is there to approve anything when a trigger runs, so the rules are fixed 
 - A **reminder** trigger only shows its text.
 - A **command** trigger runs exactly the command you approved, and a `--when` check exactly the check you wrote.
 - A **prompt** trigger may read freely, but may only change things with commands covered by its `--allow` patterns. `*` stands for anything within one command: `gio trash *` does not cover `gio trash x; rm -rf ~`. Anything else is refused, counted in the turn's `refused_calls`, and the run is reported as failed (so `--notify-on failure` fires). Direct unattended CLI runs (`omakai ask --unattended`) exit with status `3` when any tool call is refused. Inspect recorded decisions with `omakai audit [session]`.
+- When `[approvals] unattended_refuse_writes_when_tainted = true` (the default), once a prompt trigger reads untrusted external content (MCP output, browser pages, untrusted artifacts or skills, or a `shell` command matching `[approvals] untrusted_shell_prefixes`), subsequent state-changing tool calls are refused (`decided_by = "unattended_tainted_refuse"`) even when matched by `--allow`. Pass `--allow-tainted-writes` on `omakai trigger add` (or `allow_tainted_writes = true` in the trigger TOML) only for triggers that are meant to write a bounded target after reading external text.
 - Bypass mode does not apply to triggers.
 - Prefer the trash (`gio trash`) over deleting, so a wrong rule can be undone.
 

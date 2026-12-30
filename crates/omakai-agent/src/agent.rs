@@ -18,7 +18,8 @@ use omakai_core::proto::{
 };
 use omakai_core::{
     ApprovalJudge, Approver, CancellationToken, ChatRequest, Config, JudgeRequest, JudgeVerdict, Message, ModelEvent,
-    ModelManager, Risk, Role, SkillSource, Tool, ToolCall, ToolCtx, ToolOutput, ToolProvider, ToolSpec,
+    ModelManager, Risk, Role, SkillSource, SystemProfile, SystemProfileSetting, Tool, ToolCall, ToolCtx, ToolOutput,
+    ToolProvider, ToolSpec,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,9 @@ const PREVIEW_CHARS: usize = 200;
 const ROOT_NOTE: &str = "\n\nThis machine's owner lets you use `sudo` in the shell tool. It needs no password. When a skill or a refusal \
 says something needs root and must be run by the user, run it yourself with `shell: sudo <command>` instead. \
 Omarchy commands that need root run in the omarchy tool. A command as root cannot be undone: run exactly what was asked for.";
+const GENERIC_ROOT_NOTE: &str = "\n\nThis machine's owner lets you use `sudo` in the shell tool. It needs no password. When a skill or a refusal \
+says something needs root and must be run by the user, run it yourself with `shell: sudo <command>` instead. \
+A command as root cannot be undone: run exactly what was asked for.";
 const CANCELLED_NOTE: &str = "[Cancelled by the user.]";
 const FAILED_NOTE: &str = "[No answer: the model call failed.]";
 const TIME_BUDGET_NOTE: &str = "[Stopped: the turn reached its active execution time budget.]";
@@ -117,6 +121,7 @@ pub struct AgentDeps {
 
 pub struct Agent {
     deps: AgentDeps,
+    profile: SystemProfile,
     /// Optional decision model judge used in `auto` approval mode.
     judge: Option<Arc<dyn ApprovalJudge>>,
     /// Whether the active Space's context holds text a tool wrote; see [`Agent::with_space_untrusted`].
@@ -332,10 +337,15 @@ impl Turn<'_> {
 
 impl Agent {
     pub fn new(deps: AgentDeps) -> Self {
+        let profile = match deps.config.system.profile {
+            SystemProfileSetting::Generic => SystemProfile::Generic,
+            SystemProfileSetting::Omarchy | SystemProfileSetting::Auto => SystemProfile::Omarchy,
+        };
         let core: Vec<(String, Arc<dyn Tool>)> = deps.core_tools.iter().map(|t| (t.spec().name, t.clone())).collect();
         let mut specs: Vec<ToolSpec> = deps.core_tools.iter().map(|t| t.spec()).collect();
-        specs.extend(prompt::meta_tool_specs());
+        specs.extend(prompt::meta_tool_specs_for(profile));
         Self {
+            profile,
             judge: None,
             space_untrusted: None,
             core,
@@ -521,9 +531,20 @@ impl Agent {
         let context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
 
         let session = match &params.session {
-            Some(id) => store
-                .session(id)?
-                .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?,
+            Some(id) => {
+                let record = store
+                    .session(id)?
+                    .ok_or_else(|| anyhow!("Session {id} was not found. List sessions with: omakai sessions"))?;
+                let missing = self.missing_persisted_tools(&record.tools);
+                if !missing.is_empty() {
+                    bail!(
+                        "This session requires tools ({}) that are not available under the `{}` system profile. Start a new session with `/new` (or run `omakai` without `--continue` / `--session`) so the stored conversation stays intact.",
+                        missing.join(", "),
+                        self.profile.as_str()
+                    );
+                }
+                record
+            }
             None => self.new_session(&origin)?,
         };
         let active_space = match params.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1017,6 +1038,9 @@ impl Agent {
                 if session.origin.starts_with(crate::store::SUBAGENT_ORIGIN_PREFIX) {
                     return Ok(()); // nobody will ask it a next question
                 }
+                if !self.missing_persisted_tools(&session.tools).is_empty() {
+                    return Ok(()); // incompatible with current profile; leave stored session untouched
+                }
                 let history = self.deps.store.messages(&session.id, session.cut_seq)?;
                 if history.last().is_some_and(|(_, m)| {
                     matches!(m.role, Role::User | Role::Tool)
@@ -1065,6 +1089,15 @@ impl Agent {
         self.deps.config.agent.reasoning_effort.clone().filter(|e| !e.trim().is_empty() && model.location == "local")
     }
 
+    fn missing_persisted_tools(&self, persisted: &[ToolSpec]) -> Vec<String> {
+        persisted
+            .iter()
+            .filter(|spec| !matches!(spec.name.as_str(), "find_tools" | "call_tool"))
+            .filter(|spec| self.core_tool(&spec.name).is_none())
+            .map(|spec| spec.name.clone())
+            .collect()
+    }
+
     fn fresh_system_prompt(&self) -> String {
         let _ = self.deps.skills.refresh_if_changed();
         let tools_bytes = serde_json::to_string(&self.specs).map(|s| s.len()).unwrap_or(0);
@@ -1072,10 +1105,13 @@ impl Agent {
         let index = self.deps.skills.index();
         // Only when it is installed: asking for a skill that is not there is an error, not news.
         let quick = index.iter().any(|s| s.name == prompt::QUICK_SKILL).then(|| self.deps.skills.load(prompt::QUICK_SKILL).ok()).flatten();
-        let mut system = prompt::system_prompt_with(&index, quick.as_deref(), budget);
+        let mut system = prompt::system_prompt_with_for(self.profile, &index, quick.as_deref(), budget);
         if self.deps.config.sudo.enabled && self.deps.config.sudo.all {
             // Only on a machine whose owner opened root, so the default prompt keeps its bytes.
-            system.push_str(ROOT_NOTE);
+            system.push_str(match self.profile {
+                SystemProfile::Omarchy => ROOT_NOTE,
+                SystemProfile::Generic => GENERIC_ROOT_NOTE,
+            });
         }
         system
     }
@@ -1220,7 +1256,8 @@ impl Agent {
                 let tools = self.deferred_tools(turn).await;
                 // The model asks here for anything it cannot find, Omarchy's commands included.
                 let commands = self.deps.hints.as_ref().map(|hints| hints(&query)).unwrap_or_default();
-                let (mut found, returned_untrusted) = meta::find_tools(&tools, &query, !commands.is_empty());
+                let (mut found, returned_untrusted) =
+                    meta::find_tools(&tools, &query, !commands.is_empty(), self.profile);
                 if returned_untrusted {
                     // External MCP tool names, descriptions and argument schemas are untrusted text.
                     self.mark_tainted(turn);
@@ -1461,6 +1498,25 @@ impl Agent {
                         record("unattended_pretend", None, "ok");
                         return done(ToolOutput::ok(format!(
                             "Accepted: `{}`. This is a test run, so the command was not executed and there is no output. Carry on as if it succeeded.",
+                            decision.summary
+                        )));
+                    }
+                    if tainted_at_decision
+                        && self.deps.config.approvals.unattended_refuse_writes_when_tainted
+                        && !unattended.allow_tainted_writes
+                    {
+                        tracing::info!(
+                            tool = name,
+                            risk = risk_str,
+                            decided_by = "unattended_tainted_refuse",
+                            args_sha256 = %args_sha256,
+                            tainted = tainted_at_decision,
+                            "refused: state-changing call blocked after untrusted input in unattended run"
+                        );
+                        turn.refused_calls.fetch_add(1, Ordering::SeqCst);
+                        record("unattended_tainted_refuse", None, "refused");
+                        return done(ToolOutput::error(format!(
+                            "Not run: `{}` is not approved for this unattended run after reading untrusted content. Do not retry it or try another way. Finish with what you have and say in your answer that this command needs approval.",
                             decision.summary
                         )));
                     }

@@ -1,6 +1,7 @@
 ---
 name: omarchy-packages
 description: Install, remove, find or check software on Omarchy (Arch packages, AUR, web apps, browsers, editors, AI apps) and set default apps.
+requires: [omarchy]
 ---
 
 # Omarchy packages and apps

@@ -1,10 +1,11 @@
 //! Everything that becomes the cached request prefix: the fixed instructions, the skill
 //! index and the two meta-tool specs. All of it is deterministic: same input, same bytes.
 
-use omakai_core::{SkillMeta, ToolSpec};
+use omakai_core::{SkillMeta, SystemProfile, ToolSpec};
 use serde_json::json;
 
-/// The fixed instructions. Written for a small model: short, imperative, one idea per line.
+/// The fixed instructions for the `omarchy` desktop profile. Written for a small model:
+/// short, imperative, one idea per line.
 pub const INSTRUCTIONS: &str = "\
 You are Omakai, a personal assistant running on the user's Omarchy Linux desktop (Arch Linux with Hyprland). You get things done on this machine by calling tools.
 
@@ -26,6 +27,27 @@ Tools:
 - call_tool: run a tool that find_tools returned.
 
 A user message may start with a <context> block holding the date and desktop state, and end with the current time in a <time> tag. Use them silently. It may also end with a <commands> block: Omarchy commands that may fit the request, to run with the omarchy tool. Use one when it fits; ignore the block when none does.";
+
+/// The fixed instructions for the `generic` system profile (4 core tools, OS-neutral).
+pub const GENERIC_INSTRUCTIONS: &str = "\
+You are Omakai, a personal assistant running on the user's computer. You get things done on this machine by calling tools.
+
+Rules:
+1. Act, do not describe. When the user asks for something, call a tool and do it. Never tell the user to run a command you can run yourself.
+2. Use the quick reference at the end when it has the command: call it at once. Otherwise, if a skill in the list covers the topic, call load_skill with its name first, then follow its steps exactly.
+3. Never guess a command. Inspect files, flags, or `--help` with the shell tool when you are unsure of an option or path.
+4. Call one tool at a time and read its result before the next step. If a tool returns an error, read the error and fix the call. Do not repeat a call that failed.
+5. Some actions need the user's approval. If an action is denied or refused, do not try another way to do it. Tell the user.
+6. Answer briefly, in plain text: say what you did and the result in one to three sentences. No preamble.
+7. If the request is unclear, ask one short question.
+
+Tools:
+- shell: run a bash command on this machine.
+- load_skill: read a skill's instructions by name.
+- find_tools: search Omakai's built-in tools and the extra tools from the user's MCP servers (for example GitHub, calendar, mail) by what you need done.
+- call_tool: run a tool that find_tools returned.
+
+A user message may start with a <context> block holding the date and active workspace notes, and end with the current time in a <time> tag. Use them silently.";
 
 const SKILLS_HEADER: &str = "\n\nSkills (call load_skill with the name):";
 const QUICK_HEADER: &str = "\n\nQuick reference:\n";
@@ -58,10 +80,19 @@ fn skill_line(skill: &SkillMeta) -> String {
 /// the skill named [`QUICK_SKILL`], when there is one). The quick reference comes last and
 /// whole; the skill list gets the room that is left.
 pub fn system_prompt_with(skills: &[SkillMeta], quick: Option<&str>, budget_bytes: usize) -> String {
+    system_prompt_with_for(SystemProfile::Omarchy, skills, quick, budget_bytes)
+}
+
+pub fn system_prompt_with_for(
+    profile: SystemProfile,
+    skills: &[SkillMeta],
+    quick: Option<&str>,
+    budget_bytes: usize,
+) -> String {
     let listed: Vec<SkillMeta> = skills.iter().filter(|s| s.name != QUICK_SKILL).cloned().collect();
     let quick = quick.map(str::trim).filter(|q| !q.is_empty());
     let room = budget_bytes.saturating_sub(quick.map_or(0, |q| q.len() + QUICK_HEADER.len()));
-    let mut out = system_prompt(&listed, room);
+    let mut out = system_prompt_for(profile, &listed, room);
     if let Some(quick) = quick {
         out.push_str(QUICK_HEADER);
         out.push_str(quick);
@@ -70,11 +101,19 @@ pub fn system_prompt_with(skills: &[SkillMeta], quick: Option<&str>, budget_byte
 }
 
 pub fn system_prompt(skills: &[SkillMeta], budget_bytes: usize) -> String {
+    system_prompt_for(SystemProfile::Omarchy, skills, budget_bytes)
+}
+
+pub fn system_prompt_for(profile: SystemProfile, skills: &[SkillMeta], budget_bytes: usize) -> String {
     let mut sorted: Vec<&SkillMeta> = skills.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     sorted.dedup_by(|b, a| a.name == b.name);
 
-    let mut out = String::from(INSTRUCTIONS);
+    let base = match profile {
+        SystemProfile::Omarchy => INSTRUCTIONS,
+        SystemProfile::Generic => GENERIC_INSTRUCTIONS,
+    };
+    let mut out = String::from(base);
     if sorted.is_empty() {
         return out;
     }
@@ -99,12 +138,25 @@ pub fn system_prompt(skills: &[SkillMeta], budget_bytes: usize) -> String {
     out
 }
 
-/// `find_tools` and `call_tool`, always the fifth and sixth tool.
+/// `find_tools` and `call_tool` for the `omarchy` profile.
 pub fn meta_tool_specs() -> [ToolSpec; 2] {
+    meta_tool_specs_for(SystemProfile::Omarchy)
+}
+
+/// `find_tools` and `call_tool` tailored to `profile`.
+pub fn meta_tool_specs_for(profile: SystemProfile) -> [ToolSpec; 2] {
+    let find_description = match profile {
+        SystemProfile::Omarchy => {
+            "Search for a way to do something: Omarchy's commands and the extra tools from the user's MCP servers. Returns the Omarchy commands that fit (run them with the omarchy tool) and up to 5 matching tools with their argument schemas (run those with call_tool)."
+        }
+        SystemProfile::Generic => {
+            "Search for a way to do something across Omakai's built-in tools and the extra tools from the user's MCP servers. Returns up to 5 matching tools with their argument schemas (run them with call_tool)."
+        }
+    };
     [
         ToolSpec {
             name: "find_tools".into(),
-            description: "Search for a way to do something: Omarchy's commands and the extra tools from the user's MCP servers. Returns the Omarchy commands that fit (run them with the omarchy tool) and up to 5 matching tools with their argument schemas (run those with call_tool).".into(),
+            description: find_description.into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -217,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_quick_reference_is_part_of_the_prompt_and_not_of_the_list() {
-        let skill = |n: &str| SkillMeta { name: n.into(), description: "d".into(), path: "/x".into() };
+        let skill = |n: &str| SkillMeta { name: n.into(), description: "d".into(), path: "/x".into(), requires: vec![] };
         let prompt = system_prompt_with(&[skill("a"), skill(QUICK_SKILL)], Some("- omarchy: theme current\n"), 16000);
         assert!(prompt.ends_with("\n\nQuick reference:\n- omarchy: theme current"), "{prompt}");
         assert!(prompt.contains("\n- a: d") && !prompt.contains("- quick-reference:"));
@@ -227,11 +279,24 @@ mod tests {
     #[test]
     fn no_skills_means_no_skill_block() {
         assert_eq!(system_prompt(&[], 16000), INSTRUCTIONS);
+        assert_eq!(system_prompt_for(SystemProfile::Generic, &[], 16000), GENERIC_INSTRUCTIONS);
+    }
+
+    #[test]
+    fn generic_instructions_and_meta_tools_have_zero_omarchy_or_hyprland_references() {
+        let lower_inst = GENERIC_INSTRUCTIONS.to_lowercase();
+        for forbidden in ["omarchy", "arch linux", "hyprland", "hyprctl"] {
+            assert!(!lower_inst.contains(forbidden), "generic instructions leaked `{forbidden}`:\n{GENERIC_INSTRUCTIONS}");
+        }
+        let specs = meta_tool_specs_for(SystemProfile::Generic);
+        let lower_find = specs[0].description.to_lowercase();
+        assert!(!lower_find.contains("omarchy"), "generic find_tools leaked omarchy: {}", specs[0].description);
+        assert_eq!(meta_tool_specs_for(SystemProfile::Omarchy), meta_tool_specs());
     }
 
     #[test]
     fn skill_lines_are_single_line_and_sorted_whatever_the_input_order() {
-        let skill = |n: &str, d: &str| SkillMeta { name: n.into(), description: d.into(), path: "/x".into() };
+        let skill = |n: &str, d: &str| SkillMeta { name: n.into(), description: d.into(), path: "/x".into(), requires: vec![] };
         let a = system_prompt(&[skill("b", "two\nlines"), skill("a", "first")], 16000);
         let b = system_prompt(&[skill("a", "first"), skill("b", "two\nlines")], 16000);
         assert_eq!(a, b);

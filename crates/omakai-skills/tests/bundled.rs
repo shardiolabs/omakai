@@ -1,8 +1,9 @@
 //! The skills shipped in `skills/` are the product: a small model follows them literally.
 //! Every one must parse, stay short, and name only Omarchy commands that exist on 4.5.
 
-use omakai_core::SkillSource;
-use omakai_skills::{Skills, index_text};
+use omakai_core::{CancellationToken, SkillSource, SystemProfile, ToolCtx};
+use omakai_skills::{Skills, index_text, load_skill_tool};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -27,6 +28,30 @@ const EXPECTED: [&str; 18] = [
     "vault",
 ];
 
+const EXPECTED_GENERIC: [&str; 11] = [
+    "browser-navigation",
+    "computer-use",
+    "create-skill",
+    "find-files",
+    "local-models",
+    "manage-triggers",
+    "omakai-self",
+    "quick-reference",
+    "spaces",
+    "sub-agents",
+    "vault",
+];
+
+const OMARCHY_GATED: [&str; 7] = [
+    "omarchy-displays",
+    "omarchy-keybindings",
+    "omarchy-packages",
+    "omarchy-themes",
+    "omarchy-troubleshooting",
+    "omarchy-windows",
+    "root-commands",
+];
+
 /// Skills whose tools must be discovered through `find_tools` before calling `call_tool`.
 /// Every other skill must name one of the tools the model always has (`omarchy`, `hyprctl`,
 /// `shell`, or direct `call_tool`).
@@ -37,7 +62,11 @@ fn skills_dir() -> PathBuf {
 }
 
 fn bundled() -> std::sync::Arc<Skills> {
-    Skills::with_dirs(vec![skills_dir()]).unwrap()
+    Skills::with_dirs_for_profile(vec![skills_dir()], SystemProfile::Omarchy).unwrap()
+}
+
+fn bundled_generic() -> std::sync::Arc<Skills> {
+    Skills::with_dirs_for_profile(vec![skills_dir()], SystemProfile::Generic).unwrap()
 }
 
 struct Catalog {
@@ -271,4 +300,58 @@ fn every_call_tool_example_is_valid_json() {
         }
     }
     assert!(checked >= 30, "only {checked} `call_tool: ` examples checked");
+}
+
+#[tokio::test]
+async fn generic_profile_filters_omarchy_skills_and_cleans_quick_reference() {
+    let omarchy = bundled();
+    let unfiltered = Skills::with_dirs(vec![skills_dir()]).unwrap();
+    let generic = bundled_generic();
+    assert!(generic.warnings().is_empty(), "{:#?}", generic.warnings());
+
+    let names: Vec<String> = generic.index().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, EXPECTED_GENERIC);
+    let listed: Vec<String> = generic.list_all().into_iter().map(|s| s.name).collect();
+    assert_eq!(listed, EXPECTED_GENERIC);
+
+    // Omarchy profile preserves byte-identical quick-reference and declares requires: [omarchy] on gated skills.
+    assert_eq!(
+        omarchy.load("quick-reference").unwrap(),
+        unfiltered.load("quick-reference").unwrap(),
+        "Omarchy quick-reference must stay byte-identical"
+    );
+    for gated in OMARCHY_GATED {
+        let meta = omarchy.index().into_iter().find(|s| s.name == gated).unwrap();
+        assert_eq!(meta.requires, ["omarchy"], "{gated} should require omarchy");
+        assert!(generic.load(gated).is_err(), "{gated} must be refused by Skills::load under Generic");
+        assert!(generic.show(gated).is_err(), "{gated} must be refused by Skills::show under Generic");
+    }
+
+    // Direct load_skill tool calls under Generic also refuse Omarchy-gated skills.
+    let tool = load_skill_tool(generic.clone());
+    let ctx = ToolCtx::new("s", PathBuf::from("/"), CancellationToken::new());
+    for gated in OMARCHY_GATED {
+        let out = tool.call(json!({"name": gated}), &ctx).await;
+        assert!(out.is_error, "{gated} must fail load_skill on Generic: {}", out.content);
+    }
+
+    // Generic quick-reference omits Omarchy/Hyprland/Arch lines while remaining valid and useful.
+    let quick = generic.load("quick-reference").unwrap();
+    let lower = quick.to_ascii_lowercase();
+    for forbidden in ["omarchy", "hyprctl", "hyprland", "pacman"] {
+        assert!(!lower.contains(forbidden), "Generic quick-reference still mentions {forbidden}:\n{quick}");
+    }
+    let words = quick.split_whitespace().count();
+    assert!((120..=1200).contains(&words), "Generic quick-reference has {words} words:\n{quick}");
+    assert!(quick.len() <= 6000);
+    let mut call_tool_examples = 0;
+    for f in code_fragments(&quick) {
+        if let Some(payload) = f.trim_start().strip_prefix("call_tool: ") {
+            call_tool_examples += 1;
+            if let Err(why) = check_call_tool_json(payload) {
+                panic!("Generic quick-reference: {why} in `{f}`");
+            }
+        }
+    }
+    assert!(call_tool_examples >= 8, "only {call_tool_examples} call_tool examples in Generic quick-reference");
 }

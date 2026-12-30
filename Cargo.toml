@@ -18,6 +18,7 @@ omakai-browser = { path = "crates/omakai-browser" }
 omakai-computer = { path = "crates/omakai-computer" }
 omakai-mcp = { path = "crates/omakai-mcp" }
 omakai-skills = { path = "crates/omakai-skills" }
+omakai-shell = { path = "crates/omakai-shell" }
 omakai-omarchy = { path = "crates/omakai-omarchy" }
 omakai-agent = { path = "crates/omakai-agent" }
 omakai-channels = { path = "crates/omakai-channels" }

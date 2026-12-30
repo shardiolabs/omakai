@@ -7,6 +7,8 @@
 pub(crate) struct Parsed {
     pub name: String,
     pub description: String,
+    /// Required system profile capability tags (`requires:`), empty when universal.
+    pub requires: Vec<String>,
     /// Optional auto-approval policy hint (`approval_policy:`) used in `auto` mode.
     pub approval_policy: Option<String>,
     /// Everything after the front matter, without leading blank lines.
@@ -52,6 +54,7 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
 
     let mut name = None;
     let mut description = None;
+    let mut requires: Option<Vec<String>> = None;
     let mut approval_policy = None;
     let mut i = 0;
     while i < front.len() {
@@ -62,11 +65,22 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
             continue;
         }
         let Some((key, rest)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "requires" => {
+                let values = read_list(rest, &front, &mut i);
+                if requires.is_none() {
+                    requires = Some(values);
+                }
+                continue;
+            }
+            "name" | "description" | "approval_policy" => {}
+            _ => continue,
+        }
         let slot = match key.trim() {
             "name" => &mut name,
             "description" => &mut description,
             "approval_policy" => &mut approval_policy,
-            _ => continue,
+            _ => unreachable!(),
         };
         let value = read_value(rest, &front, &mut i);
         if slot.is_none() {
@@ -91,7 +105,84 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
     }
 
     let approval_policy = approval_policy.filter(|p| !p.is_empty());
-    Ok(Parsed { name, description, approval_policy, body: body.to_string() })
+    let requires = requires.unwrap_or_default();
+    Ok(Parsed { name, description, requires, approval_policy, body: body.to_string() })
+}
+
+fn strip_inline_comment(value: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_space = true;
+    let mut escaped = false;
+    for (idx, c) in value.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+            prev_space = false;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            prev_space = false;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                prev_space = false;
+            }
+            '"' => {
+                in_double = true;
+                prev_space = false;
+            }
+            '#' if prev_space => return value[..idx].trim_end(),
+            c => prev_space = c.is_whitespace(),
+        }
+    }
+    value
+}
+
+fn read_list(rest: &str, front: &[&str], i: &mut usize) -> Vec<String> {
+    let first = strip_inline_comment(rest).trim();
+    if let Some(inner) = first.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .split(',')
+            .map(|item| unquote(item.trim()).trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    if !first.is_empty() {
+        let single = unquote(first).trim().to_string();
+        return if single.is_empty() { Vec::new() } else { vec![single] };
+    }
+    let mut items = Vec::new();
+    while let Some(next) = front.get(*i) {
+        let trimmed = next.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            *i += 1;
+            continue;
+        }
+        if !next.starts_with([' ', '\t']) {
+            break;
+        }
+        if let Some(item) = trimmed.strip_prefix('-') {
+            let val = unquote(strip_inline_comment(item).trim()).trim().to_string();
+            if !val.is_empty() {
+                items.push(val);
+            }
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    items
 }
 
 /// The value that starts after `key:` on line `i - 1`, including any lines it continues on.

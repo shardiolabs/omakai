@@ -44,7 +44,7 @@ fn finds_skills_sorted_by_name_with_paths() {
     assert_eq!(index.len(), 2);
     assert_eq!(index[0].name, "alpha");
     assert_eq!(index[0].description, "First one");
-    assert_eq!(index[1], SkillMeta { name: "zeta".into(), description: "Last one".into(), path: pz });
+    assert_eq!(index[1], SkillMeta { name: "zeta".into(), description: "Last one".into(), path: pz, requires: vec![] });
     assert_eq!(skills.load("alpha").unwrap(), "A body\n");
 }
 
@@ -251,7 +251,7 @@ fn discover_reads_the_configured_directories() {
 // ---------- index_text ----------
 
 fn meta(name: &str, description: &str) -> SkillMeta {
-    SkillMeta { name: name.into(), description: description.into(), path: PathBuf::from("/x/SKILL.md") }
+    SkillMeta { name: name.into(), description: description.into(), path: PathBuf::from("/x/SKILL.md"), requires: vec![] }
 }
 
 #[test]
@@ -1088,7 +1088,7 @@ async fn load_skill_answers_with_the_sources_own_refusal() {
     struct Off;
     impl SkillSource for Off {
         fn index(&self) -> Vec<SkillMeta> {
-            vec![SkillMeta { name: "themes".into(), description: "Themes".into(), path: PathBuf::from("/x/SKILL.md") }]
+            vec![SkillMeta { name: "themes".into(), description: "Themes".into(), path: PathBuf::from("/x/SKILL.md"), requires: vec![] }]
         }
         fn load(&self, _name: &str) -> anyhow::Result<String> {
             Ok("body".into())
@@ -1108,4 +1108,69 @@ async fn load_skill_answers_with_the_sources_own_refusal() {
     }
     let out = tool.call(json!({ "name": "nothing" }), &ctx()).await;
     assert!(out.content.starts_with("No skill named 'nothing'."), "{}", out.content);
+}
+
+#[tokio::test]
+async fn requires_frontmatter_parses_yaml_lists_and_filters_by_capabilities() {
+    let dir = TempDir::new().unwrap();
+    write_skill(
+        dir.path(),
+        "inline-req",
+        "---\nname: inline-req\ndescription: Inline requires.\nrequires: [omarchy]\napproval_policy: inline policy\n---\nInline body.\n",
+    );
+    write_skill(
+        dir.path(),
+        "quoted-multi",
+        "---\nname: quoted-multi\ndescription: Quoted multi requires.\nrequires: [\"omarchy\", \"wayland\"]\n---\nMulti body.\n",
+    );
+    write_skill(
+        dir.path(),
+        "block-req",
+        "---\nname: block-req\ndescription: Block list requires.\nrequires:\n  - omarchy\n  - gpu\n---\nBlock body.\n",
+    );
+    write_skill(
+        dir.path(),
+        "plain",
+        "---\nname: plain\ndescription: Universal skill.\n---\nPlain body.\n",
+    );
+
+    // Unfiltered sees every skill and preserves parsed `requires`.
+    let all = Skills::with_dirs(vec![dir.path().to_path_buf()]).unwrap();
+    assert!(all.warnings().is_empty(), "{:#?}", all.warnings());
+    let reqs_of = |name: &str| {
+        all.index()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .requires
+    };
+    assert_eq!(reqs_of("inline-req"), ["omarchy"]);
+    assert_eq!(reqs_of("quoted-multi"), ["omarchy", "wayland"]);
+    assert_eq!(reqs_of("block-req"), ["omarchy", "gpu"]);
+    assert!(reqs_of("plain").is_empty());
+
+    // Empty capabilities (`Generic`) expose only `plain` in index, list_all, load, show, and load_skill.
+    let generic = Skills::with_dirs_and_capabilities(vec![dir.path().to_path_buf()], Vec::<&str>::new()).unwrap();
+    assert_eq!(names(&generic), ["plain"]);
+    assert_eq!(generic.list_all().into_iter().map(|s| s.name).collect::<Vec<_>>(), ["plain"]);
+    assert!(generic.load("inline-req").is_err());
+    assert!(generic.show("inline-req").is_err());
+    assert_eq!(generic.approval_policy("inline-req"), None);
+
+    let generic_tool = load_skill_tool(generic.clone());
+    let denied = generic_tool.call(json!({"name": "inline-req"}), &ctx()).await;
+    assert!(denied.is_error, "{}", denied.content);
+    assert!(!denied.content.contains("Inline body"));
+    let unknown = generic_tool.call(json!({"name": "inline"}), &ctx()).await;
+    assert!(unknown.is_error);
+    assert!(!unknown.content.contains("inline-req"), "gated skills must not leak in closest-name suggestions: {}", unknown.content);
+
+    // `["omarchy"]` exposes `inline-req` and `plain`, but not skills requiring additional capabilities.
+    let omarchy_only = Skills::with_dirs_and_capabilities(vec![dir.path().to_path_buf()], ["omarchy"]).unwrap();
+    assert_eq!(names(&omarchy_only), ["inline-req", "plain"]);
+    assert_eq!(omarchy_only.approval_policy("inline-req").as_deref(), Some("inline policy"));
+
+    // All three capabilities expose all four skills.
+    let full = Skills::with_dirs_and_capabilities(vec![dir.path().to_path_buf()], ["omarchy", "wayland", "gpu"]).unwrap();
+    assert_eq!(names(&full), ["block-req", "inline-req", "plain", "quoted-multi"]);
 }

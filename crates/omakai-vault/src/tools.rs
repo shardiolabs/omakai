@@ -423,7 +423,7 @@ impl VaultExecTool {
                 ),
             ));
         }
-        let verdict = omakai_omarchy::policy::shell_risk(command);
+        let verdict = omakai_shell::policy::shell_risk(command);
         if verdict.risk == Risk::Deny {
             return Err((summary, verdict.reason));
         }
@@ -519,8 +519,8 @@ impl VaultExecTool {
         env_var: &str,
         injected: &str,
     ) -> std::result::Result<tokio::process::Command, String> {
-        let env = omakai_omarchy::Env::default();
-        let mut cmd = omakai_omarchy::run::bash_command(&env, &self.sandbox, command, Some(cwd))?;
+        let env = omakai_shell::Env::default();
+        let mut cmd = omakai_shell::run::bash_command(&env, &self.sandbox, command, Some(cwd))?;
         // Pass the secret only via the child environment, never in `argv` (`--setenv`):
         // `wrap_bwrap` does not pass `--clearenv`, so `bwrap` inherits it into the sandbox.
         cmd.env(env_var, injected);
@@ -623,19 +623,19 @@ impl Tool for VaultExecTool {
         let capture_cap = output_cap.saturating_mul(4).clamp(16_384, 262_144);
 
         let finished = if self.sandbox.write_guard && !self.sandbox.shell {
-            let scope = omakai_omarchy::landlock::WriteScope::Scoped {
+            let scope = omakai_shell::landlock::WriteScope::Scoped {
                 rw_paths: self.sandbox.rw_paths.clone(),
             };
-            omakai_omarchy::run::run_with_write_guard(cmd, timeout, capture_cap, &ctx.cancel, &scope).await
+            omakai_shell::run::run_with_write_guard(cmd, timeout, capture_cap, &ctx.cancel, &scope).await
         } else {
-            omakai_omarchy::run::run(cmd, timeout, capture_cap, &ctx.cancel).await
+            omakai_shell::run::run(cmd, timeout, capture_cap, &ctx.cancel).await
         };
         let (text, is_error) = finished.into_text();
         let mut scrubbed = text;
         for secret in &resolved.redact {
             scrubbed = redact_secret(&scrubbed, &valid.entry, secret);
         }
-        let capped = omakai_omarchy::run::cap_output(&scrubbed, output_cap);
+        let capped = omakai_shell::run::cap_output(&scrubbed, output_cap);
         ToolOutput { content: capped, is_error, untrusted: true, images: Vec::new() }
     }
 }

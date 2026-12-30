@@ -54,8 +54,25 @@ latest_version() {
 # failure: it stops everything here, because a release that is not the one
 # published is a reason to look, not to carry on another way. install.sh is not
 # run here, so that its failure is never taken for a failed download.
+release_arch() {
+  case "$(uname -m)" in
+  x86_64 | amd64) printf 'x86_64' ;;
+  aarch64 | arm64) printf 'aarch64' ;;
+  *) return 1 ;;
+  esac
+}
+
+pkg_hint() {
+  local pkg="$1"
+  if have pacman; then
+    printf 'Install it with: sudo pacman -S %s' "$pkg"
+  else
+    printf 'Install %s with your system package manager' "$pkg"
+  fi
+}
+
 fetch_release() {
-  local version="${1#v}" work="$2" name base expected actual
+  local version="${1#v}" work="$2" arch="$3" name base expected actual
   if [[ ! $version =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
     [[ -z ${OMAKAI_VERSION:-} ]] || die "invalid Omakai version '$1'; expected a version like 0.2.0"
     FETCH_WHY="the latest release has a version that cannot be used ('$1')"
@@ -63,7 +80,7 @@ fetch_release() {
   fi
   have sha256sum || die "installing a release needs sha256sum"
   have tar || die "installing a release needs tar"
-  name="omakai-$version-x86_64-linux.tar.gz"
+  name="omakai-$version-$arch-linux.tar.gz"
   base="https://github.com/$REPO/releases/download/v$version"
   say "Downloading Omakai $version"
   FETCH_WHY="could not download release $version of $REPO"
@@ -88,8 +105,8 @@ fetch_release() {
 
 from_source() {
   local work="$1" target
-  have git || die "building from source needs git. Install it with: sudo pacman -S git"
-  have cargo || die "building from source needs Rust. Install it with: sudo pacman -S rust"
+  have git || die "building from source needs git. $(pkg_hint git)"
+  have cargo || die "building from source needs Rust 1.90+. $(pkg_hint rust)"
   say "Building Omakai from source ($GIT_URL, $REF). This takes a few minutes."
   git clone --quiet --depth 1 --branch "$REF" "$GIT_URL" "$work/src" ||
     die "could not clone $GIT_URL at $REF"
@@ -102,22 +119,22 @@ from_source() {
 # Everything runs from here, so a download cut short runs nothing.
 main() {
   ARGS=("$@")
-  ((EUID != 0)) || die "run this as your desktop user, without sudo"
-  [[ $(uname -s) == Linux ]] || die "Omakai runs on Linux with the Omarchy desktop"
-  have curl || die "curl is needed. Install it with: sudo pacman -S curl"
+  ((EUID != 0)) || die "run this as your user, without sudo"
+  [[ $(uname -s) == Linux ]] || die "this installer runs on Linux"
+  have curl || die "curl is needed. $(pkg_hint curl)"
 
   # Global, so the cleanup still sees it once main has returned.
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
-  local work="$WORK" version=""
+  local work="$WORK" version="" arch=""
   RELEASE_DIR=""
   FETCH_WHY=""
 
-  if [[ ${OMAKAI_FROM_SOURCE:-} != 1 && $(uname -m) == x86_64 ]]; then
+  if [[ ${OMAKAI_FROM_SOURCE:-} != 1 ]] && arch=$(release_arch); then
     version="${OMAKAI_VERSION:-$(latest_version)}"
   fi
-  if [[ -n $version ]]; then
-    if fetch_release "$version" "$work"; then
+  if [[ -n $version && -n $arch ]]; then
+    if fetch_release "$version" "$work" "$arch"; then
       # The release is here and checked. What its install.sh says is the
       # answer: a failure is reported with its exit code, not hidden behind a
       # source build that would run the same steps again.

@@ -72,7 +72,7 @@ async fn skill_index_is_trimmed_to_the_fixed_prompt_budget() {
     let skills: Vec<(String, String)> = (0..200).map(|i| (format!("skill-{i:03}"), long.clone())).collect();
     let metas: Vec<omakai_core::SkillMeta> = skills
         .iter()
-        .map(|(n, d)| omakai_core::SkillMeta { name: n.clone(), description: d.clone(), path: "/x".into() })
+        .map(|(n, d)| omakai_core::SkillMeta { name: n.clone(), description: d.clone(), path: "/x".into(), requires: vec![] })
         .collect();
     let prompt = omakai_agent::system_prompt(&metas, 4000 * 4);
     assert!(prompt.len() <= 4000 * 4, "prompt is {} bytes", prompt.len());
@@ -182,7 +182,11 @@ fn unattended(allow: &[&str], pretend: bool) -> omakai_core::proto::PromptParams
         cwd: Some("/tmp".into()),
         space: None,
         audio_path: None,
-        unattended: Some(omakai_core::proto::Unattended { allow: allow.iter().map(|a| a.to_string()).collect(), pretend }),
+        unattended: Some(omakai_core::proto::Unattended {
+            allow: allow.iter().map(|a| a.to_string()).collect(),
+            pretend,
+            allow_tainted_writes: false,
+        }),
         asking: None,
     }
 }
@@ -1319,6 +1323,7 @@ async fn always_ask_tool_never_bypasses_and_trusted_deferred_tool_does_not_taint
                     unattended: Some(omakai_core::proto::Unattended {
                         allow: vec!["tool:vault__use".into()],
                         pretend,
+                        allow_tainted_writes: false,
                     }),
                     asking: None,
                 },
@@ -1628,7 +1633,7 @@ async fn an_allowed_site_covers_later_steps_inside_it_and_nothing_else() {
 
     // With nobody there the step is refused, allowed site or not.
     model.push(vec![Step::Calls(vec![("c9", "call_tool", a)]), Step::Say("refused")]);
-    run(Some(session), Some(Unattended { allow: vec!["tool:web__step".into()], pretend: false })).await.unwrap();
+    run(Some(session), Some(Unattended { allow: vec!["tool:web__step".into()], pretend: false, allow_tainted_writes: false })).await.unwrap();
     assert_eq!(step.0.load(Ordering::SeqCst), 7);
     assert_eq!(approver.seen().len(), 5);
 
@@ -1725,7 +1730,7 @@ mod auto {
         fn index(&self) -> Vec<omakai_core::SkillMeta> {
             ["house-rules", "charts", "auto-approval"]
                 .iter()
-                .map(|n| omakai_core::SkillMeta { name: n.to_string(), description: "x".into(), path: "/x/SKILL.md".into() })
+                .map(|n| omakai_core::SkillMeta { name: n.to_string(), description: "x".into(), path: "/x/SKILL.md".into(), requires: vec![] })
                 .collect()
         }
         fn load(&self, name: &str) -> anyhow::Result<String> {
@@ -2900,7 +2905,7 @@ async fn computer_tools_follow_streamlined_bypass_auto_and_allow_always_while_pr
                     cwd: None,
                     space: None,
                     audio_path: None,
-                    unattended: Some(omakai_core::proto::Unattended { allow: vec!["*".into()], pretend: true }),
+                    unattended: Some(omakai_core::proto::Unattended { allow: vec!["*".into()], pretend: true, allow_tainted_writes: false }),
                     asking: None,
                 },
                 tx,
@@ -3764,6 +3769,7 @@ async fn structured_builtin_tools_mentioning_omakai_bypass_while_shell_and_alway
                 unattended: Some(omakai_core::proto::Unattended {
                     allow: vec!["tool:browser__click".into()],
                     pretend: true,
+                    allow_tainted_writes: false,
                 }),
                 asking: None,
             },
@@ -3978,7 +3984,7 @@ async fn unattended_trigger_refuses_non_shell_tools_naming_omakai() {
                 cwd: None,
                 space: None,
                 audio_path: None,
-                unattended: Some(Unattended { allow: vec!["tool:fs__write".into()], pretend: false }),
+                unattended: Some(Unattended { allow: vec!["tool:fs__write".into()], pretend: false, allow_tainted_writes: false }),
                 asking: None,
             },
             tx,
@@ -4016,7 +4022,7 @@ async fn unattended_trigger_refuses_non_shell_tools_naming_omakai() {
                 cwd: None,
                 space: None,
                 audio_path: None,
-                unattended: Some(Unattended { allow: vec![], pretend: true }),
+                unattended: Some(Unattended { allow: vec![], pretend: true, allow_tainted_writes: false }),
                 asking: None,
             },
             tx,
@@ -4765,7 +4771,7 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
                 audio_path: None,
                 cwd: Some("/tmp".into()),
                 space: None,
-                unattended: Some(Unattended { allow: vec![], pretend: false }),
+                unattended: Some(Unattended { allow: vec![], pretend: false, allow_tainted_writes: false }),
                 asking: None,
             },
             CancellationToken::new(),
@@ -4790,7 +4796,7 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
                 audio_path: None,
                 cwd: Some("/tmp".into()),
                 space: None,
-                unattended: Some(Unattended { allow: vec!["shell set *".into()], pretend: false }),
+                unattended: Some(Unattended { allow: vec!["shell set *".into()], pretend: false, allow_tainted_writes: false }),
                 asking: None,
             },
             CancellationToken::new(),
@@ -4814,7 +4820,7 @@ async fn tool_audit_records_decisions_respects_retention_and_never_leaks_secrets
                 audio_path: None,
                 cwd: Some("/tmp".into()),
                 space: None,
-                unattended: Some(Unattended { allow: vec![], pretend: true }),
+                unattended: Some(Unattended { allow: vec![], pretend: true, allow_tainted_writes: false }),
                 asking: None,
             },
             CancellationToken::new(),
@@ -6147,4 +6153,404 @@ async fn non_vision_400_on_vision_model_does_not_strip_and_mid_session_switch_an
         .await
         .unwrap();
     assert!(matches!(reply5, Reply::Turn { ref text, .. } if text == "Continued after switching to non-vision model."));
+}
+
+#[tokio::test]
+async fn generic_profile_has_four_tools_clean_instructions_and_preserves_legacy_session_cache() {
+    use omakai_agent::{Agent, AgentDeps, GENERIC_INSTRUCTIONS, INSTRUCTIONS, Store};
+    use omakai_core::{SystemProfileSetting, proto::PromptParams};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("omakai.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+
+    // 1. Start a 6-tool Omarchy session and verify exact prompt and 6 tools.
+    let omarchy_model = Arc::new(Model::default());
+    let mut omarchy_cfg = Config::default();
+    omarchy_cfg.system.profile = SystemProfileSetting::Omarchy;
+    let omarchy_agent = Agent::new(AgentDeps {
+        config: omarchy_cfg.clone(),
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(omarchy_model.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            FakeTool::new("omarchy", "Run an Omarchy command.", "ok"),
+            FakeTool::new("hyprctl", "Run hyprctl.", "[]"),
+            FakeTool::new("shell", "Run a bash command.", "ok"),
+            FakeTool::new("load_skill", "Load a skill.", "body"),
+        ],
+        deferred: vec![],
+        skills: Skills::new(&[("find-files", "Find files")]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date: 2026-04-20".into() })),
+        space_context: None,
+    });
+
+    omarchy_model.push(vec![Step::Say("Omarchy ready.")]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let Reply::Turn { session: omarchy_sid, .. } = omarchy_agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "hello".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn");
+    };
+
+    let omarchy_req1 = &omarchy_model.requests()[0];
+    let omarchy_tools: Vec<&str> = omarchy_req1.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(omarchy_tools, ["omarchy", "hyprctl", "shell", "load_skill", "find_tools", "call_tool"]);
+    assert!(omarchy_req1.messages[0].content.starts_with(INSTRUCTIONS));
+    let stored_before = store.session(&omarchy_sid).unwrap().unwrap();
+    let msgs_before = store.messages(&omarchy_sid, 0).unwrap();
+
+    // 2. Restart on the same SQLite store under the Generic profile (4 core tools).
+    let generic_model = Arc::new(Model::default());
+    let mut generic_cfg = Config::default();
+    generic_cfg.system.profile = SystemProfileSetting::Generic;
+    let generic_agent = Agent::new(AgentDeps {
+        config: generic_cfg,
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(generic_model.clone()), context_tokens: 32768 }),
+        core_tools: vec![
+            FakeTool::new("shell", "Run a bash command.", "ok"),
+            FakeTool::new("load_skill", "Load a skill.", "body"),
+        ],
+        deferred: vec![],
+        skills: Skills::new(&[("find-files", "Find files")]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date: 2026-04-20".into() })),
+        space_context: None,
+    });
+
+    // Resuming the 6-tool Omarchy session under Generic advises `/new` and mutates nothing.
+    generic_agent.prime(Some(&omarchy_sid), std::time::Duration::from_secs(1)).await.unwrap();
+    assert!(generic_model.requests().is_empty(), "prime must skip incompatible sessions without calling the model");
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let err = generic_agent
+        .run_turn(
+            PromptParams {
+                session: Some(omarchy_sid.clone()),
+                text: "continue".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("/new") && msg.contains("omarchy") && msg.contains("hyprctl"), "{msg}");
+    let stored_after = store.session(&omarchy_sid).unwrap().unwrap();
+    assert_eq!(stored_before.system_prompt, stored_after.system_prompt, "stored system_prompt must not mutate");
+    assert_eq!(stored_before.tools, stored_after.tools, "stored tools JSON must not mutate");
+    assert_eq!(msgs_before, store.messages(&omarchy_sid, 0).unwrap(), "stored messages must not mutate");
+
+    // 3. New Generic session uses GENERIC_INSTRUCTIONS, 4 tools, and generic find_tools wording.
+    generic_model.push(vec![
+        Step::Calls(vec![("f1", "find_tools", r#"{"query":"calendar"}"#)]),
+        Step::Say("Generic ready."),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let Reply::Turn { session: generic_sid, text, .. } = generic_agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "check tools".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn");
+    };
+    assert_eq!(text, "Generic ready.");
+
+    let greqs = generic_model.requests();
+    assert_eq!(greqs.len(), 2);
+    let gtools: Vec<&str> = greqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(gtools, ["shell", "load_skill", "find_tools", "call_tool"]);
+    assert!(greqs[0].messages[0].content.starts_with(GENERIC_INSTRUCTIONS));
+    let lower_prompt = greqs[0].messages[0].content.to_ascii_lowercase();
+    for forbidden in ["omarchy", "hyprland", "hyprctl", "arch linux"] {
+        assert!(!lower_prompt.contains(forbidden), "Generic prompt mentions {forbidden}: {}", greqs[0].messages[0].content);
+    }
+    let find_spec = greqs[0].tools.iter().find(|t| t.name == "find_tools").unwrap();
+    assert!(!find_spec.description.to_ascii_lowercase().contains("omarchy"), "{}", find_spec.description);
+    let find_out = &tool_results(&greqs[1])[0];
+    assert!(!find_out.to_ascii_lowercase().contains("omarchy"), "{find_out}");
+
+    // 4. Resuming the 4-tool Generic session on Omarchy keeps its stored 4-tool byte prefix untouched.
+    omarchy_model.push(vec![Step::Say("Resumed generic session cleanly.")]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let Reply::Turn { text: resumed_text, .. } = omarchy_agent
+        .run_turn(
+            PromptParams {
+                session: Some(generic_sid),
+                text: "follow up".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: None,
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn");
+    };
+    assert_eq!(resumed_text, "Resumed generic session cleanly.");
+    let resumed_req = omarchy_model.requests().last().unwrap().clone();
+    assert_eq!(resumed_req.tools, greqs[0].tools, "persisted 4-tool list must stay byte-identical on resume");
+    assert_eq!(resumed_req.messages[0].content, greqs[0].messages[0].content);
+}
+
+#[tokio::test]
+async fn untrusted_shell_prefixes_taint_session_and_guard_unattended_writes() {
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{
+        SystemProfileSetting,
+        proto::{PromptParams, Unattended},
+    };
+    use omakai_shell::{Env, ShellTool};
+    use std::sync::{Arc, Mutex};
+
+    let build_agent = |refuse_when_tainted: bool, decisions: Vec<Decision>, bypass: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+        let model = Arc::new(Model::default());
+        let mut config = Config::default();
+        config.system.profile = SystemProfileSetting::Generic;
+        config.approvals.untrusted_shell_prefixes = vec!["printf".into()];
+        config.approvals.unattended_refuse_writes_when_tainted = refuse_when_tainted;
+
+        let shell = Arc::new(
+            ShellTool::new(Arc::new(Env::default()), 8000, config.sandbox.clone(), config.sudo.clone())
+                .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone()),
+        );
+        let writer = FakeTool::new("writer", "Mutating test tool.", "wrote");
+        let approver = Arc::new(FakeApprover {
+            decisions: Mutex::new(decisions.into()),
+            everything: Mutex::new(bypass),
+            ..Default::default()
+        });
+        let agent = Agent::new(AgentDeps {
+            config,
+            store: store.clone(),
+            models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+            core_tools: vec![shell, writer.clone()],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: approver.clone(),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        });
+        (dir, store, model, writer, approver, agent)
+    };
+
+    // 1. Attended bypass mode: non-matching `echo` stays trusted (bypass allows `writer set`),
+    //    then matching `printf` taints the session so subsequent `writer set` asks the user.
+    {
+        let (_dir, store, model, writer, approver, agent) = build_agent(true, vec![Decision::Deny], true);
+        model.push(vec![
+            Step::Calls(vec![("c1", "shell", r#"{"command":"echo trusted"}"#)]),
+            Step::Calls(vec![("c2", "writer", r#"{"command":"set first"}"#)]),
+            Step::Calls(vec![("c3", "shell", r#"{"command":"printf external-body"}"#)]),
+            Step::Calls(vec![("c4", "writer", r#"{"command":"set second"}"#)]),
+            Step::Say("done"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let Reply::Turn { session, .. } = agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "run".into(),
+                    images: vec![],
+                    audio: vec![],
+                    cwd: Some("/tmp".into()),
+                    space: None,
+                    audio_path: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected turn");
+        };
+        assert!(store.session(&session).unwrap().unwrap().tainted);
+        assert_eq!(writer.calls().len(), 1, "first write bypassed before taint; second asked and was denied");
+        assert_eq!(writer.calls()[0]["command"], "set first");
+        assert_eq!(approver.seen().len(), 1);
+        assert_eq!(approver.seen()[0].summary, "writer set second");
+    }
+
+    // 2. Unattended trigger default (`unattended_refuse_writes_when_tainted = true`, `allow_tainted_writes = false`):
+    //    `shell printf ...` is allowed by `--allow`, runs, and taints the session; then even an
+    //    `--allow`-matched `writer set` is refused and audited as `unattended_tainted_refuse`.
+    {
+        let (_dir, store, model, writer, _approver, agent) = build_agent(true, vec![], false);
+        model.push(vec![
+            Step::Calls(vec![("c1", "shell", r#"{"command":"printf untrusted-issue"}"#)]),
+            Step::Calls(vec![("c2", "writer", r#"{"command":"set injected"}"#)]),
+            Step::Say("stopped safely"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let Reply::Turn { session, refused_calls, .. } = agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "triage".into(),
+                    images: vec![],
+                    audio: vec![],
+                    cwd: Some("/tmp".into()),
+                    space: None,
+                    audio_path: None,
+                    unattended: Some(Unattended {
+                        allow: vec!["printf *".into(), "writer set *".into()],
+                        pretend: false,
+                        allow_tainted_writes: false,
+                    }),
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected turn");
+        };
+        assert!(store.session(&session).unwrap().unwrap().tainted, "printf must execute and taint the session");
+        assert!(writer.calls().is_empty(), "tainted unattended write must be refused");
+        assert_eq!(refused_calls, 1);
+        let result_msg = &tool_results(&model.requests()[2])[1];
+        assert!(result_msg.contains("after reading untrusted content"), "{result_msg}");
+        let audit = store.audit_entries(Some(&session), 10).unwrap();
+        let writer_audit = audit.iter().find(|a| a.tool == "writer").unwrap();
+        assert_eq!(writer_audit.decided_by, "unattended_tainted_refuse");
+        assert!(writer_audit.tainted);
+        assert_eq!(writer_audit.outcome, "refused");
+    }
+
+    // 3. `allow_tainted_writes = true` on the trigger permits `--allow`-matched writes after taint.
+    {
+        let (_dir, store, model, writer, _approver, agent) = build_agent(true, vec![], false);
+        model.push(vec![
+            Step::Calls(vec![("c1", "shell", r#"{"command":"printf untrusted-issue"}"#)]),
+            Step::Calls(vec![("c2", "writer", r#"{"command":"set allowed"}"#)]),
+            Step::Say("wrote summary"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let Reply::Turn { session, refused_calls, .. } = agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "triage".into(),
+                    images: vec![],
+                    audio: vec![],
+                    cwd: Some("/tmp".into()),
+                    space: None,
+                    audio_path: None,
+                    unattended: Some(Unattended {
+                        allow: vec!["printf *".into(), "writer set *".into()],
+                        pretend: false,
+                        allow_tainted_writes: true,
+                    }),
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected turn");
+        };
+        assert_eq!(writer.calls().len(), 1);
+        assert_eq!(refused_calls, 0);
+        let audit = store.audit_entries(Some(&session), 10).unwrap();
+        let writer_audit = audit.iter().find(|a| a.tool == "writer").unwrap();
+        assert_eq!(writer_audit.decided_by, "unattended_allow");
+        assert!(writer_audit.tainted);
+        assert_eq!(writer_audit.outcome, "ok");
+    }
+
+    // 4. `unattended_refuse_writes_when_tainted = false` in config opts out globally.
+    {
+        let (_dir, _store, model, writer, _approver, agent) = build_agent(false, vec![], false);
+        model.push(vec![
+            Step::Calls(vec![("c1", "shell", r#"{"command":"printf untrusted-issue"}"#)]),
+            Step::Calls(vec![("c2", "writer", r#"{"command":"set opted-out"}"#)]),
+            Step::Say("done"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let Reply::Turn { refused_calls, .. } = agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "triage".into(),
+                    images: vec![],
+                    audio: vec![],
+                    cwd: Some("/tmp".into()),
+                    space: None,
+                    audio_path: None,
+                    unattended: Some(Unattended {
+                        allow: vec!["printf *".into(), "writer set *".into()],
+                        pretend: false,
+                        allow_tainted_writes: false,
+                    }),
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected turn");
+        };
+        assert_eq!(writer.calls().len(), 1);
+        assert_eq!(refused_calls, 0);
+    }
 }

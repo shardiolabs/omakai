@@ -13,6 +13,7 @@ omakai-browser.workspace = true
 omakai-computer.workspace = true
 omakai-mcp.workspace = true
 omakai-skills.workspace = true
+omakai-shell.workspace = true
 omakai-omarchy.workspace = true
 omakai-agent.workspace = true
 omakai-channels.workspace = true
