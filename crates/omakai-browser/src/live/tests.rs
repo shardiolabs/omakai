@@ -188,14 +188,23 @@ async fn a_link_runs_out() {
 async fn stop_task_cancels_only_the_turn_the_link_was_made_for() {
     let live = start();
     let (phone, phone_url) = live.turn("phone", true);
-    let (tablet, tablet_url) = live.turn("tablet", true);
-    assert_ne!(phone_url, tablet_url);
+    // While `phone` has an active running turn, `tablet` cannot attach to `phone`'s browser.
+    let tablet_blocked = CancellationToken::new();
+    live.server.turn_started("tablet", tablet_blocked.clone(), true);
+    assert_eq!(live.server.viewer_url("tablet"), None);
+    assert_eq!(live.server.ensure_viewer_url_outcome("tablet", true).await, EnsureViewerOutcome::Busy);
+
     assert_eq!(live.post(&format!("{phone_url}/stop"), json!({})).await, 200);
     assert!(phone.is_cancelled());
-    assert!(!tablet.is_cancelled(), "another channel's turn goes on");
+    assert!(!tablet_blocked.is_cancelled());
     assert_eq!(live.get(&phone_url).await, 403, "a stopped turn's link is dead");
+
+    // Once `phone`'s turn is stopped, `tablet` can take ownership; `phone`'s old link cannot stop `tablet`.
+    let (tablet, tablet_url) = live.turn("tablet", true);
+    assert_ne!(phone_url, tablet_url);
+    assert_eq!(live.post(&format!("{phone_url}/stop"), json!({})).await, 403);
+    assert!(!tablet.is_cancelled());
     assert_eq!(live.get(&tablet_url).await, 200);
-    // One channel's turn ending leaves the other's link alone.
     live.server.turn_ended("phone");
     assert_eq!(live.get(&tablet_url).await, 200);
     live.server.shutdown().await;
@@ -219,7 +228,6 @@ async fn a_read_only_channel_can_watch_and_stop_but_not_take_control() {
 async fn control_is_asked_for_held_by_one_chat_and_given_back() {
     let live = start();
     let (_phone, phone) = live.turn("phone", true);
-    let (_tablet, tablet) = live.turn("tablet", true);
     let click = json!({ "kind": "click", "nx": 0.5, "ny": 0.5 });
 
     // Looking is not controlling.
@@ -242,11 +250,9 @@ async fn control_is_asked_for_held_by_one_chat_and_given_back() {
 
     assert_eq!(live.post(&format!("{phone}/control"), json!({ "active": true })).await, 200);
     assert!(live.cdp.is_taken_over());
-    // The other chat can neither act nor take it away nor hand it back.
-    assert_eq!(live.post(&format!("{tablet}/input"), click.clone()).await, 409);
-    assert_eq!(live.post(&format!("{tablet}/control"), json!({ "active": true })).await, 409);
-    assert_eq!(live.post(&format!("{tablet}/control"), json!({ "active": false })).await, 200);
-    assert!(live.cdp.is_taken_over());
+    // While `phone` is running/controlling, another chat is refused a viewer link altogether.
+    assert_eq!(live.server.ensure_viewer_url_outcome("tablet", true).await, EnsureViewerOutcome::Busy);
+    assert_eq!(live.server.ensure_viewer_url_outcome("tablet", false).await, EnsureViewerOutcome::Busy);
     // No browser runs here, so the click fails; what was sent is not repeated back.
     let refused = live.http.post(format!("{phone}/input")).json(&json!({ "kind": "text", "text": "hunter2" })).send().await.unwrap();
     assert_eq!(refused.status(), 400);
@@ -264,6 +270,11 @@ async fn control_is_asked_for_held_by_one_chat_and_given_back() {
     assert!(live.cdp.is_taken_over(), "the other channel's turn ending changes nothing");
     live.server.turn_ended("phone");
     assert!(!live.cdp.is_taken_over());
+
+    // If `phone` takes control while idle between turns, `tablet` still cannot hijack ownership until `phone` releases control.
+    assert_eq!(live.post(&format!("{phone}/control"), json!({ "active": true })).await, 200);
+    assert_eq!(live.server.ensure_viewer_url_outcome("tablet", true).await, EnsureViewerOutcome::Busy);
+    assert_eq!(live.post(&format!("{phone}/control"), json!({ "active": false })).await, 200);
 
     // Nor one that was stopped from the viewer.
     let (_cancel, again) = live.turn("phone", true);
@@ -1460,16 +1471,6 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
         [("phone".to_string(), "ap-site".to_string(), omakai_proto::Decision::AllowSession)]
     );
 
-    // Read-only link cannot change mode or view/answer approvals.
-    let (_ro_cancel, ro_url) = live.turn("guest", false);
-    let ro_m = live.http.get(format!("{ro_url}/mode")).send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(ro_m["mode"], "read-only");
-    assert_eq!(live.http.post(format!("{ro_url}/mode")).json(&json!({"mode": "bypass"})).send().await.unwrap().status(), 403);
-    assert_eq!(
-        live.http.post(format!("{ro_url}/approve")).json(&json!({"id": "ap-other", "decision": "allow"})).send().await.unwrap().status(),
-        403
-    );
-
     // Ended top-level GET returns styled HTML refusal with DEFAULT_CSP; API routes keep text/plain.
     live.server.session_ended("phone");
     let ended_page = live.http.get(&browser_url).send().await.unwrap();
@@ -1482,6 +1483,16 @@ async fn live_browser_mode_and_owner_scoped_approvals_work_and_respect_readonly(
     let ended_api = live.http.get(format!("{browser_url}/mode")).send().await.unwrap();
     assert_eq!(ended_api.status(), 403);
     assert_eq!(ended_api.headers().get("content-type").unwrap().to_str().unwrap(), "text/plain");
+
+    // Read-only link cannot change mode or view/answer approvals.
+    let (_ro_cancel, ro_url) = live.turn("guest", false);
+    let ro_m = live.http.get(format!("{ro_url}/mode")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(ro_m["mode"], "read-only");
+    assert_eq!(live.http.post(format!("{ro_url}/mode")).json(&json!({"mode": "bypass"})).send().await.unwrap().status(), 403);
+    assert_eq!(
+        live.http.post(format!("{ro_url}/approve")).json(&json!({"id": "ap-other", "decision": "allow"})).send().await.unwrap().status(),
+        403
+    );
 
     live.server.shutdown().await;
 }
@@ -2323,4 +2334,343 @@ fn desktop_live_html_binds_in_control_and_emergency_stopped_and_has_valid_css_va
     assert!(DESKTOP_HTML.contains("svg class=\"brand-mark\""), "must include origami samurai brand mark");
     assert!(!DESKTOP_HTML.contains("var(--fg)"), "must not use undefined --fg CSS variable");
     assert!(!DESKTOP_HTML.contains("var(--border-hi)"), "must not use undefined --border-hi CSS variable");
+}
+
+#[tokio::test]
+async fn cross_channel_isolation_clears_frames_preserves_mid_turn_cancel_and_wakes_revoked_long_poll() {
+    let live = start();
+
+    // 1. Channel A running turn -> read-only Channel B and writable Channel B are both refused.
+    let (cancel_a, url_a) = live.turn("channel-a", true);
+    let gen_a = live.server.shared.current_owner_gen();
+    live.server.shared.frames_tx.send_modify(|f| {
+        f.seq = 1;
+        f.owner_gen = gen_a;
+        f.preview = Some(Preview {
+            title: "Secret A".into(),
+            host: "bank.example".into(),
+            jpeg: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
+        });
+    });
+    assert_eq!(live.get(&format!("{url_a}/frame?seq=0")).await, 200);
+
+    assert_eq!(live.server.ensure_viewer_url("channel-b-ro", false).await, None);
+    assert_eq!(live.server.ensure_viewer_url_outcome("channel-b-ro", false).await, EnsureViewerOutcome::Busy);
+    assert_eq!(live.server.ensure_viewer_url("channel-b-rw", true).await, None);
+    assert_eq!(live.server.ensure_viewer_url_outcome("channel-b-rw", true).await, EnsureViewerOutcome::Busy);
+    assert!(live.server.is_busy_for("channel-b-rw"));
+    assert!(!live.server.is_busy_for("channel-a"));
+
+    // 2. Mid-turn link expiry + `ensure_viewer_url` renewal preserves `cancel_a` (Stop task) and releases control.
+    assert_eq!(live.post(&format!("{url_a}/control"), json!({ "active": true })).await, 200);
+    assert!(live.cdp.is_taken_over());
+    for turn in lock(&live.server.shared.turns).iter_mut() {
+        turn.link.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+    }
+    assert_eq!(live.get(&url_a).await, 403, "expired link must 403");
+    let renewed_a = live.server.ensure_viewer_url("channel-a", true).await.expect("same owner renews mid-turn");
+    assert_ne!(renewed_a, url_a);
+    assert!(!live.cdp.is_taken_over(), "control under expired link must be released on renewal");
+    let frame_resp = live.http.get(format!("{renewed_a}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(frame_resp.status(), 200);
+    assert_eq!(frame_resp.headers().get("x-running").unwrap().to_str().unwrap(), "1");
+
+    // Stop task on renewed mid-turn URL still cancels the active turn!
+    assert!(!cancel_a.is_cancelled());
+    assert_eq!(live.post(&format!("{renewed_a}/stop"), json!({})).await, 200);
+    assert!(cancel_a.is_cancelled(), "renewed mid-turn link must preserve cancel token");
+
+    // 3. Ownership switch A (idle, with cached preview frame) -> B clears preview buffer and revokes A's token.
+    let (_cancel_a2, url_a2) = live.turn("channel-a", true);
+    let gen_a2 = live.server.shared.current_owner_gen();
+    live.server.shared.frames_tx.send_modify(|f| {
+        f.seq = f.seq.saturating_add(1);
+        f.owner_gen = gen_a2;
+        f.preview = Some(Preview {
+            title: "Private A2".into(),
+            host: "mail.example".into(),
+            jpeg: vec![0xFF, 0xD8, 0xBB, 0xFF, 0xD9],
+        });
+    });
+    live.server.turn_ended("channel-a");
+    assert_eq!(live.get(&format!("{url_a2}/frame?seq=0")).await, 200);
+
+    let url_b = live.server.ensure_viewer_url("channel-b", false).await.expect("idle switch to B succeeds");
+    assert_eq!(live.get(&url_a2).await, 403, "Channel A's idle token must be revoked immediately");
+    assert_eq!(live.get(&format!("{url_a2}/frame?seq=0")).await, 403);
+    let b_frame = live.http.get(format!("{url_b}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(b_frame.status(), 204, "Channel B must never see Channel A's last preview frame");
+
+    // 4. Mid-long-poll `/new` (`session_ended`) wakes the poll immediately and returns 403 refusal.
+    let http_poll = live.http.clone();
+    let poll_url = format!("{url_b}/frame?seq=999999");
+    let poll_started = Instant::now();
+    let poll_task = tokio::spawn(async move { http_poll.get(poll_url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    live.server.session_ended("channel-b");
+    let poll_resp = tokio::time::timeout(Duration::from_secs(2), poll_task).await.unwrap().unwrap();
+    assert!(
+        poll_started.elapsed() < Duration::from_secs(2),
+        "session_ended must wake long-poll immediately without waiting full 4s FRAME_POLL_WAIT"
+    );
+    assert_eq!(poll_resp.status(), 403, "revoked long-poll must return 403 SESSION ENDED");
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn browser_share_modes_and_custom_share_ttl_enforce_http_capabilities() {
+    struct SimpleMode;
+    impl ModeProvider for SimpleMode {
+        fn approval_mode(&self, _channel: &str, may_control: bool) -> String {
+            if may_control { "ask".into() } else { "read-only".into() }
+        }
+        fn set_approval_mode(&self, _channel: &str, may_control: bool, mode: &str) -> Result<String, String> {
+            if !may_control {
+                return Err("read-only".into());
+            }
+            Ok(mode.to_string())
+        }
+    }
+
+    struct SimpleApprovals;
+    impl ApprovalProvider for SimpleApprovals {
+        fn pending_approvals(&self, _owner: &str) -> Vec<LiveApproval> {
+            vec![LiveApproval {
+                id: "ap-1".into(),
+                tool: "browser__click".into(),
+                summary: "click".into(),
+                reason: "test".into(),
+                always_ask: true,
+                allow_always: false,
+                site: None,
+            }]
+        }
+        fn resolve_approval(&self, _owner: &str, _id: &str, _decision: omakai_proto::Decision) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    // 1. `share_mode = "off"`: `/s/` links are never minted and `/s/` routes 403, while `/v/` secret links still work!
+    let live_off = start_with(|cfg| {
+        cfg.share_mode = BrowserShareMode::Off;
+    });
+    let _secrets = collect_secrets(&live_off);
+    live_off.server.turn_started("phone", CancellationToken::new(), true);
+    assert_eq!(live_off.server.viewer_url("phone"), None);
+    assert_eq!(live_off.server.ensure_viewer_url_outcome("phone", true).await, EnsureViewerOutcome::Off);
+    assert_eq!(live_off.get(&format!("http://{}/s/0123456789abcdef0123456789abcdef", live_off.addr)).await, 403);
+    let sec_url = live_off.secret_url("phone", "sec-still-works");
+    assert_eq!(live_off.get(&sec_url).await, 200, "/v/ secret links remain unaffected when browser share_mode = off");
+    live_off.server.shutdown().await;
+
+    // 2. `share_mode = "view"`: even a writable channel (`may_control = true`) is strictly watch-only on HTTP routes!
+    let live_view = start_with(|cfg| {
+        cfg.share_mode = BrowserShareMode::View;
+    });
+    live_view.server.set_mode_provider(Arc::new(SimpleMode));
+    live_view.server.set_approval_provider(Arc::new(SimpleApprovals));
+    let (cancel_view, view_url) = live_view.turn("writable-chat", true);
+    let html = live_view.http.get(&view_url).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("const mayControl = false;"));
+
+    let gen_v = live_view.server.shared.current_owner_gen();
+    live_view.server.shared.frames_tx.send_modify(|f| {
+        f.seq = 1;
+        f.owner_gen = gen_v;
+        f.preview = Some(Preview {
+            title: "Watch Only".into(),
+            host: "example.com".into(),
+            jpeg: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
+        });
+    });
+    let frame_v = live_view.http.get(format!("{view_url}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(frame_v.status(), 200);
+    assert_eq!(frame_v.headers().get("x-pending-approval").unwrap().to_str().unwrap(), "0");
+
+    let mode_v = live_view.http.get(format!("{view_url}/mode")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(mode_v["may_control"], false);
+    assert_eq!(mode_v["mode"], "read-only");
+
+    assert_eq!(live_view.post(&format!("{view_url}/control"), json!({ "active": true })).await, 403);
+    assert_eq!(live_view.post(&format!("{view_url}/input"), json!({ "kind": "text", "text": "hi" })).await, 403);
+    assert_eq!(
+        live_view.post(&format!("{view_url}/approve"), json!({ "id": "ap-1", "decision": "allow" })).await,
+        403
+    );
+    assert_eq!(live_view.post(&format!("{view_url}/mode"), json!({ "mode": "bypass" })).await, 403);
+    assert_eq!(live_view.post(&format!("{view_url}/stop"), json!({})).await, 200);
+    assert!(cancel_view.is_cancelled());
+    live_view.server.shutdown().await;
+
+    // 3. `share_mode = "takeover"` + custom `share_ttl_secs = 45` sets link lifetime to 45s instead of 900s!
+    let live_takeover = start_with(|cfg| {
+        cfg.share_mode = BrowserShareMode::Takeover;
+        cfg.share_ttl_secs = 45;
+    });
+    live_takeover.server.set_mode_provider(Arc::new(SimpleMode));
+    live_takeover.server.set_approval_provider(Arc::new(SimpleApprovals));
+    let (_cancel_t, takeover_url) = live_takeover.turn("writable-chat", true);
+    {
+        let turns = lock(&live_takeover.server.shared.turns);
+        let link = turns[0].link.as_ref().unwrap();
+        let ttl = link.expires_at.duration_since(link.created_at);
+        assert_eq!(ttl, Duration::from_secs(45));
+    }
+    assert_eq!(live_takeover.post(&format!("{takeover_url}/control"), json!({ "active": true })).await, 200);
+    assert_eq!(
+        live_takeover.post(&format!("{takeover_url}/approve"), json!({ "id": "ap-1", "decision": "allow" })).await,
+        200
+    );
+    assert_eq!(live_takeover.post(&format!("{takeover_url}/mode"), json!({ "mode": "auto" })).await, 200);
+
+    // Advance expiry past custom TTL and verify HTTP 403 across routes.
+    for turn in lock(&live_takeover.server.shared.turns).iter_mut() {
+        turn.link.as_mut().unwrap().expires_at = Instant::now() - Duration::from_millis(1);
+    }
+    assert_eq!(live_takeover.get(&takeover_url).await, 403);
+    assert_eq!(live_takeover.get(&format!("{takeover_url}/frame?seq=0")).await, 403);
+    assert_eq!(live_takeover.post(&format!("{takeover_url}/control"), json!({ "active": false })).await, 403);
+    live_takeover.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_turn_promotion_wires_stop_cancel_and_text_only_turns_preserve_idle_viewer() {
+    let live = start();
+
+    // 1. Text-only turns on Channel B, Desktop, and Trigger do NOT revoke Channel A's idle `/browser` link.
+    let url_a_idle = live.server.ensure_viewer_url("channel-a", true).await.expect("idle /browser for A");
+    assert_eq!(live.get(&url_a_idle).await, 200);
+
+    let text_b_cancel = CancellationToken::new();
+    live.server.turn_started("channel-b", text_b_cancel, true);
+    assert_eq!(
+        live.get(&url_a_idle).await,
+        200,
+        "starting a text-only turn on Channel B must not revoke Channel A's idle /browser link"
+    );
+    live.server.turn_ended("channel-b");
+    assert_eq!(live.get(&url_a_idle).await, 200);
+
+    {
+        let _desktop_text = live.cdp.register_turn(crate::DESKTOP_BROWSER_OWNER, CancellationToken::new());
+        let _trigger_text = live.cdp.register_turn(crate::TRIGGER_BROWSER_OWNER, CancellationToken::new());
+        assert_eq!(
+            live.get(&url_a_idle).await,
+            200,
+            "text-only desktop and trigger turns must not revoke Channel A's idle /browser link"
+        );
+        assert!(!live.server.is_busy_for("channel-a"));
+    }
+
+    // 2. Late turn promotion: Channel A runs a browser turn -> Channel B starts a turn while A runs ->
+    // A finishes -> B calls `/browser` -> B gets Ready link AND POST /s/<token>/stop cancels B's CancellationToken!
+    let (_cancel_a, url_a_run) = live.turn("channel-a", true);
+    assert_eq!(url_a_run, url_a_idle);
+
+    let cancel_b = CancellationToken::new();
+    live.server.turn_started("channel-b", cancel_b.clone(), true);
+    assert_eq!(live.server.ensure_viewer_url_outcome("channel-b", true).await, EnsureViewerOutcome::Busy);
+
+    // Channel A's turn finishes while Channel B's turn is still running.
+    live.server.turn_ended("channel-a");
+
+    let url_b = match live.server.ensure_viewer_url_outcome("channel-b", true).await {
+        EnsureViewerOutcome::Ready(u) => u,
+        other => panic!("expected Ready for late-promoted Channel B, got {other:?}"),
+    };
+    assert_eq!(live.get(&url_a_run).await, 403, "Channel A's idle link must be revoked once B claims /browser");
+
+    let b_poll = live.http.get(format!("{url_b}/frame?seq=0")).send().await.unwrap();
+    assert_eq!(b_poll.status(), 204);
+    assert_eq!(b_poll.headers().get("x-running").unwrap().to_str().unwrap(), "1");
+
+    assert!(!cancel_b.is_cancelled());
+    assert_eq!(live.post(&format!("{url_b}/stop"), json!({})).await, 200);
+    assert!(
+        cancel_b.is_cancelled(),
+        "Stop button on late-promoted viewer link must cancel Channel B's running turn"
+    );
+    live.server.turn_ended("channel-b");
+
+    // 3. Desktop and Trigger turns actively using the browser make channel `/browser` return `Busy` until they end.
+    for non_channel in [crate::DESKTOP_BROWSER_OWNER, crate::TRIGGER_BROWSER_OWNER] {
+        let nc_cancel = CancellationToken::new();
+        let nc_turn = live.cdp.register_turn(non_channel, nc_cancel.clone());
+        {
+            let _tool_lease = live.cdp.enter_tool_for_owner(non_channel, &nc_cancel).await.unwrap();
+            assert!(live.server.is_busy_for("channel-a"));
+            assert_eq!(
+                live.server.ensure_viewer_url_outcome("channel-a", true).await,
+                EnsureViewerOutcome::Busy
+            );
+        }
+        // Even between tool calls while the desktop/trigger turn is still thinking/running, `/browser` stays Busy!
+        assert!(live.server.is_busy_for("channel-a"), "{non_channel} turn still running");
+        assert_eq!(
+            live.server.ensure_viewer_url_outcome("channel-a", true).await,
+            EnsureViewerOutcome::Busy
+        );
+
+        // Once the desktop/trigger turn finishes (`nc_turn` drops), Channel A can claim `/browser` immediately.
+        drop(nc_turn);
+        assert!(!live.server.is_busy_for("channel-a"));
+        assert!(matches!(
+            live.server.ensure_viewer_url_outcome("channel-a", true).await,
+            EnsureViewerOutcome::Ready(_)
+        ));
+    }
+
+    live.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn viewer_url_survives_turn_ended_for_undisturbed_active_owner_final_picture() {
+    let live = start();
+
+    // 1. Owner A starts a turn, obtains a viewer link mid-turn, and finishes its turn (`turn_ended("A")`).
+    //    Immediately calling `viewer_url("A")` (as the channel runner does for the deferred post-turn
+    //    final picture) still returns `Some(url)` while A remains the undisturbed `active_owner`.
+    let (_cancel_a, url_a_mid) = live.turn("A", true);
+    assert_eq!(live.get(&url_a_mid).await, 200);
+    live.server.turn_ended("A");
+
+    let url_a_post = live
+        .server
+        .viewer_url("A")
+        .expect("undisturbed active_owner A must retain viewer_url right after turn_ended");
+    assert_eq!(url_a_post, url_a_mid);
+    assert_eq!(live.get(&url_a_post).await, 200);
+    assert_eq!(
+        live.server.viewer_url("B"),
+        None,
+        "non-active conversation B without a running turn must not acquire viewer_url"
+    );
+
+    // 2. Fast browser turn where A2 used a `browser__*` tool (claiming `active_owner` via
+    //    `enter_tool_for_owner`) and finished BEFORE any mid-turn picture minted `turn.link`:
+    //    calling `viewer_url("A2")` right after `turn_ended("A2")` still mints and returns `Some(url)`!
+    let cancel_a2 = CancellationToken::new();
+    live.server.turn_started("A2", cancel_a2.clone(), true);
+    {
+        let _lease = live.cdp.enter_tool_for_owner("A2", &cancel_a2).await.unwrap();
+    }
+    live.server.turn_ended("A2");
+    let url_a2_post = live
+        .server
+        .viewer_url("A2")
+        .expect("fast browser turn on undisturbed active_owner A2 must mint viewer_url post-turn");
+    assert_eq!(live.get(&url_a2_post).await, 200);
+
+    // 3. Once another conversation claims the browser (or `session_ended` runs), post-turn
+    //    `viewer_url` for the superseded owner returns `None`.
+    let url_b = live.server.ensure_viewer_url("B", true).await.expect("B claims idle viewer");
+    assert_eq!(live.get(&url_b).await, 200);
+    assert_eq!(live.server.viewer_url("A2"), None);
+    assert_eq!(live.get(&url_a2_post).await, 403);
+
+    live.server.session_ended("B");
+    assert_eq!(live.server.viewer_url("B"), None);
+
+    live.server.shutdown().await;
 }

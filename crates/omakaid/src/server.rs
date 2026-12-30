@@ -139,9 +139,9 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade().map(|d| d.parts.agent.unsteer(session, &origin)).unwrap_or_default()
     }
 
-    async fn browser_preview(&self) -> Option<omakai_channels::Preview> {
+    async fn browser_preview(&self, channel: &str) -> Option<omakai_channels::Preview> {
         let daemon = self.0.upgrade()?;
-        let shot = daemon.parts.browser.preview(&daemon.shutdown_token).await?;
+        let shot = daemon.parts.browser.browser_preview(Some(channel), &daemon.shutdown_token).await?;
         Some(omakai_channels::Preview {
             title: shot.title,
             host: shot.host,
@@ -177,6 +177,37 @@ impl omakai_channels::Host for ChannelHost {
 
     fn browser_live_url(&self, channel: &str) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_url(channel)
+    }
+
+    async fn ensure_browser_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        let daemon = self.0.upgrade()?;
+        daemon.parts.browser.ensure_live_url(channel, may_control).await
+    }
+
+    fn browser_live_busy(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.is_live_busy_for(channel))
+    }
+
+    fn browser_live_watch_only(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|d| d.parts.browser.share_mode() == omakai_core::config::BrowserShareMode::View)
+    }
+
+    fn global_telegram_mini_app_origins(&self) -> Vec<String> {
+        omakai_core::Config::load()
+            .ok()
+            .map(|c| c.channels.telegram.mini_app_origins)
+            .or_else(|| self.0.upgrade().map(|d| d.parts.config.channels.telegram.mini_app_origins.clone()))
+            .unwrap_or_default()
+    }
+
+    fn browser_live_enabled(&self) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.live_browser_share_enabled())
+    }
+
+    fn live_public_origin(&self) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_public_origin()
     }
 
     fn browser_has_live_viewer(&self, channel: &str) -> bool {
@@ -378,6 +409,16 @@ impl Daemon {
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
     pub fn start_channels(&self) {
+        let global_origins = omakai_core::Config::load()
+            .ok()
+            .map(|c| c.channels.telegram.mini_app_origins)
+            .unwrap_or_else(|| self.parts.config.channels.telegram.mini_app_origins.clone());
+        self.parts
+            .browser
+            .set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins_with(
+                &omakai_channels::store::dir(),
+                &global_origins,
+            ));
         if let Some(channels) = self.channels.get() {
             channels.reload();
         }
@@ -1188,10 +1229,22 @@ impl Daemon {
             self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
         }
 
+        let turn_owner_key = match &origin {
+            Origin::Channel(ch) => ch.clone(),
+            Origin::Trigger => omakai_browser::TRIGGER_BROWSER_OWNER.to_string(),
+            Origin::Desktop | Origin::Subagent(_) => omakai_browser::DESKTOP_BROWSER_OWNER.to_string(),
+        };
+        let browser_turn_guard = p.browser.register_turn(&turn_owner_key, cancel.clone());
         let turn = {
             let agent = p.agent.clone();
+            let browser = p.browser.clone();
             let cancel = cancel.clone();
-            tokio::spawn(async move { agent.run_turn_from(origin, params, tx, cancel).await })
+            tokio::spawn(async move {
+                let _browser_turn_guard = browser_turn_guard;
+                browser
+                    .with_turn_owner(turn_owner_key, agent.run_turn_from(origin, params, tx, cancel))
+                    .await
+            })
         };
 
         while let Some(event) = events.recv().await {
@@ -1199,11 +1252,6 @@ impl Daemon {
                 p.hub.begin_origin(session, browser_owner.as_deref());
                 self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(session.clone(), cancel.clone());
                 cleanup.session = Some(session.clone());
-            }
-            if let Event::ToolStarted { ref tool, .. } = event
-                && tool.starts_with("browser__")
-            {
-                p.browser.live_browser_used_by(browser_owner.as_deref());
             }
             // A closed client is handled by `closed`. A client that stopped reading holds
             // this send for at most `CLIENT_STALL_TIMEOUT`: its writer then gives up, every

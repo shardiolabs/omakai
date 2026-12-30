@@ -2,7 +2,7 @@
 
 use crate::runner::{Live, Runner, split_message};
 use crate::store::{self, ChannelFile};
-use crate::{Channel, Host, telegram::Telegram, whatsapp::WhatsApp};
+use crate::{Channel, Host, MenuAction, MenuItem, telegram::Telegram, whatsapp::WhatsApp};
 use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::CancellationToken;
 use omakai_proto::{ApprovalMode, ChannelInfo};
@@ -13,6 +13,15 @@ use std::time::Duration;
 
 /// Maximum time one proactive outbound message (such as a trigger delivery) may wait on a chat service.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum number of inline link buttons attached to one `omakai channel send` message.
+pub const MAX_SEND_BUTTONS: usize = 3;
+
+/// One explicit HTTPS button passed to [`send_buttons_to`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkButton {
+    pub label: String,
+    pub url: String,
+}
 /// Maximum time one proactive image upload + send may wait.
 const IMAGE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum image size accepted by `send_image_to` (10 MiB, within Telegram/WhatsApp limits).
@@ -23,13 +32,36 @@ const FILE_SEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// under what WhatsApp takes as a document). The file is held in memory while it is sent.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
-fn build_channel(file: &ChannelFile, key: String, cursor: PathBuf, native_audio: bool) -> Arc<dyn Channel> {
+fn build_channel(
+    file: &ChannelFile,
+    key: String,
+    cursor: PathBuf,
+    native_audio: bool,
+    global_mini_app_origins: &[String],
+    live_origin: Option<crate::telegram::LiveOriginFn>,
+) -> Arc<dyn Channel> {
     match file.kind.as_str() {
-        "telegram" => Arc::new(
-            Telegram::new(key, file.chat_id.unwrap_or(0), &file.base_url, cursor).with_native_audio(native_audio),
-        ),
+        "telegram" => {
+            let mut tg = Telegram::new(key, file.chat_id.unwrap_or(0), &file.base_url, cursor)
+                .with_native_audio(native_audio)
+                .with_mini_app_origins(global_mini_app_origins)
+                .with_mini_app_origins(&file.mini_app_origins);
+            if let Some(origin_fn) = live_origin {
+                tg = tg.with_live_origin(origin_fn);
+            }
+            Arc::new(tg)
+        }
         _ => Arc::new(WhatsApp::new(key, &file.base_url, cursor).with_native_audio(native_audio)),
     }
+}
+
+fn load_sibling_telegram_mini_app_origins(channels_dir: &Path) -> Vec<String> {
+    channels_dir
+        .parent()
+        .map(|parent| parent.join("config.toml"))
+        .and_then(|cfg_path| omakai_core::Config::load_from(&cfg_path).ok())
+        .map(|cfg| cfg.channels.telegram.mini_app_origins)
+        .unwrap_or_default()
 }
 
 /// Send one proactive message (e.g. a trigger result) to a configured, enabled channel.
@@ -52,12 +84,89 @@ pub async fn send_to_in_dirs(dir: &Path, state_dir: &Path, name: &str, text: &st
     }
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor, false);
+    let global_origins = load_sibling_telegram_mini_app_origins(dir);
+    let channel = build_channel(&file, key, cursor, false, &global_origins, None);
     let body = text.trim();
     if body.is_empty() {
         return Ok(());
     }
     deliver(channel.as_ref(), name, body, SEND_TIMEOUT).await
+}
+
+/// Validate and send a proactive message carrying up to [`MAX_SEND_BUTTONS`] HTTPS link buttons
+/// (`omakai channel send <channel> "<text>" --button-label "<label>" --button-url "<https-url>"`).
+pub async fn send_buttons_to(name: &str, text: &str, buttons: &[LinkButton]) -> Result<()> {
+    send_buttons_to_in_dirs(&store::dir(), &store::state_dir(), name, text, buttons).await
+}
+
+/// [`send_buttons_to`] with explicit config and state directories (for tests).
+pub async fn send_buttons_to_in_dirs(
+    dir: &Path,
+    state_dir: &Path,
+    name: &str,
+    text: &str,
+    buttons: &[LinkButton],
+) -> Result<()> {
+    store::check_name(name)?;
+    if buttons.is_empty() {
+        bail!("Provide at least one --button-label and --button-url pair.");
+    }
+    if buttons.len() > MAX_SEND_BUTTONS {
+        bail!("At most {MAX_SEND_BUTTONS} buttons may be attached to one message (got {}).", buttons.len());
+    }
+    let body = text.trim();
+    if body.is_empty() {
+        bail!("Give non-empty message text when sending inline buttons.");
+    }
+    let mut items = Vec::with_capacity(buttons.len());
+    for btn in buttons {
+        if btn.label.chars().any(char::is_control) {
+            bail!("Button label must not contain control characters.");
+        }
+        let clean_label = crate::telegram::strip_label_spoofing_chars(&btn.label);
+        if clean_label.is_empty() {
+            bail!("Button label cannot be empty.");
+        }
+        if clean_label.chars().count() > 64 {
+            bail!("Button label `{clean_label}` is longer than 64 characters.");
+        }
+        let raw_url = btn.url.trim();
+        if crate::telegram::has_ambiguous_url_chars(raw_url) {
+            bail!("Button URL `{raw_url}` must not contain backslashes, whitespace, or control characters.");
+        }
+        let parsed = reqwest::Url::parse(raw_url)
+            .with_context(|| format!("Button URL `{raw_url}` is not a valid URL"))?;
+        let Some(origin) = store::canonical_https_origin(&parsed) else {
+            bail!("Button URL `{raw_url}` must use `https://` with a valid host and no embedded credentials.");
+        };
+        let host_display = origin.strip_prefix("https://").unwrap_or(&origin);
+        let suffix = format!("({host_display})");
+        let shown_label = if clean_label.ends_with(&suffix) {
+            clean_label
+        } else {
+            format!("{clean_label} {suffix}")
+        };
+        items.push(MenuItem {
+            label: shown_label,
+            action: MenuAction::ExternalUrl(parsed.as_str().to_string()),
+        });
+    }
+    let path = dir.join(format!("{name}.toml"));
+    if !path.is_file() {
+        bail!("There is no channel named `{name}`. See: omakai channel");
+    }
+    let file = store::load(&path).with_context(|| format!("channel `{name}` cannot be loaded"))?;
+    if !file.enabled {
+        bail!("Channel `{name}` is disabled. Enable it with: omakai channel enable {name}");
+    }
+    let key = store::read_key(dir, name)?;
+    let cursor = state_dir.join(format!("{name}.cursor"));
+    let global_origins = load_sibling_telegram_mini_app_origins(dir);
+    let channel = build_channel(&file, key, cursor, false, &global_origins, None);
+    tokio::time::timeout(SEND_TIMEOUT, channel.send_menu(body, &items))
+        .await
+        .map_err(|_| anyhow!("sending to channel `{name}` took longer than {} s and was stopped. Check the connection and the channel with: omakai channel", SEND_TIMEOUT.as_secs()))?
+        .map_err(|e| anyhow!("the message did not reach channel `{name}`: {e}"))
 }
 
 /// Send every part of `body` within `limit`. The limit covers the whole message, however
@@ -149,7 +258,7 @@ pub async fn send_image_bytes_to_in_dirs(
     };
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor, false);
+    let channel = build_channel(&file, key, cursor, false, &[], None);
     tokio::time::timeout(IMAGE_SEND_TIMEOUT, channel.send_image(mime, &filename, &bytes, caption))
         .await
         .map_err(|_| anyhow!("sending image to channel `{name}` timed out after {} s", IMAGE_SEND_TIMEOUT.as_secs()))?
@@ -242,7 +351,7 @@ pub async fn send_file_bytes_to_in_dirs(
     let mime = file_mime(file_path);
     let key = store::read_key(dir, name)?;
     let cursor = state_dir.join(format!("{name}.cursor"));
-    let channel = build_channel(&file, key, cursor, false);
+    let channel = build_channel(&file, key, cursor, false, &[], None);
     tokio::time::timeout(FILE_SEND_TIMEOUT, channel.send_file(mime, filename, &bytes, caption))
         .await
         .map_err(|_| anyhow!("sending the file to channel `{name}` took longer than {} s and was stopped. Check the connection and the channel with: omakai channel", FILE_SEND_TIMEOUT.as_secs()))?
@@ -286,6 +395,8 @@ fn file_mime(path: &Path) -> &'static str {
 struct Running {
     file: ChannelFile,
     key: String,
+    global_mini_app_origins: Vec<String>,
+    channel: tokio::sync::watch::Receiver<Option<Arc<dyn Channel>>>,
     live: Arc<Mutex<Live>>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -300,6 +411,7 @@ fn non_approval_eq(a: &ChannelFile, b: &ChannelFile) -> bool {
         && a.new_session_after_hours == b.new_session_after_hours
         && a.base_url == b.base_url
         && a.previews == b.previews
+        && a.mini_app_origins == b.mini_app_origins
 }
 
 /// The conversation a live viewer started its turn in. A late reply must never undo /new.
@@ -424,6 +536,10 @@ impl Manager {
     /// the rest alone.
     pub fn reload(&self) {
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        let mut global_mini_app_origins = self.host.global_telegram_mini_app_origins();
+        if global_mini_app_origins.is_empty() {
+            global_mini_app_origins = load_sibling_telegram_mini_app_origins(&self.dir);
+        }
         let mut wanted = BTreeMap::new();
         for (name, file) in store::load_all(&self.dir) {
             match file {
@@ -445,9 +561,11 @@ impl Manager {
             if let (Some(r), Some((file, key))) = (running.get_mut(&name), wanted.get(&name)) {
                 let mut live = r.live.lock().unwrap_or_else(|p| p.into_inner());
                 let current = live.mode_override.unwrap_or(r.file.mode());
-                if *file == r.file && *key == r.key && current == file.mode() {
+                let same_globals = r.global_mini_app_origins == global_mini_app_origins;
+                if *file == r.file && *key == r.key && same_globals && current == file.mode() {
                     keep = true;
                 } else if *key == r.key
+                    && same_globals
                     && non_approval_eq(file, &r.file)
                     && !r.file.read_only()
                     && !file.read_only()
@@ -493,24 +611,35 @@ impl Manager {
             let prev = stopped.remove(&name);
             let run_stop = stop.clone();
             let host = self.host.clone();
+            let host_for_origin = self.host.clone();
+            let cursor = self.state_dir.join(format!("{name}.cursor"));
+            let (chan_tx, chan_rx) = tokio::sync::watch::channel::<Option<Arc<dyn Channel>>>(None);
             let config_dir = self.dir.clone();
             let state_dir = self.state_dir.clone();
             let run_name = name.clone();
             let run_file = file.clone();
             let run_key = key.clone();
+            let run_globals = global_mini_app_origins.clone();
             let run_live = live.clone();
             let task = tokio::spawn(async move {
-                // Wait for the previous runner to exit completely before constructing the new
-                // channel so two pollers never collide with HTTP 409 and the new channel reads
-                // the cursor after the old runner's final save.
+                // Wait for the previous runner to exit completely BEFORE calling `build_channel`,
+                // so `Telegram::new` / `WhatsApp::new` reads the latest saved cursor offset from disk
+                // and two pollers never collide with HTTP 409.
                 if let Some(prev) = prev {
                     let _ = prev.await;
                 }
                 if run_stop.is_cancelled() {
                     return;
                 }
-                let cursor = state_dir.join(format!("{run_name}.cursor"));
-                let channel = build_channel(&run_file, run_key, cursor, host.native_audio());
+                let run_channel = build_channel(
+                    &run_file,
+                    run_key,
+                    cursor,
+                    host.native_audio(),
+                    &run_globals,
+                    Some(Arc::new(move || host_for_origin.live_public_origin())),
+                );
+                let _ = chan_tx.send(Some(run_channel.clone()));
                 let session_file = state_dir.join(format!("{run_name}.session"));
                 let save_name = run_name.clone();
                 let on_mode = Arc::new(move |next: ApprovalMode| -> Result<(), String> {
@@ -521,7 +650,7 @@ impl Manager {
                 });
                 let runner = Runner {
                     name: run_name,
-                    channel,
+                    channel: run_channel,
                     host,
                     mode: run_file.mode(),
                     read_only: run_file.read_only(),
@@ -534,8 +663,67 @@ impl Manager {
                 };
                 runner.run(run_stop).await;
             });
-            running.insert(name, Running { file, key, live, stop, task });
+            running.insert(
+                name,
+                Running {
+                    file,
+                    key,
+                    global_mini_app_origins: global_mini_app_origins.clone(),
+                    channel: chan_rx,
+                    live,
+                    stop,
+                    task,
+                },
+            );
         }
+    }
+
+    /// Deliver an interactive `"Open live browser"` card directly through the running writable
+    /// channel `name` (used by `browser__share_live` so the single-conversation `<token>` URL
+    /// never passes through model tool output or session storage).
+    pub async fn send_live_browser_card(&self, name: &str, url: &str, watch_only: bool) -> Result<(), String> {
+        let (mut channel_rx, live) = {
+            let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = running.get(name).ok_or_else(|| format!("Channel `{name}` is not running."))?;
+            if !entry.file.enabled || entry.file.read_only() || entry.stop.is_cancelled() {
+                return Err(format!("Channel `{name}` is read-only or disabled."));
+            }
+            (entry.channel.clone(), entry.live.clone())
+        };
+        let file = store::load(&self.dir.join(format!("{name}.toml")))
+            .map_err(|e| format!("Could not read channel `{name}`: {e:#}"))?;
+        if !file.enabled || file.read_only() {
+            return Err(format!("Channel `{name}` is read-only or disabled."));
+        }
+        let items = vec![MenuItem {
+            label: "Open live browser".into(),
+            action: MenuAction::OpenUrl(url.to_string()),
+        }];
+        let header = if watch_only {
+            "Live browser (watch-only — remote takeover is off):"
+        } else {
+            "Live browser — watch, approve, or take control:"
+        };
+        let send_fut = async move {
+            let channel = loop {
+                if let Some(ch) = channel_rx.borrow().clone() {
+                    break ch;
+                }
+                channel_rx
+                    .changed()
+                    .await
+                    .map_err(|_| format!("Channel `{name}` stopped before delivering live browser link."))?;
+            };
+            channel
+                .send_menu(header, &items)
+                .await
+                .map_err(|_| format!("Could not deliver live browser link to `{name}`."))
+        };
+        tokio::time::timeout(SEND_TIMEOUT, send_fut)
+            .await
+            .map_err(|_| format!("Sending live browser link to `{name}` timed out."))??;
+        live.lock().unwrap_or_else(|p| p.into_inner()).live_link_sent = true;
+        Ok(())
     }
 
     /// Every channel file, with what its runner is doing.
@@ -608,5 +796,119 @@ mod tests {
         let quick = Slow { each: Duration::from_millis(1), sent: AtomicUsize::new(0) };
         deliver(&quick, "telegram", body, Duration::from_secs(30)).await.unwrap();
         assert_eq!(quick.sent.load(Ordering::SeqCst), parts);
+    }
+
+    #[tokio::test]
+    async fn reload_waits_for_previous_runner_exit_before_reading_cursor_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ShutdownCursorHost {
+            cursor_path: PathBuf,
+        }
+        #[async_trait]
+        impl Host for ShutdownCursorHost {
+            async fn prompt(
+                &self,
+                _channel: &str,
+                _params: omakai_proto::PromptParams,
+                _events: tokio::sync::mpsc::Sender<omakai_proto::Event>,
+                _cancel: CancellationToken,
+            ) -> std::result::Result<omakai_proto::Reply, String> {
+                Ok(omakai_proto::Reply::Ok)
+            }
+            fn answer(&self, _approval_id: &str, _decision: omakai_proto::Decision) -> bool {
+                false
+            }
+            fn revoke_artifact_links(&self, _channel: &str) {
+                // Runs inside the old runner task just before `prev.await` completes (well AFTER
+                // `Manager::reload()` has returned synchronously!).
+                std::fs::write(&self.cursor_path, r#"{"offset":42}"#).unwrap();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_offsets: Arc<Mutex<Vec<Option<i64>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen_offsets.clone();
+        let first_in_flight = Arc::new(tokio::sync::Notify::new());
+        let first_in_flight_srv = first_in_flight.clone();
+
+        let srv = tokio::spawn(async move {
+            let mut call_num = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                call_num += 1;
+                let this_call = call_num;
+                let seen_srv = seen_srv.clone();
+                let first_in_flight_srv = first_in_flight_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let offset = serde_json::from_str::<serde_json::Value>(body_str)
+                        .ok()
+                        .and_then(|v| v.get("offset").and_then(serde_json::Value::as_i64));
+                    seen_srv.lock().unwrap().push(offset);
+
+                    if this_call == 1 {
+                        first_in_flight_srv.notify_one();
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    let resp_body = r#"{"ok":true,"result":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ch_dir = dir.path().join("channels");
+        let st_dir = dir.path().join("state");
+        std::fs::create_dir_all(&st_dir).unwrap();
+        let cursor_path = st_dir.join("tg.cursor");
+        std::fs::write(&cursor_path, r#"{"offset":10}"#).unwrap();
+
+        let mut file = ChannelFile {
+            kind: "telegram".into(),
+            enabled: true,
+            approvals: "ask".into(),
+            chat_id: Some(4242),
+            base_url: format!("http://{addr}"),
+            previews: false,
+            ..Default::default()
+        };
+        store::save(&ch_dir, "tg", &file).unwrap();
+        store::save_key(&ch_dir, "tg", "tok-1").unwrap();
+
+        let mgr = Manager::in_dirs(Arc::new(ShutdownCursorHost { cursor_path }), ch_dir.clone(), st_dir);
+        mgr.reload();
+        tokio::time::timeout(Duration::from_secs(2), first_in_flight.notified()).await.unwrap();
+
+        // Trigger a channel reload: `ShutdownCursorHost::revoke_artifact_links` writes offset 42
+        // asynchronously as the old runner exits, AFTER `mgr.reload()` has already returned.
+        file.previews = true;
+        store::save(&ch_dir, "tg", &file).unwrap();
+        mgr.reload();
+
+        // Wait for the reloaded runner's first getUpdates call.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while seen_offsets.lock().unwrap().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "reloaded runner never polled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        mgr.stop();
+        srv.abort();
+
+        let offsets = seen_offsets.lock().unwrap().clone();
+        assert_eq!(offsets[0], Some(10));
+        assert_eq!(
+            offsets[1],
+            Some(42),
+            "reloaded runner must construct Telegram AFTER prev.await so it reads offset 42, not stale 10"
+        );
     }
 }

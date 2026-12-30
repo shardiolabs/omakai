@@ -30,7 +30,7 @@ use crate::cdp::CdpClient;
 use crate::preview::{self, Preview};
 use crate::tailscale::{self, TailscaleServe};
 use omakai_core::CancellationToken;
-use omakai_core::config::BrowserConfig;
+use omakai_core::config::{BrowserConfig, BrowserShareMode};
 use omakai_proto::SecretRequest;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -100,9 +100,21 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
 /// (the page polls every few seconds while it is open).
 const CONTROL_IDLE: Duration = Duration::from_secs(120);
 
+/// Outcome of requesting an on-demand `/s/<token>` browser viewer URL for a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureViewerOutcome {
+    /// A scoped viewer URL is ready for `owner`.
+    Ready(String),
+    /// Another conversation currently has an active running turn or takeover control of the browser.
+    Busy,
+    /// Live browser sharing is disabled (`share_mode = "off"`, external browser, or no public URL).
+    Off,
+}
+
 #[derive(Clone)]
 struct FrameState {
     seq: u64,
+    owner_gen: u64,
     preview: Option<Preview>,
     activity: String,
 }
@@ -112,10 +124,12 @@ struct FrameState {
 struct LiveTurn {
     /// The channel the session came from.
     owner: String,
+    /// Monotonic ownership generation when `owner` acquired exclusive browser viewer access.
+    owner_gen: u64,
     /// Present while a turn of `owner` is actively running; `None` while idle between turns.
     cancel: Option<CancellationToken>,
-    /// False for a read-only channel: its link shows the page and can stop a running turn,
-    /// but cannot take control.
+    /// False for a read-only channel (or when `share_mode = "view"`): its link shows the page
+    /// and can stop a running turn, but cannot take control.
     may_control: bool,
     link: Option<Link>,
     /// Set when the person opens or polls this channel's live viewer; used to suppress
@@ -129,15 +143,45 @@ struct Link {
     expires_at: Instant,
 }
 
+#[derive(Default)]
+struct TurnTable {
+    list: Vec<LiveTurn>,
+    active_owner: Option<String>,
+    owner_gen: u64,
+    applied_claim_gen: u64,
+}
+
+impl std::ops::Deref for TurnTable {
+    type Target = Vec<LiveTurn>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for TurnTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
+}
+
 /// When a link made at `created_at` runs out, given a turn of its conversation began at
 /// `now`: `TOKEN_TTL` later, but never past `LINK_MAX_AGE` from when it was made.
 fn extended_expiry(created_at: Instant, now: Instant) -> Instant {
     (now + TOKEN_TTL).min(created_at + LINK_MAX_AGE)
 }
 
+fn extended_share_expiry(created_at: Instant, now: Instant, ttl: Duration) -> Instant {
+    (now + ttl).min(created_at + LINK_MAX_AGE)
+}
+
 impl LiveTurn {
     fn alive(&self) -> bool {
         self.cancel.as_ref().is_none_or(|c| !c.is_cancelled())
+    }
+
+    fn running(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| !c.is_cancelled())
     }
 }
 
@@ -154,6 +198,7 @@ struct Control {
 /// What a request with a valid token may do.
 struct Access {
     owner: String,
+    owner_gen: u64,
     cancel: Option<CancellationToken>,
     may_control: bool,
 }
@@ -356,9 +401,11 @@ struct PendingSecretLink {
     failed: u8,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     cdp: Arc<CdpClient>,
     stop: CancellationToken,
+    share_mode: BrowserShareMode,
+    share_ttl: Duration,
     /// The address links are made with. Unset until Tailscale Serve is up.
     public: Mutex<Option<Public>>,
     /// Whether a request must carry a `Tailscale-User-Login` that is in `allowed_users`:
@@ -372,7 +419,7 @@ struct Shared {
     tailscale: Mutex<Option<TailscaleServe>>,
     /// `turns` and `control` are never held together: read what is needed from one, let
     /// go, then take the other. Two paths that nested them in opposite orders deadlocked.
-    turns: Mutex<Vec<LiveTurn>>,
+    turns: Mutex<TurnTable>,
     control: Mutex<Option<Control>>,
     viewer_until: Mutex<Option<Instant>>,
     activity: Mutex<String>,
@@ -398,6 +445,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn share_enabled(&self) -> bool {
+        self.share_mode != BrowserShareMode::Off
+    }
+
+    fn takeover_enabled(&self) -> bool {
+        self.share_mode == BrowserShareMode::Takeover
+    }
+
+    fn current_owner_gen(&self) -> u64 {
+        lock(&self.turns).owner_gen
+    }
+
+    pub(crate) fn is_controlled_by_other(&self, owner: &str) -> bool {
+        lock(&self.control).as_ref().is_some_and(|c| c.owner != owner)
+    }
+
+    pub(crate) fn has_other_running_live_turn(&self, owner: &str) -> bool {
+        lock(&self.turns).list.iter().any(|t| t.owner != owner && t.running())
+    }
+
+    fn is_busy_for(&self, owner: &str) -> bool {
+        self.cdp.is_busy_for_owner(owner)
+    }
+
     fn broadcast_meta(&self) {
         let activity = lock(&self.activity).clone();
         self.frames_tx.send_modify(|f| {
@@ -411,18 +482,30 @@ impl Shared {
         self.broadcast_meta();
     }
 
-    /// The turn a token belongs to, when the token is current and the turn still runs.
+    /// The turn a token belongs to, when the token is current, sharing is enabled, and
+    /// `owner` still holds the current ownership generation.
     fn access(&self, candidate: &str) -> Option<Access> {
+        if !self.share_enabled() {
+            return None;
+        }
         let now = Instant::now();
         let turns = lock(&self.turns);
-        turns.iter().find_map(|turn| {
+        let current_gen = turns.owner_gen;
+        let active_owner = turns.active_owner.as_deref();
+        turns.list.iter().find_map(|turn| {
             let link = turn.link.as_ref()?;
             // Compare first, whatever the state, so timing says nothing about the turn.
             let same = constant_time_eq(link.token.as_bytes(), candidate.as_bytes());
-            (same && turn.alive() && link.expires_at > now).then(|| Access {
+            (same
+                && turn.alive()
+                && link.expires_at > now
+                && turn.owner_gen == current_gen
+                && active_owner == Some(turn.owner.as_str()))
+            .then(|| Access {
                 owner: turn.owner.clone(),
-                cancel: turn.cancel.clone(),
-                may_control: turn.may_control,
+                owner_gen: turn.owner_gen,
+                cancel: turn.cancel.clone().or_else(|| self.cdp.active_cancel_for(&turn.owner)),
+                may_control: turn.may_control && self.takeover_enabled(),
             })
         })
     }
@@ -451,9 +534,17 @@ impl Shared {
             return;
         };
         let now = Instant::now();
-        let turn_open = lock(&self.turns)
-            .iter()
-            .any(|t| t.owner == owner && t.alive() && t.link.as_ref().is_some_and(|l| l.expires_at > now));
+        let turn_open = {
+            let turns = lock(&self.turns);
+            let current_gen = turns.owner_gen;
+            turns.active_owner.as_deref() == Some(owner.as_str())
+                && turns.list.iter().any(|t| {
+                    t.owner == owner
+                        && t.owner_gen == current_gen
+                        && t.alive()
+                        && t.link.as_ref().is_some_and(|l| l.expires_at > now)
+                })
+        };
         // Whoever held control when this began: a holder that changed in between is left
         // for the next pass.
         let stale = (!turn_open || silent) && lock(&self.control).as_ref().is_some_and(|c| c.owner == owner);
@@ -463,43 +554,142 @@ impl Shared {
         }
     }
 
-    /// End `owner`'s live view: its link stops working at once and control goes back to
-    /// the agent.
+    /// End `owner`'s live view: its link stops working at once, waiting frame polls wake,
+    /// and control goes back to the agent.
     fn end_session(&self, owner: &str) {
-        let none_left = {
+        self.cdp.record_session_ended(owner);
+        let (cleared_owner, new_gen) = {
             let mut turns = lock(&self.turns);
-            turns.retain(|t| t.owner != owner);
-            turns.is_empty()
+            let before = turns.list.len();
+            turns.list.retain(|t| t.owner != owner);
+            let removed = turns.list.len() != before;
+            let was_active = turns.active_owner.as_deref() == Some(owner);
+            if was_active || (removed && turns.list.is_empty()) {
+                turns.owner_gen = turns.owner_gen.saturating_add(1);
+                if was_active {
+                    turns.active_owner = None;
+                }
+            }
+            (was_active || removed, turns.owner_gen)
         };
         lock(&self.secrets).retain(|s| s.owner != owner);
-        if none_left {
-            // The next conversation's viewer must not open on the last page of this one.
-            self.frames_tx.send_modify(|f| f.preview = None);
-        }
         let held = lock(&self.control).as_ref().is_some_and(|c| c.owner == owner);
         if held {
             self.release_control();
         }
+        if cleared_owner {
+            let activity = lock(&self.activity).clone();
+            // Wake any in-flight `/frame` long-polls immediately and drop the previous
+            // conversation's last frame so the next conversation never opens on it.
+            self.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.owner_gen = new_gen;
+                f.preview = None;
+                f.activity = activity;
+            });
+        }
     }
 
-    /// Close every session that is idle between turns, except `keep`'s: an idle link must
-    /// not watch another conversation use the browser. A session whose turn is running is
-    /// spared, because closing it would take the link from a person in the middle of a task.
-    fn close_idle_sessions(&self, keep: Option<&str>) {
-        let (closed_any, left) = {
+    pub(crate) fn apply_non_channel_claim(&self, claim_gen: u64) {
+        let (changed, new_gen, left) = {
             let mut turns = lock(&self.turns);
-            let before = turns.len();
-            turns.retain(|t| Some(t.owner.as_str()) == keep || t.cancel.is_some());
-            (turns.len() != before, turns.iter().map(|t| t.owner.clone()).collect::<Vec<_>>())
+            if claim_gen < turns.applied_claim_gen {
+                return;
+            }
+            turns.applied_claim_gen = claim_gen;
+            let other_running = turns.list.iter().any(|t| t.running());
+            if other_running {
+                let before = turns.list.len();
+                turns.list.retain(|t| t.running());
+                let closed = turns.list.len() != before;
+                let left = turns.list.iter().map(|t| t.owner.clone()).collect::<Vec<_>>();
+                (closed, turns.owner_gen, left)
+            } else {
+                let had_any = !turns.list.is_empty() || turns.active_owner.is_some();
+                turns.list.clear();
+                if had_any {
+                    turns.owner_gen = turns.owner_gen.saturating_add(1);
+                    turns.active_owner = None;
+                }
+                (had_any, turns.owner_gen, Vec::new())
+            }
         };
-        if !closed_any {
-            return;
-        }
         let orphaned = lock(&self.control).as_ref().is_some_and(|c| !left.contains(&c.owner));
         if orphaned {
             self.release_control();
         }
-        self.frames_tx.send_modify(|f| f.preview = None);
+        if changed {
+            let activity = lock(&self.activity).clone();
+            self.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.owner_gen = new_gen;
+                f.preview = None;
+                f.activity = activity;
+            });
+        }
+    }
+
+    pub(crate) fn apply_channel_tool_claim(
+        &self,
+        owner: &str,
+        claim_gen: u64,
+        active_turn: Option<(CancellationToken, bool)>,
+    ) {
+        if !self.share_enabled() {
+            return;
+        }
+        let takeover_enabled = self.takeover_enabled();
+        let (changed, new_gen) = {
+            let mut turns = lock(&self.turns);
+            if claim_gen < turns.applied_claim_gen {
+                return;
+            }
+            turns.applied_claim_gen = claim_gen;
+            let before = turns.list.len();
+            turns.list.retain(|t| t.owner == owner);
+            let closed_other = turns.list.len() != before;
+            let switched = turns.active_owner.as_deref() != Some(owner);
+            if switched || closed_other {
+                turns.owner_gen = turns.owner_gen.saturating_add(1);
+                turns.active_owner = Some(owner.to_string());
+            }
+            let owner_gen = turns.owner_gen;
+            if let Some((cancel, may_ctrl)) = active_turn {
+                let effective_may_ctrl = may_ctrl && takeover_enabled;
+                match turns.list.iter().position(|t| t.owner == owner && t.alive()) {
+                    Some(at) => {
+                        turns.list[at].owner_gen = owner_gen;
+                        turns.list[at].cancel = Some(cancel);
+                        turns.list[at].may_control = effective_may_ctrl;
+                    }
+                    None => {
+                        turns.list.retain(|t| t.owner != owner);
+                        turns.list.push(LiveTurn {
+                            owner: owner.to_string(),
+                            owner_gen,
+                            cancel: Some(cancel),
+                            may_control: effective_may_ctrl,
+                            link: None,
+                            viewer_until: None,
+                        });
+                    }
+                }
+            }
+            (switched || closed_other, owner_gen)
+        };
+        let orphaned = lock(&self.control).as_ref().is_some_and(|c| c.owner != owner);
+        if orphaned {
+            self.release_control();
+        }
+        if changed {
+            let activity = lock(&self.activity).clone();
+            self.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.owner_gen = new_gen;
+                f.preview = None;
+                f.activity = activity;
+            });
+        }
     }
 
     fn user_allowed(&self, header: Option<&str>) -> bool {
@@ -688,7 +878,12 @@ impl LiveServer {
         };
 
         let stop = CancellationToken::new();
-        let (frames_tx, frames_rx) = watch::channel(FrameState { seq: 0, preview: None, activity: "Completed".into() });
+        let (frames_tx, frames_rx) = watch::channel(FrameState {
+            seq: 0,
+            owner_gen: 0,
+            preview: None,
+            activity: "Completed".into(),
+        });
         let needs_tailscale = public.is_none();
         let configured_users: Vec<String> = config.live_allowed_users.iter().filter_map(|u| tailscale::normalize_login(u)).collect();
         if configured_users.len() != config.live_allowed_users.len() {
@@ -705,15 +900,18 @@ impl LiveServer {
         }
         // Under Tailscale Serve with no list, the owner of this machine is the list.
         let need_owner = configured_users.is_empty();
+        let share_ttl = Duration::from_secs(config.share_ttl_secs.clamp(30, 7200));
         let shared = Arc::new(Shared {
             cdp,
             stop: stop.clone(),
+            share_mode: config.share_mode,
+            share_ttl,
             public: Mutex::new(public),
             identity_required,
             allowed_users: Mutex::new(configured_users),
             local_origin: format!("http://{bound}"),
             tailscale: Mutex::new(None),
-            turns: Mutex::new(Vec::new()),
+            turns: Mutex::new(TurnTable::default()),
             control: Mutex::new(None),
             viewer_until: Mutex::new(None),
             activity: Mutex::new("Completed".into()),
@@ -733,6 +931,7 @@ impl LiveServer {
             desktop_in_flight: Mutex::new(std::collections::HashMap::new()),
             desktop_in_flight_seq: std::sync::atomic::AtomicU64::new(1),
         });
+        shared.cdp.attach_live(Arc::downgrade(&shared));
         tracing::info!(bind = %bound, tailscale = needs_tailscale, "live browser view listening");
 
         if needs_tailscale {
@@ -817,42 +1016,54 @@ impl LiveServer {
         Some(Arc::new(Self { shared }))
     }
 
-    /// A channel turn began. The channel's session is kept across the turns of one
-    /// conversation, and its link gets `TOKEN_TTL` more, up to `LINK_MAX_AGE` from when it
-    /// was made. A link that ran out ends the session: this turn starts a new one, and its
-    /// first picture carries a new link. Any other channel's idle link is closed so one chat
-    /// never watches another's work.
+    /// A channel turn began: record its cancellation token in the running-turn registry, and
+    /// if `owner` already holds `active_owner`, refresh its `LiveTurn` and link expiry.
+    /// Text-only turns on other channels never claim `active_owner` or revoke an idle viewer link.
     pub(crate) fn turn_started(&self, owner: &str, cancel: CancellationToken, may_control: bool) {
         self.turn_started_at(owner, cancel, may_control, Instant::now());
     }
 
     /// `now` is given so a test can let hours pass.
     fn turn_started_at(&self, owner: &str, cancel: CancellationToken, may_control: bool, now: Instant) {
+        self.shared.cdp.record_turn_started(owner, cancel.clone(), may_control);
         lock(&self.shared.secrets).retain(|s| s.owner != owner);
-        self.shared.close_idle_sessions(Some(owner));
+        if !self.shared.share_enabled() {
+            return;
+        }
+        let effective_may_control = may_control && self.shared.takeover_enabled();
+        let share_ttl = self.shared.share_ttl;
         let ran_out = {
             let mut turns = lock(&self.shared.turns);
+            if turns.active_owner.as_deref() != Some(owner) {
+                // Leave any other channel's idle `/browser` viewer link undisturbed until `owner`
+                // actually calls `/browser`, `browser__share_live`, `viewer_url`, or a `browser__*` tool.
+                return;
+            }
+            let owner_gen = turns.owner_gen;
             let live = turns
+                .list
                 .iter()
                 .position(|t| t.owner == owner && t.alive() && t.link.as_ref().is_none_or(|l| l.expires_at > now));
             match live {
                 Some(at) => {
-                    let existing = &mut turns[at];
+                    let existing = &mut turns.list[at];
+                    existing.owner_gen = owner_gen;
                     existing.cancel = Some(cancel);
-                    existing.may_control = may_control;
+                    existing.may_control = effective_may_control;
                     if let Some(link) = existing.link.as_mut() {
-                        link.expires_at = extended_expiry(link.created_at, now);
+                        link.expires_at = extended_share_expiry(link.created_at, now, share_ttl);
                     }
                     false
                 }
                 None => {
-                    let before = turns.len();
-                    turns.retain(|t| t.owner != owner);
-                    let ran_out = turns.len() != before;
-                    turns.push(LiveTurn {
+                    let before = turns.list.len();
+                    turns.list.retain(|t| t.owner != owner);
+                    let ran_out = turns.list.len() != before;
+                    turns.list.push(LiveTurn {
                         owner: owner.to_string(),
+                        owner_gen,
                         cancel: Some(cancel),
-                        may_control,
+                        may_control: effective_may_control,
                         link: None,
                         viewer_until: None,
                     });
@@ -868,10 +1079,22 @@ impl LiveServer {
     }
 
     /// Another conversation (`keep_owner`, or the desktop or a trigger when `None`) started
-    /// using the browser: close every other idle live view. See `close_idle_sessions`.
+    /// using the browser: close every other idle live view when the browser is not busy.
     pub(crate) fn close_other_sessions(&self, keep_owner: Option<&str>) {
-        self.shared.close_idle_sessions(keep_owner);
-        self.shared.broadcast_meta();
+        match keep_owner {
+            Some(owner) => {
+                if let Ok((claim_gen, active_turn)) = self.shared.cdp.try_claim_for_viewer(owner) {
+                    self.shared.apply_channel_tool_claim(owner, claim_gen, active_turn);
+                    self.shared.broadcast_meta();
+                }
+            }
+            None => {
+                if let Ok(claim_gen) = self.shared.cdp.try_claim_for_non_channel(crate::DESKTOP_BROWSER_OWNER) {
+                    self.shared.apply_non_channel_claim(claim_gen);
+                    self.shared.broadcast_meta();
+                }
+            }
+        }
     }
 
     /// A turn finished. Pending Secure Store links for the turn are revoked immediately.
@@ -880,18 +1103,21 @@ impl LiveServer {
     /// (`TOKEN_TTL`, `LINK_MAX_AGE`) or `session_ended` (e.g. `/new` or shutdown) so the user
     /// can watch or guide the browser between turns.
     pub(crate) fn turn_ended(&self, owner: &str) {
+        let reg_cancelled = self.shared.cdp.record_turn_ended(owner);
         lock(&self.shared.secrets).retain(|s| s.owner != owner);
-        let was_cancelled = {
+        let (had_turn, was_cancelled) = {
             let mut turns = lock(&self.shared.turns);
+            let mut found = false;
             let mut cancelled = false;
             for turn in turns.iter_mut().filter(|t| t.owner == owner) {
+                found = true;
                 if turn.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                     cancelled = true;
                 } else {
                     turn.cancel = None;
                 }
             }
-            cancelled
+            (found, cancelled || (found && reg_cancelled))
         };
         if was_cancelled {
             self.session_ended(owner);
@@ -903,7 +1129,9 @@ impl LiveServer {
         if held {
             self.shared.release_control();
         }
-        self.shared.broadcast_meta();
+        if had_turn || held {
+            self.shared.broadcast_meta();
+        }
     }
 
     /// End the channel's conversation live-view session (on `/new`, stop/cancel, or channel
@@ -913,25 +1141,285 @@ impl LiveServer {
         self.shared.broadcast_meta();
     }
 
-    /// The link for the channel's conversation: the same one while it lasts, a new one once
-    /// it ran out or the conversation ended. Nothing when the channel has no session, when
-    /// the browser is not one Omakai launched, or when the public address is not known (yet).
+    /// Canonical `https://host[:port]` origin of the live viewer server when an HTTPS public
+    /// URL is active (`--tailscale` or `live_public_url`).
+    pub(crate) fn public_origin(&self) -> Option<String> {
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        let parsed = reqwest::Url::parse(&base).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        Some(match parsed.port() {
+            Some(port) if port != 443 => format!("https://{host}:{port}"),
+            _ => format!("https://{host}"),
+        })
+    }
+
+    /// True when another conversation currently owns a running turn or active browser control.
+    pub(crate) fn is_busy_for(&self, owner: &str) -> bool {
+        self.shared.share_enabled()
+            && !self.shared.cdp.uses_external_browser()
+            && lock(&self.shared.public).is_some()
+            && self.shared.is_busy_for(owner)
+    }
+
+    /// Mint or reuse a `/s/<token>` viewer URL for `owner` on demand (e.g. `/browser` while
+    /// idle or `browser__share_live` when `previews = false`). Refuses with [`EnsureViewerOutcome::Busy`]
+    /// if another conversation is actively running a browser turn or holding browser control, and
+    /// [`EnsureViewerOutcome::Off`] when `share_mode = "off"`, using an external browser, or
+    /// no public URL is active. Resets managed browser tabs to `about:blank` on conversation handoff.
+    pub(crate) async fn ensure_viewer_url_outcome(&self, owner: &str, may_control: bool) -> EnsureViewerOutcome {
+        if !self.shared.share_enabled() || self.shared.cdp.uses_external_browser() {
+            return EnsureViewerOutcome::Off;
+        }
+        let Some(base) = lock(&self.shared.public).as_ref().map(|p| p.url.clone()) else {
+            return EnsureViewerOutcome::Off;
+        };
+        let Ok((claim_gen, active_turn)) = self.shared.cdp.try_claim_for_viewer(owner) else {
+            return EnsureViewerOutcome::Busy;
+        };
+        let effective_may_control = may_control && self.shared.takeover_enabled();
+        let share_ttl = self.shared.share_ttl;
+        let now = Instant::now();
+        let running_cancel = active_turn.map(|(c, _)| c);
+        let (token, expired_old_link, changed_owner, new_gen) = {
+            let mut turns = lock(&self.shared.turns);
+            if self.shared.stop.is_cancelled() {
+                return EnsureViewerOutcome::Off;
+            }
+            if claim_gen < turns.applied_claim_gen {
+                return EnsureViewerOutcome::Busy;
+            }
+            turns.applied_claim_gen = claim_gen;
+            let before = turns.list.len();
+            turns.list.retain(|t| t.owner == owner);
+            let closed_other = turns.list.len() != before;
+            let switched = turns.active_owner.as_deref() != Some(owner);
+            if switched || closed_other {
+                turns.owner_gen = turns.owner_gen.saturating_add(1);
+                turns.active_owner = Some(owner.to_string());
+            }
+            let owner_gen = turns.owner_gen;
+            // Match any alive turn for `owner` (even if its previous link expired mid-turn!)
+            // and populate `turn.cancel` from `running_turns` whenever `owner` has a running turn.
+            let idx = match turns.list.iter().position(|t| t.owner == owner && t.alive()) {
+                Some(at) => {
+                    turns.list[at].owner_gen = owner_gen;
+                    turns.list[at].may_control = effective_may_control;
+                    if running_cancel.is_some() {
+                        turns.list[at].cancel = running_cancel;
+                    }
+                    at
+                }
+                None => {
+                    turns.list.retain(|t| t.owner != owner);
+                    turns.list.push(LiveTurn {
+                        owner: owner.to_string(),
+                        owner_gen,
+                        cancel: running_cancel,
+                        may_control: effective_may_control,
+                        link: None,
+                        viewer_until: None,
+                    });
+                    turns.list.len() - 1
+                }
+            };
+            let turn = &mut turns.list[idx];
+            let (token, had_expired) = match &mut turn.link {
+                Some(link) if link.expires_at > now => {
+                    link.expires_at = extended_share_expiry(link.created_at, now, share_ttl);
+                    (link.token.clone(), false)
+                }
+                slot => {
+                    let had_expired = slot.is_some();
+                    let Some(token) = new_token() else {
+                        return EnsureViewerOutcome::Off;
+                    };
+                    *slot = Some(Link {
+                        token: token.clone(),
+                        created_at: now,
+                        expires_at: extended_share_expiry(now, now, share_ttl),
+                    });
+                    (token, had_expired)
+                }
+            };
+            (token, had_expired, switched || closed_other, owner_gen)
+        };
+        let release_ctrl = lock(&self.shared.control)
+            .as_ref()
+            .is_some_and(|c| c.owner != owner || expired_old_link);
+        if release_ctrl {
+            self.shared.release_control();
+        }
+        if changed_owner {
+            let activity = lock(&self.shared.activity).clone();
+            self.shared.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.owner_gen = new_gen;
+                f.preview = None;
+                f.activity = activity;
+            });
+        }
+        if let Err(err) = self.shared.cdp.flush_pending_owner_reset(&self.shared.stop).await {
+            tracing::warn!(owner = %owner, "failed to reset managed browser tabs during live view handoff: {err:#}");
+            self.shared.end_session(owner);
+            return EnsureViewerOutcome::Off;
+        }
+        if self.shared.stop.is_cancelled() {
+            return EnsureViewerOutcome::Off;
+        }
+        EnsureViewerOutcome::Ready(format!("{base}/s/{token}"))
+    }
+
+    /// Mint or reuse a `/s/<token>` viewer URL for `owner` on demand, returning `None` when
+    /// live sharing is off or busy in another conversation.
+    #[cfg(test)]
+    pub(crate) async fn ensure_viewer_url(&self, owner: &str, may_control: bool) -> Option<String> {
+        match self.ensure_viewer_url_outcome(owner, may_control).await {
+            EnsureViewerOutcome::Ready(url) => Some(url),
+            EnsureViewerOutcome::Busy | EnsureViewerOutcome::Off => None,
+        }
+    }
+
+    /// The link for the channel's current viewer session or running turn: reuses or mints the
+    /// link when `owner` already holds undisturbed `active_owner` viewer ownership (including
+    /// the deferred post-turn final picture sent immediately after `turn_ended`), or claims
+    /// viewer ownership when `owner` has a running turn and the browser is idle.
+    /// Nothing when `owner` neither owns the current viewer session nor has a running turn,
+    /// when `share_mode = "off"`, when another conversation owns the browser, when using an
+    /// external browser, or when no public URL is active.
     pub(crate) fn viewer_url(&self, owner: &str) -> Option<String> {
-        if self.shared.cdp.uses_external_browser() {
+        if !self.shared.share_enabled() || self.shared.cdp.uses_external_browser() {
             return None;
         }
         let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
         let now = Instant::now();
-        let mut turns = lock(&self.shared.turns);
-        let turn = turns.iter_mut().find(|t| t.owner == owner && t.alive())?;
-        let token = match &turn.link {
-            Some(link) if link.expires_at > now => link.token.clone(),
-            _ => {
-                let token = new_token()?;
-                turn.link = Some(Link { token: token.clone(), created_at: now, expires_at: now + TOKEN_TTL });
-                token
+        let share_ttl = self.shared.share_ttl;
+        let takeover_enabled = self.shared.takeover_enabled();
+        if let Some((claim_gen, active_turn)) = self.shared.cdp.undisturbed_viewer_owner(owner) {
+            let existing = {
+                let mut turns = lock(&self.shared.turns);
+                if claim_gen >= turns.applied_claim_gen
+                    && turns.active_owner.as_deref() == Some(owner)
+                    && let Some(at) = turns.list.iter().position(|t| t.owner == owner && t.alive())
+                {
+                    turns.applied_claim_gen = claim_gen;
+                    let current_gen = turns.owner_gen;
+                    let turn = &mut turns.list[at];
+                    turn.owner_gen = current_gen;
+                    if let Some((active_cancel, active_may_ctrl)) = active_turn {
+                        turn.cancel = Some(active_cancel);
+                        turn.may_control = active_may_ctrl && takeover_enabled;
+                    } else {
+                        turn.may_control = turn.may_control && takeover_enabled;
+                    }
+                    match &turn.link {
+                        Some(link) if link.expires_at > now => Some((link.token.clone(), false)),
+                        slot => {
+                            let had_expired = slot.is_some();
+                            new_token().map(|token| {
+                                turn.link = Some(Link {
+                                    token: token.clone(),
+                                    created_at: now,
+                                    expires_at: extended_share_expiry(now, now, share_ttl),
+                                });
+                                (token, had_expired)
+                            })
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((token, expired_old_link)) = existing {
+                if expired_old_link
+                    && lock(&self.shared.control).as_ref().is_some_and(|c| c.owner == owner)
+                {
+                    self.shared.release_control();
+                }
+                return Some(format!("{base}/s/{token}"));
             }
+        }
+        let (claim_gen, (active_cancel, active_may_ctrl)) =
+            self.shared.cdp.try_claim_for_running_viewer(owner).ok()?;
+        let effective_may_control = active_may_ctrl && takeover_enabled;
+        let (token, expired_old_link, changed_owner, new_gen) = {
+            let mut turns = lock(&self.shared.turns);
+            if claim_gen < turns.applied_claim_gen {
+                return None;
+            }
+            turns.applied_claim_gen = claim_gen;
+            let before = turns.list.len();
+            turns.list.retain(|t| t.owner == owner);
+            let closed_other = turns.list.len() != before;
+            let switched = turns.active_owner.as_deref() != Some(owner);
+            if switched || closed_other {
+                turns.owner_gen = turns.owner_gen.saturating_add(1);
+                turns.active_owner = Some(owner.to_string());
+            }
+            let current_gen = turns.owner_gen;
+            let idx = match turns.list.iter().position(|t| t.owner == owner && t.alive()) {
+                Some(at) => {
+                    turns.list[at].owner_gen = current_gen;
+                    turns.list[at].cancel = Some(active_cancel);
+                    turns.list[at].may_control = effective_may_control;
+                    at
+                }
+                None => {
+                    turns.list.retain(|t| t.owner != owner);
+                    turns.list.push(LiveTurn {
+                        owner: owner.to_string(),
+                        owner_gen: current_gen,
+                        cancel: Some(active_cancel),
+                        may_control: effective_may_control,
+                        link: None,
+                        viewer_until: None,
+                    });
+                    turns.list.len() - 1
+                }
+            };
+            let turn = &mut turns.list[idx];
+            let (token, had_expired) = match &turn.link {
+                Some(link) if link.expires_at > now => (link.token.clone(), false),
+                slot => {
+                    let had_expired = slot.is_some();
+                    let token = new_token()?;
+                    turn.link = Some(Link {
+                        token: token.clone(),
+                        created_at: now,
+                        expires_at: extended_share_expiry(now, now, share_ttl),
+                    });
+                    (token, had_expired)
+                }
+            };
+            (token, had_expired, switched || closed_other, current_gen)
         };
+        let release_ctrl = lock(&self.shared.control)
+            .as_ref()
+            .is_some_and(|c| c.owner != owner || expired_old_link);
+        if release_ctrl {
+            self.shared.release_control();
+        }
+        if changed_owner {
+            let activity = lock(&self.shared.activity).clone();
+            self.shared.frames_tx.send_modify(|f| {
+                f.seq = f.seq.saturating_add(1);
+                f.owner_gen = new_gen;
+                f.preview = None;
+                f.activity = activity;
+            });
+        }
+        if self.shared.cdp.has_pending_owner_reset() && tokio::runtime::Handle::try_current().is_ok() {
+            let shared_bg = self.shared.clone();
+            let owner_bg = owner.to_string();
+            tokio::spawn(async move {
+                if let Err(err) = shared_bg.cdp.flush_pending_owner_reset(&shared_bg.stop).await {
+                    tracing::warn!(owner = %owner_bg, "failed to reset managed browser tabs during handoff: {err:#}");
+                    shared_bg.end_session(&owner_bg);
+                }
+            });
+        }
         Some(format!("{base}/s/{token}"))
     }
 
@@ -1112,9 +1600,15 @@ impl LiveServer {
     }
 
     pub(crate) async fn shutdown(&self) {
-        lock(&self.shared.turns).clear();
+        {
+            let mut turns = lock(&self.shared.turns);
+            turns.list.clear();
+            turns.active_owner = None;
+            turns.owner_gen = turns.owner_gen.saturating_add(1);
+        }
         lock(&self.shared.secrets).clear();
         lock(&self.shared.artifacts).clear();
+        self.shared.cdp.clear_ownership();
         self.shared.stop.cancel();
         for link in lock(&self.shared.desktop_links).drain(..) {
             self.shared.cleanup_desktop_owner(&link.owner);
@@ -1174,13 +1668,25 @@ async fn frame_pump(shared: Arc<Shared>) {
                 _ = shared.wake_pump.notified() => continue,
             }
         }
-        if let Some(shot) = preview::capture(&shared.cdp, &shared.stop).await {
-            let activity = lock(&shared.activity).clone();
-            shared.frames_tx.send_modify(|f| {
-                f.seq = f.seq.saturating_add(1);
-                f.preview = Some(shot);
-                f.activity = activity;
-            });
+        if !shared.cdp.has_pending_owner_reset() {
+            let gen_before = shared.current_owner_gen();
+            let cdp_before = shared.cdp.current_owner_and_gen();
+            if let Some(shot) = preview::capture(&shared.cdp, &shared.stop).await
+                && !shared.cdp.has_pending_owner_reset()
+                && shared.cdp.current_owner_and_gen() == cdp_before
+            {
+                let activity = lock(&shared.activity).clone();
+                let current_gen = shared.current_owner_gen();
+                if current_gen == gen_before {
+                    shared.frames_tx.send_modify(|f| {
+                        if f.owner_gen == gen_before {
+                            f.seq = f.seq.saturating_add(1);
+                            f.preview = Some(shot);
+                            f.activity = activity;
+                        }
+                    });
+                }
+            }
         }
         tokio::select! {
             _ = shared.stop.cancelled() => break,
@@ -1333,6 +1839,19 @@ where
         return;
     };
     let (token, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    if !shared.share_enabled() {
+        write_refusal(
+            &mut stream,
+            request.method == "GET" && sub.is_empty(),
+            "SHARING OFF",
+            "Live browser view is disabled",
+            "Live browser sharing is turned off on this computer.",
+            Some("Set share_mode = \"view\" or \"takeover\" under [browser] in config.toml and restart omakaid."),
+            "live browser view is disabled",
+        )
+        .await;
+        return;
+    }
     let Some(access) = shared.access(token) else {
         write_refusal(
             &mut stream,
@@ -1379,29 +1898,53 @@ where
     }
     shared.touch(&access.owner);
 
+    let may_control = access.may_control && shared.takeover_enabled();
     match (post, sub) {
         (false, "") => {
-            let html = VIEWER_HTML.replace("__MAY_CONTROL__", if access.may_control { "true" } else { "false" });
+            let html = VIEWER_HTML.replace("__MAY_CONTROL__", if may_control { "true" } else { "false" });
             let _ = write_response_csp(&mut stream, "200 OK", "text/html; charset=utf-8", &viewer_csp(), &[], html.as_bytes()).await;
         }
         (false, "frame") => {
             let want_after = parse_seq(query);
             let mut rx = shared.frames_rx.clone();
-            let ready = |f: &FrameState| f.seq > want_after && f.preview.is_some();
-            let mut frame = Some(rx.borrow().clone()).filter(ready);
-            if frame.is_none() && tokio::time::timeout(FRAME_POLL_WAIT, rx.changed()).await.is_ok_and(|changed| changed.is_ok()) {
-                frame = Some(rx.borrow().clone()).filter(ready);
+            let ready = |f: &FrameState, expected_gen: u64| {
+                f.seq > want_after && f.owner_gen == expected_gen && f.preview.is_some()
+            };
+            let mut frame = Some(rx.borrow_and_update().clone()).filter(|f| ready(f, access.owner_gen));
+            if frame.is_none()
+                && tokio::time::timeout(FRAME_POLL_WAIT, rx.changed())
+                    .await
+                    .is_ok_and(|changed| changed.is_ok())
+            {
+                frame = Some(rx.borrow().clone());
             }
-            let ctrl = if shared.controlled_by(&access.owner) { "1" } else { "0" };
-            let running = if access.cancel.is_some() { "1" } else { "0" };
-            let mode = sanitize_header_value(&current_mode(&shared, &access.owner, access.may_control));
-            let has_approval = if access.may_control && !pending_approvals(&shared, &access.owner).is_empty() {
+            // Revalidate token expiry, `/new` revocation, and ownership generation AFTER the
+            // long-poll wait so a revoked or superseded viewer never receives another chat's frame.
+            let Some(refreshed) = shared.access(token).filter(|a| a.owner_gen == access.owner_gen) else {
+                write_refusal(
+                    &mut stream,
+                    false,
+                    "SESSION ENDED",
+                    "Live browser view ended",
+                    "This live view has ended.",
+                    Some("Ask Omakai to open a page in chat for a fresh link."),
+                    "this live view has ended",
+                )
+                .await;
+                return;
+            };
+            let refreshed_may_ctrl = refreshed.may_control && shared.takeover_enabled();
+            let frame = frame.filter(|f| ready(f, refreshed.owner_gen));
+            let ctrl = if shared.controlled_by(&refreshed.owner) { "1" } else { "0" };
+            let running = if refreshed.cancel.is_some() { "1" } else { "0" };
+            let mode = sanitize_header_value(&current_mode(&shared, &refreshed.owner, refreshed_may_ctrl));
+            let has_approval = if refreshed_may_ctrl && !pending_approvals(&shared, &refreshed.owner).is_empty() {
                 "1"
             } else {
                 "0"
             };
             match frame {
-                Some(FrameState { seq, preview: Some(p), activity }) => {
+                Some(FrameState { seq, preview: Some(p), activity, .. }) => {
                     let seq_s = seq.to_string();
                     let title = sanitize_header_value(&p.title);
                     let host = sanitize_header_value(&p.host);
@@ -1440,17 +1983,26 @@ where
                 &mut stream,
                 "200 OK",
                 json!({
-                    "mode": current_mode(&shared, &access.owner, access.may_control),
-                    "may_control": access.may_control,
+                    "mode": current_mode(&shared, &access.owner, may_control),
+                    "may_control": may_control,
                 }),
             )
             .await;
         }
         (true, "mode") => {
-            handle_mode_post(&mut stream, &request, &shared, &access.owner, access.may_control).await;
+            if !shared.takeover_enabled() {
+                respond_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    json!({ "error": "Live browser view is configured as watch-only (share_mode = \"view\")." }),
+                )
+                .await;
+                return;
+            }
+            handle_mode_post(&mut stream, &request, &shared, &access.owner, may_control).await;
         }
         (false, "approvals") => {
-            let list = if access.may_control {
+            let list = if may_control {
                 pending_approvals(&shared, &access.owner)
             } else {
                 Vec::new()
@@ -1458,11 +2010,20 @@ where
             respond_json(&mut stream, "200 OK", json!({ "pending_approvals": list })).await;
         }
         (true, "approve") => {
-            handle_approve_post(&mut stream, &request, &shared, &access.owner, access.may_control).await;
+            if !shared.takeover_enabled() {
+                respond_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    json!({ "error": "Live browser view is configured as watch-only (share_mode = \"view\")." }),
+                )
+                .await;
+                return;
+            }
+            handle_approve_post(&mut stream, &request, &shared, &access.owner, may_control).await;
         }
         (true, "control") => {
-            if !access.may_control {
-                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This channel is read-only: you can watch and stop the task, not take control." })).await;
+            if !may_control || !shared.takeover_enabled() {
+                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This live view is watch-only: you can watch and stop the task, not take control." })).await;
                 return;
             }
             let Some(active) = serde_json::from_slice::<Value>(&request.body).ok().and_then(|v| v.get("active").and_then(Value::as_bool)) else {
@@ -1483,8 +2044,8 @@ where
                         respond_json(&mut stream, "409 Conflict", json!({ "error": "The agent is finishing a step. Try again in a moment." })).await;
                         return;
                     };
-                    // The turn may have ended or been stopped while this waited.
-                    if shared.access(token).is_none() {
+                    // The turn may have ended, been stopped, or switched owners while this waited.
+                    if shared.access(token).filter(|a| a.owner_gen == access.owner_gen).is_none() {
                         shared.cdp.release_takeover(takeover);
                         respond_json(&mut stream, "403 Forbidden", json!({ "error": "This live view has ended." })).await;
                         return;
@@ -1500,8 +2061,8 @@ where
             respond_json(&mut stream, "200 OK", json!({ "control": shared.controlled_by(&access.owner) })).await;
         }
         (true, "input") => {
-            if !access.may_control {
-                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This channel is read-only." })).await;
+            if !may_control || !shared.takeover_enabled() {
+                respond_json(&mut stream, "403 Forbidden", json!({ "error": "This live view is watch-only." })).await;
                 return;
             }
             if !shared.controlled_by(&access.owner) {

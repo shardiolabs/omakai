@@ -129,6 +129,7 @@ async fn channel_web_mode_switch_is_channel_scoped_and_keeps_live_session_and_tu
             new_session_after_hours: 4,
             base_url: wa_url.clone(),
             previews: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -145,6 +146,7 @@ async fn channel_web_mode_switch_is_channel_scoped_and_keeps_live_session_and_tu
             new_session_after_hours: 4,
             base_url: wa_url,
             previews: true,
+            ..Default::default()
         },
     )
     .unwrap();

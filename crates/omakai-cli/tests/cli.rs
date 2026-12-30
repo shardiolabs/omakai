@@ -2594,6 +2594,26 @@ fn trigger_with_space_and_channel_delivers_answer_and_respects_notify_on() {
     let empty_send = run_cli(&["channel", "send", "telegram"]);
     assert_eq!(empty_send.code, 2, "stderr={}", empty_send.stderr);
 
+    // `--button-label` + `--button-url` validates pairs and HTTPS and delivers inline buttons.
+    let mismatch_btn = run_cli(&["channel", "send", "telegram", "Review", "--button-label", "Open"]);
+    assert_eq!(mismatch_btn.code, 2, "stderr={}", mismatch_btn.stderr);
+    let btn_run = run_cli(&[
+        "channel",
+        "send",
+        "telegram",
+        "Review request",
+        "--button-label",
+        "Open review",
+        "--button-url",
+        "https://review.example.com/r/42",
+    ]);
+    assert_eq!(btn_run.code, 0, "stderr={}", btn_run.stderr);
+    assert!(
+        seen.lock().unwrap().last().unwrap().contains("Open review (review.example.com)"),
+        "{:?}",
+        seen.lock().unwrap().last()
+    );
+
     // A reminder with --channel sends its text, and a one-shot is done after it.
     let sent_before = seen.lock().unwrap().len();
     let tea = run_cli(&["trigger", "add", "tea-time", "--in", "5m", "--remind", "Tea is ready", "--channel", "telegram", "--yes"]);

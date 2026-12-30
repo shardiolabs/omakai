@@ -1030,8 +1030,14 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             connects = true;
         }
         Some(ChannelCmd::Disable { name }) => edit_channel(&dir, &name, |f| f.enabled = false)?,
-        Some(ChannelCmd::Send { name, image, file, message }) => {
+        Some(ChannelCmd::Send { name, image, file, button_labels, button_urls, message }) => {
             let text = message.join(" ");
+            if button_labels.len() != button_urls.len() {
+                return Err(Usage("Pass the same number of `--button-label` and `--button-url` options (up to 3 pairs).".into()).into());
+            }
+            if button_labels.len() > omakai_channels::MAX_SEND_BUTTONS {
+                return Err(Usage(format!("At most {} buttons can be attached to one message.", omakai_channels::MAX_SEND_BUTTONS)).into());
+            }
             if image.is_none() && file.is_none() && text.trim().is_empty() {
                 return Err(Usage("Give a message, --image <path> or --file <path>. Example: omakai channel send whatsapp --file ~/Documents/report.pdf \"The report\"".into()).into());
             }
@@ -1041,6 +1047,14 @@ pub async fn channel(action: Option<ChannelCmd>) -> Result<()> {
             } else if let Some(path) = file {
                 omakai_channels::send_file_to(&name, &path, &text).await?;
                 say(&format!("Sent file to `{name}`."));
+            } else if !button_labels.is_empty() {
+                let buttons: Vec<omakai_channels::LinkButton> = button_labels
+                    .into_iter()
+                    .zip(button_urls)
+                    .map(|(label, url)| omakai_channels::LinkButton { label, url })
+                    .collect();
+                omakai_channels::send_buttons_to(&name, &text, &buttons).await?;
+                say(&format!("Sent message to `{name}`."));
             } else {
                 omakai_channels::send_to(&name, &text).await?;
                 say(&format!("Sent message to `{name}`."));
